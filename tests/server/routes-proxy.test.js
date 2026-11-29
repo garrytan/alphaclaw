@@ -342,6 +342,15 @@ describe("server/routes/proxy OpenAI compatibility", () => {
       expect(headers.authorization).toBe("Bearer abc");
     });
 
+    it("sets X-Forwarded-For to the resolved client address alone, and only when there is one", () => {
+      const reqHeaders = { "x-forwarded-for": "198.51.100.1, 10.0.0.2", "x-real-ip": "198.51.100.1" };
+      const remote = createGatewayProxyHeaders({ reqHeaders, bodyBuffer: Buffer.alloc(0), clientAddress: "203.0.113.5" });
+      expect(remote["x-forwarded-for"]).toBe("203.0.113.5");
+      expect(remote["x-real-ip"]).toBeUndefined();
+      const local = createGatewayProxyHeaders({ reqHeaders, bodyBuffer: Buffer.alloc(0) });
+      expect(local["x-forwarded-for"]).toBeUndefined();
+    });
+
     it("strips hop-by-hop request headers", () => {
       const headers = createGatewayProxyHeaders({
         reqHeaders: {
@@ -415,6 +424,60 @@ describe("server/routes/proxy OpenAI compatibility", () => {
     expect(res.status).toBe(200);
     expect(seenUrls).toEqual(["/v1/models/openclaw%2Fdefault"]);
   });
+
+  it.each(["/v1/models/%2e%2e", "/v1/models/%2E.", "/v1/models/..%5Chooks"])(
+    "404s the traversal target %s with a valid bearer and never forwards it",
+    async (target) => {
+      let upstreamCalls = 0;
+      upstream = http.createServer((_req, res) => {
+        upstreamCalls += 1;
+        res.end("{}");
+      });
+      const port = await listen(upstream);
+      const appServer = http.createServer(createApp({ gatewayUrl: `http://127.0.0.1:${port}` }));
+      const appPort = await listen(appServer);
+
+      // A raw request-target: supertest resolves the URL first and would
+      // collapse the dot segments before AlphaClaw ever saw them.
+      const res = await new Promise((resolve, reject) => {
+        const req = http.request(
+          { host: "127.0.0.1", port: appPort, path: target, headers: { authorization: "Bearer gateway-token" } },
+          (response) => {
+            let body = "";
+            response.on("data", (chunk) => (body += chunk));
+            response.on("end", () => resolve({ status: response.statusCode, body }));
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+      await close(appServer);
+
+      expect(res.status).toBe(404);
+      expect(JSON.parse(res.body)).toEqual({ error: "Not found" });
+      expect(upstreamCalls).toBe(0);
+    },
+  );
+
+  it("presents a /v1 client that is not on this host to the gateway as remote, and leaves a local one local", async () => {
+    const seen = [];
+    upstream = http.createServer((req, res) => {
+      seen.push(req.headers);
+      res.end("{}");
+    });
+    const port = await listen(upstream);
+    const app = createApp({ gatewayUrl: `http://127.0.0.1:${port}` });
+    const send = (headers = {}) =>
+      request(app).post("/v1/chat/completions").set("Authorization", "Bearer gateway-token").set(headers).send({ model: "openclaw/default" });
+
+    expect((await send({ "x-forwarded-for": "203.0.113.9", "x-real-ip": "203.0.113.9", forwarded: "for=203.0.113.9" })).status).toBe(200);
+    expect((await send()).status).toBe(200);
+
+    expect(seen[0]["x-forwarded-for"]).toBe("203.0.113.9");
+    expect(seen[0]["x-real-ip"]).toBeUndefined();
+    expect(seen[0].forwarded).toBeUndefined();
+    expect(seen[1]["x-forwarded-for"]).toBeUndefined();
+  });
 });
 
 describe("server/routes/proxy createIsProxiedPath", () => {
@@ -450,6 +513,13 @@ describe("server/routes/proxy createIsProxiedPath", () => {
     expect(isProxied(req("/api/events/stream"))).toBe(false);
     // Segment-aware here too.
     expect(isProxied(req("/api/doctors"))).toBe(true);
+  });
+
+  it("matches /api paths in any case, as Express routing and isLocalApiPath do", () => {
+    expect(isProxied(req("/API/foo"))).toBe(true);
+    expect(isProxied(req("/Api/Status"))).toBe(false);
+    expect(isProxied(req("/API/DOCTOR/report"))).toBe(false);
+    expect(isProxied(req("/API/setup/env"))).toBe(false);
   });
 
   it("never proxies /v1 compat paths — their proxy needs the JSON parser", () => {

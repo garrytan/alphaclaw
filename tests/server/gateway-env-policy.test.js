@@ -149,6 +149,17 @@ describe("server/gateway-env-policy filterGatewayChildEnv", () => {
     expect(out).not.toHaveProperty("SETUP_PASSWORD");
   });
 
+  it("withholds cloud and hosting control-plane keys, whatever the hatch says", () => {
+    const keys = ["RENDER_API_KEY", "UBICLOUD_API_KEY", "CLOUDFLARE_API_KEY", "HEROKU_API_KEY", "DIGITALOCEAN_API_KEY", "NETLIFY_AUTH_TOKEN", "FLY_API_TOKEN"];
+    const env = { ...Object.fromEntries(keys.map((key) => [key, "control-plane"])), OPENAI_API_KEY: "sk-openai" };
+    for (const hatch of [noHatch, { passthrough: keys.join(","), unrestricted: false }, { passthrough: "", unrestricted: true }]) {
+      const out = filterGatewayChildEnv(env, { logger: quietLogger(), hatch });
+      for (const key of keys) expect(out, key).not.toHaveProperty(key);
+      expect(out.OPENAI_API_KEY).toBe("sk-openai");
+    }
+    for (const key of keys) expect(kGatewayEnvDenyKeys.has(key), key).toBe(true);
+  });
+
   it("deny wins even under the UNRESTRICTED break-glass", () => {
     const out = filterGatewayChildEnv(
       { SETUP_PASSWORD: "s", RANDOM_VAR: "keep-me", GOG_KEYRING_PASSWORD: "k" },

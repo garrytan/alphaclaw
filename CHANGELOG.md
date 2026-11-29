@@ -5,6 +5,20 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.352] - 2026-11-29
+
+Security fixes for the proxy, the gateway's environment, the relay guard and the managed git credential helper.
+
+### Security
+- A signed-in browser session could reach the gateway's own `/hooks/agent`, `/hooks/wake`, `/v1/*` and `/tools/invoke` through a path like `/api/x/%2e%2e/%2e%2e/hooks/agent`: the `/api` catch-all forwarded it and the URL parser collapsed the dot segments on the way, past AlphaClaw's hook checks (closed built-in hooks, sender signatures, replay protection, per-address limits) and the `/v1` switch and limit. The `/api` catch-all and the `/v1` proxy now refuse a request-target with `..`, an encoded dot or a backslash with `404` before forwarding, as the Control UI and A2A routes already did. A caller with no session still gets `401` first.
+- Webhook deliveries (`/hooks/*`, `/webhook/*`, signed or not) and `/v1` requests now reach the gateway with the sender's address in `X-Forwarded-For`, so OpenClaw treats an internet sender as a remote client with its own limits. They used to arrive as a loopback client with no forwarded headers, which OpenClaw counts as local. A sender on the box itself stays local.
+- `RENDER_API_KEY`, `UBICLOUD_API_KEY`, `CLOUDFLARE_API_KEY`, `HEROKU_API_KEY`, `DIGITALOCEAN_API_KEY`, `NETLIFY_AUTH_TOKEN` and `FLY_API_TOKEN` are never passed to the gateway, whatever the passthrough settings say (they matched the `_API_KEY`/`_AUTH_TOKEN` allow rule), and are deployment-environment only: a `.env` line for one is ignored with a warning.
+- The relay guard now refuses, in every relay session, reads of AlphaClaw's webhook secrets (`<root>/hook-ingress/`), its sign-in database (`<root>/db/auth.db` and its `-wal`, `-shm` and `-journal` files), the admin cookie secret and the agent's admin token (`<root>/.openclaw/.alphaclaw/legacy-session.json`, `agent-admin-token`), GBrain's connector tokens (`.gbrain/connectors`) and the GitHub and Circleback CLI logins (`.config/gh/hosts.yml`, `.config/circleback`, under the root and the home folder), and treats a change there as a change to what decides relay trust.
+
+### Fixed
+- The managed GitHub credential helper reads a token from `.env` the way AlphaClaw itself does: the last non-empty line wins. A blank placeholder above the real token, or a new token added below the old one, used to make git use the empty or stale value.
+- A request to `/API/...` (any case) with no session now gets `401` JSON like `/api/...`, and an agent bearer is checked on it, instead of a redirect to the login page. Body parsing for such a path is decided the same way as for `/api/...`.
+
 ## [0.10.351] - 2026-11-28
 
 A pinned Codex plugin package that OpenClaw cannot install is now caught by `alphaclaw openclaw-package check` and named plainly, instead of passing the check and then stopping the gateway at launch with an unhelpful message. A correctly built Codex package for OpenClaw 2026.11.10 is no longer refused after it installs, and an upgrade from 2026.11.4 installs it once Doctor has migrated OpenClaw's data.

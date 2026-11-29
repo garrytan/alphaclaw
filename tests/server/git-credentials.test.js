@@ -222,6 +222,19 @@ describe("managed GitHub credential helper", () => {
     expect(JSON.stringify(fs.readdirSync(ctx.root, { recursive: true }).sort())).toBe(before);
   });
 
+  it("takes a .env token from the last non-empty line, as boot and reload do", async () => {
+    const ctx = await setup({
+      routes: [
+        { repo: "beta/*", tokenEnv: "FILE_TOKEN" },
+        { repo: "blank/*", tokenEnv: "BLANK_TOKEN" },
+      ],
+      envFile: "FILE_TOKEN=\nFILE_TOKEN=old-token-0123\nBLANK_TOKEN=\nFILE_TOKEN=" + kReadToken + "\nFILE_TOKEN=\n",
+    });
+    expect((await ctx.managed.ensure(ctx.env)).status).toBe("repaired");
+    expect(await fill(ctx, "https://github.com/beta/notes.git")).toMatchObject({ ok: true, password: kReadToken });
+    expect(await fill(ctx, "https://github.com/blank/notes.git")).toMatchObject({ ok: false, password: "" });
+  });
+
   it("in preview writes no git config and tests each checkout's push path with the managed helper alone", async () => {
     const ctx = await setup({ manageGlobalConfig: false, routes: [{ repo: "acme/app", tokenEnv: "PUSH_TOKEN" }] });
     server = await startGitHttpServer({ projectRoot: ctx.projects, tokens: { [kWriteToken]: "write", [kReadToken]: "read" } });

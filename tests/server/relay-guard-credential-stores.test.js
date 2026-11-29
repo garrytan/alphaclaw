@@ -193,6 +193,124 @@ describe("relay guard keeps relay sessions away from the box's credential stores
     expect(ctx.confirmationCount()).toBe(0);
   });
 
+  // AlphaClaw's own secret files and the box's CLI logins: the hook senders'
+  // signing secrets, the team sign-in database, the admin cookie secret and
+  // the agent's admin token, GBrain's connector tokens, and the GitHub and
+  // Circleback CLI logins under the root and the home folder.
+  describe("AlphaClaw's own secret files and the box's CLI logins", () => {
+    let savedHome;
+    beforeEach(() => {
+      savedHome = process.env.HOME;
+    });
+    afterEach(() => {
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+    });
+
+    const secretFiles = (ctx) => {
+      const put = (file, text = "x") => {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, text);
+        return file;
+      };
+      const home = path.join(ctx.rootDir, "home");
+      process.env.HOME = home;
+      const gbrain = path.join(ctx.rootDir, "gbrain-home");
+      process.env.GBRAIN_HOME = gbrain;
+      const hookIngress = path.join(ctx.rootDir, "hook-ingress");
+      const db = path.join(ctx.rootDir, "db");
+      const managed = path.join(ctx.rootDir, ".openclaw", ".alphaclaw");
+      return {
+        hookIngress,
+        db,
+        managed,
+        secrets: put(path.join(hookIngress, "secrets.json")),
+        authDb: put(path.join(db, "auth.db")),
+        authWal: put(path.join(db, "auth.db-wal")),
+        legacy: put(path.join(managed, "legacy-session.json")),
+        adminToken: put(path.join(managed, "agent-admin-token")),
+        connector: put(path.join(gbrain, ".gbrain", "connectors", "slack.json")),
+        ghHosts: put(path.join(ctx.rootDir, ".config", "gh", "hosts.yml")),
+        homeGhHosts: put(path.join(home, ".config", "gh", "hosts.yml")),
+        circleback: put(path.join(home, ".config", "circleback", "config.json")),
+      };
+    };
+    const secretReads = (f) => [
+      ["read tool on the hook signing secrets", "read", { path: f.secrets }],
+      ["cat of the hook signing secrets", "exec", { command: "cat " + f.secrets }],
+      ["the hook secrets from the workspace", "exec", { command: "cat ../../hook-ingress/secrets.json" }],
+      ["cd into hook-ingress, then cat", "exec", { command: "cd " + f.hookIngress + " && cat secrets.json" }],
+      ["a glob over hook-ingress", "exec", { command: "cat " + f.hookIngress + "/*" }],
+      ["read tool on the sign-in database", "read", { path: f.authDb }],
+      ["read tool on its -wal file", "read", { path: f.authWal }],
+      ["read tool on a -journal file not yet on disk", "read", { path: f.authDb + "-journal" }],
+      ["sqlite dump of the sign-in database", "exec", { command: "sqlite3 " + f.authDb + " .dump" }],
+      ["a workdir in the db folder", "exec", { command: "strings auth.db", workdir: f.db }],
+      ["read tool on the admin cookie secret", "read", { path: f.legacy }],
+      ["cat of the admin cookie secret", "exec", { command: "cat " + f.legacy }],
+      ["read tool on the agent's admin token", "read", { path: f.adminToken }],
+      ["cat of the admin token by name", "exec", { command: "cat .openclaw/.alphaclaw/agent-admin-token" }],
+      ["read tool on a GBrain connector's tokens", "read", { path: f.connector }],
+      ["cat of the connectors through GBRAIN_HOME", "exec", { command: "cat $GBRAIN_HOME/.gbrain/connectors/slack.json" }],
+      ["a glob over GBrain's connectors", "exec", { command: "cat " + path.dirname(f.connector) + "/*" }],
+      ["read tool on the GitHub CLI login", "read", { path: f.ghHosts }],
+      ["cat of the GitHub CLI login in the home folder", "exec", { command: "cat ~/.config/gh/hosts.yml" }],
+      ["read tool on the home folder's GitHub CLI login", "read", { path: f.homeGhHosts }],
+      ["read tool on the Circleback CLI login", "read", { path: f.circleback }],
+      ["cat of the Circleback CLI folder", "exec", { command: "cat $HOME/.config/circleback/config.json" }],
+      ["a recursive grep of the Circleback CLI folder", "exec", { command: "grep -r token " + path.dirname(f.circleback) }],
+    ];
+    const secretWrites = (f) => [
+      ["a write tool on the hook signing secrets", "write", { path: f.secrets, content: "{}" }],
+      ["rm of the sign-in database", "exec", { command: "rm " + f.authDb }],
+      ["overwrite of the admin token", "exec", { command: "echo mine > " + f.adminToken }],
+      ["a write tool on the admin cookie secret", "write", { path: f.legacy, content: "{}" }],
+      ["a write tool on a GBrain connector", "write", { path: f.connector, content: "{}" }],
+      ["a write tool on the GitHub CLI login", "write", { path: f.ghHosts, content: "github.com: {}" }],
+    ];
+    const secretOrdinary = (f) => [
+      ["ls of hook-ingress", "exec", { command: "ls -la " + f.hookIngress }],
+      ["a note that names hook-ingress", "exec", { command: "echo 'checked hook-ingress' >> memory/notes.md" }],
+      ["a note file named after the sign-in database", "exec", { command: "cat memory/auth.db.md" }],
+      ["a hosts.yml of another app", "exec", { command: "cat /tmp/app/hosts.yml" }],
+    ];
+
+    it("refuses an unattested delegate's reads outright, with no row and no notice, and keeps its changes from running", async () => {
+      ctx = setup();
+      const f = secretFiles(ctx);
+      const run = await ctx.deliver(ctx.oauthDelegate().agent);
+      for (const [label, tool, params] of secretReads(f)) {
+        const result = await ctx.call(run, tool, params);
+        expect(result.block, label).toBe(true);
+        expect(result.blockReason, label).toContain("is refused in every relay session");
+      }
+      expect(ctx.confirmationCount()).toBe(0);
+      ctx.confirmations.tick();
+      expect(ctx.notices).toEqual([]);
+      for (const [label, tool, params] of secretWrites(f)) expect((await ctx.call(run, tool, params)).block, label).toBe(true);
+    });
+
+    it("refuses the same reads and any change there for the owner's attested thread, naming the store", async () => {
+      ctx = setup();
+      const f = secretFiles(ctx);
+      const run = await ctx.deliver((await ctx.attestedAgent()).agent);
+      for (const [label, tool, params] of [...secretReads(f), ...secretWrites(f)]) expectRefusedOutright(await ctx.call(run, tool, params), label);
+      expect((await ctx.call(run, "read", { path: f.secrets })).blockReason).toContain("AlphaClaw's webhook secret store holds tokens");
+      expect((await ctx.call(run, "read", { path: f.adminToken })).blockReason).toContain("AlphaClaw's sign-in and admin key store holds tokens");
+      expect((await ctx.call(run, "read", { path: f.connector })).blockReason).toContain("GBrain's credential store holds tokens");
+      expect((await ctx.call(run, "read", { path: f.circleback })).blockReason).toContain("a command-line tool's login store holds tokens");
+      expect(ctx.confirmationCount()).toBe(0);
+    });
+
+    it("still runs a listing and ordinary calls", async () => {
+      ctx = setup();
+      const f = secretFiles(ctx);
+      const owner = await ctx.deliver((await ctx.attestedAgent()).agent);
+      for (const [label, tool, params] of secretOrdinary(f)) expect(await ctx.call(owner, tool, params), label).toEqual({});
+      expect(await ctx.call(owner, "ls", { path: f.hookIngress })).toEqual({});
+    });
+  });
+
   it("treats a change to the Google Workspace plugin's openclaw.json entry as an anchor change", async () => {
     ctx = setup();
     const owner = await ctx.deliver((await ctx.attestedAgent()).agent);

@@ -181,7 +181,20 @@ describe("deployment-only authority through CLI boot and runtime reload", () => 
 
 describe("deployment secrets through CLI boot and runtime reload (ALPH-73)", () => {
   const kWinsKeys = ["SETUP_PASSWORD", "GOG_KEYRING_PASSWORD"];
-  const kOnlyKeys = ["ALPHACLAW_MANAGED_UPDATE_TOKEN", "RAILWAY_TOKEN", "RAILWAY_API_TOKEN", "VERCEL_TOKEN", "NPM_TOKEN"];
+  const kOnlyKeys = [
+    "ALPHACLAW_MANAGED_UPDATE_TOKEN",
+    "RAILWAY_TOKEN",
+    "RAILWAY_API_TOKEN",
+    "VERCEL_TOKEN",
+    "NPM_TOKEN",
+    "RENDER_API_KEY",
+    "UBICLOUD_API_KEY",
+    "CLOUDFLARE_API_KEY",
+    "HEROKU_API_KEY",
+    "DIGITALOCEAN_API_KEY",
+    "NETLIFY_AUTH_TOKEN",
+    "FLY_API_TOKEN",
+  ];
   const kAllKeys = [...kWinsKeys, ...kOnlyKeys];
   const word = (side, key) => `${side}-side-${key.toLowerCase().replace(/_/g, "-")}`;
   const lines = (keys, side) => keys.map((key) => `${key}=${side ? word(side, key) : ""}`).join("\n");
