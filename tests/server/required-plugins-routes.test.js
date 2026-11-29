@@ -32,11 +32,18 @@ const heldGuard = async () => {
   await Promise.resolve();
   return guard;
 };
-const appWith = (register, actor = null) => {
+// The setup UI's requireAdmin: an admin session passes, and so does the agent
+// bearer once the agent-admin enforcement layer granted the call.
+const requireAdmin = (req, res, next) =>
+  req.alphaclawIdentity?.role === "admin" || req.alphaclawActor?.type === "agent"
+    ? next()
+    : res.status(403).json({ error: "Admin access required", code: "admin_required" });
+const appWith = (register, actor = null, identity = { role: "admin" }) => {
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
     if (actor) req.alphaclawActor = actor;
+    req.alphaclawIdentity = identity;
     next();
   });
   register(app);
@@ -46,7 +53,7 @@ const appWith = (register, actor = null) => {
 describe("/api/required-plugins", () => {
   it("status is readable by anyone signed in, the agent included", async () => {
     const guard = await heldGuard();
-    const app = appWith((app) => registerRequiredPluginsRoutes({ app, requireAuth: (_req, _res, next) => next(), requiredPluginsGuard: guard }), { type: "agent" });
+    const app = appWith((app) => registerRequiredPluginsRoutes({ app, requireAuth: (_req, _res, next) => next(), requireAdmin, requiredPluginsGuard: guard }), { type: "agent" });
     const res = await request(app).get("/api/required-plugins/status");
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({ ok: true, configured: true, state: "held", ids: ["guard-a"], hold: { missing: [{ id: "guard-a", state: "not_loaded" }] } });
@@ -56,7 +63,7 @@ describe("/api/required-plugins", () => {
     const guard = await heldGuard();
     const retry = vi.spyOn(guard, "retry");
     const override = vi.spyOn(guard, "override");
-    const app = appWith((app) => registerRequiredPluginsRoutes({ app, requireAuth: (_req, _res, next) => next(), requiredPluginsGuard: guard }), { type: "agent" });
+    const app = appWith((app) => registerRequiredPluginsRoutes({ app, requireAuth: (_req, _res, next) => next(), requireAdmin, requiredPluginsGuard: guard }), { type: "agent" });
     for (const route of ["/api/required-plugins/retry", "/api/required-plugins/override"]) {
       const res = await request(app).post(route);
       expect(res.status, route).toBe(403);
@@ -67,9 +74,25 @@ describe("/api/required-plugins", () => {
     expect(guard.isHeld()).toBe(true);
   });
 
+  it("Retry and Run without it refuse a team member who is not an admin with 403 and never touch the hold", async () => {
+    const guard = await heldGuard();
+    const retry = vi.spyOn(guard, "retry");
+    const override = vi.spyOn(guard, "override");
+    const app = appWith((app) => registerRequiredPluginsRoutes({ app, requireAuth: (_req, _res, next) => next(), requireAdmin, requiredPluginsGuard: guard }), { type: "session" }, { role: "member" });
+    expect((await request(app).get("/api/required-plugins/status")).status).toBe(200);
+    for (const route of ["/api/required-plugins/retry", "/api/required-plugins/override"]) {
+      const res = await request(app).post(route);
+      expect(res.status, route).toBe(403);
+      expect(res.body).toMatchObject({ code: "admin_required" });
+    }
+    expect(retry).not.toHaveBeenCalled();
+    expect(override).not.toHaveBeenCalled();
+    expect(guard.isHeld()).toBe(true);
+  });
+
   it("a person's Retry that still fails answers 409 with the reason; Run without it clears the hold", async () => {
     const guard = await heldGuard();
-    const app = appWith((app) => registerRequiredPluginsRoutes({ app, requireAuth: (_req, _res, next) => next(), requiredPluginsGuard: guard }), { type: "session" });
+    const app = appWith((app) => registerRequiredPluginsRoutes({ app, requireAuth: (_req, _res, next) => next(), requireAdmin, requiredPluginsGuard: guard }), { type: "session" });
     const retry = await request(app).post("/api/required-plugins/retry");
     expect(retry.status).toBe(409);
     expect(retry.body).toMatchObject({ ok: false, reason: "probe_missing", inputsUnchanged: true, status: { state: "held" } });
