@@ -198,13 +198,16 @@ describe("relay guard keeps relay sessions away from the box's credential stores
   // the agent's admin token, GBrain's connector tokens, and the GitHub and
   // Circleback CLI logins under the root and the home folder.
   describe("AlphaClaw's own secret files and the box's CLI logins", () => {
-    let savedHome;
+    const kSavedEnv = ["HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR"];
+    let savedEnv;
     beforeEach(() => {
-      savedHome = process.env.HOME;
+      savedEnv = Object.fromEntries(kSavedEnv.map((key) => [key, process.env[key]]));
     });
     afterEach(() => {
-      if (savedHome === undefined) delete process.env.HOME;
-      else process.env.HOME = savedHome;
+      for (const [key, value] of Object.entries(savedEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
     });
 
     const secretFiles = (ctx) => {
@@ -220,6 +223,8 @@ describe("relay guard keeps relay sessions away from the box's credential stores
       const hookIngress = path.join(ctx.rootDir, "hook-ingress");
       const db = path.join(ctx.rootDir, "db");
       const managed = path.join(ctx.rootDir, ".openclaw", ".alphaclaw");
+      process.env.XDG_CONFIG_HOME = path.join(ctx.rootDir, "xdg");
+      process.env.GH_CONFIG_DIR = path.join(ctx.rootDir, "gh-config");
       return {
         hookIngress,
         db,
@@ -233,6 +238,10 @@ describe("relay guard keeps relay sessions away from the box's credential stores
         ghHosts: put(path.join(ctx.rootDir, ".config", "gh", "hosts.yml")),
         homeGhHosts: put(path.join(home, ".config", "gh", "hosts.yml")),
         circleback: put(path.join(home, ".config", "circleback", "config.json")),
+        gatewayGhHosts: put(path.join(ctx.rootDir, ".openclaw", "gh", "hosts.yml")),
+        gatewayCircleback: put(path.join(ctx.rootDir, ".openclaw", "circleback", "config.json")),
+        xdgGhHosts: put(path.join(ctx.rootDir, "xdg", "gh", "hosts.yml")),
+        ghConfigDirHosts: put(path.join(ctx.rootDir, "gh-config", "hosts.yml")),
       };
     };
     const secretReads = (f) => [
@@ -259,6 +268,12 @@ describe("relay guard keeps relay sessions away from the box's credential stores
       ["read tool on the Circleback CLI login", "read", { path: f.circleback }],
       ["cat of the Circleback CLI folder", "exec", { command: "cat $HOME/.config/circleback/config.json" }],
       ["a recursive grep of the Circleback CLI folder", "exec", { command: "grep -r token " + path.dirname(f.circleback) }],
+      ["read tool on the gateway's GitHub CLI login in the OpenClaw folder", "read", { path: f.gatewayGhHosts }],
+      ["cd into the OpenClaw folder's gh, then cat", "exec", { command: "cd " + path.dirname(f.gatewayGhHosts) + " && cat hosts.yml" }],
+      ["read tool on the OpenClaw folder's Circleback login", "read", { path: f.gatewayCircleback }],
+      ["cat of the Circleback login from the root", "exec", { command: "cat .openclaw/circleback/config.json" }],
+      ["read tool on the GitHub CLI login under XDG_CONFIG_HOME", "read", { path: f.xdgGhHosts }],
+      ["read tool on the GitHub CLI login under GH_CONFIG_DIR", "read", { path: f.ghConfigDirHosts }],
     ];
     const secretWrites = (f) => [
       ["a write tool on the hook signing secrets", "write", { path: f.secrets, content: "{}" }],
@@ -267,6 +282,7 @@ describe("relay guard keeps relay sessions away from the box's credential stores
       ["a write tool on the admin cookie secret", "write", { path: f.legacy, content: "{}" }],
       ["a write tool on a GBrain connector", "write", { path: f.connector, content: "{}" }],
       ["a write tool on the GitHub CLI login", "write", { path: f.ghHosts, content: "github.com: {}" }],
+      ["a write tool on the gateway's GitHub CLI login", "write", { path: f.gatewayGhHosts, content: "github.com: {}" }],
     ];
     const secretOrdinary = (f) => [
       ["ls of hook-ingress", "exec", { command: "ls -la " + f.hookIngress }],
