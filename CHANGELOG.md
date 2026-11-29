@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.353] - 2026-12-01
+
+AlphaClaw now runs OpenClaw 2026.11.12, a fix release on the 2026.11.10 line. It declares the same state schema 40 and agent schema 42 as 2026.11.11 and 2026.11.10, so its first boot migrates nothing. Among its upstream fixes: Codex workers deliver each finished turn and recover saved conversations, a background command that runs as a durable process is marked complete when its root command exits, the gateway stops when a browser task hangs, a signed-in account keeps its models while its OAuth token refreshes, and Gemini receives attached videos again.
+
+### Changed
+- The pinned OpenClaw moves from 2026.11.11 to 2026.11.12. A box that loads a pinned OpenClaw package (`ALPHACLAW_OPENCLAW_PACKAGES`) needs entries for 2026.11.12 before it deploys this release: with no entry for the pinned version, the start refuses to launch the gateway (`no_entry_for_pin`). Add the 2026.11.12 entries beside the 2026.11.11 and 2026.11.10 ones, or stay on 0.10.352.
+
 ## [0.10.352] - 2026-11-29
 
 AlphaClaw now runs OpenClaw 2026.11.11, a maintenance release on the 2026.11.10 line. It declares the same state schema 40 and agent schema 42 as 2026.11.10, so its first boot migrates nothing. Among its upstream fixes: long sessions can be compacted again after 2026.11.10, Knowledge's conversation learning stays within its own agent, and `openclaw doctor --fix` keeps the gateway down for less time.
