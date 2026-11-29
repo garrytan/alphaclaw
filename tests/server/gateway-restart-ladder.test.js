@@ -687,6 +687,52 @@ describe("stop ladder + cold restart (v0.10.0)", () => {
       expect(seen).toEqual([true]);
     });
 
+    const fakeProbeChild = () => {
+      const { EventEmitter } = require("events");
+      const child = new EventEmitter();
+      child.pid = 999_999_001;
+      child.exitCode = null;
+      child.signalCode = null;
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = vi.fn((signal) => {
+        child.signalCode = signal;
+        child.emit("exit", null, signal);
+      });
+      return child;
+    };
+
+    it("the plugin probe gateway binds to loopback whatever gateway.bind says", async () => {
+      const calls = [];
+      const child = fakeProbeChild();
+      const spawnImpl = vi.fn((cmd, args, options) => {
+        calls.push({ cmd, args, port: options.env.OPENCLAW_GATEWAY_PORT });
+        setTimeout(() => child.stdout.emit("data", Buffer.from("[gateway] http server listening (1 plugins: guard-a; 1.0s)\n")), 50);
+        return child;
+      });
+      vi.useRealTimers();
+      const result = await gateway.runGatewayPluginProbe({ spawnImpl, timeoutMs: 5000 });
+      vi.useFakeTimers();
+      expect(result).toMatchObject({ ok: true });
+      expect(calls).toHaveLength(1);
+      expect(calls[0].args).toEqual(["gateway", "run", "--bind", "loopback"]);
+      expect(child.kill).toHaveBeenCalledWith("SIGTERM");
+    });
+
+    it("AlphaClaw's shutdown reaps a running plugin probe", async () => {
+      const child = fakeProbeChild();
+      const spawnImpl = vi.fn(() => child);
+      vi.useRealTimers();
+      const running = gateway.runGatewayPluginProbe({ spawnImpl, timeoutMs: 5000 });
+      for (let i = 0; i < 50 && spawnImpl.mock.calls.length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(gateway.killGatewayPluginProbeNow()).toBe(true);
+      const result = await running;
+      vi.useFakeTimers();
+      expect(child.kill).toHaveBeenCalledWith("SIGKILL");
+      expect(result).toMatchObject({ ok: false, reason: "exited" });
+      expect(gateway.killGatewayPluginProbeNow()).toBe(false);
+    });
+
     it("a cold start the gate refuses spawns nothing", async () => {
       const gate = vi.fn(refuse);
       gateway.setGatewayRequiredPluginsGate(gate);

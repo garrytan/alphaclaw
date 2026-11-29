@@ -32,10 +32,20 @@ describe("required plugins on the Health page", () => {
     expect(model).toMatchObject({ kind: "held", tone: "danger", canRetry: true, canOverride: true });
     expect(model.title).toBe("Gateway held: required plugins guard-a, guard-b");
     expect(model.body).toContain("guard-a has no entry file on disk");
-    expect(model.body).toContain("guard-b loaded but its service failed (boom)");
+    expect(model.body).toContain("guard-b loaded but its service failed");
+    expect(model.body).not.toContain("boom");
     expect(model.body).toContain("even if nothing changed");
     expect(model.body).toContain("until the next gateway restart");
     expect(model.body).not.toMatch(/entry_file_missing|service-failed/);
+  });
+
+  it("a hold whose stop failed never says the gateway is stopped", async () => {
+    const { buildRequiredPluginsBannerModel } = await loadHelpers();
+    const failed = heldStatus();
+    failed.hold.stopFailed = true;
+    const model = buildRequiredPluginsBannerModel(failed);
+    expect(model.body).toContain("could not stop the gateway");
+    expect(model.body).not.toContain("The gateway is stopped");
   });
 
   it("a retry in flight disables both buttons; changed inputs say AlphaClaw retries on its own", async () => {

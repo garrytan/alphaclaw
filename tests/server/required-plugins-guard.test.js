@@ -52,12 +52,19 @@ const setup = ({ raw = "guard-a", cfg = {}, holdFilePath, probe, pluginsList, se
     },
     isGatewayServing: async () => world.serving,
     getGatewayGeneration: () => world.generation,
-    stopGatewayForHold: async (payload) => world.stops.push(payload),
+    stopGatewayForHold: async (payload) => {
+      world.stops.push(payload);
+      if (!world.stopFails) world.serving = false;
+    },
     runProbe: async () => {
       world.probes += 1;
       return world.probe();
     },
-    relaunch: async (payload) => world.relaunches.push(payload),
+    relaunch: async (payload) => {
+      world.relaunches.push(payload);
+      if (world.relaunchError) throw world.relaunchError;
+      world.serving = true;
+    },
     notify: (message, meta) => world.notices.push({ message, meta }),
     now: () => world.nowMs,
     setTimer: (fn, ms) => {
@@ -358,6 +365,79 @@ describe("leaving a hold", () => {
   });
 });
 
+describe("Retry, Run without it and the relaunch never race into a false state", () => {
+  const held = (options = {}) => {
+    const ctx = setup(options);
+    ctx.guard.onListening({ generation: 1, line: kWithout });
+    return ctx;
+  };
+  it("Run without it is refused while a retry is checking, and a retry an override overtook leaves no hold", async () => {
+    let release;
+    const { guard, world } = held({ probe: () => new Promise((resolve) => { release = resolve; }) });
+    await flush();
+    const retrying = guard.retry();
+    await flush();
+    expect(await guard.override()).toMatchObject({ ok: false, reason: "attempt_in_flight" });
+    expect(guard.isHeld()).toBe(true);
+    release({ ok: true, line: kWithout });
+    expect(await retrying).toMatchObject({ ok: false, reason: "probe_missing" });
+    expect(guard.getStatus().hold).toMatchObject({ source: "after_start", since: expect.any(String) });
+  });
+  it("Retry reports a relaunch that fails, and tells the owner the gateway is starting only after it started", async () => {
+    const { guard, world } = held();
+    await flush();
+    world.relaunchError = new Error("port_held");
+    const result = await guard.retry();
+    expect(result).toMatchObject({ ok: false, reason: "relaunch_failed", message: expect.stringContaining("port_held") });
+    await flush();
+    expect(world.notices.some((n) => n.message.includes("🟢"))).toBe(false);
+    world.relaunchError = null;
+  });
+  it("a Run without it whose relaunch fails is dropped and the hold comes back", async () => {
+    const { guard, world } = held();
+    await flush();
+    world.relaunchError = new Error("box_lock");
+    expect(await guard.override()).toMatchObject({ ok: false, reason: "relaunch_failed" });
+    expect(guard.isHeld()).toBe(true);
+    expect(guard.getStatus().override).toBeNull();
+    expect(guard.launchGate()).toMatchObject({ code: "required_plugins_hold" });
+  });
+});
+
+describe("a hold never claims a stopped gateway that still serves", () => {
+  it("a failed stop is reported once, retried every minute, and cleared once the gateway is down", async () => {
+    const { guard, world } = setup();
+    world.stopFails = true;
+    guard.start();
+    guard.onListening({ generation: 1, line: kWithout });
+    await flush();
+    await flush();
+    expect(guard.getStatus().hold.stopFailed).toBe(true);
+    const failedNotices = () => world.notices.filter((n) => n.message.includes("could not stop")).length;
+    expect(failedNotices()).toBe(1);
+    await world.advance(61 * 1000);
+    expect(world.stops.length).toBe(2);
+    expect(failedNotices()).toBe(1);
+    world.stopFails = false;
+    await world.advance(61 * 1000);
+    expect(guard.getStatus().hold.stopFailed).toBe(false);
+    expect(world.serving).toBe(false);
+    guard.stop();
+  });
+  it("a saved hold that finds a gateway serving after an AlphaClaw restart stops it", async () => {
+    const holdFilePath = path.join(tmp(), "required-plugins-hold.json");
+    const first = setup({ holdFilePath });
+    first.guard.onListening({ generation: 1, line: kWithout });
+    await flush();
+    const second = setup({ holdFilePath, serving: true });
+    second.guard.start();
+    await second.world.advance(6 * 1000);
+    expect(second.world.stops).toHaveLength(1);
+    expect(second.world.serving).toBe(false);
+    second.guard.stop();
+  });
+});
+
 describe("Run without it", () => {
   it("lets exactly the next launch through, then the check applies again", async () => {
     const { guard, world } = setup({ cfg: { plugins: { deny: ["guard-a"] } } });
@@ -406,6 +486,26 @@ describe("the saved hold", () => {
     loose.guard.start();
     expect(loose.guard.isHeld()).toBe(false);
     loose.guard.stop();
+  });
+  it("keeps only typed reasons: a plugin's own error text never reaches the file, notices or status", async () => {
+    const holdFilePath = path.join(tmp(), "required-plugins-hold.json");
+    const leaky = { plugins: [{ id: "guard-a", runtime: { state: "service-failed", error: "token=sk-live-SECRET" } }] };
+    const { guard, world } = setup({ holdFilePath, pluginsList: async () => leaky });
+    guard.onListening({ generation: 1, line: "[gateway] http server listening on 127.0.0.1" });
+    await guard.checkRunning();
+    await flush();
+    expect(guard.isHeld()).toBe(true);
+    expect(fs.readFileSync(holdFilePath, "utf8")).not.toContain("SECRET");
+    expect(JSON.stringify(guard.getStatus())).not.toContain("SECRET");
+    expect(JSON.stringify(world.notices)).not.toContain("SECRET");
+    const saved = JSON.parse(fs.readFileSync(holdFilePath, "utf8"));
+    saved.missing[0].error = "token=sk-live-OLDSECRET";
+    saved.message = "token=sk-live-OLDSECRET";
+    fs.writeFileSync(holdFilePath, JSON.stringify(saved), { mode: 0o600 });
+    const next = setup({ holdFilePath });
+    next.guard.start();
+    expect(JSON.stringify(next.guard.getStatus())).not.toContain("OLDSECRET");
+    next.guard.stop();
   });
   it("is removed when the hold clears", async () => {
     const holdFilePath = path.join(tmp(), "required-plugins-hold.json");

@@ -91,14 +91,34 @@ describe("staticPreflight says missing only when OpenClaw would certainly skip t
     ]);
   });
 
-  it("package.json openclaw.extensions decides when present: every listed file must exist", () => {
+  it("package.json openclaw.extensions: every listed file present is ok; an absent one is left to the post-boot check", () => {
     const base = tmp();
     makePlugin(base, { id: "guard-a", dir: "ext-ok", pkg: { openclaw: { extensions: ["./dist/main.js"] } }, files: ["dist/main.js"] });
     makePlugin(base, { id: "guard-a", dir: "ext-gone", pkg: { openclaw: { extensions: ["./dist/main.js"] } }, files: ["index.js"] });
     makePlugin(base, { id: "guard-a", dir: "ext-odd", pkg: { openclaw: { extensions: "dist/main.js" } }, files: [] });
     expect(check({ plugins: { load: { paths: ["ext-ok"] } } }, "guard-a", base)[0].state).toBe("ok");
-    expect(check({ plugins: { load: { paths: ["ext-gone"] } } }, "guard-a", base)[0]).toEqual({ id: "guard-a", state: "missing", reason: "entry_file_missing" });
+    expect(check({ plugins: { load: { paths: ["ext-gone"] } } }, "guard-a", base)[0]).toEqual({ id: "guard-a", state: "unknown" });
     expect(check({ plugins: { load: { paths: ["ext-odd"] } } }, "guard-a", base)[0].state).toBe("unknown");
+  });
+
+  it("a TypeScript source entry that ships only its built dist/ is never a certain miss (OpenClaw loads the built file)", () => {
+    const base = tmp();
+    makePlugin(base, { id: "guard-a", dir: "ts-dist", pkg: { openclaw: { extensions: ["./src/index.ts"] } }, files: ["dist/index.js"] });
+    makePlugin(base, { id: "guard-a", dir: "ts-runtime", pkg: { openclaw: { extensions: ["./src/index.ts"], runtimeExtensions: ["./build/index.js"] } }, files: ["build/index.js"] });
+    expect(check({ plugins: { load: { paths: ["ts-dist"] } } }, "guard-a", base)).toEqual([{ id: "guard-a", state: "unknown" }]);
+    expect(check({ plugins: { load: { paths: ["ts-runtime"] } } }, "guard-a", base)).toEqual([{ id: "guard-a", state: "unknown" }]);
+  });
+
+  it("reads plugin metadata only from bounded regular files: a FIFO manifest never hangs, an oversized one is ignored", () => {
+    const base = tmp();
+    const fifoRoot = path.join(base, "fifo");
+    fs.mkdirSync(fifoRoot, { recursive: true });
+    require("child_process").execFileSync("mkfifo", [path.join(fifoRoot, "openclaw.plugin.json")]);
+    const bigRoot = makePlugin(base, { id: "guard-a", dir: "big", files: [] });
+    fs.writeFileSync(path.join(bigRoot, "openclaw.plugin.json"), JSON.stringify({ id: "guard-a", pad: "x".repeat(2 * 1024 * 1024) }));
+    const started = Date.now();
+    expect(check({ plugins: { load: { paths: ["fifo", "big"] } } }, "guard-a", base)).toEqual([{ id: "guard-a", state: "unknown" }]);
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 
   it("one good copy among several load paths is enough", () => {
@@ -147,7 +167,7 @@ describe("judging what the running gateway loaded", () => {
     };
     expect(judgePluginsList({ body, list: required })).toEqual({
       verdict: "missing",
-      missing: [{ id: "guard-b", state: "service-failed", error: "boom" }, { id: "guard-c", state: "absent" }],
+      missing: [{ id: "guard-b", state: "service-failed" }, { id: "guard-c", state: "absent" }],
     });
     expect(judgePluginsList({ body: { plugins: [{ id: "guard-a", runtime: { state: "active" } }] }, list: list("guard-a") }).verdict).toBe("active");
     expect(judgePluginsList({ body: null, list: required })).toEqual({ verdict: "unverified", missing: [] });
@@ -171,8 +191,8 @@ describe("computeInputHash changes when a fix lands", () => {
   });
 });
 
-it("describeMissing names each plugin and why", () => {
+it("describeMissing names each plugin and why, never a plugin's own error text", () => {
   expect(describeMissing([{ id: "guard-a", state: "missing", reason: "entry_file_missing" }, { id: "guard-b", state: "service-failed", error: "boom" }])).toBe(
-    "guard-a (entry_file_missing), guard-b (service-failed: boom)",
+    "guard-a (entry_file_missing), guard-b (service-failed)",
   );
 });
