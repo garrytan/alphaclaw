@@ -663,6 +663,16 @@ describe("stop ladder + cold restart (v0.10.0)", () => {
       ]);
     });
 
+    it("a restart refused with no hold behind it reports nothing to the watchdog, so the serving gateway never reads as held", async () => {
+      const { launcherPid } = await bootManaged(gateway, world);
+      gateway.setGatewayRequiredPluginsGate(({ beforeStop }) => ({ ...refuse(), held: beforeStop ? false : undefined }));
+      const { error } = await runRestart({}, 5000);
+      expect(error).toMatchObject({ name: "GatewayRequiredPluginsError", step: "required_plugins", code: "required_plugins_hold" });
+      expect(world.alive(launcherPid)).toBe(true);
+      expect(runs()).toBe(1);
+      expect(outcomes).toEqual([]);
+    });
+
     it("a cold start the gate refuses spawns nothing", async () => {
       const gate = vi.fn(refuse);
       gateway.setGatewayRequiredPluginsGate(gate);

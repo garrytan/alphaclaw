@@ -136,6 +136,21 @@ describe("before launch", () => {
     expect(world.notices).toHaveLength(1);
     expect(world.notices[0].message).toContain("Gateway held");
   });
+  it("a restart's check before its stop refuses the restart but holds nothing, so the serving gateway stays usable", async () => {
+    const { guard, world } = setup({ cfg: { plugins: { deny: ["guard-a"] } } });
+    guard.onListening({ generation: 1, line: kLoaded });
+    expect(guard.launchGate({ beforeStop: true })).toMatchObject({ code: "required_plugins_hold", ids: ["guard-a"], held: false });
+    await flush();
+    expect(guard.isHeld()).toBe(false);
+    expect(world.notices).toHaveLength(0);
+    expect(world.stops).toHaveLength(0);
+    expect(hookStatus(guard).passed).toBe(true);
+    world.cfg = {};
+    expect(guard.launchGate({ beforeStop: true })).toBeNull();
+    world.cfg = { plugins: { deny: ["guard-a"] } };
+    expect(guard.launchGate()).toMatchObject({ code: "required_plugins_hold" });
+    expect(guard.isHeld()).toBe(true);
+  });
   it("an unknown answer lets the launch go on to the post-boot check", () => {
     const { guard } = setup({ cfg: { plugins: { entries: {} } } });
     expect(guard.launchGate()).toBeNull();
