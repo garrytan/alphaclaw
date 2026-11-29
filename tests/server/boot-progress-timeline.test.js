@@ -223,6 +223,20 @@ describe("boot timeline: terminal table", () => {
     expect(history[0]).toMatchObject({ outcome: "failed", complete: false, reason });
   });
 
+  it("fails required_plugins_held when the guard refuses the launch, before or after the launch step", () => {
+    const held = { lifecycle: "stopped", prelaunchHook: { step: "required_plugins", status: "refused", ids: ["guard-a"] } };
+    const before = makeTimeline().timeline;
+    before.observe({ bootPhase: { phase: "starting" }, watchdog: held });
+    expect(before.snapshot()).toMatchObject({ outcome: "failed", reason: "required_plugins_held" });
+    const { timeline, history } = launched();
+    timeline.observe({ bootPhase: { phase: "ready" }, watchdog: held });
+    expect(timeline.snapshot()).toMatchObject({ outcome: "failed", reason: "required_plugins_held", failedStage: "gateway" });
+    expect(history[0]).toMatchObject({ outcome: "failed", reason: "required_plugins_held" });
+    const other = launched().timeline;
+    other.observe({ bootPhase: { phase: "ready" }, watchdog: { lifecycle: "running", health: "unknown", prelaunchHook: { status: "refused", step: "openclaw_package" } } });
+    expect(other.isTerminal()).toBe(false);
+  });
+
   it("fails boot_failed before the launch too", () => {
     const { timeline } = makeTimeline();
     timeline.noteDoctorStart({});

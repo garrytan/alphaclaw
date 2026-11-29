@@ -514,6 +514,104 @@ describe("config-error relaunch paths vs a hook-aborted launch", () => {
   });
 });
 
+describe("a launch the required-plugins gate refused is a pre-launch refusal, not a config error", () => {
+  const flushMicrotasks = async () => new Promise((resolve) => setImmediate(resolve));
+  const kOriginalAutoRepair = process.env.WATCHDOG_AUTO_REPAIR;
+  afterEach(() => {
+    if (kOriginalAutoRepair == null) delete process.env.WATCHDOG_AUTO_REPAIR;
+    else process.env.WATCHDOG_AUTO_REPAIR = kOriginalAutoRepair;
+  });
+  const requiredOutcome = () => ({
+    step: "required_plugins",
+    status: "refused",
+    code: "required_plugins_hold",
+    hookPath: null,
+    message: "Required plugin not loaded: guard-a (not_loaded).",
+    site: "managed launch",
+    ids: ["guard-a"],
+    durationMs: 0,
+    exitCode: null,
+    signal: null,
+  });
+  const create = ({ configMedic = null } = {}) => {
+    process.env.WATCHDOG_AUTO_REPAIR = "false";
+    const insertWatchdogEvent = vi.fn();
+    const notifier = { notify: vi.fn(async () => ({ ok: true })) };
+    const mtimeRef = { value: 100 };
+    const outcomeRef = { value: null };
+    const launchGatewayProcess = vi.fn(async () => null);
+    const watchdog = createWatchdog({
+      clawCmd: vi.fn(async () => ({ ok: true, stdout: "" })),
+      launchGatewayProcess,
+      insertWatchdogEvent,
+      notifier,
+      readEnvFile: vi.fn(() => ""),
+      writeEnvFile: vi.fn(),
+      reloadEnv: vi.fn(),
+      resolveSetupUrl: () => "http://localhost",
+      resolveGatewayHealthUrl: () => "http://gateway/health",
+      resolveGatewayReadyzUrl: () => "",
+      sleepImpl: () => Promise.resolve(),
+      supervisorModeActive: () => false,
+      readConfigMtimeMs: () => mtimeRef.value,
+      getLastGatewayPrelaunchHookOutcome: () => outcomeRef.value,
+      configMedic,
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("gateway unavailable"); }));
+    return { watchdog, insertWatchdogEvent, notifier, mtimeRef, outcomeRef, launchGatewayProcess };
+  };
+  const latch = (harness) => {
+    harness.watchdog.onGatewayLaunch({ startedAt: Date.now(), pid: 1234 });
+    harness.watchdog.onGatewayExit({ code: 78, expectedExit: false, stderrTail: ["fatal configuration error"] });
+  };
+
+  it("the openclaw.json-change retry stands down: stopped, narrated as a held required plugin, no re-latch", async () => {
+    const harness = create();
+    latch(harness);
+    await flushMicrotasks();
+    harness.mtimeRef.value = 200;
+    harness.outcomeRef.value = requiredOutcome();
+    await harness.watchdog.runHealthCheck({ source: "health_timer" });
+    await flushMicrotasks();
+    expect(harness.launchGatewayProcess).toHaveBeenCalledTimes(1);
+    expect(harness.watchdog.getStatus()).toMatchObject({
+      lifecycle: "stopped",
+      phase: "stopped",
+      degradedReason: "required_plugins_held",
+      prelaunchHook: { step: "required_plugins", status: "refused", code: "required_plugins_hold", ids: ["guard-a"] },
+    });
+    harness.watchdog.stop();
+  });
+
+  it("the medic's relaunch stands down without the paused-restart notice", async () => {
+    const configMedic = {
+      isEnabled: vi.fn(() => true),
+      run: vi.fn(async () => ({ fixed: true, tier: "managed_key", actions: ["removed a key"], backup: "openclaw.json.bak" })),
+    };
+    const harness = create({ configMedic });
+    harness.outcomeRef.value = requiredOutcome();
+    latch(harness);
+    for (let i = 0; i < 3; i += 1) await flushMicrotasks();
+    expect(harness.watchdog.getStatus()).toMatchObject({ lifecycle: "stopped", degradedReason: "required_plugins_held" });
+    const sent = harness.notifier.notify.mock.calls.map(([message]) => message);
+    expect(sent.filter((message) => message.includes("automatic gateway restart is paused"))).toHaveLength(0);
+    harness.watchdog.stop();
+  });
+
+  it("the hold's own stop is an expected exit: nothing is added to the crash count", async () => {
+    const harness = create();
+    harness.watchdog.onGatewayLaunch({ startedAt: Date.now(), pid: 1234 });
+    harness.watchdog.onRequiredPluginsHold({ ids: ["guard-a"], message: "Required plugin not loaded: guard-a (not_loaded)." });
+    harness.watchdog.onGatewayExit({ code: 0, expectedExit: true });
+    await flushMicrotasks();
+    const status = harness.watchdog.getStatus();
+    expect(status.crashCountInWindow).toBe(0);
+    expect(status.lifecycle).not.toBe("crash_loop");
+    expect(status.degradedReason).toBe("required_plugins_held");
+    harness.watchdog.stop();
+  });
+});
+
 // The crash-relaunch (exit_event) and repair-relaunch ledger rows used to say
 // only "returned no child" — when the prelaunch hook is what aborted that
 // relaunch, the real cause lived in console.error alone. noChildDetails() now

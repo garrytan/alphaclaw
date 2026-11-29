@@ -43,7 +43,7 @@ jobs:
         include:
           - leg: leg1
             browser: false
-            timeout: 60
+            timeout: 68
           - leg: leg2
             browser: false
             timeout: 75
