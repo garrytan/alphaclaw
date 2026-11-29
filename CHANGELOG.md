@@ -11,7 +11,7 @@ A box can now name the OpenClaw plugins it must never run without. OpenClaw skip
 
 ### Added
 - `ALPHACLAW_REQUIRED_PLUGINS` (deployment env only): a comma- or space-separated list of plugin ids. AlphaClaw checks `openclaw.json` and the plugin's entry file before every launch, reads which plugins actually loaded when the gateway starts, and asks the running gateway every minute. A required plugin that is not loaded keeps the gateway down: restarts and repairs answer 409 `required_plugins_hold`, webhooks answer 503, and the setup page, `/health` and the rescue session stay up. The owner gets one notice naming the plugin and why.
-- The hold clears only after a throwaway gateway with channels off proves every required plugin loads; AlphaClaw retries by itself when the plugin or its config changes, and after 30 minutes and 2 hours. The Watchdog page shows the hold with **Retry** and **Run without it until the next restart**, both for people only, never the agent. See [docs/designs/required-plugins.md](docs/designs/required-plugins.md).
+- The hold clears only after a throwaway gateway with channels off proves every required plugin loads; AlphaClaw retries by itself when the plugin or its config changes, and after 30 minutes and 2 hours. The Health page shows the hold with **Retry** and **Run without it until the next restart**, both for people only, never the agent. See [docs/designs/required-plugins.md](docs/designs/required-plugins.md).
 
 ## [0.10.351] - 2026-11-28
 

@@ -17,7 +17,7 @@ const heldStatus = (overrides = {}) => ({
   ...overrides,
 });
 
-describe("required plugins on the Watchdog page", () => {
+describe("required plugins on the Health page", () => {
   it("nothing renders when the list is not configured or the plugins are verified", async () => {
     const { buildRequiredPluginsBannerModel } = await loadHelpers();
     expect(buildRequiredPluginsBannerModel(null)).toBeNull();

@@ -29,7 +29,7 @@ While held:
 - every launch path is refused (the launch gate sits in `prepareGatewayLaunch`, which every launch awaits), and restart and repair requests answer `409` with `code: "required_plugins_hold"`, the missing ids, the fix and `recovery` telling an agent to ask a person instead of retrying;
 - `/hooks` and `/webhook` answer `503` with `Retry-After: 60` and `code: "required_plugin_unverified"`;
 - AlphaClaw itself, the setup page, `/health` (200, `status: "degraded"`, `gateway: "held"`, `reason: "required_plugin_missing"`) and the rescue session stay up;
-- the owner gets one notice naming the plugin and why, and the Watchdog page shows a banner with **Retry** and **Run without it until the next restart**;
+- the owner gets one notice naming the plugin and why, and the Health page shows a banner with **Retry** and **Run without it until the next restart**;
 - the Doctor shows a P1 card.
 
 The hold is saved to `<alphaclaw dir>/required-plugins-hold.json` (0600, owned by AlphaClaw's user, tied to the exact list), so an AlphaClaw restart with the same broken plugin launches nothing. A file with another owner, looser mode or another list is ignored.
