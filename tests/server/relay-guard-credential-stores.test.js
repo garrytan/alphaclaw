@@ -273,6 +273,9 @@ describe("relay guard keeps relay sessions away from the box's credential stores
       ["a note that names hook-ingress", "exec", { command: "echo 'checked hook-ingress' >> memory/notes.md" }],
       ["a note file named after the sign-in database", "exec", { command: "cat memory/auth.db.md" }],
       ["a hosts.yml of another app", "exec", { command: "cat /tmp/app/hosts.yml" }],
+      ["a project's own hook-ingress source folder", "exec", { command: "grep -rn verify lib/server/hook-ingress" }],
+      ["a project's own auth.db", "exec", { command: "sqlite3 ./myapp/auth.db .tables" }],
+      ["a file named agent-admin-token elsewhere", "exec", { command: "cat /tmp/app/agent-admin-token" }],
     ];
 
     it("refuses an unattested delegate's reads outright, with no row and no notice, and keeps its changes from running", async () => {

@@ -31,6 +31,7 @@ const createApp = ({
   globalJsonLimit = "5mb",
   openAiCompatApiEnabled = true,
   openAiCompatApiThrottle = null,
+  trustedProxyGateway = false,
 }) => {
   const app = express();
   const openAiParser = express.json({ limit: openAiJsonLimit });
@@ -54,6 +55,7 @@ const createApp = ({
     requireAuth: (_req, _res, next) => next(),
     oauthCallbackMiddleware: (_req, res) => res.status(204).end(),
     webhookMiddleware: (_req, res) => res.status(204).end(),
+    isTrustedProxyGateway: () => trustedProxyGateway,
   });
   return app;
 };
@@ -477,6 +479,25 @@ describe("server/routes/proxy OpenAI compatibility", () => {
     expect(seen[0]["x-real-ip"]).toBeUndefined();
     expect(seen[0].forwarded).toBeUndefined();
     expect(seen[1]["x-forwarded-for"]).toBeUndefined();
+  });
+
+  it("keeps a /v1 forward local on a trusted-proxy gateway, whose password fallback takes only local requests", async () => {
+    const seen = [];
+    upstream = http.createServer((req, res) => {
+      seen.push(req.headers);
+      res.end("{}");
+    });
+    const port = await listen(upstream);
+    const app = createApp({ gatewayUrl: `http://127.0.0.1:${port}`, trustedProxyGateway: true });
+
+    const res = await request(app)
+      .post("/v1/chat/completions")
+      .set("Authorization", "Bearer gateway-token")
+      .set("x-forwarded-for", "203.0.113.9")
+      .send({ model: "openclaw/default" });
+
+    expect(res.status).toBe(200);
+    expect(seen[0]["x-forwarded-for"]).toBeUndefined();
   });
 });
 
