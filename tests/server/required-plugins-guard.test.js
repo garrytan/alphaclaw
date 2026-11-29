@@ -703,6 +703,60 @@ describe("hardening: the hold and the webhook gate under repeated failures and r
     expect(world.stops).toEqual([]);
   });
 
+  it("a failed-service hold keeps its relaunch on probation after a failed retry rewrote its rows", async () => {
+    const { guard, world } = setup({ pluginsList: serviceFailed, probe: async () => ({ ok: true, line: kWithout }) });
+    guard.onListening({ generation: 1, line: kLoaded });
+    await guard.checkRunning();
+    world.nowMs += 31 * 1000;
+    await guard.checkRunning();
+    const first = guard.getStatus().hold;
+    expect(await guard.retry()).toMatchObject({ ok: false, reason: "probe_missing" });
+    expect(guard.getStatus().hold.missing.every((row) => row.state !== "service-failed")).toBe(true);
+    world.probe = async () => ({ ok: true, line: kLoaded });
+    expect(await guard.retry()).toMatchObject({ ok: true });
+    world.generation = 2;
+    guard.onListening({ generation: 2, line: kLoaded });
+    expect(guard.getStatus().state).not.toBe("verified");
+    expect(hookStatus(guard).status).toBe(503);
+    await world.advance(1000);
+    expect(guard.isHeld()).toBe(true);
+    const again = guard.getStatus().hold;
+    expect(again.since).toBe(first.since);
+    expect(again.nextAutoRetryAt).toBe(first.nextAutoRetryAt);
+  });
+
+  it("a saved failed-service hold keeps its relaunch on probation after an AlphaClaw restart", async () => {
+    const holdFilePath = path.join(tmp(), "required-plugins-hold.json");
+    const before = setup({ holdFilePath, pluginsList: serviceFailed, probe: async () => ({ ok: true, line: kWithout }) });
+    before.guard.onListening({ generation: 1, line: kLoaded });
+    await before.guard.checkRunning();
+    before.world.nowMs += 31 * 1000;
+    await before.guard.checkRunning();
+    expect(await before.guard.retry()).toMatchObject({ ok: false, reason: "probe_missing" });
+    const { guard, world } = setup({ holdFilePath, pluginsList: serviceFailed, serving: false });
+    guard.start();
+    expect(guard.isHeld()).toBe(true);
+    expect(await guard.retry()).toMatchObject({ ok: true });
+    guard.onListening({ generation: 1, line: kLoaded });
+    expect(guard.getStatus().state).not.toBe("verified");
+    expect(hookStatus(guard).status).toBe(503);
+    await world.advance(1000);
+    expect(guard.isHeld()).toBe(true);
+  });
+
+  it("Run without it ends when the next gateway listens even while the pre-launch check cannot run", async () => {
+    const { guard, world } = setup();
+    expect(await guard.override()).toEqual({ ok: true });
+    expect(guard.launchGate()).toBeNull();
+    guard.onListening({ generation: 1, line: kWithout });
+    world.cfg = new Proxy({}, { get: () => { throw new Error("unreadable config"); } });
+    expect(guard.launchGate()).toBeNull();
+    world.generation = 2;
+    guard.onListening({ generation: 2, line: kWithout });
+    expect(guard.getStatus().override).toBeNull();
+    expect(guard.isHeld()).toBe(true);
+  });
+
   it("Run without it ends when the next gateway listens, not when a restart that a later step refuses passes the check", async () => {
     const { guard, world } = setup();
     expect(await guard.override()).toEqual({ ok: true });

@@ -5,6 +5,14 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.355] - 2026-11-29
+
+Two more edge cases in the required-plugins hold are closed.
+
+### Fixed
+- A hold for a plugin whose service failed keeps its relaunch unconfirmed (webhooks closed until `plugins.list` says the plugin is active) even after a failed retry in between or an AlphaClaw restart. Before, a passing retry after a failed one opened webhooks for about 90 seconds and started a new retry schedule.
+- **Run without it** now ends when the next gateway starts even if the pre-launch check cannot run, instead of staying on until something else restarts the gateway.
+
 ## [0.10.354] - 2026-11-29
 
 The required-plugins hold from 0.10.353 now stays closed in the edge cases a review found, so it is safe to turn on.
