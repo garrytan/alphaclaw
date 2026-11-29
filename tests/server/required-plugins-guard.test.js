@@ -599,6 +599,30 @@ describe("hardening: the hold and the webhook gate under repeated failures and r
     ]);
   });
 
+  it("every failed-service retry cycle tells the owner the gateway is starting, then that it is held, past a notifier that drops repeat ids", async () => {
+    const { guard, world } = setup({ pluginsList: serviceFailed });
+    const seen = new Set();
+    const delivered = [];
+    world.notices = { push: ({ message, meta }) => {
+      if (seen.has(meta.id)) return;
+      seen.add(meta.id);
+      delivered.push(message);
+    } };
+    guard.onListening({ generation: 1, line: kLoaded });
+    await guard.checkRunning();
+    world.nowMs += 31 * 1000;
+    await guard.checkRunning();
+    for (const generation of [2, 3]) {
+      world.nowMs += 5 * 60 * 1000;
+      expect(await guard.retry()).toMatchObject({ ok: true });
+      world.generation = generation;
+      guard.onListening({ generation, line: kLoaded });
+      await world.advance(1000);
+      expect(guard.isHeld()).toBe(true);
+    }
+    expect(delivered.filter((m) => /Gateway held|load again/.test(m)).map((m) => (m.includes("load again") ? "starting" : "held"))).toEqual(["held", "starting", "held", "starting", "held"]);
+  });
+
   it("Run without it after a failed-service hold whose relaunch failed is overridden at once, with no plugins.list confirmation", async () => {
     const { guard, world } = setup({ pluginsList: serviceFailed });
     guard.onListening({ generation: 1, line: kLoaded });
