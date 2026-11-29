@@ -3,7 +3,7 @@
   "legs": {
     "leg1": {
       "browser": false,
-      "budgetSeconds": 1426,
+      "budgetSeconds": 1616,
       "files": [
         "tests/live/claude-code-fire.e2e.test.js",
         "tests/live/dashboard-launch.e2e.test.js",
@@ -19,13 +19,14 @@
         "tests/live/relay-brain-archive-gbrain.e2e.test.js",
         "tests/live/relay-bridge.e2e.test.js",
         "tests/live/relay-guard.e2e.test.js",
+        "tests/live/required-plugins.e2e.test.js",
         "tests/live/restart-exec-turn.e2e.test.js",
         "tests/live/restart-heapsnapshot-signal.e2e.test.js",
         "tests/live/telegram-groups.e2e.test.js",
         "tests/live/workspace-alias-move.e2e.test.js"
       ],
-      "maxTestTimeoutSeconds": 720,
-      "timeoutMinutes": 60
+      "maxTestTimeoutSeconds": 900,
+      "timeoutMinutes": 68
     },
     "leg2": {
       "browser": false,
