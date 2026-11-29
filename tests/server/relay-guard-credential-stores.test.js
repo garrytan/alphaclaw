@@ -233,7 +233,7 @@ describe("relay guard keeps relay sessions away from the box's credential stores
         authDb: put(path.join(db, "auth.db")),
         authWal: put(path.join(db, "auth.db-wal")),
         legacy: put(path.join(managed, "legacy-session.json")),
-        adminToken: put(path.join(managed, "agent-admin-token")),
+        adminFile: put(path.join(managed, "agent-admin-token")),
         connector: put(path.join(gbrain, ".gbrain", "connectors", "slack.json")),
         ghHosts: put(path.join(ctx.rootDir, ".config", "gh", "hosts.yml")),
         homeGhHosts: put(path.join(home, ".config", "gh", "hosts.yml")),
@@ -257,7 +257,7 @@ describe("relay guard keeps relay sessions away from the box's credential stores
       ["a workdir in the db folder", "exec", { command: "strings auth.db", workdir: f.db }],
       ["read tool on the admin cookie secret", "read", { path: f.legacy }],
       ["cat of the admin cookie secret", "exec", { command: "cat " + f.legacy }],
-      ["read tool on the agent's admin token", "read", { path: f.adminToken }],
+      ["read tool on the agent's admin token", "read", { path: f.adminFile }],
       ["cat of the admin token by name", "exec", { command: "cat .openclaw/.alphaclaw/agent-admin-token" }],
       ["read tool on a GBrain connector's tokens", "read", { path: f.connector }],
       ["cat of the connectors through GBRAIN_HOME", "exec", { command: "cat $GBRAIN_HOME/.gbrain/connectors/slack.json" }],
@@ -278,7 +278,7 @@ describe("relay guard keeps relay sessions away from the box's credential stores
     const secretWrites = (f) => [
       ["a write tool on the hook signing secrets", "write", { path: f.secrets, content: "{}" }],
       ["rm of the sign-in database", "exec", { command: "rm " + f.authDb }],
-      ["overwrite of the admin token", "exec", { command: "echo mine > " + f.adminToken }],
+      ["overwrite of the admin token", "exec", { command: "echo mine > " + f.adminFile }],
       ["a write tool on the admin cookie secret", "write", { path: f.legacy, content: "{}" }],
       ["a write tool on a GBrain connector", "write", { path: f.connector, content: "{}" }],
       ["a write tool on the GitHub CLI login", "write", { path: f.ghHosts, content: "github.com: {}" }],
@@ -315,7 +315,7 @@ describe("relay guard keeps relay sessions away from the box's credential stores
       const run = await ctx.deliver((await ctx.attestedAgent()).agent);
       for (const [label, tool, params] of [...secretReads(f), ...secretWrites(f)]) expectRefusedOutright(await ctx.call(run, tool, params), label);
       expect((await ctx.call(run, "read", { path: f.secrets })).blockReason).toContain("AlphaClaw's webhook secret store holds tokens");
-      expect((await ctx.call(run, "read", { path: f.adminToken })).blockReason).toContain("AlphaClaw's sign-in and admin key store holds tokens");
+      expect((await ctx.call(run, "read", { path: f.adminFile })).blockReason).toContain("AlphaClaw's sign-in and admin key store holds tokens");
       expect((await ctx.call(run, "read", { path: f.connector })).blockReason).toContain("GBrain's credential store holds tokens");
       expect((await ctx.call(run, "read", { path: f.circleback })).blockReason).toContain("a command-line tool's login store holds tokens");
       expect(ctx.confirmationCount()).toBe(0);
