@@ -584,7 +584,7 @@ Opt-in: `ALPHACLAW_REQUIRED_PLUGINS=plugin-a,plugin-b` (deployment environment o
 - Before every launch it checks `openclaw.json` and the plugin's entry file; a plugin OpenClaw would certainly skip refuses the launch (a restart leaves the old gateway serving).
 - When the gateway starts it reads which plugins actually loaded, and every minute after that it asks the gateway (`plugins.list`). A missing plugin stops the gateway.
 - While held, webhooks answer 503, restarts and repairs answer 409 `required_plugins_hold`, and the setup page, `/health` and the rescue session stay up. You get one notice naming the plugin and why.
-- Fix the plugin and AlphaClaw retries by itself (it boots a throwaway gateway with channels off to prove the plugin loads before the real one starts), or press **Retry** on the Health page. **Run without it until the next restart** is there for emergencies. Both buttons are for people only, never the agent.
+- Fix the plugin and AlphaClaw retries by itself (it boots a throwaway gateway with channels off to prove the plugin loads before the real one starts), or press **Retry** on the Health page. **Run without it until the next restart** is there for emergencies. Both buttons are for admins signed in to the setup page, never the agent.
 
 Details: [docs/designs/required-plugins.md](docs/designs/required-plugins.md).
 

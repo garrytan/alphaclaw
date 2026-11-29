@@ -733,6 +733,18 @@ describe("stop ladder + cold restart (v0.10.0)", () => {
       expect(gateway.killGatewayPluginProbeNow()).toBe(false);
     });
 
+    it("a probe still in its prelaunch when AlphaClaw's shutdown starts never spawns a gateway", async () => {
+      const spawnImpl = vi.fn(() => fakeProbeChild());
+      vi.useRealTimers();
+      const running = gateway.runGatewayPluginProbe({ spawnImpl, timeoutMs: 5000 });
+      gateway.abortGatewayWaits("shutdown");
+      const result = await running;
+      vi.useFakeTimers();
+      expect(spawnImpl).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ ok: false });
+      expect(gateway.killGatewayPluginProbeNow()).toBe(false);
+    });
+
     it("a cold start the gate refuses spawns nothing", async () => {
       const gate = vi.fn(refuse);
       gateway.setGatewayRequiredPluginsGate(gate);

@@ -5,6 +5,19 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.354] - 2026-11-29
+
+The required-plugins hold from 0.10.353 now stays closed in the edge cases a review found, so it is safe to turn on.
+
+### Fixed
+- Webhooks close again in every later stretch where `plugins.list` keeps failing, not only the first, and the owner hears of each one.
+- A plugin that loads but whose service failed is no longer let back by a retry alone. The relaunched gateway stays unconfirmed (webhooks closed) until `plugins.list` says the plugin is active, and a repeat failure returns to the same hold and retry schedule instead of starting a new one, and tells the owner again.
+- A broken copy of a plugin beside a copy the pre-launch check cannot judge no longer holds the gateway; the check after boot decides.
+- A `plugins.list` answer from a gateway that a restart replaced while it was being asked can no longer hold the new gateway.
+- A retry still starting its throwaway gateway when AlphaClaw shuts down no longer leaves that gateway running, and does not relaunch.
+- **Run without it** is no longer spent by a restart that was refused; it ends when the next gateway actually starts.
+- Retry and **Run without it** now also require an admin, so a team member who is not an admin gets 403.
+
 ## [0.10.353] - 2026-11-29
 
 A box can now name the OpenClaw plugins it must never run without. OpenClaw skips an enabled plugin it cannot load with only a warning and keeps serving, so a guard plugin could silently be missing while Telegram and webhook turns ran unguarded.
