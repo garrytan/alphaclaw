@@ -725,6 +725,28 @@ describe("hardening: the hold and the webhook gate under repeated failures and r
     expect(again.nextAutoRetryAt).toBe(first.nextAutoRetryAt);
   });
 
+  it("a failed-service hold keeps its relaunch on probation after a retry the pre-launch check refused", async () => {
+    const { guard, world } = setup({ pluginsList: serviceFailed });
+    guard.onListening({ generation: 1, line: kLoaded });
+    await guard.checkRunning();
+    world.nowMs += 31 * 1000;
+    await guard.checkRunning();
+    const first = guard.getStatus().hold;
+    world.cfg = { plugins: { deny: ["guard-a"] } };
+    expect(await guard.retry()).toMatchObject({ ok: false, reason: "before_launch" });
+    world.cfg = {};
+    expect(await guard.retry()).toMatchObject({ ok: true });
+    world.generation = 2;
+    guard.onListening({ generation: 2, line: kLoaded });
+    expect(guard.getStatus().state).not.toBe("verified");
+    expect(hookStatus(guard).status).toBe(503);
+    await world.advance(1000);
+    expect(guard.isHeld()).toBe(true);
+    const again = guard.getStatus().hold;
+    expect(again.since).toBe(first.since);
+    expect(again.nextAutoRetryAt).toBe(first.nextAutoRetryAt);
+  });
+
   it("a saved failed-service hold keeps its relaunch on probation after an AlphaClaw restart", async () => {
     const holdFilePath = path.join(tmp(), "required-plugins-hold.json");
     const before = setup({ holdFilePath, pluginsList: serviceFailed, probe: async () => ({ ok: true, line: kWithout }) });
