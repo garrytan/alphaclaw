@@ -11,6 +11,7 @@ AlphaClaw now runs OpenClaw 2026.11.12, a fix release on the 2026.11.10 line. It
 
 ### Changed
 - The pinned OpenClaw moves from 2026.11.11 to 2026.11.12. A box that loads a pinned OpenClaw package (`ALPHACLAW_OPENCLAW_PACKAGES`) needs entries for 2026.11.12 before it deploys this release: with no entry for the pinned version, the start refuses to launch the gateway (`no_entry_for_pin`). Add the 2026.11.12 entries beside the 2026.11.11 and 2026.11.10 ones, or stay on 0.10.352.
+- Going back needs no restore. In our test a box went from 2026.11.10 to 2026.11.11 to 2026.11.12 on one data volume, survived a restart and a SIGKILL, and then went back to 2026.11.11 and 2026.11.10 with nothing restored: every database stayed at schema 40 and 42 and turns answered. To go back, redeploy 0.10.352 (2026.11.11) or the release that pins 2026.11.10.
 
 ## [0.10.352] - 2026-11-29
 
