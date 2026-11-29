@@ -11,7 +11,7 @@ The required-plugins hold from 0.10.353 now stays closed in the edge cases a rev
 
 ### Fixed
 - Webhooks close again in every later stretch where `plugins.list` keeps failing, not only the first, and the owner hears of each one.
-- A plugin that loads but whose service failed is no longer let back by a retry alone: the relaunched gateway stays unconfirmed (webhooks closed) until `plugins.list` says the plugin is active, and a repeat failure returns to the same hold and retry schedule instead of starting a new one, and tells the owner again.
+- A plugin that loads but whose service failed is no longer let back by a retry alone. The relaunched gateway stays unconfirmed (webhooks closed) until `plugins.list` says the plugin is active, and a repeat failure returns to the same hold and retry schedule instead of starting a new one, and tells the owner again.
 - A broken copy of a plugin beside a copy the pre-launch check cannot judge no longer holds the gateway; the check after boot decides.
 - A `plugins.list` answer from a gateway that a restart replaced while it was being asked can no longer hold the new gateway.
 - A retry still starting its throwaway gateway when AlphaClaw shuts down no longer leaves that gateway running, and does not relaunch.
