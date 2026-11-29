@@ -1,0 +1,407 @@
+// The required-plugins hold (lib/server/required-plugins-guard.js): every
+// launch is gated, a gateway that came up without a required plugin is held
+// and stopped, webhooks pass only while the serving gateway is verified, and
+// only a probe boot that loads every required plugin lets the gateway back.
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { parseRequiredPlugins } = require("../../lib/server/required-plugins");
+const { createRequiredPluginsGuard, buildRequiredPluginsCards } = require("../../lib/server/required-plugins-guard");
+
+const roots = [];
+const tmp = () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "required-guard-"));
+  roots.push(dir);
+  return dir;
+};
+afterEach(() => {
+  for (const dir of roots.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+const flush = async () => {
+  for (let i = 0; i < 10; i += 1) await Promise.resolve();
+};
+
+const kLoaded = "http server listening (2 plugins: guard-a, telegram; 1.2s)";
+const kWithout = "http server listening (1 plugin: telegram; 1.2s)";
+
+// A guard with a hand-driven clock and timer, a config that can be edited, and
+// recorders for every side effect.
+const setup = ({ raw = "guard-a", cfg = {}, holdFilePath, probe, pluginsList, serving = true, ...rest } = {}) => {
+  const world = {
+    nowMs: Date.parse("2026-11-29T12:00:00Z"),
+    cfg,
+    generation: 1,
+    timer: null,
+    stops: [],
+    relaunches: [],
+    notices: [],
+    probes: 0,
+    probe: probe || (async () => ({ ok: true, line: kLoaded })),
+    pluginsList: pluginsList || (async () => ({ plugins: [{ id: "guard-a", runtime: { state: "active" } }] })),
+    serving,
+  };
+  const guard = createRequiredPluginsGuard({
+    list: parseRequiredPlugins(raw),
+    readConfig: () => world.cfg,
+    baseDir: tmp(),
+    holdFilePath,
+    readOpenclawVersion: () => "2026.11.10",
+    requestGateway: async (method) => {
+      expect(method).toBe("plugins.list");
+      return world.pluginsList();
+    },
+    isGatewayServing: async () => world.serving,
+    getGatewayGeneration: () => world.generation,
+    stopGatewayForHold: async (payload) => world.stops.push(payload),
+    runProbe: async () => {
+      world.probes += 1;
+      return world.probe();
+    },
+    relaunch: async (payload) => world.relaunches.push(payload),
+    notify: (message, meta) => world.notices.push({ message, meta }),
+    now: () => world.nowMs,
+    setTimer: (fn, ms) => {
+      world.timer = { fn, at: world.nowMs + ms };
+      return world.timer;
+    },
+    clearTimer: () => {
+      world.timer = null;
+    },
+    logger: { log: () => {}, warn: () => {} },
+    ...rest,
+  });
+  // Advance the clock, firing the guard's one timer when it falls due.
+  world.advance = async (ms) => {
+    const end = world.nowMs + ms;
+    while (world.timer && world.timer.at <= end) {
+      const { fn, at } = world.timer;
+      world.nowMs = at;
+      world.timer = null;
+      await fn();
+      await flush();
+    }
+    world.nowMs = end;
+    await flush();
+  };
+  return { guard, world };
+};
+
+const hookStatus = (guard) => {
+  let status = 0;
+  let body = null;
+  const headers = {};
+  let passed = false;
+  guard.hookGate(
+    {},
+    {
+      set: (name, value) => {
+        headers[name] = value;
+      },
+      status(code) {
+        status = code;
+        return this;
+      },
+      json(value) {
+        body = value;
+        return this;
+      },
+    },
+    () => {
+      passed = true;
+    },
+  );
+  return { passed, status, body, headers };
+};
+
+describe("unconfigured", () => {
+  it("changes nothing: launches pass, webhooks pass, no timer", () => {
+    const { guard, world } = setup({ raw: "" });
+    guard.start();
+    expect(guard.configured).toBe(false);
+    expect(guard.launchGate()).toBeNull();
+    expect(hookStatus(guard).passed).toBe(true);
+    expect(world.timer).toBeNull();
+    expect(guard.getStatus().state).toBe("off");
+  });
+});
+
+describe("before launch", () => {
+  it("refuses a launch when OpenClaw would certainly skip the plugin, and every later launch while held", async () => {
+    const { guard, world } = setup({ cfg: { plugins: { deny: ["guard-a"] } } });
+    expect(guard.launchGate()).toMatchObject({ code: "required_plugins_hold", ids: ["guard-a"] });
+    world.cfg = {};
+    expect(guard.launchGate()).toMatchObject({ code: "required_plugins_hold" });
+    expect(guard.isHeld()).toBe(true);
+    await flush();
+    expect(world.notices).toHaveLength(1);
+    expect(world.notices[0].message).toContain("Gateway held");
+  });
+  it("an unknown answer lets the launch go on to the post-boot check", () => {
+    const { guard } = setup({ cfg: { plugins: { entries: {} } } });
+    expect(guard.launchGate()).toBeNull();
+    expect(guard.getStatus().state).toBe("pending");
+  });
+});
+
+describe("after start: the listening line", () => {
+  it("every plugin loaded verifies this generation and opens webhooks", () => {
+    const { guard } = setup();
+    expect(hookStatus(guard)).toMatchObject({ passed: false, status: 503, headers: { "Retry-After": "60" }, body: { code: "required_plugin_unverified" } });
+    guard.onListening({ generation: 1, line: kLoaded });
+    expect(guard.getStatus().state).toBe("verified");
+    expect(hookStatus(guard).passed).toBe(true);
+  });
+  it("a required plugin absent from the loaded list holds and stops the gateway at once", async () => {
+    const { guard, world } = setup();
+    guard.onListening({ generation: 1, line: kWithout });
+    await flush();
+    expect(guard.isHeld()).toBe(true);
+    expect(world.stops).toEqual([{ ids: ["guard-a"], message: expect.stringContaining("guard-a (not_loaded)") }]);
+    expect(hookStatus(guard)).toMatchObject({ status: 503, body: { detail: expect.stringContaining("held") } });
+    expect(guard.launchGate()).toMatchObject({ code: "required_plugins_hold" });
+  });
+  it("a new generation is not verified by the old one's line", () => {
+    const { guard, world } = setup();
+    guard.onListening({ generation: 1, line: kLoaded });
+    world.generation = 2;
+    expect(guard.getStatus().state).toBe("pending");
+    expect(hookStatus(guard).status).toBe(503);
+  });
+  it("a line without the plugin list asks plugins.list, whose first answer decides", async () => {
+    const { guard, world } = setup({ pluginsList: async () => ({ plugins: [] }) });
+    guard.start();
+    guard.onListening({ generation: 1, line: "http server listening on 127.0.0.1" });
+    await world.advance(1000);
+    expect(guard.isHeld()).toBe(true);
+    expect(world.stops).toHaveLength(1);
+  });
+});
+
+describe("while running: plugins.list every minute", () => {
+  it("must say missing twice, 30 s apart, before the hold", async () => {
+    const { guard, world } = setup();
+    guard.onListening({ generation: 1, line: kLoaded });
+    world.pluginsList = async () => ({ plugins: [{ id: "guard-a", runtime: { state: "unloaded" } }] });
+    await guard.checkRunning();
+    expect(guard.isHeld()).toBe(false);
+    world.nowMs += 10 * 1000;
+    await guard.checkRunning();
+    expect(guard.isHeld()).toBe(false);
+    world.nowMs += 25 * 1000;
+    await guard.checkRunning();
+    expect(guard.isHeld()).toBe(true);
+    expect(world.stops).toHaveLength(1);
+    expect(guard.getStatus().hold).toMatchObject({ source: "while_running", missing: [{ id: "guard-a", state: "unloaded" }] });
+  });
+  it("a recovered answer in between drops the first sighting", async () => {
+    const { guard, world } = setup();
+    guard.onListening({ generation: 1, line: kLoaded });
+    const missing = async () => ({ plugins: [] });
+    world.pluginsList = missing;
+    await guard.checkRunning();
+    world.pluginsList = async () => ({ plugins: [{ id: "guard-a", runtime: { state: "active" } }] });
+    world.nowMs += 31 * 1000;
+    await guard.checkRunning();
+    world.pluginsList = missing;
+    world.nowMs += 31 * 1000;
+    await guard.checkRunning();
+    expect(guard.isHeld()).toBe(false);
+  });
+  it("an error is unverified, never missing: webhooks stay open for 5 minutes after a verification, then close with one notice", async () => {
+    const { guard, world } = setup();
+    guard.onListening({ generation: 1, line: kLoaded });
+    world.pluginsList = async () => {
+      throw new Error("timeout");
+    };
+    await guard.checkRunning();
+    expect(guard.isHeld()).toBe(false);
+    expect(hookStatus(guard).passed).toBe(true);
+    world.nowMs += 5 * 60 * 1000;
+    await guard.checkRunning();
+    expect(guard.getStatus().state).toBe("unverified");
+    expect(hookStatus(guard).status).toBe(503);
+    await guard.checkRunning();
+    expect(world.notices.filter((n) => n.message.includes("cannot confirm"))).toHaveLength(1);
+    expect(world.stops).toEqual([]);
+    world.pluginsList = async () => ({ plugins: [{ id: "guard-a", runtime: { state: "active" } }] });
+    await guard.checkRunning();
+    expect(hookStatus(guard).passed).toBe(true);
+  });
+  it("skips while the gateway is not serving", async () => {
+    const { guard, world } = setup({ serving: false, pluginsList: async () => ({ plugins: [] }) });
+    world.nowMs += 60 * 1000;
+    await guard.checkRunning();
+    world.nowMs += 60 * 1000;
+    await guard.checkRunning();
+    expect(guard.isHeld()).toBe(false);
+  });
+});
+
+describe("leaving a hold", () => {
+  const held = (options = {}) => {
+    const ctx = setup(options);
+    ctx.guard.onListening({ generation: 1, line: kWithout });
+    return ctx;
+  };
+
+  it("Retry runs the static check, then a probe boot; only a probe that loads every plugin clears and relaunches", async () => {
+    const { guard, world } = held({ probe: async () => ({ ok: true, line: kWithout }) });
+    await flush();
+    const refused = await guard.retry();
+    expect(refused).toMatchObject({ ok: false, reason: "probe_missing", inputsUnchanged: true });
+    expect(guard.isHeld()).toBe(true);
+    expect(world.relaunches).toEqual([]);
+    world.probe = async () => ({ ok: true, line: kLoaded });
+    expect(await guard.retry()).toMatchObject({ ok: true });
+    expect(guard.isHeld()).toBe(false);
+    expect(world.probes).toBe(2);
+    expect(world.relaunches).toEqual([{ reason: "person_retry" }]);
+    expect(world.notices.some((n) => n.message.includes("load again"))).toBe(true);
+  });
+
+  it("a probe that never logs its listening line keeps the hold and says why", async () => {
+    const { guard, world } = held({ probe: async () => ({ ok: false, reason: "timeout", detail: "stderr tail" }) });
+    await flush();
+    expect(await guard.retry()).toMatchObject({ ok: false, reason: "probe_timeout", detail: "stderr tail" });
+    expect(world.relaunches).toEqual([]);
+  });
+
+  it("a certain miss before the probe never boots one", async () => {
+    const { guard, world } = held();
+    await flush();
+    world.cfg = { plugins: { enabled: false } };
+    expect(await guard.retry()).toMatchObject({ ok: false, reason: "before_launch" });
+    expect(world.probes).toBe(0);
+  });
+
+  it("retries by itself at 30 minutes, then 2 hours later, then only on a change", async () => {
+    const { guard, world } = held({ probe: async () => ({ ok: true, line: kWithout }) });
+    guard.start();
+    await world.advance(29 * 60 * 1000);
+    expect(world.probes).toBe(0);
+    await world.advance(2 * 60 * 1000);
+    expect(world.probes).toBe(1);
+    await world.advance(119 * 60 * 1000);
+    expect(world.probes).toBe(1);
+    await world.advance(2 * 60 * 1000);
+    expect(world.probes).toBe(2);
+    await world.advance(10 * 60 * 60 * 1000);
+    expect(world.probes).toBe(2);
+    expect(guard.getStatus().hold.nextAutoRetryAt).toBeNull();
+  });
+
+  it("a change to the plugin's inputs retries within a minute, at most once every 5 minutes", async () => {
+    const { guard, world } = held({ probe: async () => ({ ok: true, line: kWithout }) });
+    guard.start();
+    await flush();
+    world.cfg = { plugins: { entries: { "guard-a": { enabled: true } } } };
+    expect(guard.getStatus().hold.inputsChanged).toBe(true);
+    await world.advance(61 * 1000);
+    expect(world.probes).toBe(1);
+    world.cfg = { plugins: { entries: { "guard-a": { enabled: true, config: { v: 2 } } } } };
+    await world.advance(2 * 60 * 1000);
+    expect(world.probes).toBe(1);
+    await world.advance(4 * 60 * 1000);
+    expect(world.probes).toBe(2);
+  });
+
+  it("two retries at once share one probe", async () => {
+    let release;
+    const { guard, world } = held({ probe: () => new Promise((resolve) => (release = resolve)) });
+    await flush();
+    const first = guard.retry();
+    const second = guard.retry();
+    await flush();
+    expect(guard.getStatus().attemptInFlight).toBe(true);
+    release({ ok: true, line: kLoaded });
+    expect(await first).toMatchObject({ ok: true });
+    expect(await second).toMatchObject({ ok: true });
+    expect(world.probes).toBe(1);
+    expect(world.relaunches).toHaveLength(1);
+  });
+});
+
+describe("Run without it", () => {
+  it("lets exactly the next launch through, then the check applies again", async () => {
+    const { guard, world } = setup({ cfg: { plugins: { deny: ["guard-a"] } } });
+    expect(guard.launchGate()).not.toBeNull();
+    expect(await guard.override()).toEqual({ ok: true });
+    expect(world.relaunches).toEqual([{ reason: "override" }]);
+    expect(guard.isHeld()).toBe(false);
+    expect(guard.launchGate()).toBeNull();
+    guard.onListening({ generation: 1, line: kWithout });
+    expect(guard.isHeld()).toBe(false);
+    expect(guard.getStatus().state).toBe("overridden");
+    expect(hookStatus(guard).passed).toBe(true);
+    expect(world.notices.some((n) => n.message.includes("WITHOUT"))).toBe(true);
+    expect(guard.launchGate()).toMatchObject({ code: "required_plugins_hold" });
+  });
+});
+
+describe("the saved hold", () => {
+  it("survives an AlphaClaw restart: the next process refuses the launch before anything starts", async () => {
+    const holdFilePath = path.join(tmp(), "required-plugins-hold.json");
+    const first = setup({ holdFilePath });
+    first.guard.onListening({ generation: 1, line: kWithout });
+    await flush();
+    expect((fs.statSync(holdFilePath).mode & 0o777).toString(8)).toBe("600");
+    const second = setup({ holdFilePath });
+    second.guard.start();
+    expect(second.guard.isHeld()).toBe(true);
+    expect(second.guard.launchGate()).toMatchObject({ code: "required_plugins_hold", ids: ["guard-a"] });
+    second.guard.stop();
+  });
+  it("is ignored when another list wrote it, when it is not 0600, or when another user owns it", async () => {
+    const holdFilePath = path.join(tmp(), "required-plugins-hold.json");
+    const first = setup({ holdFilePath });
+    first.guard.onListening({ generation: 1, line: kWithout });
+    await flush();
+    const otherList = setup({ holdFilePath, raw: "guard-b" });
+    otherList.guard.start();
+    expect(otherList.guard.isHeld()).toBe(false);
+    otherList.guard.stop();
+    const otherUser = setup({ holdFilePath, getUid: () => 4242 });
+    otherUser.guard.start();
+    expect(otherUser.guard.isHeld()).toBe(false);
+    otherUser.guard.stop();
+    fs.chmodSync(holdFilePath, 0o644);
+    const loose = setup({ holdFilePath });
+    loose.guard.start();
+    expect(loose.guard.isHeld()).toBe(false);
+    loose.guard.stop();
+  });
+  it("is removed when the hold clears", async () => {
+    const holdFilePath = path.join(tmp(), "required-plugins-hold.json");
+    const { guard } = setup({ holdFilePath });
+    guard.onListening({ generation: 1, line: kWithout });
+    await flush();
+    await guard.retry();
+    expect(fs.existsSync(holdFilePath)).toBe(false);
+  });
+});
+
+describe("what agents and the Doctor see", () => {
+  it("the refusal names the plugin, the fix, and tells the agent not to retry", async () => {
+    const { guard } = setup();
+    expect(guard.describeHoldRefusal()).toBeNull();
+    guard.onListening({ generation: 1, line: kWithout });
+    await flush();
+    expect(guard.describeHoldRefusal()).toMatchObject({
+      ok: false,
+      code: "required_plugins_hold",
+      ids: ["guard-a"],
+      sideEffects: "none",
+      doc: "docs/designs/required-plugins.md#hold",
+      recovery: expect.stringContaining("Ask a human"),
+    });
+  });
+  it("Doctor cards: P1 while held, P2 while unverified, none otherwise", () => {
+    expect(buildRequiredPluginsCards({ configured: false })).toEqual([]);
+    expect(buildRequiredPluginsCards({ configured: true, state: "verified" })).toEqual([]);
+    const [held] = buildRequiredPluginsCards({ configured: true, state: "held", hold: { message: "m", since: "t", source: "after_start" } });
+    expect(held).toMatchObject({ sourceKey: "det:required-plugins-held", priority: "P1" });
+    expect(held.fixPrompt).toContain("Never remove a plugin from the required list");
+    const [unverified] = buildRequiredPluginsCards({ configured: true, state: "unverified", unverifiedSince: "t" });
+    expect(unverified).toMatchObject({ sourceKey: "det:required-plugins-unverified", priority: "P2" });
+  });
+});

@@ -1,0 +1,178 @@
+// Required plugins, the pure half (lib/server/required-plugins.js): the list
+// from ALPHACLAW_REQUIRED_PLUGINS, the pre-launch check that says "missing"
+// only when OpenClaw would certainly not load a plugin, and the two readers
+// of what the running gateway actually loaded.
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const {
+  parseRequiredPlugins,
+  staticPreflight,
+  parseListeningLine,
+  judgeLoadedIds,
+  judgePluginsList,
+  computeInputHash,
+  describeMissing,
+} = require("../../lib/server/required-plugins");
+
+const roots = [];
+const tmp = () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "required-plugins-"));
+  roots.push(dir);
+  return dir;
+};
+afterEach(() => {
+  for (const dir of roots.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+const write = (file, text) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text);
+};
+// A plugin folder under plugins.load.paths: its manifest, and optionally a
+// package.json and entry files.
+const makePlugin = (base, { id, dir = id, pkg, files = ["index.js"] }) => {
+  const root = path.join(base, dir);
+  write(path.join(root, "openclaw.plugin.json"), JSON.stringify({ id }));
+  if (pkg) write(path.join(root, "package.json"), JSON.stringify(pkg));
+  for (const file of files) write(path.join(root, file), "export default {};\n");
+  return root;
+};
+const list = (raw) => parseRequiredPlugins(raw);
+
+describe("parseRequiredPlugins", () => {
+  it("reads ids split by commas or spaces, lowercased and deduplicated", () => {
+    expect(list(" Guard-A, guard-b\nGUARD-A  guard_c.v2 ")).toEqual({ ids: ["guard-a", "guard-b", "guard_c.v2"], malformed: [] });
+  });
+  it("keeps a malformed token so a typo holds the gateway instead of dropping a guard", () => {
+    expect(list("guard-a, bad!id, -lead")).toEqual({ ids: ["guard-a"], malformed: ["bad!id", "-lead"] });
+  });
+  it("an empty or unset value configures nothing", () => {
+    expect(list("")).toEqual({ ids: [], malformed: [] });
+    expect(list(undefined)).toEqual({ ids: [], malformed: [] });
+  });
+});
+
+describe("staticPreflight says missing only when OpenClaw would certainly skip the plugin", () => {
+  const check = (cfg, raw = "guard-a", baseDir = tmp()) =>
+    staticPreflight({ cfg, list: list(raw), baseDir }).results;
+
+  it("plugins turned off, a deny entry, a disabled entry and an allow list without the id are missing", () => {
+    expect(check({ plugins: { enabled: false } })).toEqual([{ id: "guard-a", state: "missing", reason: "plugins_disabled" }]);
+    expect(check({ plugins: { deny: ["Guard-A"] } })).toEqual([{ id: "guard-a", state: "missing", reason: "denied" }]);
+    expect(check({ plugins: { entries: { "GUARD-A": { enabled: false } } } })).toEqual([{ id: "guard-a", state: "missing", reason: "entry_disabled" }]);
+    expect(check({ plugins: { allow: ["other"] } })).toEqual([{ id: "guard-a", state: "missing", reason: "not_allowed" }]);
+  });
+
+  it("an empty allow list, no entries row at all, or no plugins block is not a miss", () => {
+    expect(check({ plugins: { allow: [] } })).toEqual([{ id: "guard-a", state: "unknown" }]);
+    expect(check({ plugins: {} })).toEqual([{ id: "guard-a", state: "unknown" }]);
+    expect(check({})).toEqual([{ id: "guard-a", state: "unknown" }]);
+    expect(check(null)).toEqual([{ id: "guard-a", state: "unknown" }]);
+  });
+
+  it("a plugin installed somewhere this check does not read (workspace, bundled, extensions) is never missing", () => {
+    const base = tmp();
+    makePlugin(base, { id: "other-plugin" });
+    expect(check({ plugins: { load: { paths: [path.join(base, "other-plugin"), path.join(base, "nope")] } } }, "guard-a", base)).toEqual([
+      { id: "guard-a", state: "unknown" },
+    ]);
+  });
+
+  it("a load path whose manifest has the id: ok with an index entry (TypeScript included), missing without one", () => {
+    const base = tmp();
+    for (const entry of ["index.ts", "index.js", "index.mjs", "index.cjs"]) {
+      const dir = "p-" + entry.replace(".", "-");
+      makePlugin(base, { id: "guard-a", dir, files: [entry] });
+      expect(check({ plugins: { load: { paths: [path.join(base, dir)] } } }, "guard-a", base)).toEqual([{ id: "guard-a", state: "ok" }]);
+    }
+    makePlugin(base, { id: "guard-a", dir: "empty", files: [] });
+    expect(check({ plugins: { load: { paths: ["empty"] } } }, "guard-a", base)).toEqual([
+      { id: "guard-a", state: "missing", reason: "entry_file_missing" },
+    ]);
+  });
+
+  it("package.json openclaw.extensions decides when present: every listed file must exist", () => {
+    const base = tmp();
+    makePlugin(base, { id: "guard-a", dir: "ext-ok", pkg: { openclaw: { extensions: ["./dist/main.js"] } }, files: ["dist/main.js"] });
+    makePlugin(base, { id: "guard-a", dir: "ext-gone", pkg: { openclaw: { extensions: ["./dist/main.js"] } }, files: ["index.js"] });
+    makePlugin(base, { id: "guard-a", dir: "ext-odd", pkg: { openclaw: { extensions: "dist/main.js" } }, files: [] });
+    expect(check({ plugins: { load: { paths: ["ext-ok"] } } }, "guard-a", base)[0].state).toBe("ok");
+    expect(check({ plugins: { load: { paths: ["ext-gone"] } } }, "guard-a", base)[0]).toEqual({ id: "guard-a", state: "missing", reason: "entry_file_missing" });
+    expect(check({ plugins: { load: { paths: ["ext-odd"] } } }, "guard-a", base)[0].state).toBe("unknown");
+  });
+
+  it("one good copy among several load paths is enough", () => {
+    const base = tmp();
+    makePlugin(base, { id: "guard-a", dir: "broken", files: [] });
+    makePlugin(base, { id: "guard-a", dir: "good" });
+    expect(check({ plugins: { load: { paths: ["broken", "good"] } } }, "guard-a", base)).toEqual([{ id: "guard-a", state: "ok" }]);
+  });
+
+  it("a malformed token is always missing", () => {
+    const { missing } = staticPreflight({ cfg: {}, list: list("guard-a bad!id"), baseDir: tmp() });
+    expect(missing).toEqual([{ id: "bad!id", state: "missing", reason: "malformed_id" }]);
+  });
+});
+
+describe("parseListeningLine reads the ids OpenClaw loaded", () => {
+  it("reads the pinned build's line", () => {
+    expect(parseListeningLine("2026-11-29T10:00:00.000Z [gateway] http server listening (3 plugins: relay-guard, Telegram, guard-a; 2.1s)")).toEqual({
+      ids: ["relay-guard", "telegram", "guard-a"],
+    });
+    expect(parseListeningLine("http server listening (1 plugin: guard-a; 0.4s)")).toEqual({ ids: ["guard-a"] });
+    expect(parseListeningLine("http server listening (0 plugins; 1.0s)")).toEqual({ ids: [] });
+  });
+  it("returns null for a line that does not carry the list, or whose count disagrees", () => {
+    expect(parseListeningLine("http server listening on 127.0.0.1")).toBeNull();
+    expect(parseListeningLine("http server listening (2 plugins; 1.0s)")).toBeNull();
+    expect(parseListeningLine("")).toBeNull();
+  });
+});
+
+describe("judging what the running gateway loaded", () => {
+  it("judgeLoadedIds: every required id must be in the loaded set", () => {
+    expect(judgeLoadedIds({ loadedIds: ["Guard-A", "x"], list: list("guard-a") })).toEqual({ verdict: "active", missing: [] });
+    expect(judgeLoadedIds({ loadedIds: ["x"], list: list("guard-a, bad!") })).toEqual({
+      verdict: "missing",
+      missing: [{ id: "bad!", state: "malformed_id" }, { id: "guard-a", state: "not_loaded" }],
+    });
+  });
+  it("judgePluginsList: only runtime.state active counts, an absent plugin is missing, a malformed answer is unverified", () => {
+    const required = list("guard-a, guard-b, guard-c");
+    const body = {
+      plugins: [
+        { id: "guard-a", runtime: { state: "active" } },
+        { id: "GUARD-B", runtime: { state: "service-failed", error: "boom" } },
+      ],
+    };
+    expect(judgePluginsList({ body, list: required })).toEqual({
+      verdict: "missing",
+      missing: [{ id: "guard-b", state: "service-failed", error: "boom" }, { id: "guard-c", state: "absent" }],
+    });
+    expect(judgePluginsList({ body: { plugins: [{ id: "guard-a", runtime: { state: "active" } }] }, list: list("guard-a") }).verdict).toBe("active");
+    expect(judgePluginsList({ body: null, list: required })).toEqual({ verdict: "unverified", missing: [] });
+    expect(judgePluginsList({ body: { error: "nope" }, list: required })).toEqual({ verdict: "unverified", missing: [] });
+  });
+});
+
+describe("computeInputHash changes when a fix lands", () => {
+  it("moves with the plugin's files, its config entry and the OpenClaw version, and not otherwise", () => {
+    const base = tmp();
+    const root = makePlugin(base, { id: "guard-a" });
+    const cfg = { plugins: { load: { paths: [root] }, entries: { "guard-a": { enabled: true } } } };
+    const hash = (overrides = {}) => computeInputHash({ cfg, list: list("guard-a"), openclawVersion: "2026.11.10", fsImpl: fs, baseDir: base, ...overrides });
+    const first = hash();
+    expect(hash()).toBe(first);
+    write(path.join(root, "index.js"), "export default { fixed: true };\n");
+    const afterFile = hash();
+    expect(afterFile).not.toBe(first);
+    expect(hash({ cfg: { ...cfg, plugins: { ...cfg.plugins, entries: { "guard-a": { enabled: true, config: { x: 1 } } } } } })).not.toBe(afterFile);
+    expect(hash({ openclawVersion: "2026.11.11" })).not.toBe(afterFile);
+  });
+});
+
+it("describeMissing names each plugin and why", () => {
+  expect(describeMissing([{ id: "guard-a", state: "missing", reason: "entry_file_missing" }, { id: "guard-b", state: "service-failed", error: "boom" }])).toBe(
+    "guard-a (entry_file_missing), guard-b (service-failed: boom)",
+  );
+});

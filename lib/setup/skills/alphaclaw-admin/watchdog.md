@@ -2,6 +2,8 @@ Read health, events and logs here; `GET /api/watchdog/resources` reports resourc
 
 Event history: `GET /api/watchdog/events` pages newest first. Narrow with `since`/`until` (ISO-8601 with `Z`), `eventType` and `source` (comma lists), then repeat with `cursor=<nextCursor>` while `hasMore` is true. Never read watchdog.db directly.
 
+A `409 required_plugins_hold` means a plugin listed in ALPHACLAW_REQUIRED_PLUGINS is not loaded and the gateway is held on purpose. You may repair the plugin's files or its openclaw.json entry; AlphaClaw retries by itself. Never call Retry or Run without it, never restart or repair to get around the hold, and tell the owner which plugin and why (`GET /api/required-plugins/status`).
+
 Repair/Restart open options, not mutation permission. Diagnose cannot clear holds, override Stop or grant migration consent. Follow the hold's next action; settings-migration retry is not universal. Busy requests never queue: inspect and ask before retrying.
 
 **Verify and start** is human-only, even after hold clear while recovery is pending. Never send `verifyDatabaseRecovery`/`recoveryConfirmation`, even with dangerous-tier confirmation.
