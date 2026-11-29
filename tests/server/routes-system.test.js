@@ -3487,6 +3487,31 @@ describe("server/routes/system", () => {
     expect(h.deps.restartGateway).toHaveBeenCalledTimes(1);
   });
 
+  it("while a required plugin holds the gateway a restart is refused up front (409 required_plugins_hold) with the plugin and the fix", async () => {
+    const h = createQueuedRestartHarness();
+    let held = true;
+    h.deps.readRequiredPluginsHold = () => (held ? {
+      ok: false,
+      code: "required_plugins_hold",
+      error: "The gateway is held because a required plugin is not loaded: guard-a (not_loaded).",
+      ids: ["guard-a"],
+      fix: "A person fixes the plugin (or its openclaw.json entry), or presses Retry on the setup page.",
+      recovery: "Ask a human.",
+      sideEffects: "none",
+      doc: "docs/designs/required-plugins.md#hold",
+    } : null);
+    const app = createApp(h.deps);
+    const res = await request(app).post("/api/gateway/restart");
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ ok: false, code: "required_plugins_hold", ids: ["guard-a"], recovery: "Ask a human." });
+    expect(h.deps.restartGateway).not.toHaveBeenCalled();
+    expect(h.deps.restartRequiredState.beginRestart).not.toHaveBeenCalled();
+    held = false;
+    const next = await request(app).post("/api/gateway/restart");
+    expect(next.status).toBe(200);
+    expect(h.deps.restartGateway).toHaveBeenCalledTimes(1);
+  });
+
   it("every lifecycle-lock kind acquired anywhere in lib/server has a badge label (never the 'Working…' fallback)", async () => {
     const fs = require("fs");
     const path = require("path");
