@@ -10,7 +10,7 @@ Versions follow this repository's `package.json` release counter.
 Two more edge cases in the required-plugins hold are closed.
 
 ### Fixed
-- A hold for a plugin whose service failed keeps its relaunch unconfirmed (webhooks closed until `plugins.list` says the plugin is active) even after a failed retry in between or an AlphaClaw restart. Before, a passing retry after a failed one opened webhooks for about 90 seconds and started a new retry schedule.
+- A hold for a plugin whose service failed keeps its relaunch unconfirmed (webhooks closed until `plugins.list` says the plugin is active) even after a failed retry in between, or an AlphaClaw restart before or after the retry that let it back. Before, a passing retry after a failed one opened webhooks for about 90 seconds and started a new retry schedule.
 - **Run without it** now ends when the next gateway starts even if the pre-launch check cannot run, instead of staying on until something else restarts the gateway.
 
 ## [0.10.354] - 2026-11-29
