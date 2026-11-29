@@ -673,6 +673,20 @@ describe("stop ladder + cold restart (v0.10.0)", () => {
       expect(outcomes).toEqual([]);
     });
 
+    it("the gate is told a restart's check runs before a stop only while a gateway is serving", async () => {
+      const seen = [];
+      gateway.setGatewayRequiredPluginsGate(({ beforeStop }) => {
+        seen.push(beforeStop);
+        return null;
+      });
+      await drive(gateway.prepareGatewayLaunch({ site: "restart", beforeStop: true }), 2000);
+      expect(seen).toEqual([false]);
+      await bootManaged(gateway, world);
+      seen.length = 0;
+      await drive(gateway.prepareGatewayLaunch({ site: "restart", beforeStop: true }), 2000);
+      expect(seen).toEqual([true]);
+    });
+
     it("a cold start the gate refuses spawns nothing", async () => {
       const gate = vi.fn(refuse);
       gateway.setGatewayRequiredPluginsGate(gate);

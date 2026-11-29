@@ -140,9 +140,12 @@ describe("before launch", () => {
     const { guard, world } = setup({ cfg: { plugins: { deny: ["guard-a"] } } });
     guard.onListening({ generation: 1, line: kLoaded });
     expect(guard.launchGate({ beforeStop: true })).toMatchObject({ code: "required_plugins_hold", ids: ["guard-a"], held: false });
+    expect(guard.launchGate({ beforeStop: true })).toMatchObject({ held: false });
     await flush();
     expect(guard.isHeld()).toBe(false);
-    expect(world.notices).toHaveLength(0);
+    expect(world.notices).toHaveLength(1);
+    expect(world.notices[0].message).toContain("restart refused");
+    expect(world.notices[0].message).toContain("keeps serving");
     expect(world.stops).toHaveLength(0);
     expect(hookStatus(guard).passed).toBe(true);
     world.cfg = {};
