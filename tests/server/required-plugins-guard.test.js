@@ -592,7 +592,28 @@ describe("hardening: the hold and the webhook gate under repeated failures and r
     const again = guard.getStatus().hold;
     expect(again.since).toBe(first.since);
     expect(again.nextAutoRetryAt).toBe(first.nextAutoRetryAt);
-    expect(world.notices.filter((n) => n.message.includes("Gateway held"))).toHaveLength(1);
+    expect(world.notices.map((n) => n.message).filter((m) => /Gateway held|load again/.test(m))).toEqual([
+      expect.stringContaining("Gateway held"),
+      expect.stringContaining("load again"),
+      expect.stringContaining("Gateway held"),
+    ]);
+  });
+
+  it("Run without it after a failed-service hold whose relaunch failed is overridden at once, with no plugins.list confirmation", async () => {
+    const { guard, world } = setup({ pluginsList: serviceFailed });
+    guard.onListening({ generation: 1, line: kLoaded });
+    await guard.checkRunning();
+    world.nowMs += 31 * 1000;
+    await guard.checkRunning();
+    world.relaunchError = new Error("port_held");
+    expect(await guard.retry()).toMatchObject({ ok: false, reason: "relaunch_failed" });
+    world.relaunchError = null;
+    expect(await guard.override()).toEqual({ ok: true });
+    expect(guard.launchGate()).toBeNull();
+    world.generation = 2;
+    guard.onListening({ generation: 2, line: kLoaded });
+    expect(guard.getStatus().state).toBe("overridden");
+    expect(hookStatus(guard).passed).toBe(true);
   });
 
   it("a plugin whose service recovers is verified by plugins.list after the relaunch", async () => {
