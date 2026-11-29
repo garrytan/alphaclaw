@@ -542,3 +542,133 @@ describe("what agents and the Doctor see", () => {
     expect(unverified).toMatchObject({ sourceKey: "det:required-plugins-unverified", priority: "P2" });
   });
 });
+
+describe("hardening: the hold and the webhook gate under repeated failures and races", () => {
+  const active = async () => ({ plugins: [{ id: "guard-a", runtime: { state: "active" } }] });
+  const serviceFailed = async () => ({ plugins: [{ id: "guard-a", runtime: { state: "service-failed" } }] });
+  const failing = async () => {
+    throw new Error("timeout");
+  };
+
+  it("closes webhooks again in a second unverified episode after a relaunch, and tells the owner again", async () => {
+    const { guard, world } = setup({ pluginsList: failing });
+    guard.onListening({ generation: 1, line: kLoaded });
+    for (let i = 0; i < 7; i += 1) {
+      world.nowMs += 60 * 1000;
+      await guard.checkRunning();
+    }
+    expect(guard.getStatus().state).toBe("unverified");
+    expect(hookStatus(guard).status).toBe(503);
+    world.generation = 2;
+    guard.onListening({ generation: 2, line: kLoaded });
+    expect(hookStatus(guard).passed).toBe(true);
+    for (let i = 0; i < 30; i += 1) {
+      world.nowMs += 60 * 1000;
+      await guard.checkRunning();
+    }
+    expect(guard.getStatus().state).toBe("unverified");
+    expect(hookStatus(guard).status).toBe(503);
+    expect(world.notices.filter((n) => n.message.includes("cannot confirm"))).toHaveLength(2);
+  });
+
+  it("a plugin whose service failed is not let back by a probe's listening line alone: the relaunch is confirmed by plugins.list, and a repeat failure keeps the hold's schedule", async () => {
+    const { guard, world } = setup({ pluginsList: serviceFailed });
+    guard.onListening({ generation: 1, line: kLoaded });
+    await guard.checkRunning();
+    world.nowMs += 31 * 1000;
+    await guard.checkRunning();
+    expect(guard.getStatus().hold).toMatchObject({ source: "while_running", missing: [{ id: "guard-a", state: "service-failed" }] });
+    const first = guard.getStatus().hold;
+    world.nowMs += 5 * 60 * 1000;
+    expect(await guard.retry()).toMatchObject({ ok: true });
+    expect(world.relaunches).toHaveLength(1);
+    world.generation = 2;
+    guard.onListening({ generation: 2, line: kLoaded });
+    expect(guard.getStatus().state).not.toBe("verified");
+    expect(hookStatus(guard).status).toBe(503);
+    await world.advance(1000);
+    expect(guard.isHeld()).toBe(true);
+    expect(world.stops).toHaveLength(2);
+    const again = guard.getStatus().hold;
+    expect(again.since).toBe(first.since);
+    expect(again.nextAutoRetryAt).toBe(first.nextAutoRetryAt);
+    expect(world.notices.filter((n) => n.message.includes("Gateway held"))).toHaveLength(1);
+  });
+
+  it("a plugin whose service recovers is verified by plugins.list after the relaunch", async () => {
+    const { guard, world } = setup({ pluginsList: serviceFailed });
+    guard.onListening({ generation: 1, line: kLoaded });
+    await guard.checkRunning();
+    world.nowMs += 31 * 1000;
+    await guard.checkRunning();
+    expect(await guard.retry()).toMatchObject({ ok: true });
+    world.pluginsList = active;
+    world.generation = 2;
+    guard.onListening({ generation: 2, line: kLoaded });
+    await world.advance(1000);
+    expect(guard.getStatus().state).toBe("verified");
+    expect(hookStatus(guard).passed).toBe(true);
+  });
+
+  it("a plugins.list answer from a gateway that was replaced while it was asked never holds the new one", async () => {
+    const { guard, world } = setup();
+    guard.onListening({ generation: 1, line: kLoaded });
+    world.pluginsList = async () => ({ plugins: [] });
+    await guard.checkRunning();
+    world.nowMs += 31 * 1000;
+    let answer;
+    world.pluginsList = () => new Promise((resolve) => { answer = resolve; });
+    const asking = guard.checkRunning();
+    await flush();
+    world.generation = 2;
+    guard.onListening({ generation: 2, line: kLoaded });
+    answer({ plugins: [] });
+    await asking;
+    expect(guard.isHeld()).toBe(false);
+    expect(world.stops).toEqual([]);
+    expect(guard.getStatus().state).toBe("verified");
+  });
+
+  it("a retry whose probe is still booting when AlphaClaw shuts down never relaunches the gateway", async () => {
+    let release;
+    const { guard, world } = setup({ probe: () => new Promise((resolve) => { release = resolve; }) });
+    guard.onListening({ generation: 1, line: kWithout });
+    await flush();
+    const retrying = guard.retry();
+    await flush();
+    guard.stop();
+    release({ ok: true, line: kLoaded });
+    expect(await retrying).toMatchObject({ ok: false });
+    expect(world.relaunches).toEqual([]);
+    expect(guard.isHeld()).toBe(true);
+  });
+
+  it("a restart the check refuses keeps Run without it: the serving gateway stays overridden", async () => {
+    const { guard, world } = setup();
+    expect(await guard.override()).toEqual({ ok: true });
+    expect(guard.launchGate()).toBeNull();
+    guard.onListening({ generation: 1, line: kWithout });
+    world.cfg = { plugins: { deny: ["guard-a"] } };
+    expect(guard.launchGate({ beforeStop: true })).toMatchObject({ code: "required_plugins_hold", held: false });
+    expect(guard.getStatus()).toMatchObject({ state: "overridden", override: { ids: ["guard-a"] } });
+    expect(hookStatus(guard).passed).toBe(true);
+    world.pluginsList = async () => ({ plugins: [] });
+    world.nowMs += 2 * 60 * 1000;
+    await guard.checkRunning();
+    expect(world.stops).toEqual([]);
+  });
+
+  it("Run without it ends when the next gateway listens, not when a restart that a later step refuses passes the check", async () => {
+    const { guard, world } = setup();
+    expect(await guard.override()).toEqual({ ok: true });
+    expect(guard.launchGate()).toBeNull();
+    guard.onListening({ generation: 1, line: kWithout });
+    expect(guard.launchGate({ beforeStop: true })).toBeNull();
+    expect(guard.getStatus().state).toBe("overridden");
+    world.generation = 2;
+    guard.onListening({ generation: 2, line: kWithout });
+    expect(guard.getStatus().override).toBeNull();
+    expect(guard.isHeld()).toBe(true);
+  });
+});
+

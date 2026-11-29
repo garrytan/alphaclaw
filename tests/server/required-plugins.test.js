@@ -128,6 +128,14 @@ describe("staticPreflight says missing only when OpenClaw would certainly skip t
     expect(check({ plugins: { load: { paths: ["broken", "good"] } } }, "guard-a", base)).toEqual([{ id: "guard-a", state: "ok" }]);
   });
 
+  it("a broken copy beside one this check cannot decide is left to the post-boot check, never a certain miss", () => {
+    const base = tmp();
+    makePlugin(base, { id: "guard-a", dir: "broken", files: [] });
+    makePlugin(base, { id: "guard-a", dir: "built", pkg: { openclaw: { extensions: ["./src/index.ts"], runtimeExtensions: ["./build/index.js"] } }, files: ["build/index.js"] });
+    expect(check({ plugins: { load: { paths: ["broken", "built"] } } }, "guard-a", base)).toEqual([{ id: "guard-a", state: "unknown" }]);
+    expect(check({ plugins: { load: { paths: ["built", "broken"] } } }, "guard-a", base)).toEqual([{ id: "guard-a", state: "unknown" }]);
+  });
+
   it("a malformed token is always missing", () => {
     const { missing } = staticPreflight({ cfg: {}, list: list("guard-a bad!id"), baseDir: tmp() });
     expect(missing).toEqual([{ id: "bad!id", state: "missing", reason: "malformed_id" }]);
