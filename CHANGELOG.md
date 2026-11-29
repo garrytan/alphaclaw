@@ -11,6 +11,7 @@ AlphaClaw now runs OpenClaw 2026.11.11, a maintenance release on the 2026.11.10 
 
 ### Changed
 - The pinned OpenClaw moves from 2026.11.10 to 2026.11.11. A box that loads a pinned OpenClaw package (`ALPHACLAW_OPENCLAW_PACKAGES`) needs entries for 2026.11.11 before it deploys this release: with no entry for the pinned version, the start refuses to launch the gateway (`no_entry_for_pin`). Add the 2026.11.11 entries beside the 2026.11.10 ones, or stay on 0.10.351.
+- Going back to 0.10.351 (OpenClaw 2026.11.10) needs no restore: on a test box upgraded to this release and rolled back on the same data volume, 2026.11.10 started on the state 2026.11.11 wrote, with schemas unchanged and agents, sessions and cron jobs intact. The README's OpenClaw Version section has the details.
 
 ## [0.10.351] - 2026-11-28
 
