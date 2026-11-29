@@ -20,6 +20,9 @@ const kRootDir = liveHelpers.mkTemp("alphaclaw-live-required-plugins-");
 process.env.ALPHACLAW_ROOT_DIR = kRootDir;
 delete process.env.OPENCLAW_GIT_DIR;
 delete process.env.OPENCLAW_NO_RESPAWN;
+// A host NODE_OPTIONS (a CI or dev machine's --report-directory) reaches
+// OpenClaw's worker threads, which refuse process-only flags.
+delete process.env.NODE_OPTIONS;
 for (const key of ["VITEST", "VITEST_MODE", "VITEST_POOL_ID", "VITEST_WORKER_ID", "NODE_ENV", "TEST"]) {
   delete process.env[key];
 }

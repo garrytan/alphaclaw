@@ -305,6 +305,25 @@ describe("leaving a hold", () => {
     expect(world.probes).toBe(2);
   });
 
+  it("a Retry during the hold's own stop waits for the stop before it boots a probe", async () => {
+    let finishStop;
+    const order = [];
+    const { guard, world } = setup({
+      stopGatewayForHold: () => new Promise((resolve) => (finishStop = () => { order.push("stopped"); resolve(); })),
+      probe: async () => {
+        order.push("probe");
+        return { ok: true, line: kLoaded };
+      },
+    });
+    guard.onListening({ generation: 1, line: kWithout });
+    const retry = guard.retry();
+    await flush();
+    expect(world.probes).toBe(0);
+    finishStop();
+    expect(await retry).toMatchObject({ ok: true });
+    expect(order).toEqual(["stopped", "probe"]);
+  });
+
   it("two retries at once share one probe", async () => {
     let release;
     const { guard, world } = held({ probe: () => new Promise((resolve) => (release = resolve)) });
