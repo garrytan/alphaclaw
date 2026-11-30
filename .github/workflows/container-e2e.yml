@@ -20,6 +20,12 @@ on:
   workflow_dispatch:
   pull_request:
 
+# A new push to a pull request cancels that PR's older run. Scheduled and
+# dispatched runs each get a group of their own, so none is ever cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 # Read-only token: the job executes third-party code (npm lifecycle scripts,
 # real OpenClaw installs) with GITHUB_TOKEN in the step env.
 permissions:

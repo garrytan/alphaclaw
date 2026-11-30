@@ -187,6 +187,20 @@ describe("ci/merge-gate workflow contract", () => {
     expect(pkg.scripts["test:live"]).toBe("OPENCLAW_LIVE_E2E=1 vitest run tests/live --no-file-parallelism");
   });
 
+  it("a new push to a pull request cancels its older CI and Container E2E runs, and nothing else is ever cancelled or queued", () => {
+    // Keyed on the PR number for pull requests and the run id otherwise: a
+    // shared per-branch group would queue main pushes behind each other and
+    // drop a pending one, losing that commit's test inventory.
+    for (const name of ["ci.yml", "container-e2e.yml"]) {
+      expect(wf(name), name).toMatch(
+        /^concurrency:\n\s+group: \$\{\{ github\.workflow \}\}-\$\{\{ github\.event\.pull_request\.number \|\| github\.run_id \}\}\n\s+cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/m,
+      );
+    }
+    for (const name of ["tag-release.yml", "live-e2e.yml"]) {
+      expect(wf(name), name).not.toMatch(/concurrency:|cancel-in-progress/);
+    }
+  });
+
   it("the soak gate stays removed (v0.9.65 owner decision — see AGENTS.md merge-gate section)", () => {
     // soak.yml (v0.9.62) was deleted deliberately, not lost in a refactor.
     // This inverse pin keeps a well-meaning cleanup from resurrecting it and
