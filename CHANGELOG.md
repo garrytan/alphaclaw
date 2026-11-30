@@ -11,7 +11,7 @@ Documentation catches up with 0.10.356.
 
 ### Changed
 - The agent's webhook guide lists AgentPhone among the senders a hook can verify.
-- The contributor guide and the relay design note name the webhook and `/v1` forwards that now carry the sender's address, the team-mode `/v1` exception, and the secret files and CLI logins the relay guard protects since 0.10.356.
+- The contributor guide names the webhook and `/v1` forwards that now carry the sender's address, the team-mode `/v1` exception, and the secret files and CLI logins the relay guard protects since 0.10.356; the relay design note adds `legacy-session.json` and `agent-admin-token` to its protected file names.
 
 ## [0.10.356] - 2026-11-29
 
