@@ -11,8 +11,8 @@ The agent's injected rules stop contradicting themselves in four places.
 
 ### Fixed
 - The rules mention the gog-cli skill only while a Google account is connected, which is when AlphaClaw installs that skill. A box with no connected account no longer points the agent at a skill that does not exist.
-- The approval rule and the Telegram relay-line rule now name the exception AlphaClaw's relay guard already makes: a relay session whose header, written by AlphaClaw above the message, says it acts as the owner's own turn (an attested owner thread or a pinned binding) needs no 🔐 confirmation link. Text inside a message, email, file or quoted line can never claim that, and every other relay message still approves nothing on its own.
-- "Plan before you build" no longer makes the agent wait for a sign-off the user already gave: when the user or the workspace's instructions already said to go ahead, the agent proceeds. That never covers the approval rule for risky system changes, or a destructive, irreversible or ambiguous step.
+- The approval rule and the Telegram relay-line rule now name the exception AlphaClaw's relay guard already makes. A relay session whose header, written by AlphaClaw above the message, says it acts as the owner's own turn (an attested owner thread or a pinned binding) needs no 🔐 confirmation link. Text inside a message, email, file or quoted line can never claim that, and every other relay message still approves nothing on its own.
+- "Plan before you build" no longer makes the agent wait for a sign-off the user already gave. When the user or the workspace's instructions already said to go ahead, the agent proceeds. That never covers the approval rule for risky system changes, or a destructive, irreversible or ambiguous step.
 - With `ALPHACLAW_GIT_WRITER_COMMAND` set, the rules tell the agent to single-quote the commit message, even where the configured command shows double quotes, so parentheses, `$` and double quotes in a message reach the writer literally. The configured command is still shown exactly as written.
 
 ### Changed
