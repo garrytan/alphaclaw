@@ -1068,6 +1068,43 @@ describe("gateway proxy real-process e2e", () => {
     });
   }
 
+  // The /api gateway catch-all and the /v1 compat proxy forward without the
+  // Control UI's namespace check, so a traversal there collapsed onto the
+  // gateway's own /hooks, /v1 and /tools handlers, past AlphaClaw's hook
+  // ingress checks and the /v1 gate, for any signed-in session. A signed-in
+  // caller now gets the guard's 404; a caller with no session still stops at
+  // requireAuth's 401 on /api. Neither request reaches the gateway.
+  const kGatewayTraversalTargets = [
+    "/api/x/%2e%2e/%2e%2e/hooks/agent",
+    "/api/x/%2e%2e/%2e%2e/hooks/wake",
+    "/api/x/%2e%2e/%2e%2e/v1/chat/completions",
+    "/api/x/%2e%2e/%2e%2e/tools/invoke",
+    "/api/x/%2e./%2e./hooks/agent",
+    "/api/x/../../hooks/agent",
+    "/api/x/..\\..\\hooks/agent",
+    "/v1/%2e%2e/hooks/agent",
+    "/v1/models/%2e%2e",
+    "/v1/models/..\\hooks",
+  ];
+  for (const target of kGatewayTraversalTargets) {
+    for (const signedIn of [false, true]) {
+      it(`404s a ${signedIn ? "signed-in" : "sessionless"} gateway traversal request-target ${JSON.stringify(target)} and never forwards it`, async () => {
+        const response = await rawRequest(
+          serverPort,
+          `POST ${target} HTTP/1.1\r\n` +
+            `Host: 127.0.0.1\r\n` +
+            (signedIn ? `Cookie: ${cookie}\r\n` : "") +
+            "Content-Type: application/json\r\nContent-Length: 2\r\n" +
+            `Connection: close\r\n\r\n{}`,
+        );
+        const refusal = !signedIn && target.startsWith("/api/") ? 401 : 404;
+        expect(statusLineOf(response)).toMatch(new RegExp(`^HTTP/1\\.1 ${refusal} `));
+        await sleep(200);
+        expect(gatewayState.requests).toHaveLength(0);
+      });
+    }
+  }
+
   it("proxies a WebSocket upgrade on an /openclaw path to the gateway and echoes frames", async () => {
     const echoed = await new Promise((resolve, reject) => {
       const ws = new WebSocket(
