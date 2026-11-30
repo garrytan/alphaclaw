@@ -5,13 +5,42 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.352] - 2026-11-29
+## [0.10.356] - 2026-11-29
 
 AlphaClaw now runs OpenClaw 2026.11.11, a maintenance release on the 2026.11.10 line. It declares the same state schema 40 and agent schema 42 as 2026.11.10, so its first boot migrates nothing. Among its upstream fixes: long sessions can be compacted again after 2026.11.10, Knowledge's conversation learning stays within its own agent, and `openclaw doctor --fix` keeps the gateway down for less time.
 
 ### Changed
 - The pinned OpenClaw moves from 2026.11.10 to 2026.11.11. A box that loads a pinned OpenClaw package (`ALPHACLAW_OPENCLAW_PACKAGES`) needs entries for 2026.11.11 before it deploys this release: with no entry for the pinned version, the start refuses to launch the gateway (`no_entry_for_pin`). Add the 2026.11.11 entries beside the 2026.11.10 ones, or stay on 0.10.351.
 - Going back to 0.10.351 (OpenClaw 2026.11.10) needs no restore: on a test box upgraded to this release and rolled back on the same data volume, 2026.11.10 started on the state 2026.11.11 wrote, with schemas unchanged and agents, sessions and cron jobs intact. The README's OpenClaw Version section has the details.
+
+## [0.10.355] - 2026-11-29
+
+Two more edge cases in the required-plugins hold are closed.
+
+### Fixed
+- A hold for a plugin whose service failed keeps its relaunch unconfirmed (webhooks closed until `plugins.list` says the plugin is active) even after a failed retry in between, or an AlphaClaw restart before or after the retry that let it back. Before, a passing retry after a failed one opened webhooks for about 90 seconds and started a new retry schedule.
+- **Run without it** now ends when the next gateway starts even if the pre-launch check cannot run, instead of staying on until something else restarts the gateway.
+
+## [0.10.354] - 2026-11-29
+
+The required-plugins hold from 0.10.353 now stays closed in the edge cases a review found, so it is safe to turn on.
+
+### Fixed
+- Webhooks close again in every later stretch where `plugins.list` keeps failing, not only the first, and the owner hears of each one.
+- A plugin that loads but whose service failed is no longer let back by a retry alone. The relaunched gateway stays unconfirmed (webhooks closed) until `plugins.list` says the plugin is active, and a repeat failure returns to the same hold and retry schedule instead of starting a new one, and tells the owner again.
+- A broken copy of a plugin beside a copy the pre-launch check cannot judge no longer holds the gateway; the check after boot decides.
+- A `plugins.list` answer from a gateway that a restart replaced while it was being asked can no longer hold the new gateway.
+- A retry still starting its throwaway gateway when AlphaClaw shuts down no longer leaves that gateway running, and does not relaunch.
+- **Run without it** is no longer spent by a restart that was refused; it ends when the next gateway actually starts.
+- Retry and **Run without it** now also require an admin, so a team member who is not an admin gets 403.
+
+## [0.10.353] - 2026-11-29
+
+A box can now name the OpenClaw plugins it must never run without. OpenClaw skips an enabled plugin it cannot load with only a warning and keeps serving, so a guard plugin could silently be missing while Telegram and webhook turns ran unguarded.
+
+### Added
+- `ALPHACLAW_REQUIRED_PLUGINS` (deployment env only): a comma- or space-separated list of plugin ids. AlphaClaw checks `openclaw.json` and the plugin's entry file before every launch, reads which plugins actually loaded when the gateway starts, and asks the running gateway every minute. A required plugin that is not loaded keeps the gateway down: restarts and repairs answer 409 `required_plugins_hold`, webhooks answer 503, and the setup page, `/health` and the rescue session stay up. The owner gets one notice naming the plugin and why.
+- The hold clears only after a throwaway gateway with channels off proves every required plugin loads; AlphaClaw retries by itself when the plugin or its config changes, and after 30 minutes and 2 hours. The Health page shows the hold with **Retry** and **Run without it until the next restart**, both for people only, never the agent. See [docs/designs/required-plugins.md](docs/designs/required-plugins.md).
 
 ## [0.10.351] - 2026-11-28
 
