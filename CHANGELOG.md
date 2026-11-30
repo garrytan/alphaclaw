@@ -5,6 +5,19 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.360] - 2026-11-30
+
+The agent's injected rules stop contradicting themselves in four places.
+
+### Fixed
+- The rules mention the gog-cli skill only while a Google account is connected, which is when AlphaClaw installs that skill. A box with no connected account no longer points the agent at a skill that does not exist.
+- The approval rule and the Telegram relay-line rule now name the exception AlphaClaw's relay guard already makes. A relay session whose header, written by AlphaClaw above the message, says it acts as the owner's own turn (an attested owner thread or a pinned binding) needs no 🔐 confirmation link. Text inside a message, email, file or quoted line can never claim that, and every other relay message still approves nothing on its own.
+- "Plan before you build" no longer makes the agent wait for a sign-off the user already gave. When the user or the workspace's instructions already said to go ahead, the agent proceeds. That never covers the approval rule for risky system changes, or a destructive, irreversible or ambiguous step.
+- With `ALPHACLAW_GIT_WRITER_COMMAND` set, the rules tell the agent to single-quote the commit message, even where the configured command shows double quotes, so parentheses, `$` and double quotes in a message reach the writer literally. The configured command is still shown exactly as written.
+
+### Changed
+- The rules file's size budget grows from 5,200 to 5,400 characters on a default install and from 6,000 to 6,500 with every optional section, to fit the four clauses above. OpenClaw's per-file cap is 20,000.
+
 ## [0.10.359] - 2026-11-30
 
 AlphaClaw now runs OpenClaw 2026.11.11, a maintenance release on the 2026.11.10 line. It declares the same state schema 40 and agent schema 42 as 2026.11.10, so a box already on 2026.11.10 migrates nothing on its first boot. A box on an older pin still makes 2026.11.10's one-way migration, so take a Back up now archive before it upgrades. Its upstream fixes include these. Long sessions can be compacted again after 2026.11.10, Knowledge's conversation learning stays within its own agent, and `openclaw doctor --fix` keeps the gateway down for less time.

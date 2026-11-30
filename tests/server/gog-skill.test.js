@@ -2,7 +2,11 @@ const realFs = require("fs");
 const os = require("os");
 const path = require("path");
 
-const { buildGogSkillContent, installGogCliSkill } = require("../../lib/server/gog-skill");
+const {
+  buildGogSkillContent,
+  installGogCliSkill,
+  isGogSkillInstalled,
+} = require("../../lib/server/gog-skill");
 
 describe("server/gog-skill", () => {
   it("includes managed runtime guidance for direct gog shell usage", () => {
@@ -117,6 +121,40 @@ describe("server/gog-skill", () => {
       expect(content).toContain("chrys@example.com");
       expect(content).toContain("name: gog-cli");
       expect(console.log).toHaveBeenCalledWith("[gog-skill] gog-cli skill installed");
+    });
+
+    it("reports the skill installed exactly when the installer writes it", () => {
+      const skillPath = path.join(openclawDir, "skills", "gog-cli", "SKILL.md");
+      expect(isGogSkillInstalled({ fs: realFs, openclawDir })).toBe(false);
+
+      writeState([
+        { id: "acc1", email: "a@example.com", authenticated: false, services: ["gmail:read"] },
+      ]);
+      installGogCliSkill({ fs: realFs, openclawDir });
+      expect(isGogSkillInstalled({ fs: realFs, openclawDir })).toBe(false);
+      expect(realFs.existsSync(skillPath)).toBe(false);
+
+      writeState([
+        { id: "acc1", email: "a@example.com", authenticated: true, services: ["gmail:read"] },
+      ]);
+      installGogCliSkill({ fs: realFs, openclawDir });
+      expect(isGogSkillInstalled({ fs: realFs, openclawDir })).toBe(true);
+      expect(realFs.existsSync(skillPath)).toBe(true);
+
+      writeState([]);
+      installGogCliSkill({ fs: realFs, openclawDir });
+      expect(isGogSkillInstalled({ fs: realFs, openclawDir })).toBe(false);
+      expect(realFs.existsSync(skillPath)).toBe(false);
+    });
+
+    it("reports the skill absent when the Google state cannot be read", () => {
+      const fs = {
+        existsSync: () => true,
+        readFileSync: () => {
+          throw new Error("EACCES");
+        },
+      };
+      expect(isGogSkillInstalled({ fs, openclawDir })).toBe(false);
     });
 
     it("removes a stale skill file when no accounts remain connected", () => {
