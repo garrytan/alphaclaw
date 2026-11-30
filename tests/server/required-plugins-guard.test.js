@@ -703,6 +703,145 @@ describe("hardening: the hold and the webhook gate under repeated failures and r
     expect(world.stops).toEqual([]);
   });
 
+  it("a failed-service hold keeps its relaunch on probation after a failed retry rewrote its rows", async () => {
+    const { guard, world } = setup({ pluginsList: serviceFailed, probe: async () => ({ ok: true, line: kWithout }) });
+    guard.onListening({ generation: 1, line: kLoaded });
+    await guard.checkRunning();
+    world.nowMs += 31 * 1000;
+    await guard.checkRunning();
+    const first = guard.getStatus().hold;
+    expect(await guard.retry()).toMatchObject({ ok: false, reason: "probe_missing" });
+    expect(guard.getStatus().hold.missing.every((row) => row.state !== "service-failed")).toBe(true);
+    world.probe = async () => ({ ok: true, line: kLoaded });
+    expect(await guard.retry()).toMatchObject({ ok: true });
+    world.generation = 2;
+    guard.onListening({ generation: 2, line: kLoaded });
+    expect(guard.getStatus().state).not.toBe("verified");
+    expect(hookStatus(guard).status).toBe(503);
+    await world.advance(1000);
+    expect(guard.isHeld()).toBe(true);
+    const again = guard.getStatus().hold;
+    expect(again.since).toBe(first.since);
+    expect(again.nextAutoRetryAt).toBe(first.nextAutoRetryAt);
+  });
+
+  it("a failed-service hold keeps its relaunch on probation after a retry the pre-launch check refused", async () => {
+    const { guard, world } = setup({ pluginsList: serviceFailed });
+    guard.onListening({ generation: 1, line: kLoaded });
+    await guard.checkRunning();
+    world.nowMs += 31 * 1000;
+    await guard.checkRunning();
+    const first = guard.getStatus().hold;
+    world.cfg = { plugins: { deny: ["guard-a"] } };
+    expect(await guard.retry()).toMatchObject({ ok: false, reason: "before_launch" });
+    world.cfg = {};
+    expect(await guard.retry()).toMatchObject({ ok: true });
+    world.generation = 2;
+    guard.onListening({ generation: 2, line: kLoaded });
+    expect(guard.getStatus().state).not.toBe("verified");
+    expect(hookStatus(guard).status).toBe(503);
+    await world.advance(1000);
+    expect(guard.isHeld()).toBe(true);
+    const again = guard.getStatus().hold;
+    expect(again.since).toBe(first.since);
+    expect(again.nextAutoRetryAt).toBe(first.nextAutoRetryAt);
+  });
+
+  it("a saved failed-service hold keeps its relaunch on probation after an AlphaClaw restart", async () => {
+    const holdFilePath = path.join(tmp(), "required-plugins-hold.json");
+    const before = setup({ holdFilePath, pluginsList: serviceFailed, probe: async () => ({ ok: true, line: kWithout }) });
+    before.guard.onListening({ generation: 1, line: kLoaded });
+    await before.guard.checkRunning();
+    before.world.nowMs += 31 * 1000;
+    await before.guard.checkRunning();
+    expect(await before.guard.retry()).toMatchObject({ ok: false, reason: "probe_missing" });
+    const { guard, world } = setup({ holdFilePath, pluginsList: serviceFailed, serving: false });
+    guard.start();
+    expect(guard.isHeld()).toBe(true);
+    expect(await guard.retry()).toMatchObject({ ok: true });
+    guard.onListening({ generation: 1, line: kLoaded });
+    expect(guard.getStatus().state).not.toBe("verified");
+    expect(hookStatus(guard).status).toBe(503);
+    await world.advance(1000);
+    expect(guard.isHeld()).toBe(true);
+  });
+
+  it("an AlphaClaw restart before plugins.list confirms a failed-service relaunch keeps it on probation and on the same schedule", async () => {
+    const holdFilePath = path.join(tmp(), "required-plugins-hold.json");
+    const before = setup({ holdFilePath, pluginsList: serviceFailed });
+    before.guard.onListening({ generation: 1, line: kLoaded });
+    await before.guard.checkRunning();
+    before.world.nowMs += 31 * 1000;
+    await before.guard.checkRunning();
+    const first = before.guard.getStatus().hold;
+    expect(await before.guard.retry()).toMatchObject({ ok: true });
+    expect(fs.existsSync(holdFilePath)).toBe(true);
+    const { guard, world } = setup({ holdFilePath, pluginsList: serviceFailed, serving: false });
+    guard.start();
+    expect(guard.isHeld()).toBe(false);
+    expect(guard.launchGate()).toBeNull();
+    world.serving = true;
+    guard.onListening({ generation: 1, line: kLoaded });
+    expect(guard.getStatus().state).not.toBe("verified");
+    expect(hookStatus(guard).status).toBe(503);
+    await world.advance(1000);
+    expect(guard.isHeld()).toBe(true);
+    expect(guard.getStatus().hold.since).toBe(first.since);
+    expect(guard.getStatus().hold.nextAutoRetryAt).toBe(first.nextAutoRetryAt);
+  });
+
+  it("the saved relaunch is removed once plugins.list confirms the plugin active", async () => {
+    const holdFilePath = path.join(tmp(), "required-plugins-hold.json");
+    const { guard, world } = setup({ holdFilePath, pluginsList: serviceFailed });
+    guard.onListening({ generation: 1, line: kLoaded });
+    await guard.checkRunning();
+    world.nowMs += 31 * 1000;
+    await guard.checkRunning();
+    expect(await guard.retry()).toMatchObject({ ok: true });
+    world.pluginsList = active;
+    world.generation = 2;
+    guard.onListening({ generation: 2, line: kLoaded });
+    await world.advance(1000);
+    expect(guard.getStatus().state).toBe("verified");
+    expect(fs.existsSync(holdFilePath)).toBe(false);
+  });
+
+  it("a hold saved before the probation flag existed keeps a while-running hold's relaunch on probation", async () => {
+    const holdFilePath = path.join(tmp(), "required-plugins-hold.json");
+    const at = Date.parse("2026-11-29T11:00:00Z");
+    fs.writeFileSync(holdFilePath, JSON.stringify({
+      version: 1,
+      list: JSON.stringify(parseRequiredPlugins("guard-a")),
+      missing: [{ id: "guard-a", state: "missing" }],
+      source: "while_running",
+      inputHash: "",
+      at,
+      autoRetries: 0,
+      nextAutoRetryAt: at + 30 * 60 * 1000,
+    }), { mode: 0o600 });
+    const { guard, world } = setup({ holdFilePath, pluginsList: serviceFailed, serving: false });
+    guard.start();
+    expect(guard.isHeld()).toBe(true);
+    expect(await guard.retry()).toMatchObject({ ok: true });
+    guard.onListening({ generation: 1, line: kLoaded });
+    expect(guard.getStatus().state).not.toBe("verified");
+    await world.advance(1000);
+    expect(guard.isHeld()).toBe(true);
+  });
+
+  it("Run without it ends when the next gateway listens even while the pre-launch check cannot run", async () => {
+    const { guard, world } = setup();
+    expect(await guard.override()).toEqual({ ok: true });
+    expect(guard.launchGate()).toBeNull();
+    guard.onListening({ generation: 1, line: kWithout });
+    world.cfg = new Proxy({}, { get: () => { throw new Error("unreadable config"); } });
+    expect(guard.launchGate()).toBeNull();
+    world.generation = 2;
+    guard.onListening({ generation: 2, line: kWithout });
+    expect(guard.getStatus().override).toBeNull();
+    expect(guard.isHeld()).toBe(true);
+  });
+
   it("Run without it ends when the next gateway listens, not when a restart that a later step refuses passes the check", async () => {
     const { guard, world } = setup();
     expect(await guard.override()).toEqual({ ok: true });

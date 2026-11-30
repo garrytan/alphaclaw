@@ -5,7 +5,7 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.355] - 2026-11-29
+## [0.10.356] - 2026-11-29
 
 Security fixes for the proxy, the gateway's environment, the relay guard and the managed git credential helper.
 
@@ -18,6 +18,14 @@ Security fixes for the proxy, the gateway's environment, the relay guard and the
 ### Fixed
 - The managed GitHub credential helper reads a token from `.env` the way AlphaClaw itself does, so the last non-empty line wins. A blank placeholder above the real token, or a new token added below the old one, used to make git use the empty or stale value.
 - A request to `/API/...` (any case) with no session now gets `401` JSON like `/api/...`, and an agent bearer is checked on it, instead of a redirect to the login page. Body parsing for such a path is decided the same way as for `/api/...`.
+
+## [0.10.355] - 2026-11-29
+
+Two more edge cases in the required-plugins hold are closed.
+
+### Fixed
+- A hold for a plugin whose service failed keeps its relaunch unconfirmed (webhooks closed until `plugins.list` says the plugin is active) even after a failed retry in between, or an AlphaClaw restart before or after the retry that let it back. Before, a passing retry after a failed one opened webhooks for about 90 seconds and started a new retry schedule.
+- **Run without it** now ends when the next gateway starts even if the pre-launch check cannot run, instead of staying on until something else restarts the gateway.
 
 ## [0.10.354] - 2026-11-29
 
