@@ -63,6 +63,16 @@ describe("frontend/health headline model", () => {
     }
   });
 
+  it("points at Retry, never Repair or Restart, while the required-plugins guard holds the gateway", () => {
+    const watchdogStatus = { phase: "stopped", autoRepair: false, prelaunchHook: { step: "required_plugins", status: "refused", ids: ["guard-a"] } };
+    const headline = buildHealthHeadline({ watchdogStatus, narrative: narrative("stopped"), chipKey: "down" });
+    expect(headline).toEqual({
+      tone: "bad",
+      text: "The gateway is held because a required plugin is not loaded. Fix the plugin, then press Retry.",
+    });
+    expect(headline.text).not.toMatch(/Repair|Restart/);
+  });
+
   it("points at Repair and Restart when the watchdog is out of attempts or off", () => {
     expect(
       buildHealthHeadline({

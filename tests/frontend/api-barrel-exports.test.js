@@ -109,6 +109,7 @@ const kExpectedApiExports = [
   "fetchRelayRemote",
   "fetchRelayRuns",
   "fetchRelayStatus",
+  "fetchRequiredPluginsStatus",
   "fetchRestartStatus",
   "fetchSnapshotProposal",
   "fetchStatus",
@@ -146,6 +147,7 @@ const kExpectedApiExports = [
   "mintBuiltinHookToken",
   "moveBrowsePath",
   "openRelayConsentWindow",
+  "overrideRequiredPlugins",
   "patchEnvVar",
   "reapplyAutotune",
   "refreshModels",
@@ -165,6 +167,7 @@ const kExpectedApiExports = [
   "restoreTelegramTopic",
   "resumeWatchdogChannels",
   "retryRelayArchive",
+  "retryRequiredPlugins",
   "retryUpgradeAsync",
   "revokeRelayClient",
   "revokeRelayGrant",
@@ -236,7 +239,7 @@ describe("api.js barrel", () => {
   it("re-exports exactly the pre-split export set", async () => {
     const api = await import("../../lib/public/js/lib/api.js");
     expect(Object.keys(api).sort()).toEqual(kExpectedApiExports);
-    expect(kExpectedApiExports).toHaveLength(225);
+    expect(kExpectedApiExports).toHaveLength(228);
   });
 
   it("keeps the envelope parsers internal to the api modules", async () => {

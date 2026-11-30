@@ -168,7 +168,7 @@ const createWorld = () => {
         }
         if (neverListen || !world.alive(workerPid)) return;
         procs.get(workerPid).listens = true;
-        child.stdout.emit("data", Buffer.from("http server listening on 127.0.0.1\n"));
+        child.stdout.emit("data", Buffer.from(`${world.listeningLine || "http server listening on 127.0.0.1"}\n`));
       }, world.listenDelayMs);
       world.spawned.push({ kind: "run", launcherPid, workerPid, child });
       return child;
@@ -633,6 +633,141 @@ describe("stop ladder + cold restart (v0.10.0)", () => {
       expect(world.alive(launcherPid)).toBe(true);
       expect(reapply).not.toHaveBeenCalled();
       expect(runs()).toBe(1);
+    });
+  });
+
+  describe("required plugins (ALPHACLAW_REQUIRED_PLUGINS)", () => {
+    let outcomes;
+    beforeEach(() => {
+      outcomes = [];
+      gateway.setGatewayPrelaunchHookHandler((outcome) => outcomes.push(outcome));
+      vi.spyOn(console, "error").mockImplementation(() => {});
+    });
+    afterEach(() => {
+      gateway.setGatewayPrelaunchHookHandler(null);
+      gateway.setGatewayRequiredPluginsGate(null);
+      gateway.setGatewayListeningObserver(null);
+    });
+    const refuse = () => ({ code: "required_plugins_hold", ids: ["guard-a"], message: "Required plugin not loaded: guard-a (denied)." });
+    const runs = () => world.spawned.filter((spawned) => spawned.kind === "run").length;
+
+    it("a restart the gate refuses stops nothing: the old gateway keeps serving and the refusal is reported", async () => {
+      const { launcherPid } = await bootManaged(gateway, world);
+      gateway.setGatewayRequiredPluginsGate(refuse);
+      const { error } = await runRestart({}, 5000);
+      expect(error).toMatchObject({ name: "GatewayRequiredPluginsError", step: "required_plugins", code: "required_plugins_hold" });
+      expect(world.alive(launcherPid)).toBe(true);
+      expect(runs()).toBe(1);
+      expect(outcomes).toEqual([
+        expect.objectContaining({ step: "required_plugins", status: "refused", code: "required_plugins_hold", site: "restart", ids: ["guard-a"] }),
+      ]);
+    });
+
+    it("a restart refused with no hold behind it reports nothing to the watchdog, so the serving gateway never reads as held", async () => {
+      const { launcherPid } = await bootManaged(gateway, world);
+      gateway.setGatewayRequiredPluginsGate(({ beforeStop }) => ({ ...refuse(), held: beforeStop ? false : undefined }));
+      const { error } = await runRestart({}, 5000);
+      expect(error).toMatchObject({ name: "GatewayRequiredPluginsError", step: "required_plugins", code: "required_plugins_hold" });
+      expect(world.alive(launcherPid)).toBe(true);
+      expect(runs()).toBe(1);
+      expect(outcomes).toEqual([]);
+    });
+
+    it("the gate is told a restart's check runs before a stop only while a gateway is serving", async () => {
+      const seen = [];
+      gateway.setGatewayRequiredPluginsGate(({ beforeStop }) => {
+        seen.push(beforeStop);
+        return null;
+      });
+      await drive(gateway.prepareGatewayLaunch({ site: "restart", beforeStop: true }), 2000);
+      expect(seen).toEqual([false]);
+      await bootManaged(gateway, world);
+      seen.length = 0;
+      await drive(gateway.prepareGatewayLaunch({ site: "restart", beforeStop: true }), 2000);
+      expect(seen).toEqual([true]);
+    });
+
+    const fakeProbeChild = () => {
+      const { EventEmitter } = require("events");
+      const child = new EventEmitter();
+      child.pid = 999_999_001;
+      child.exitCode = null;
+      child.signalCode = null;
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = vi.fn((signal) => {
+        child.signalCode = signal;
+        child.emit("exit", null, signal);
+      });
+      return child;
+    };
+
+    it("the plugin probe gateway binds to loopback whatever gateway.bind says", async () => {
+      const calls = [];
+      const child = fakeProbeChild();
+      const spawnImpl = vi.fn((cmd, args, options) => {
+        calls.push({ cmd, args, port: options.env.OPENCLAW_GATEWAY_PORT });
+        setTimeout(() => child.stdout.emit("data", Buffer.from("[gateway] http server listening (1 plugins: guard-a; 1.0s)\n")), 50);
+        return child;
+      });
+      vi.useRealTimers();
+      const result = await gateway.runGatewayPluginProbe({ spawnImpl, timeoutMs: 5000 });
+      vi.useFakeTimers();
+      expect(result).toMatchObject({ ok: true });
+      expect(calls).toHaveLength(1);
+      expect(calls[0].args).toEqual(["gateway", "run", "--bind", "loopback"]);
+      expect(child.kill).toHaveBeenCalledWith("SIGTERM");
+    });
+
+    it("AlphaClaw's shutdown reaps a running plugin probe", async () => {
+      const child = fakeProbeChild();
+      const spawnImpl = vi.fn(() => child);
+      vi.useRealTimers();
+      const running = gateway.runGatewayPluginProbe({ spawnImpl, timeoutMs: 5000 });
+      for (let i = 0; i < 50 && spawnImpl.mock.calls.length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(gateway.killGatewayPluginProbeNow()).toBe(true);
+      const result = await running;
+      vi.useFakeTimers();
+      expect(child.kill).toHaveBeenCalledWith("SIGKILL");
+      expect(result).toMatchObject({ ok: false, reason: "exited" });
+      expect(gateway.killGatewayPluginProbeNow()).toBe(false);
+    });
+
+    it("a probe still in its prelaunch when AlphaClaw's shutdown starts never spawns a gateway", async () => {
+      const spawnImpl = vi.fn(() => fakeProbeChild());
+      vi.useRealTimers();
+      const running = gateway.runGatewayPluginProbe({ spawnImpl, timeoutMs: 5000 });
+      gateway.abortGatewayWaits("shutdown");
+      const result = await running;
+      vi.useFakeTimers();
+      expect(spawnImpl).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ ok: false });
+      expect(gateway.killGatewayPluginProbeNow()).toBe(false);
+    });
+
+    it("a cold start the gate refuses spawns nothing", async () => {
+      const gate = vi.fn(refuse);
+      gateway.setGatewayRequiredPluginsGate(gate);
+      await drive(gateway.startGateway(), 2000);
+      expect(runs()).toBe(0);
+      expect(gate).toHaveBeenCalled();
+      expect(outcomes).toEqual([expect.objectContaining({ step: "required_plugins", status: "refused" })]);
+    });
+
+    it("once the gate passes again the refusal is cleared with a ran outcome, and the listening line reaches the observer with its generation", async () => {
+      let refusing = true;
+      gateway.setGatewayRequiredPluginsGate(() => (refusing ? refuse() : null));
+      const heard = [];
+      gateway.setGatewayListeningObserver((payload) => heard.push(payload));
+      world.listeningLine = "http server listening (2 plugins: guard-a, telegram; 1.2s)";
+      await drive(gateway.startGateway(), 2000);
+      refusing = false;
+      await bootManaged(gateway, world);
+      expect(outcomes.map((outcome) => [outcome.step, outcome.status])).toEqual([
+        ["required_plugins", "refused"],
+        ["required_plugins", "ran"],
+      ]);
+      expect(heard).toEqual([{ generation: expect.anything(), pid: world.spawned.at(-1).launcherPid, line: world.listeningLine }]);
     });
   });
 
