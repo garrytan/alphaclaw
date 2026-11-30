@@ -5,13 +5,20 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.358] - 2026-11-29
+## [0.10.359] - 2026-11-30
 
 AlphaClaw now runs OpenClaw 2026.11.11, a maintenance release on the 2026.11.10 line. It declares the same state schema 40 and agent schema 42 as 2026.11.10, so its first boot migrates nothing. Among its upstream fixes: long sessions can be compacted again after 2026.11.10, Knowledge's conversation learning stays within its own agent, and `openclaw doctor --fix` keeps the gateway down for less time.
 
 ### Changed
 - The pinned OpenClaw moves from 2026.11.10 to 2026.11.11. A box that loads a pinned OpenClaw package (`ALPHACLAW_OPENCLAW_PACKAGES`) needs entries for 2026.11.11 before it deploys this release: with no entry for the pinned version, the start refuses to launch the gateway (`no_entry_for_pin`). Add the 2026.11.11 entries beside the 2026.11.10 ones, or stay on 0.10.351.
 - Going back to 0.10.351 (OpenClaw 2026.11.10) needs no restore: on a test box upgraded to this release and rolled back on the same data volume, 2026.11.10 started on the state 2026.11.11 wrote, with schemas unchanged and agents, sessions and cron jobs intact. The README's OpenClaw Version section has the details.
+
+## [0.10.358] - 2026-11-29
+
+Pull requests stop paying for CI runs nobody will read.
+
+### Changed
+- A new push to a pull request now cancels that pull request's older CI and Container E2E runs. Pushes to main, scheduled runs, manual runs and re-runs each get their own concurrency group, so they are never cancelled or held in a queue, and the release tagging and live end-to-end workflows are unchanged.
 
 ## [0.10.357] - 2026-11-29
 
