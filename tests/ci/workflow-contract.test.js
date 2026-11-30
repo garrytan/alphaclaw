@@ -188,14 +188,14 @@ describe("ci/merge-gate workflow contract", () => {
   });
 
   it("a new push to a pull request cancels its older CI and Container E2E runs, and nothing else is ever cancelled or queued", () => {
-    // Keyed on the PR number for pull requests and the run id otherwise: a
-    // shared per-branch group would queue main pushes behind each other and
-    // drop a pending one, losing that commit's test inventory. A re-run never
-    // cancels, so re-running an older head cannot cancel the current head's
+    // Keyed on the PR number for a pull request's first attempt and the run id
+    // otherwise: a shared per-branch group would queue main pushes behind each
+    // other and drop a pending one, losing that commit's test inventory, and a
+    // re-run in the PR group could cancel or displace the current head's
     // required checks.
     for (const name of ["ci.yml", "container-e2e.yml"]) {
       expect(wf(name), name).toMatch(
-        /^concurrency:\n\s+group: \$\{\{ github\.workflow \}\}-\$\{\{ github\.event\.pull_request\.number \|\| github\.run_id \}\}\n\s+cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' && github\.run_attempt == 1 \}\}$/m,
+        /^concurrency:\n\s+group: \$\{\{ github\.workflow \}\}-\$\{\{ github\.run_attempt == 1 && github\.event\.pull_request\.number \|\| github\.run_id \}\}\n\s+cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/m,
       );
     }
     for (const name of ["tag-release.yml", "live-e2e.yml"]) {
