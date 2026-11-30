@@ -6,13 +6,15 @@ on:
   pull_request:
     branches: [main]
 
-# A new push to a pull request cancels that PR's older run. Every other run
+# A new push to a pull request cancels that PR's older run. A re-run (attempt
+# 2 or later) never cancels: re-running an older head's run waits for the
+# current head's run instead of cancelling its required checks. Every other run
 # (each push to main, which publishes the test inventory and coverage) gets a
 # group of its own, so it is never cancelled, queued behind another or dropped
 # while pending, as a shared per-branch group would do.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 
 # Read-only token (fix wave F177): the job runs third-party code (npm
 # lifecycle scripts, the UI build, the test suite) with GITHUB_TOKEN in the

@@ -10,7 +10,7 @@ Versions follow this repository's `package.json` release counter.
 Pull requests stop paying for CI runs nobody will read.
 
 ### Changed
-- A new push to a pull request now cancels that pull request's older CI and Container E2E runs. Pushes to main, scheduled runs and manual runs each get their own concurrency group, so they are never cancelled or held in a queue, and the release tagging and live end-to-end workflows are unchanged.
+- A new push to a pull request now cancels that pull request's older CI and Container E2E runs. Re-running an older run never cancels the current one. Pushes to main, scheduled runs and manual runs each get their own concurrency group, so they are never cancelled or held in a queue, and the release tagging and live end-to-end workflows are unchanged.
 
 ## [0.10.357] - 2026-11-29
 
