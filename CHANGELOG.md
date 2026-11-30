@@ -5,6 +5,14 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.357] - 2026-11-29
+
+Documentation catches up with 0.10.356.
+
+### Changed
+- The agent's webhook guide lists AgentPhone among the senders a hook can verify.
+- The contributor guide and the relay design note name the webhook and `/v1` forwards that now carry the sender's address, the team-mode `/v1` exception, and the secret files and CLI logins the relay guard protects since 0.10.356.
+
 ## [0.10.356] - 2026-11-29
 
 Security fixes for the proxy, the gateway's environment, the relay guard and the managed git credential helper.
