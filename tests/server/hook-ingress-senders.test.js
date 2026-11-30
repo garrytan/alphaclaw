@@ -152,12 +152,14 @@ describe("signed forwarding", () => {
       secret,
       body,
       query: "?token=" + kShared + "&extra=1",
-      headers: { "x-event-type": "meeting.done", "x-delivery-id": "d-1", "x-custom": "c" },
+      headers: { "x-event-type": "meeting.done", "x-delivery-id": "d-1", "x-custom": "c", "x-forwarded-for": "203.0.113.30" },
     });
     expect(res.status).toBe(200);
     expect(h.gateway.calls).toHaveLength(1);
     const call = h.gateway.calls[0];
     expect(call.url).toBe("/hooks/meetings");
+    // The sender stays remote to the gateway on the signed path too.
+    expect(call.headers["x-forwarded-for"]).toBe("203.0.113.30");
     expect(call.body.toString("utf8")).toBe(body);
     expect(call.headers["x-signature"]).toBe(hmacHex(secret, body));
     expect(call.headers.authorization).toBe(bearer(kShared));

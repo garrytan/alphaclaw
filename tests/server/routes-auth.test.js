@@ -199,6 +199,19 @@ describe("server/routes/auth", () => {
     expect(res.body).toEqual({ error: "Unauthorized" });
   });
 
+  it("answers an /API/ path in any case like /api/: JSON 401 or 503, never the login redirect", async () => {
+    const { app } = createTestApp({ setupPassword: "secret" });
+    for (const path of ["/API/protected", "/Api/protected"]) {
+      const res = await request(app).get(path);
+      expect(res.status, path).toBe(401);
+      expect(res.body, path).toEqual({ error: "Unauthorized" });
+    }
+    const { app: unset } = createTestApp({ setupPassword: "" });
+    const misconfigured = await request(unset).get("/API/protected");
+    expect(misconfigured.status).toBe(503);
+    expect(misconfigured.body.error).toContain("SETUP_PASSWORD is missing");
+  });
+
   it("returns 503 text for non-API paths when setup password is unset", async () => {
     const { app } = createTestApp({ setupPassword: "" });
 

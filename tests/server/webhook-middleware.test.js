@@ -300,7 +300,10 @@ describe("server/webhook-middleware", () => {
       expect(forwarded["x-openclaw-scopes"]).toBeUndefined();
       // Client-controlled forwarded evidence must be stripped too — including
       // x-forwarded-server, added to the evidence list by the merge resolution.
-      expect(forwarded["x-forwarded-for"]).toBeUndefined();
+      // X-Forwarded-For is rebuilt as the one resolved client address (a
+      // sender behind a proxy on this host), so the gateway counts the sender
+      // as remote instead of as a loopback (local) client.
+      expect(forwarded["x-forwarded-for"]).toBe("203.0.113.7");
       expect(forwarded.forwarded).toBeUndefined();
       expect(forwarded["x-forwarded-server"]).toBeUndefined();
       expect(forwarded["x-forwarded-port"]).toBeUndefined();
@@ -309,6 +312,25 @@ describe("server/webhook-middleware", () => {
       expect(forwarded.cookie).toBe("theme=dark");
       // Benign headers still pass through.
       expect(forwarded["x-hook-custom"]).toBe("kept");
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it("presents a sender that is not on this host to the gateway as remote, and leaves a local one local", async () => {
+    const { server, calls, gatewayUrl } = await createGatewaySpyServer();
+    const app = createHookApp({ gatewayUrl });
+
+    try {
+      await request(app)
+        .post("/hooks/schwab-oauth")
+        .set("content-type", "application/json")
+        .set("x-forwarded-for", "198.51.100.20, 203.0.113.8")
+        .send("{}");
+      await request(app).post("/hooks/schwab-oauth").set("content-type", "application/json").send("{}");
+      expect(calls).toHaveLength(2);
+      expect(calls[0].headers["x-forwarded-for"]).toBe("203.0.113.8");
+      expect(calls[1].headers["x-forwarded-for"]).toBeUndefined();
     } finally {
       await new Promise((resolve) => server.close(resolve));
     }
