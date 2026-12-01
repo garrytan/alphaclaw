@@ -88,6 +88,8 @@ describe("relay guard: OpenClaw Code Mode cells (GST-4500)", () => {
     expect(codeModeExecutorOf(kQuickjs, "main")).toBe("quickjs");
     expect(codeModeExecutorOf({ tools: { codeMode: { executor: "node" } }, agents: { list: [{ id: "Main", tools: { codeMode: { executor: "quickjs" } } }] } }, "main")).toBe("quickjs");
     expect(codeModeExecutorOf({ tools: { codeMode: { executor: "quickjs" } }, agents: { entries: { quo: { tools: { codeMode: { executor: "node" } } } } } }, "main")).toBe("quickjs");
+    expect(codeModeExecutorOf({ tools: { codeMode: { executor: "quickjs" } }, agents: { entries: { main: { id: "other", tools: { codeMode: { executor: "node" } } } } } }, "main")).toBe("node");
+    expect(codeModeExecutorOf({ tools: { codeMode: { executor: "quickjs" } }, agents: { entries: { "Ops Bot": { tools: { codeMode: { executor: "node" } } } } } }, "ops-bot")).toBe("node");
     expect(isCodeModeCell({ toolName: "read", toolKind: "code_mode_exec" })).toBe(false);
     expect(isCodeModeWait("wait", { runId: "" })).toBe(false);
   });
