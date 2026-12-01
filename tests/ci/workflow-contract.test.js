@@ -1,4 +1,6 @@
-const { readFileSync, readdirSync } = require("node:fs");
+const { execFileSync, spawnSync } = require("node:child_process");
+const { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 
 // Structural guards over the merge-gate CI (which cannot be executed in the
@@ -20,8 +22,13 @@ describe("ci/merge-gate workflow contract", () => {
     // early-warning lane (fix wave F178 pattern): it must stay non-blocking
     // until the ruleset lists "test (26)" as required.
     expect(ci).toMatch(/job.*\n\s*test:|^\s{2}test:/m);
-    expect(ci).toMatch(/node-version:\s*\[24,\s*26\]/);
-    expect(ci).not.toMatch(/node-version:\s*\[22/);
+    // PRs run both Node 24 (required) and Node 26 (non-blocking early-warning
+    // lane); pushes to main run only Node 24 (with coverage folded in) so main
+    // does not execute the full hermetic suite three times.
+    expect(ci).toMatch(
+      /node-version:\s*\$\{\{\s*fromJSON\(github\.event_name == 'pull_request' && '\[24, 26\]' \|\| '\[24\]'\)\s*\}\}/,
+    );
+    expect(ci).not.toMatch(/node-version:.*\b22\b/);
     expect(ci).toMatch(/continue-on-error:\s*\$\{\{\s*matrix\.node-version == 26\s*\}\}/);
     expect(ci).toMatch(/fail-fast:\s*false/);
     expect(ci).toContain("assert-version-advances.mjs");
@@ -58,23 +65,54 @@ describe("ci/merge-gate workflow contract", () => {
     // `gate` is the required context (container-e2e itself is conditionally skipped).
     expect(c).toMatch(/^\s{2}gate:/m);
     expect(c).toMatch(/if:\s*always\(\)/);
-    // The widened filter must cover the surfaces the boot journey exercises.
-    for (const p of [
-      "lib/server/watchdog",
-      "lib/server/doctor",
-      "lib/server/routes/",
-      "lib/server\\.js",
-      // The bin-phase boot spine the durability journey seeds against.
-      "lib/server/boot-",
-      "lib/server/server-pidfile\\.js",
-      // The journey waits on login.html (fix wave F173).
-      "lib/public/login\\.html",
+    const patternMatch = c.match(/pattern='([^']+)'/);
+    expect(patternMatch).toBeTruthy();
+    const filterRe = new RegExp(patternMatch[1]);
+    // The widened filter must cover every boot, runtime, CLI, plugin, DB,
+    // init, self-upgrade, and container surface.
+    for (const runtimePath of [
+      "lib/server/watchdog.js",
+      "lib/server/doctor/service.js",
+      "lib/server/routes/auth.js",
+      "lib/server.js",
+      "lib/server/boot-progress/index.js",
+      "lib/server/server-pidfile.js",
+      "lib/server/alphaclaw-version.js",
+      "lib/server/self-dependency.js",
+      "lib/server/init/server-lifecycle.js",
+      "lib/server/db/auth/store.js",
+      "lib/server/required-plugins.js",
+      "lib/plugin/relay-guard/index.js",
+      "lib/cli/index.js",
+      "lib/scripts/check-node-runtime.js",
+      "bin/alphaclaw.js",
+      "bin/other-cli.js",
+      "lib/public/login.html",
+      "lib/public/.npmignore",
+      "lib/public/.gitignore",
+      ".npmignore",
+      ".gitignore",
+      "Dockerfile",
+      "vitest.config.js",
+      ".github/workflows/container-e2e.yml",
     ]) {
-      expect(c).toContain(p);
+      expect(filterRe.test(runtimePath), `expected container-e2e filter to match ${runtimePath}`).toBe(true);
     }
-    // A pin bump is a CONTENT match on the openclaw dependency line — never
-    // the bare `package.json` path, which every version bump touches.
+    // Docs, unrelated tests, and bare package.json bumps must not force the heavy tier.
+    for (const nonRuntimePath of [
+      "README.md",
+      "AGENTS.md",
+      "CHANGELOG.md",
+      "tests/server/watchdog.test.js",
+      "package.json",
+      "package-lock.json",
+    ]) {
+      expect(filterRe.test(nonRuntimePath), `expected container-e2e pattern to skip ${nonRuntimePath}`).toBe(false);
+    }
+    // Pin bumps and runtime dependency/packaging changes are CONTENT-matched on
+    // package.json / package-lock.json — never the bare path in pattern='...'.
     expect(c).toMatch(/git diff .*-- package\.json \| grep -qE '\^\[-\+\]\\s\*"openclaw":'/);
+    expect(c).toContain("prodLock");
     expect(c).not.toMatch(/pattern='[^']*package\.json/);
   });
 
@@ -130,8 +168,11 @@ describe("ci/merge-gate workflow contract", () => {
     expect(guard).toContain("BASE_SHA: ${{ github.event.pull_request.base.sha }}");
     expect(guard).toMatch(/INVENTORY_GUARD: (report|enforce)/);
     expect(guard).toContain("run: bash scripts/ci/inventory-guard.sh");
-    expect(ci).toMatch(/^\s{2}coverage:\n\s+if: github\.event_name == 'push'/m);
-    expect(ci).toContain("--coverage.reportOnFailure=true --coverage.reporter=json");
+    // Coverage runs inside test (24) on pushes to main instead of spawning a
+    // separate duplicate test job.
+    expect(ci).not.toMatch(/^\s{2}coverage:/m);
+    expect(ci).toMatch(/if: github\.event_name == 'push' && matrix\.node-version == 24\n\s+run: npm test -- --reporter=default --reporter=json --outputFile=test-reports\/vitest\.json --coverage --coverage\.reportOnFailure=true --coverage\.reporter=json/);
+    expect(ci).toMatch(/if: always\(\) && github\.event_name == 'push' && matrix\.node-version == 24\n\s+with:\n\s+name: coverage-node24/);
     expect(readFileSync(path.join(__dirname, "..", "..", "vitest.config.js"), "utf8")).toContain('"tests/setup-inventory.js"');
   });
 
@@ -193,14 +234,203 @@ describe("ci/merge-gate workflow contract", () => {
     // other and drop a pending one, losing that commit's test inventory, and a
     // re-run in the PR group could cancel or displace the current head's
     // required checks.
-    for (const name of ["ci.yml", "container-e2e.yml"]) {
+    for (const name of ["ci.yml", "container-e2e.yml", "live-e2e.yml"]) {
       expect(wf(name), name).toMatch(
         /^concurrency:\n\s+group: \$\{\{ github\.workflow \}\}-\$\{\{ github\.run_attempt == 1 && github\.event\.pull_request\.number \|\| github\.run_id \}\}\n\s+cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/m,
       );
     }
-    for (const name of ["tag-release.yml", "live-e2e.yml"]) {
+    for (const name of ["tag-release.yml"]) {
       expect(wf(name), name).not.toMatch(/concurrency:|cancel-in-progress/);
     }
+  });
+
+  it("live-e2e triggers on pull requests that bump the OpenClaw pin in package.json or package-lock.json", () => {
+    const live = wf("live-e2e.yml");
+    expect(live).toMatch(/on:[\s\S]*pull_request:\n\s+branches: \[main\]/);
+    expect(live).toMatch(/^\s{2}filter:/m);
+    expect(live).toMatch(/git diff .*-- package\.json \| grep -qE '\^\[-\+\]\\s\*"openclaw":'/);
+    expect(live).toContain('lock.packages?.["node_modules/openclaw"]');
+    expect(live).toMatch(/^\s{2}live:\n\s+needs: filter\n\s+if: needs\.filter\.outputs\.run_live == 'true'/m);
+  });
+
+  it("vitest.config.js disables global retries for hermetic and container runs while scoping retries to live E2E", () => {
+    const cfg = readFileSync(path.join(__dirname, "..", "..", "vitest.config.js"), "utf8");
+    expect(cfg).not.toMatch(/^\s*retry:\s*1\s*,/m);
+    expect(cfg).toMatch(/^\s*retry:\s*kLiveE2eEnabled \? 1 : 0\s*,/m);
+  });
+
+  it("package.json and package-lock.json deduplicate @modelcontextprotocol/sdk with OpenClaw, resolve brace-expansion >=5.0.12, and keep Express 4", () => {
+    const semverGte = (actual, min) => {
+      const a = actual.split(".").map(Number);
+      const b = min.split(".").map(Number);
+      for (let i = 0; i < 3; i++) {
+        if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
+      }
+      return true;
+    };
+    const pkg = JSON.parse(readFileSync(path.join(__dirname, "..", "..", "package.json"), "utf8"));
+    const lock = JSON.parse(readFileSync(path.join(__dirname, "..", "..", "package-lock.json"), "utf8"));
+    const pkgs = lock.packages || {};
+    const openclawSdkPin = pkgs["node_modules/openclaw"]?.dependencies?.["@modelcontextprotocol/sdk"];
+    expect(pkg.dependencies["@modelcontextprotocol/sdk"]).toBe(openclawSdkPin);
+    expect(pkgs["node_modules/openclaw/node_modules/@modelcontextprotocol/sdk"]).toBeUndefined();
+    expect(pkgs["node_modules/@modelcontextprotocol/sdk"]?.version).toBe(openclawSdkPin);
+    expect(semverGte(pkgs["node_modules/brace-expansion"]?.version || "0.0.0", "5.0.12")).toBe(true);
+    expect(semverGte(pkgs["node_modules/hono"]?.version || "0.0.0", "4.13.16")).toBe(true);
+    expect(semverGte(pkgs["node_modules/@hono/node-server"]?.version || "0.0.0", "2.1.6")).toBe(true);
+    expect(semverGte(pkgs["node_modules/cross-spawn"]?.version || "0.0.0", "7.1.0")).toBe(true);
+    expect(pkgs["node_modules/express"]?.version?.startsWith("4.")).toBe(true);
+  });
+
+  it("container-e2e and live-e2e inline package detectors distinguish version/dev bumps from runtime changes and fail closed on error", () => {
+    const extractInlineNode = (yml) => {
+      const m = yml.match(/node -e '([\s\S]*?)' \|\| rc=\$\?/);
+      expect(m).toBeTruthy();
+      return m[1];
+    };
+    const containerScript = extractInlineNode(wf("container-e2e.yml"));
+    const liveScript = extractInlineNode(wf("live-e2e.yml"));
+    expect(wf("container-e2e.yml")).toContain('elif [ "$rc" -eq 3 ]; then');
+    expect(wf("live-e2e.yml")).toContain('elif [ "$rc" -eq 3 ]; then');
+
+    const cleanGitEnv = (dir, extra = {}) => {
+      const env = { ...process.env, ...extra, HOME: dir, GIT_CONFIG_NOSYSTEM: "1" };
+      for (const key of Object.keys(env)) {
+        if (key.startsWith("GIT_") && key !== "GIT_CONFIG_NOSYSTEM") delete env[key];
+      }
+      return env;
+    };
+
+    const runDetector = (script, baseFiles, headFiles, baseRef = "main") => {
+      const dir = mkdtempSync(path.join(os.tmpdir(), "wf-detector-"));
+      try {
+        const gitEnv = cleanGitEnv(dir);
+        const git = (...args) => execFileSync("git", args, { cwd: dir, env: gitEnv, stdio: "pipe" });
+        git("init", "-b", "main");
+        git("config", "user.email", "test@example.com");
+        git("config", "user.name", "Test");
+        git("config", "core.hooksPath", "/dev/null");
+        for (const [f, content] of Object.entries(baseFiles)) {
+          writeFileSync(path.join(dir, f), content);
+        }
+        git("add", ".");
+        git("commit", "-m", "base");
+        git("update-ref", "refs/remotes/origin/main", "HEAD");
+        for (const [f, content] of Object.entries(headFiles)) {
+          writeFileSync(path.join(dir, f), content);
+        }
+        const res = spawnSync(process.execPath, ["-e", script], {
+          cwd: dir,
+          env: cleanGitEnv(dir, { BASE_REF: baseRef }),
+          encoding: "utf8",
+        });
+        return res.status;
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+
+    const basePkg = {
+      name: "alphaclaw",
+      version: "0.10.362",
+      dependencies: { express: "^4.22.3", openclaw: "2026.11.11" },
+      devDependencies: { vitest: "^4.0.18" },
+      scripts: { start: "node bin/alphaclaw.js start", "test:container": "vitest" },
+    };
+    const baseLock = {
+      name: "alphaclaw",
+      version: "0.10.362",
+      packages: {
+        "": { name: "alphaclaw", version: "0.10.362", dependencies: { openclaw: "2026.11.11" } },
+        "node_modules/openclaw": { version: "2026.11.11", resolved: "https://example.test/oc-11.tgz", integrity: "sha512-aaa" },
+        "node_modules/vitest": { version: "4.0.18", dev: true, resolved: "https://example.test/v.tgz", integrity: "sha512-vvv" },
+      },
+    };
+    const baseFiles = {
+      "package.json": JSON.stringify(basePkg, null, 2),
+      "package-lock.json": JSON.stringify(baseLock, null, 2),
+    };
+
+    // 1. Version-only bump skips both container and live tiers (exit 3)
+    const verOnlyFiles = {
+      "package.json": JSON.stringify({ ...basePkg, version: "0.10.363" }, null, 2),
+      "package-lock.json": JSON.stringify({
+        ...baseLock,
+        version: "0.10.363",
+        packages: { ...baseLock.packages, "": { ...baseLock.packages[""], version: "0.10.363" } },
+      }, null, 2),
+    };
+    expect(runDetector(containerScript, baseFiles, verOnlyFiles)).toBe(3);
+    expect(runDetector(liveScript, baseFiles, verOnlyFiles)).toBe(3);
+
+    // 2. Dev-only dependency change skips container and live tiers (exit 3)
+    const devOnlyFiles = {
+      "package.json": JSON.stringify({ ...basePkg, devDependencies: { vitest: "^4.1.0" } }, null, 2),
+      "package-lock.json": JSON.stringify({
+        ...baseLock,
+        packages: { ...baseLock.packages, "node_modules/vitest": { ...baseLock.packages["node_modules/vitest"], version: "4.1.0" } },
+      }, null, 2),
+    };
+    expect(runDetector(containerScript, baseFiles, devOnlyFiles)).toBe(3);
+    expect(runDetector(liveScript, baseFiles, devOnlyFiles)).toBe(3);
+
+    // 3. Production override / lock entry change triggers container (exit 0) but not live (exit 3)
+    const prodOverrideFiles = {
+      "package.json": JSON.stringify({ ...basePkg, overrides: { "brace-expansion@5": "^5.0.12" } }, null, 2),
+      "package-lock.json": JSON.stringify({
+        ...baseLock,
+        packages: { ...baseLock.packages, "node_modules/brace-expansion": { version: "5.1.2", resolved: "https://example.test/be.tgz", integrity: "sha512-bbb" } },
+      }, null, 2),
+    };
+    expect(runDetector(containerScript, baseFiles, prodOverrideFiles)).toBe(0);
+    expect(runDetector(liveScript, baseFiles, prodOverrideFiles)).toBe(3);
+
+    // 4. OpenClaw lockfile update triggers both container and live (exit 0)
+    const openclawBumpFiles = {
+      "package.json": JSON.stringify(basePkg, null, 2),
+      "package-lock.json": JSON.stringify({
+        ...baseLock,
+        packages: {
+          ...baseLock.packages,
+          "node_modules/openclaw": { version: "2026.11.12", resolved: "https://example.test/oc-12.tgz", integrity: "sha512-ccc" },
+        },
+      }, null, 2),
+    };
+    expect(runDetector(containerScript, baseFiles, openclawBumpFiles)).toBe(0);
+    expect(runDetector(liveScript, baseFiles, openclawBumpFiles)).toBe(0);
+
+    // 5. Lifecycle scripts and package entrypoints trigger container (exit 0)
+    for (const [label, mutatedPkg] of [
+      ["postinstall", { ...basePkg, scripts: { ...basePkg.scripts, postinstall: "npm run build:ui" } }],
+      ["install", { ...basePkg, scripts: { ...basePkg.scripts, install: "node setup.js" } }],
+      ["build:ui", { ...basePkg, scripts: { ...basePkg.scripts, "build:ui": "node scripts/build-ui.mjs --minify" } }],
+      ["main", { ...basePkg, main: "lib/index.js" }],
+      ["exports", { ...basePkg, exports: { ".": "./lib/index.js" } }],
+    ]) {
+      expect(
+        runDetector(containerScript, baseFiles, { ...baseFiles, "package.json": JSON.stringify(mutatedPkg, null, 2) }),
+        label,
+      ).toBe(0);
+    }
+
+    // 6. Missing base ref or corrupt JSON fails closed (exit !== 0 && exit !== 3)
+    const missingBaseRcContainer = runDetector(containerScript, baseFiles, verOnlyFiles, "nonexistent-branch");
+    expect(missingBaseRcContainer).not.toBe(0);
+    expect(missingBaseRcContainer).not.toBe(3);
+    const corruptRcLive = runDetector(liveScript, baseFiles, { "package-lock.json": "{corrupt" });
+    expect(corruptRcLive).not.toBe(0);
+    expect(corruptRcLive).not.toBe(3);
+
+    // 7. Neither filter pipes `echo "$changed"` into `grep -qE` (SIGPIPE under pipefail on >64 KB file lists)
+    expect(wf("container-e2e.yml")).not.toMatch(/echo "\$changed"\s*\|\s*grep -q/);
+    expect(wf("live-e2e.yml")).not.toMatch(/echo "\$changed"\s*\|\s*grep -q/);
+    const bigChanged = ["tests/live/example.e2e.test.js", ...Array.from({ length: 4000 }, (_, i) => `docs/filler-${String(i).padStart(5, "0")}.md`)].join("\n");
+    const hereRes = spawnSync(
+      "bash",
+      ["-c", "set -euo pipefail; grep -qE '^(tests/live/|scripts/ci/balance-live-shards\\.mjs)' <<< \"$CHANGED\""],
+      { env: { ...process.env, CHANGED: bigChanged }, encoding: "utf8" },
+    );
+    expect(hereRes.status).toBe(0);
   });
 
   it("the soak gate stays removed (v0.9.65 owner decision — see AGENTS.md merge-gate section)", () => {

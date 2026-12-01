@@ -57,10 +57,10 @@ export default defineConfig({
     // ALPHACLAW_TEST_MAX_WORKERS overrides it, e.g. on a machine several
     // agents share.
     maxWorkers: kMaxWorkersOverride || Math.max(2, Math.min(6, kCores <= 4 ? kCores : Math.floor(kCores / 2))),
-    // Residual safety net for pure CPU-contention blips (a mock resolving one
-    // tick late, a throttle-window test under a stalled event loop). A real
-    // regression fails both attempts and stays red; a retried pass is marked
-    // "retried" in the output, so flakes remain visible, never hidden.
-    retry: 1,
+    // Hermetic and container tiers run with no global retry (retry: 0) so real
+    // timing races surface on PR CI instead of passing silently. Suites that
+    // explicitly require a retry declare `{ retry: 1 }` on their describe/test
+    // block, and live E2E keeps one retry for real gateway/browser startup jitter.
+    retry: kLiveE2eEnabled ? 1 : 0,
   },
 });

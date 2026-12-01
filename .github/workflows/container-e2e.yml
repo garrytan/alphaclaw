@@ -60,16 +60,15 @@ jobs:
           changed=$(git diff --name-only "origin/${BASE_REF}...HEAD")
           echo "changed files:"
           echo "$changed"
-          # The heavy job boots the FULL server on the container journey:
-          # the bin-phase pidfile guard and channel retirement, the boot
-          # report, the once-per-pin doctor --fix, watchdog, startup, and
-          # every routes/* module load, so PRs changing any of them run it.
-          # The journey waits on login.html and signs in through the auth
-          # API, so login.html is part of the filter too (fix wave F173).
-          pattern='^(lib/server/openclaw-|lib/server/boot-|lib/server/server-pidfile\.js|lib/engines-range\.js|lib/node-runtime\.js|lib/server/gateway|lib/server/watchdog|lib/server/doctor|lib/server/routes/|lib/server/startup\.js|lib/server/diagnose/|lib/server\.js|bin/alphaclaw\.js|Dockerfile|tests/container/|lib/boot-placeholder|lib/public/login\.html|vitest\.config\.js|\.github/workflows/container-e2e\.yml)'
-          if echo "$changed" | grep -qE "$pattern"; then
+          # The heavy job packs and boots the FULL production runtime in Docker:
+          # bin/, lib/server/** (alphaclaw-version, init, db, required-plugins,
+          # watchdog, doctor, gateway, routes, relay, etc.), lib/cli/,
+          # lib/plugin/, lib/scripts/, lib/setup/, boot helpers, login.html,
+          # Dockerfile*, container tests, vitest config, and this workflow.
+          pattern='^(bin/|lib/server/|lib/server\.js|lib/cli/|lib/plugin/|lib/scripts/|lib/setup/|lib/boot-|lib/engines-range\.js|lib/node-runtime\.js|lib/git-askpass-script\.js|lib/public/login\.html|lib/.*\.(npm|git)ignore$|\.(npm|git)ignore$|Dockerfile|tests/container/|vitest\.config\.js|\.github/workflows/container-e2e\.yml)'
+          if grep -qE "$pattern" <<< "$changed"; then
             echo "run_heavy=true" >> "$GITHUB_OUTPUT"
-            echo "boot/gateway/container surface touched → heavy job runs"
+            echo "runtime/boot/container surface touched → heavy job runs"
           # A pin bump is a CONTENT change inside package.json (fix wave
           # F173): match the `"openclaw":` dependency line in the diff, never
           # the bare file name (every version bump touches package.json).
@@ -80,6 +79,67 @@ jobs:
           elif git diff "origin/${BASE_REF}...HEAD" -- package.json | grep -qE '^[-+]\s*"test:container":'; then
             echo "run_heavy=true" >> "$GITHUB_OUTPUT"
             echo "test:container script changed in package.json → heavy job runs"
+          # Any other runtime packaging or production dependency change in
+          # package.json or package-lock.json (ignoring routine PR version bumps
+          # and dev-only changes) also runs the container tier. Exit codes:
+          #   0 = runtime change detected → run heavy job
+          #   3 = verified version/dev-only change → skip heavy job
+          #   any other exit (e.g. 1 on parse/git error) → fail closed, run heavy job
+          elif grep -qE '^package(-lock)?\.json$' <<< "$changed"; then
+            rc=0
+            node -e '
+              const { execFileSync } = require("node:child_process");
+              const fs = require("node:fs");
+              const baseRef = process.env.BASE_REF;
+              const canonical = (v) => {
+                if (Array.isArray(v)) return v.map(canonical);
+                if (v && typeof v === "object") {
+                  return Object.fromEntries(Object.keys(v).sort().map((k) => [k, canonical(v[k])]));
+                }
+                return v;
+              };
+              const kSkippedPkgKeys = new Set([
+                "version", "description", "keywords", "homepage", "bugs",
+                "repository", "author", "contributors", "license", "funding",
+                "devDependencies",
+              ]);
+              const readBase = (file) => JSON.parse(execFileSync("git", ["show", `origin/${baseRef}:${file}`], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }));
+              const readHead = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+              const runtimePkg = (pkg) => {
+                const out = {};
+                for (const k of Object.keys(pkg || {}).sort()) {
+                  if (kSkippedPkgKeys.has(k)) continue;
+                  out[k] = canonical(pkg[k]);
+                }
+                return out;
+              };
+              if (JSON.stringify(runtimePkg(readBase("package.json"))) !== JSON.stringify(runtimePkg(readHead("package.json")))) {
+                process.exit(0);
+              }
+              const prodLock = (lock) => {
+                const out = {};
+                for (const k of Object.keys(lock.packages || {}).sort()) {
+                  const v = lock.packages[k];
+                  if (!k || v.dev) continue;
+                  out[k] = { version: v.version ?? null, resolved: v.resolved ?? null, integrity: v.integrity ?? null };
+                }
+                return out;
+              };
+              if (JSON.stringify(prodLock(readBase("package-lock.json"))) !== JSON.stringify(prodLock(readHead("package-lock.json")))) {
+                process.exit(0);
+              }
+              process.exit(3);
+            ' || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "run_heavy=true" >> "$GITHUB_OUTPUT"
+              echo "runtime dependencies or packaging changed in package*.json → heavy job runs"
+            elif [ "$rc" -eq 3 ]; then
+              echo "run_heavy=false" >> "$GITHUB_OUTPUT"
+              echo "only version or dev dependencies changed in package*.json → heavy job skipped (gate reports success)"
+            else
+              echo "run_heavy=true" >> "$GITHUB_OUTPUT"
+              echo "::warning::package*.json runtime detector exited $rc; failing closed → heavy job runs"
+            fi
           else
             echo "run_heavy=false" >> "$GITHUB_OUTPUT"
             echo "no matching paths → heavy job skipped (gate reports success)"
