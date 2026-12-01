@@ -385,13 +385,38 @@ describe("ci/merge-gate workflow contract", () => {
     expect(runDetector(containerScript, baseFiles, openclawBumpFiles)).toBe(0);
     expect(runDetector(liveScript, baseFiles, openclawBumpFiles)).toBe(0);
 
-    // 5. Missing base ref or corrupt JSON fails closed (exit !== 0 && exit !== 3)
+    // 5. Lifecycle scripts and package entrypoints trigger container (exit 0)
+    for (const [label, mutatedPkg] of [
+      ["postinstall", { ...basePkg, scripts: { ...basePkg.scripts, postinstall: "npm run build:ui" } }],
+      ["install", { ...basePkg, scripts: { ...basePkg.scripts, install: "node setup.js" } }],
+      ["build:ui", { ...basePkg, scripts: { ...basePkg.scripts, "build:ui": "node scripts/build-ui.mjs --minify" } }],
+      ["main", { ...basePkg, main: "lib/index.js" }],
+      ["exports", { ...basePkg, exports: { ".": "./lib/index.js" } }],
+    ]) {
+      expect(
+        runDetector(containerScript, baseFiles, { ...baseFiles, "package.json": JSON.stringify(mutatedPkg, null, 2) }),
+        label,
+      ).toBe(0);
+    }
+
+    // 6. Missing base ref or corrupt JSON fails closed (exit !== 0 && exit !== 3)
     const missingBaseRcContainer = runDetector(containerScript, baseFiles, verOnlyFiles, "nonexistent-branch");
     expect(missingBaseRcContainer).not.toBe(0);
     expect(missingBaseRcContainer).not.toBe(3);
     const corruptRcLive = runDetector(liveScript, baseFiles, { "package-lock.json": "{corrupt" });
     expect(corruptRcLive).not.toBe(0);
     expect(corruptRcLive).not.toBe(3);
+
+    // 7. Neither filter pipes `echo "$changed"` into `grep -qE` (SIGPIPE under pipefail on >64 KB file lists)
+    expect(wf("container-e2e.yml")).not.toMatch(/echo "\$changed"\s*\|\s*grep -q/);
+    expect(wf("live-e2e.yml")).not.toMatch(/echo "\$changed"\s*\|\s*grep -q/);
+    const bigChanged = ["tests/live/example.e2e.test.js", ...Array.from({ length: 4000 }, (_, i) => `docs/filler-${String(i).padStart(5, "0")}.md`)].join("\n");
+    const hereRes = spawnSync(
+      "bash",
+      ["-c", "set -euo pipefail; grep -qE '^(tests/live/|scripts/ci/balance-live-shards\\.mjs)' <<< \"$CHANGED\""],
+      { env: { ...process.env, CHANGED: bigChanged }, encoding: "utf8" },
+    );
+    expect(hereRes.status).toBe(0);
   });
 
   it("the soak gate stays removed (v0.9.65 owner decision — see AGENTS.md merge-gate section)", () => {

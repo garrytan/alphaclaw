@@ -64,12 +64,12 @@ jobs:
           if git diff "origin/${BASE_REF}...HEAD" -- package.json | grep -qE '^[-+]\s*"openclaw":'; then
             echo "run_live=true" >> "$GITHUB_OUTPUT"
             echo "openclaw pin changed in package.json → live tier runs"
-          elif echo "$changed" | grep -qE '^(tests/live/|scripts/ci/balance-live-shards\.mjs)'; then
+          elif grep -qE '^(tests/live/|scripts/ci/balance-live-shards\.mjs)' <<< "$changed"; then
             echo "run_live=true" >> "$GITHUB_OUTPUT"
             echo "live suite or shard map changed → live tier runs"
           # Exit codes: 0 = openclaw entry changed → run; 3 = unchanged → skip;
           # any other exit (e.g. 1 on parse/git error) → fail closed and run.
-          elif echo "$changed" | grep -qE '^package-lock\.json$'; then
+          elif grep -qE '^package-lock\.json$' <<< "$changed"; then
             rc=0
             node -e '
               const { execFileSync } = require("node:child_process");

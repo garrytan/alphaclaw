@@ -66,7 +66,7 @@ jobs:
           # lib/plugin/, lib/scripts/, lib/setup/, boot helpers, login.html,
           # Dockerfile*, container tests, vitest config, and this workflow.
           pattern='^(bin/|lib/server/|lib/server\.js|lib/cli/|lib/plugin/|lib/scripts/|lib/setup/|lib/boot-|lib/engines-range\.js|lib/node-runtime\.js|lib/git-askpass-script\.js|lib/public/login\.html|Dockerfile|tests/container/|vitest\.config\.js|\.github/workflows/container-e2e\.yml)'
-          if echo "$changed" | grep -qE "$pattern"; then
+          if grep -qE "$pattern" <<< "$changed"; then
             echo "run_heavy=true" >> "$GITHUB_OUTPUT"
             echo "runtime/boot/container surface touched → heavy job runs"
           # A pin bump is a CONTENT change inside package.json (fix wave
@@ -85,30 +85,34 @@ jobs:
           #   0 = runtime change detected → run heavy job
           #   3 = verified version/dev-only change → skip heavy job
           #   any other exit (e.g. 1 on parse/git error) → fail closed, run heavy job
-          elif echo "$changed" | grep -qE '^package(-lock)?\.json$'; then
+          elif grep -qE '^package(-lock)?\.json$' <<< "$changed"; then
             rc=0
             node -e '
               const { execFileSync } = require("node:child_process");
               const fs = require("node:fs");
               const baseRef = process.env.BASE_REF;
-              const sortKeys = (o) => Object.fromEntries(Object.keys(o || {}).sort().map((k) => [k, o[k]]));
+              const canonical = (v) => {
+                if (Array.isArray(v)) return v.map(canonical);
+                if (v && typeof v === "object") {
+                  return Object.fromEntries(Object.keys(v).sort().map((k) => [k, canonical(v[k])]));
+                }
+                return v;
+              };
+              const kSkippedPkgKeys = new Set([
+                "version", "description", "keywords", "homepage", "bugs",
+                "repository", "author", "contributors", "license", "funding",
+                "devDependencies",
+              ]);
               const readBase = (file) => JSON.parse(execFileSync("git", ["show", `origin/${baseRef}:${file}`], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }));
               const readHead = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
-              const runtimePkg = (pkg) => ({
-                dependencies: sortKeys(pkg.dependencies),
-                optionalDependencies: sortKeys(pkg.optionalDependencies),
-                overrides: sortKeys(pkg.overrides),
-                engines: sortKeys(pkg.engines),
-                bin: typeof pkg.bin === "string" ? pkg.bin : sortKeys(pkg.bin),
-                files: Array.isArray(pkg.files) ? [...pkg.files].sort() : [],
-                scripts: {
-                  start: pkg.scripts?.start ?? null,
-                  preinstall: pkg.scripts?.preinstall ?? null,
-                  prepack: pkg.scripts?.prepack ?? null,
-                  prepare: pkg.scripts?.prepare ?? null,
-                  "test:container": pkg.scripts?.["test:container"] ?? null,
-                },
-              });
+              const runtimePkg = (pkg) => {
+                const out = {};
+                for (const k of Object.keys(pkg || {}).sort()) {
+                  if (kSkippedPkgKeys.has(k)) continue;
+                  out[k] = canonical(pkg[k]);
+                }
+                return out;
+              };
               if (JSON.stringify(runtimePkg(readBase("package.json"))) !== JSON.stringify(runtimePkg(readHead("package.json")))) {
                 process.exit(0);
               }
