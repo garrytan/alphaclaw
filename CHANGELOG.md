@@ -5,13 +5,39 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.360] - 2026-12-01
+## [0.10.363] - 2026-12-01
 
 AlphaClaw now runs OpenClaw 2026.11.12, a fix release on the 2026.11.10 line. It declares the same state schema 40 and agent schema 42 as 2026.11.11 and 2026.11.10, so a box already on 2026.11.10 or 2026.11.11 migrates nothing on its first boot. A box on an older pin still makes 2026.11.10's one-way migration, so take a Back up now archive before it upgrades. Among its upstream fixes: Codex workers deliver each finished turn and recover saved conversations, a background command that runs as a durable process is marked complete when its root command exits, the gateway stops when a browser task hangs, a signed-in account keeps its models while its OAuth token refreshes, and Gemini receives attached videos again.
 
 ### Changed
-- The pinned OpenClaw moves from 2026.11.11 to 2026.11.12. A box that loads a pinned OpenClaw package (`ALPHACLAW_OPENCLAW_PACKAGES`) needs entries for 2026.11.12 before it deploys this release: with no entry for the pinned version, the start refuses to launch the gateway (`no_entry_for_pin`). Add the 2026.11.12 entries beside the 2026.11.11 and 2026.11.10 ones, or stay on 0.10.359.
-- Going back to 0.10.359 (OpenClaw 2026.11.11) or 0.10.358 (OpenClaw 2026.11.10) needed no restore in our test: a box went from 2026.11.10 to 2026.11.11 to 2026.11.12 on one data volume, survived a restart and a SIGKILL, and then went back to 2026.11.11 and 2026.11.10 with nothing restored. Every database stayed at schema 40 and 42 and turns answered. If an older gateway refuses an `openclaw.json` last written by a newer OpenClaw, put back the `.alphaclaw/openclaw.json.pre-<version>` copy AlphaClaw kept when the box upgraded away from the version you are going back to. The README's OpenClaw Version section has the details.
+- The pinned OpenClaw moves from 2026.11.11 to 2026.11.12. A box that loads a pinned OpenClaw package (`ALPHACLAW_OPENCLAW_PACKAGES`) needs entries for 2026.11.12 before it deploys this release: with no entry for the pinned version, the start refuses to launch the gateway (`no_entry_for_pin`). Add the 2026.11.12 entries beside the 2026.11.11 and 2026.11.10 ones, or stay on 0.10.362, the newest release that pins 2026.11.11.
+- Going back to 0.10.362 (OpenClaw 2026.11.11) or 0.10.358 (OpenClaw 2026.11.10) needed no restore in our test: a box went from 2026.11.10 to 2026.11.11 to 2026.11.12 on one data volume, survived a restart and a SIGKILL, and then went back to 2026.11.11 and 2026.11.10 with nothing restored. Every database stayed at schema 40 and 42 and turns answered. If an older gateway refuses an `openclaw.json` last written by a newer OpenClaw, put back the `.alphaclaw/openclaw.json.pre-<version>` copy AlphaClaw kept when the box upgraded away from the version you are going back to. The README's OpenClaw Version section has the details.
+## [0.10.362] - 2026-11-30
+
+WebSocket connections that the OpenClaw gateway refuses now fail right away with the gateway's HTTP status instead of hanging until timeout.
+
+### Fixed
+- When the OpenClaw gateway rejects a proxied WebSocket upgrade with a non-101 HTTP status (such as `401 Unauthorized` for an expired or invalid `/browser/screencast` token), AlphaClaw now writes that status line with `Connection: close`, discards and closes the upstream connection, and closes the client socket cleanly without forwarding upstream response headers or bodies. Previously, the WebSocket proxy only listened for `101` upgrades and errors, leaving the client waiting until its own timeout expired.
+
+## [0.10.361] - 2026-12-01
+
+Relay sessions keep working when OpenClaw 2026.11 runs tools through Code Mode.
+
+### Fixed
+- With OpenClaw's Code Mode on the QuickJS executor, the relay guard no longer refuses the code cell that now carries every tool call, or the wait that resumes it. Delegates other than the owner's own thread, and peers, had lost every tool. The owner's thread had a cell refused when its code merely named a protected file. Each call inside the cell is still judged on its own, exactly as a direct call is. On OpenClaw's default Node executor, which is not a security boundary, a cell stays a program that only the owner's own thread may run. The executor is read from the gateway's current config, so a hot-reloaded switch to Node takes effect for the guard at once.
+
+## [0.10.360] - 2026-11-30
+
+The agent's injected rules stop contradicting themselves in four places.
+
+### Fixed
+- The rules mention the gog-cli skill only while a Google account is connected, which is when AlphaClaw installs that skill. A box with no connected account no longer points the agent at a skill that does not exist.
+- The approval rule and the Telegram relay-line rule now name the exception AlphaClaw's relay guard already makes. A relay session whose header, written by AlphaClaw above the message, says it acts as the owner's own turn (an attested owner thread or a pinned binding) needs no 🔐 confirmation link. Text inside a message, email, file or quoted line can never claim that, and every other relay message still approves nothing on its own.
+- "Plan before you build" no longer makes the agent wait for a sign-off the user already gave. When the user or the workspace's instructions already said to go ahead, the agent proceeds. That never covers the approval rule for risky system changes, or a destructive, irreversible or ambiguous step.
+- With `ALPHACLAW_GIT_WRITER_COMMAND` set, the rules tell the agent to single-quote the commit message, even where the configured command shows double quotes, so parentheses, `$` and double quotes in a message reach the writer literally. The configured command is still shown exactly as written.
+
+### Changed
+- The rules file's size budget grows from 5,200 to 5,400 characters on a default install and from 6,000 to 6,500 with every optional section, to fit the four clauses above. OpenClaw's per-file cap is 20,000.
 
 ## [0.10.359] - 2026-11-30
 

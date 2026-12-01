@@ -205,6 +205,7 @@ describe("server/onboarding/workspace bootstrap prompt sync", () => {
         "- Before you start, update only with `git pull --ff-only`. Never run a plain `git pull`, `git pull --rebase`, `git merge` or `git rebase` on this repository, and never force push.",
         '- This repository has a sanctioned writer: commit and push only with `alphaclaw git-sync -m "<message>"`. Never run raw `git commit` or `git push` on this repository.',
         '- If `git pull --ff-only` fails, run `alphaclaw git-sync -m "<message>"` instead of stopping.',
+        "- Single-quote the commit message, even where the command shows double quotes, and keep `'` out of it: then `(`, `)`, `$` and `\"` stay literal.",
         "- If the writer refuses, stop and tell the user. Never fall back to raw git, a merge, a rebase or a force push.",
         "- If you find a merge or rebase already in progress, leave it alone and tell the user.",
         "- Never write a global or system git credential helper (`gh auth setup-git`, `git config --global credential.*`). Pass one per command, reset first: `git -c credential.helper= -c credential.helper=...`.",
