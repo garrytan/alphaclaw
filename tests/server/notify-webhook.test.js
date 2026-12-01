@@ -186,7 +186,10 @@ describe("server/notify-webhook", () => {
     expect(blockedReq.requestImpl).not.toHaveBeenCalled();
 
     // Public DNS resolution succeeds and pins the socket lookup to the checked IP.
-    const publicLookup = vi.fn(async () => [{ address: "203.0.113.10", family: 4 }]);
+    const publicLookup = vi.fn(async () => [
+      { address: "2001:db8::1", family: 6 },
+      { address: "203.0.113.10", family: 4 },
+    ]);
     const okReq = makeRequestMock(200);
     const confirmMsg = "Approve: https://box.example.com/relay/confirm/rcl_" + "a".repeat(48);
     expect(
@@ -202,10 +205,33 @@ describe("server/notify-webhook", () => {
     expect(options.port).toBe(443);
     expect(options.path).toBe("/notify?v=1");
     expect(JSON.parse(body)).toEqual({ text: confirmMsg });
-    const pinnedResult = await new Promise((resolve) =>
+    const pinnedAll = await new Promise((resolve) =>
+      options.lookup("hooks.example", { all: true }, (err, addresses) => resolve({ err, addresses })),
+    );
+    expect(pinnedAll).toEqual({
+      err: null,
+      addresses: [
+        { address: "2001:db8::1", family: 6 },
+        { address: "203.0.113.10", family: 4 },
+      ],
+    });
+    const pinnedSingle = await new Promise((resolve) =>
       options.lookup("hooks.example", {}, (err, address, family) => resolve({ err, address, family })),
     );
-    expect(pinnedResult).toEqual({ err: null, address: "203.0.113.10", family: 4 });
+    expect(pinnedSingle).toEqual({ err: null, address: "2001:db8::1", family: 6 });
+
+    // Hung DNS lookup must respect timeoutMs and never invoke requestImpl.
+    const hungLookup = vi.fn(() => new Promise(() => {}));
+    const hungReq = makeRequestMock(200);
+    expect(
+      await postNotifyWebhookDirect("alert", {
+        lookup: hungLookup,
+        requestImpl: hungReq.requestImpl,
+        timeoutMs: 30,
+        env: { ALPHACLAW_NOTIFY_WEBHOOK_URL: "https://hooks.example/notify" },
+      }),
+    ).toBe(false);
+    expect(hungReq.requestImpl).not.toHaveBeenCalled();
 
     // 3xx redirects are never followed and return false.
     const redirectReq = makeRequestMock(302);

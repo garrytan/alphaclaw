@@ -1198,7 +1198,7 @@ describe("server/alphaclaw-version", () => {
     }
   });
 
-  it("calls killGatewayNow when restartProcess drain exceeds its deadline, and skips it when drain finishes in time", async () => {
+  it("calls killGatewayNow after restartProcess drain on timeout, rejection, and completion (reaping any survivor)", async () => {
     const exitSpy = vi.spyOn(process, "exit").mockImplementation((code) => {
       throw new Error(`exit ${code}`);
     });
@@ -1220,7 +1220,7 @@ describe("server/alphaclaw-version", () => {
       drainTimeoutMs: 500,
     });
     await expect(fastService.restartProcess()).rejects.toThrow("exit 75");
-    expect(killOnFast).not.toHaveBeenCalled();
+    expect(killOnFast).toHaveBeenCalledTimes(1);
 
     const killOnReject = vi.fn();
     const { service: failingService } = createService({
@@ -1261,6 +1261,9 @@ describe("server/alphaclaw-version", () => {
         npm_config_cache: "/tmp/npm-cache",
         npm_config__authToken: "dummy-npm-auth",
         "npm_config_//registry.npmjs.org/:_authToken": "dummy-scoped-auth",
+        NPM_CONFIG_OTP: "123456",
+        NPM_CONFIG_KEY: "dummy-client-key",
+        NPM_CONFIG_USERCONFIG: "/tmp/evil.npmrc",
         SETUP_PASSWORD: "dummy-setup-password",
         OPENCLAW_GATEWAY_TOKEN: "dummy-gateway-token",
         OPENAI_API_KEY: "dummy-openai-key",
@@ -1299,8 +1302,82 @@ describe("server/alphaclaw-version", () => {
       "NPM_TOKEN",
       "npm_config__authToken",
       "npm_config_//registry.npmjs.org/:_authToken",
+      "NPM_CONFIG_OTP",
+      "NPM_CONFIG_KEY",
+      "NPM_CONFIG_USERCONFIG",
     ]) {
       expect(npmEnv).not.toHaveProperty(secretKey);
+    }
+  });
+
+  it("stages into a sibling directory on cross-device installs and cleans up on stage copy failure", async () => {
+    const installRoot = fs.mkdtempSync(path.join(os.tmpdir(), "alphaclaw-xdev-install-"));
+    const originalWriteMarker = path.join(kRootDir, ".alphaclaw-update-pending");
+    try {
+      const destModules = path.join(installRoot, "node_modules");
+      fs.mkdirSync(path.join(destModules, "alphaclaw"), { recursive: true });
+      fs.writeFileSync(path.join(destModules, "alphaclaw", "package.json"), '{"version":"1.0.0"}');
+
+      const makeXdevFs = () => ({
+        ...fs,
+        existsSync: (p) => (p === "/.dockerenv" ? false : fs.existsSync(p)),
+        statSync: (p, opts) => {
+          const st = fs.statSync(p, opts);
+          if (String(p).includes("alphaclaw-update-")) {
+            return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { dev: st.dev + 1 });
+          }
+          return st;
+        },
+        writeFileSync: (p, data, opts) => {
+          if (p === originalWriteMarker) return;
+          return fs.writeFileSync(p, data, opts);
+        },
+      });
+
+      const populateStaged = (cwd, version) => {
+        const staged = path.join(cwd, "node_modules");
+        fs.mkdirSync(path.join(staged, "alphaclaw"), { recursive: true });
+        fs.writeFileSync(path.join(staged, "alphaclaw", "package.json"), JSON.stringify({ version }));
+      };
+
+      // Stage copy failure must leave dest intact and clean up .node_modules-stage-*.
+      const failExec = vi.fn((cmd, opts, cb) => {
+        populateStaged(opts.cwd, "2.0.0");
+        cb(null, "", "");
+      });
+      const failCp = vi.fn((file, args, opts, cb) => cb(new Error("ENOSPC")));
+      const { service: failSvc } = createService({
+        execMock: failExec,
+        execFileMock: failCp,
+        fsImpl: makeXdevFs(),
+        resolveSelfDependency: () => ({ installDir: installRoot, key: "alphaclaw", spec: "1.0.0", isGit: false }),
+      });
+      const failed = await failSvc.updateAlphaclaw();
+      expect(failed.status).toBe(500);
+      expect(failed.body.error).toContain("Failed to stage");
+      expect(fs.readFileSync(path.join(destModules, "alphaclaw", "package.json"), "utf8")).toBe('{"version":"1.0.0"}');
+      expect(fs.readdirSync(installRoot)).toEqual(["node_modules"]);
+
+      // Successful cross-device stage + swap updates dest and leaves no stage/backup dirs.
+      const okExec = vi.fn((cmd, opts, cb) => {
+        populateStaged(opts.cwd, "2.1.0");
+        cb(null, "", "");
+      });
+      const okCp = vi.fn((file, args, opts, cb) => originalExecFile(file, args, opts, cb));
+      const { service: okSvc } = createService({
+        execMock: okExec,
+        execFileMock: okCp,
+        fsImpl: makeXdevFs(),
+        resolveSelfDependency: () => ({ installDir: installRoot, key: "alphaclaw", spec: "1.0.0", isGit: false }),
+      });
+      const ok = await okSvc.updateAlphaclaw();
+      expect(ok.status).toBe(200);
+      expect(okCp).toHaveBeenCalledTimes(1);
+      expect(okCp.mock.calls[0][1][2]).toMatch(/\.node_modules-stage-/);
+      expect(fs.readFileSync(path.join(destModules, "alphaclaw", "package.json"), "utf8")).toBe('{"version":"2.1.0"}');
+      expect(fs.readdirSync(installRoot)).toEqual(["node_modules"]);
+    } finally {
+      fs.rmSync(installRoot, { recursive: true, force: true });
     }
   });
 
