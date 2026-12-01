@@ -300,7 +300,18 @@ const startFakeGateway = () =>
         );
       });
     });
-    const wss = new WebSocketServer({ server });
+    const wss = new WebSocketServer({ noServer: true });
+    server.on("upgrade", (req, socket, head) => {
+      if (req.url === "/browser/screencast?token=expired") {
+        socket.end(
+          "HTTP/1.1 401 Unauthorized\r\nX-Upstream-Secret: leaked\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nexpired token",
+        );
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit("connection", ws, req);
+      });
+    });
     wss.on("connection", (socket, req) => {
       // Counted so the traversal case can prove the upgrade never arrived —
       // a rejected handshake and "no connection" are different facts.
@@ -1131,6 +1142,48 @@ describe("gateway proxy real-process e2e", () => {
     expect(echoed).toBe("echo:hello-ws:path=/openclaw/ws-echo");
     // Also proves the connection counter the traversal case relies on.
     expect(gatewayState.wsConnections).toBe(1);
+  });
+
+  it("forwards an upstream 401 on /browser/screencast immediately without leaking headers or body", async () => {
+    const refusal = await new Promise((resolve, reject) => {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${serverPort}/browser/screencast?token=expired`,
+      );
+      const guard = setTimeout(() => {
+        ws.terminate();
+        reject(new Error("proxied ws refusal hung past 3s"));
+      }, 3000);
+      ws.once("open", () => {
+        clearTimeout(guard);
+        ws.close();
+        reject(new Error("expected 401 refusal, got open"));
+      });
+      ws.once("unexpected-response", (_req, res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          clearTimeout(guard);
+          resolve({
+            statusCode: res.statusCode,
+            statusMessage: res.statusMessage,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+      });
+      ws.once("error", (err) => {
+        clearTimeout(guard);
+        reject(err);
+      });
+    });
+    expect(refusal.statusCode).toBe(401);
+    expect(refusal.statusMessage).toBe("Unauthorized");
+    expect(refusal.headers).toEqual({
+      "content-length": "0",
+      connection: "close",
+    });
+    expect(refusal.body).toBe("");
+    expect(gatewayState.wsConnections).toBe(0);
   });
 
   // OpenClaw counts a loopback socket with no forwarded headers as a local

@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.362] - 2026-11-30
+
+WebSocket connections that the OpenClaw gateway refuses now fail right away with the gateway's HTTP status instead of hanging until timeout.
+
+### Fixed
+- When the OpenClaw gateway rejects a proxied WebSocket upgrade with a non-101 HTTP status (such as `401 Unauthorized` for an expired or invalid `/browser/screencast` token), AlphaClaw now writes that status line with `Connection: close`, discards and closes the upstream connection, and closes the client socket cleanly without forwarding upstream response headers or bodies. Previously, the WebSocket proxy only listened for `101` upgrades and errors, leaving the client waiting until its own timeout expired.
+
 ## [0.10.361] - 2026-12-01
 
 Relay sessions keep working when OpenClaw 2026.11 runs tools through Code Mode.
