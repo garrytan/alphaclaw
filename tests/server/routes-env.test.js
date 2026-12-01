@@ -102,7 +102,7 @@ describe("PATCH /api/env", () => {
     const deps = createDeps([
       { key: "FOO", value: "1" },
       { key: "REMOVE_ME", value: "x" },
-      { key: "SLACK_USER_TOKEN_YC", value: "xoxp-live-token" },
+      { key: "SLACK_USER_TOKEN_YC", value: "stub-workspace-value" },
       { key: "NEW_SECRET", value: "drop-secret" },
     ]);
     const res = await request(createApp(deps)).patch("/api/env").send({
@@ -117,7 +117,7 @@ describe("PATCH /api/env", () => {
     expect(res.body).toMatchObject({ ok: true, changed: true });
     expect(deps.writeEnvFile).toHaveBeenCalledTimes(1);
     expect(deps.writeEnvFile).toHaveBeenCalledWith([
-      { key: "SLACK_USER_TOKEN_YC", value: "xoxp-live-token" },
+      { key: "SLACK_USER_TOKEN_YC", value: "stub-workspace-value" },
       { key: "NEW_SECRET", value: "drop-secret" },
       { key: "FOO", value: "2" },
       { key: "ADDED_KEY", value: "hello" },
