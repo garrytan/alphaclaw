@@ -223,7 +223,7 @@ const setup = ({ env = capyEnv(), routeOf, gate, gatewayConfig, runtimeConfig } 
   createRelayGuardPlugin().register({
     pluginConfig: { rootDir },
     ...(gatewayConfig ? { config: gatewayConfig } : {}),
-    ...(runtimeConfig ? { runtime: { config: { current: () => runtimeConfig() } } } : {}),
+    ...(runtimeConfig ? { runtime: { config: { current: () => { const c = runtimeConfig(); return typeof c === "function" ? c() : c; } } } } : {}),
     logger: { info: (line) => guardLogs.push(line), warn: (line) => guardLogs.push(line), error: (line) => guardLogs.push(line) },
     on: (name, handler) => (handlers[name] = handler),
   });

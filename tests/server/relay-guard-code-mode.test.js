@@ -68,6 +68,10 @@ describe("relay guard: OpenClaw Code Mode cells (GST-4500)", () => {
     expect((await ctx.call(other, "exec", kCell, kCellMark)).block).toBe(true);
     live = kQuickjs;
     expect(await ctx.call(other, "exec", kCell, kCellMark)).toEqual({});
+    live = () => {
+      throw new Error("config unavailable");
+    };
+    expect((await ctx.call(other, "exec", kCell, kCellMark)).block).toBe(true);
   });
 
   it("counts only OpenClaw's mark: an exec carrying code but no toolKind is a shell exec", async () => {
