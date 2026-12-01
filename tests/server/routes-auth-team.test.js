@@ -65,6 +65,10 @@ describe("server/routes/auth team mode (4.2/4.6)", () => {
     built.get("/api/envars", (req, res) => res.json({ ok: true }));
     built.post("/api/openclaw/apply", (req, res) => res.json({ ok: true }));
     built.get("/api/usage/summary", (req, res) => res.json({ ok: true }));
+    built.get("/api/usage/sessions", (req, res) => res.json({ ok: true, sessions: [] }));
+    built.get("/api/usage/sessions/:id", (req, res) => res.json({ ok: true }));
+    built.get("/api/usage/sessions/:id/timeseries", (req, res) => res.json({ ok: true }));
+    built.get("/api/chat/history", (req, res) => res.json({ ok: true, messages: [] }));
     built.post("/api/cron/jobs", (req, res) => res.json({ ok: true }));
     built.get("/api/claude-code/status", (req, res) => res.json({ ok: true }));
     built.post("/api/claude-code/session", (req, res) => res.json({ ok: true }));
@@ -426,6 +430,44 @@ describe("server/routes/auth team mode (4.2/4.6)", () => {
       expect(res.status, url).toBe(403);
       expect(res.body.code).toBe("admin_required");
     }
+  });
+
+  it("denies non-admin members /api/usage/sessions and /api/chat/history while keeping admins and legacy owner allowed", async () => {
+    createAdmin();
+    membersStore.createMember({
+      email: "m@example.com",
+      password: "member password",
+    });
+    const memberCookie = cookieOf(
+      await loginMember("m@example.com", "member password"),
+    );
+    const adminCookie = cookieOf(
+      await loginMember("admin@example.com", "admin password"),
+    );
+    const legacyCookie = cookieOf(
+      await request(app).post("/api/auth/login").send({ password: "owner-secret" }),
+    );
+
+    for (const url of [
+      "/api/usage/sessions",
+      "/api/usage/sessions/abc",
+      "/api/usage/sessions/abc/timeseries",
+      "/api/usage/Sessions",
+      "/api/chat/history?sessionKey=agent:main:main",
+    ]) {
+      const memberRes = await request(app).get(url).set("Cookie", memberCookie);
+      expect(memberRes.status, `member ${url}`).toBe(403);
+      expect(memberRes.body.code).toBe("admin_required");
+
+      const adminRes = await request(app).get(url).set("Cookie", adminCookie);
+      expect(adminRes.status, `admin ${url}`).toBe(200);
+
+      const legacyRes = await request(app).get(url).set("Cookie", legacyCookie);
+      expect(legacyRes.status, `legacy ${url}`).toBe(200);
+    }
+
+    // Aggregate usage summary remains readable by members.
+    expect((await request(app).get("/api/usage/summary").set("Cookie", memberCookie)).status).toBe(200);
   });
 
   it("answers a member 404/405 for unknown routes, 403 for real and gateway paths", async () => {

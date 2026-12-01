@@ -5,6 +5,17 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.366] - 2026-12-01
+
+File-browser secret checks now cover OpenClaw 2026.11 SQLite stores and symlinks, Team Mode chat and session lists are restricted to admins, cross-process SQLite readers wait on locks instead of failing immediately, and Codex runtime model migration reads OpenClaw's shared state database.
+
+### Fixed
+- **File browser secret-store, symlink, move, and restore hardening:** The agent file browser now denies access to OpenClaw 2026.11 credential and state stores (`state/openclaw.sqlite` and its WAL/SHM/journal companions, `agents/*/agent/openclaw-agent.sqlite*`, `agents/*/agent/auth.json*`, `gh/hosts.yml`, `circleback/`, `gogcli/keyring/`, `gogcli/credentials*`, and `openclaw.json` backup/recovery/temp variants including `.bak*`, `.last-good*`, `.corrupt*`, `.clobbered*`, `.pre-doctor*`, `.medic-*`, and `.tmp`). Tier classification now resolves paths through `realpath` so intra-root symlinks cannot bypass secret or protected checks, `POST /api/browse/move` and `DELETE /api/browse/delete` protect critical root directories (`credentials`, `devices`, `state`, `.alphaclaw`), and `POST /api/browse/restore` and `GET /api/browse/git-diff` use literal git pathspecs and enforce single-file and locked/protected path policies.
+- **SQLite file-browser preview safety:** `/api/browse/read` and `/api/browse/sqlite-table` now set `PRAGMA busy_timeout = 2000`, preview blobs by byte length and truncate oversized text cells (including values with embedded NUL bytes) inside SQLite before materializing values in memory, preserve exact SQLite identifier whitespace, and bound row counts on large tables to avoid full-table count stalls.
+- **Team Mode admin-only chat bridge and usage sessions:** In Team Mode, AlphaClaw's `/api/ws/chat` bridge, `GET /api/chat/history`, and `GET /api/usage/sessions` (including session detail and timeseries subpaths) now require an admin session; non-admin members receive `403`. Single-user and legacy shared-password installs count as admin and are unchanged.
+- **Cross-process SQLite lock contention:** Cross-process read-only SQLite readers across the relay guard (`trust.js`, `policy.js`), relay helpers (`mask.js`, `mcp-stdio.js`, `restart-request.js`, `backup.js`), and writable per-agent auth-store opens now set `busy_timeout` so concurrent WAL checkpoints do not trigger spurious `SQLITE_BUSY` failures.
+- **Shared state-database Codex migration:** `migrateLegacyCodexState` now reads `main`'s Codex OAuth profile through `auth-store.js` so installations storing shared auth profiles in `state/openclaw.sqlite` properly restore canonical Codex runtime models.
+
 ## [0.10.365] - 2026-12-01
 
 Shrinks the root contributor guide below prompt truncation limits, widens end-to-end CI coverage for runtime and OpenClaw updates, removes redundant main-branch test runs, and deduplicates production dependencies.
