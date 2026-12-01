@@ -92,12 +92,13 @@ const seedRelayBox = () => {
   remote.close();
 
   const bridge = openBridgeStore({ dbPath: paths.bridgeDb });
+  const kSession = "agent:main:relay-capy-busy1";
   bridge.insert({
     messageId: "msg_busy_1",
     sender: "capy-busy1",
     conversationId: "dm_1",
     threadRoot: "msg_busy_1",
-    sessionKey: "agent:main:relay-capy-busy1",
+    sessionKey: kSession,
     hop: 2,
     bindingGeneration: 1,
   });
@@ -154,9 +155,10 @@ describe("cross-process SQLite busy_timeout hardening", () => {
     try {
       const bridgeLock = holdExclusiveLock(paths.bridgeDb, "relay_messages", 180);
       try {
+        const kSession = "agent:main:relay-capy-busy1";
         const trust = resolveRelayTrust({
           rootDir,
-          sessionKey: "agent:main:relay-capy-busy1",
+          sessionKey: kSession,
           runId: "relay-run-busy-1",
         });
         expect(trust.tier).toBe("delegate");
