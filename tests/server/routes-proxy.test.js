@@ -1103,5 +1103,57 @@ describe("server/routes/proxy gateway passthrough body handling", () => {
       expect(outcome.received).toContain("data: chunk-1");
       for (const sock of openSockets) sock.destroy();
     });
+
+    it("flushes streaming response headers immediately so a stalled headers-only upstream does not send 504 JSON under text/event-stream", async () => {
+      const openSockets = new Set();
+      upstream = http.createServer((_req, res) => {
+        openSockets.add(res.socket);
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.flushHeaders();
+      });
+      const upstreamPort = await listen(upstream);
+      const app = createApp({
+        gatewayUrl: `http://127.0.0.1:${upstreamPort}`,
+        openAiCompatProxyIdleTimeoutMs: 80,
+      });
+      proxyServer = http.createServer(app);
+      const proxyPort = await listen(proxyServer);
+
+      const outcome = await new Promise((resolve) => {
+        let status = null;
+        let contentType = null;
+        let received = "";
+        const clientReq = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: proxyPort,
+            path: "/v1/chat/completions",
+            method: "POST",
+            headers: {
+              Authorization: "Bearer gateway-token",
+              "Content-Type": "application/json",
+            },
+          },
+          (clientRes) => {
+            status = clientRes.statusCode;
+            contentType = clientRes.headers["content-type"];
+            clientRes.on("data", (chunk) => {
+              received += chunk.toString("utf8");
+            });
+            clientRes.on("aborted", () => resolve({ closed: true, status, contentType, received }));
+            clientRes.on("close", () => resolve({ closed: true, status, contentType, received }));
+            clientRes.on("error", () => resolve({ closed: true, status, contentType, received }));
+          },
+        );
+        clientReq.on("error", () => resolve({ closed: true, status, contentType, received }));
+        clientReq.end(JSON.stringify({ model: "openclaw/default", stream: true }));
+      });
+
+      expect(outcome.closed).toBe(true);
+      expect(outcome.status).toBe(200);
+      expect(outcome.contentType).toContain("text/event-stream");
+      expect(outcome.received).not.toContain("Gateway timed out");
+      for (const sock of openSockets) sock.destroy();
+    });
   });
 });

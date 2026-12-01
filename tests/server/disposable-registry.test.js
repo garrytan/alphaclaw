@@ -49,6 +49,23 @@ describe("server/init/disposable-registry", () => {
     expect(logger.error).toHaveBeenCalledTimes(3);
   });
 
+  it("bounds hanging disposables with a timeout so downstream services and WAL DBs still close", async () => {
+    const order = [];
+    const logger = { error: vi.fn() };
+    const registry = createDisposableRegistry({ logger, defaultTimeoutMs: 40 });
+
+    registry.registerDisposable("authDb", () => order.push("authDb"), { phase: "database" });
+    registry.registerDisposable("svcBefore", () => order.push("svcBefore"));
+    registry.registerDisposable("hangingSvc", () => new Promise(() => {}));
+
+    const errors = await registry.disposeAll();
+    expect(order).toEqual(["svcBefore", "authDb"]);
+    expect(errors).toHaveLength(1);
+    expect(errors[0].name).toBe("hangingSvc");
+    expect(String(errors[0].error?.message || "")).toContain("timed out");
+    expect(logger.error).toHaveBeenCalledTimes(1);
+  });
+
   it("is idempotent across repeated disposeAll calls", async () => {
     const stop = vi.fn();
     const registry = createDisposableRegistry({ logger: { error: vi.fn() } });

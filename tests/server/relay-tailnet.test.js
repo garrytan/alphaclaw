@@ -407,7 +407,28 @@ describe("tailnet service", () => {
     expect(t.service.getStatus().phase).toBe("ready");
     await t.service.stop();
     expect(t.calls.at(-1).args).toEqual(["serve", "reset"]);
+    const callsAfterFirstStop = t.calls.length;
+    await t.service.stop();
+    expect(t.calls.length).toBe(callsAfterFirstStop);
     t.cleanup();
+  });
+
+  it("destroys open pre-HTTP raw TCP sockets promptly on ingress.close()", async () => {
+    const httpServer = http.createServer((_req, res) => res.end("ok"));
+    const ingress = createTailnetIngress({
+      httpServer,
+      allowedTags: ["tag:relay-liaison"],
+      whois: async () => null,
+      headerTimeoutMs: 10000,
+    });
+    const port = await ingress.listen();
+    const rawSocket = net.connect(port, "127.0.0.1");
+    await new Promise((resolve) => rawSocket.once("connect", resolve));
+    const started = Date.now();
+    await ingress.close();
+    const elapsedMs = Date.now() - started;
+    expect(elapsedMs).toBeLessThan(1500);
+    rawSocket.destroy();
   });
 
   it("does not log in again once the node is on the tailnet, even while tailscaled first answers NoState", async () => {

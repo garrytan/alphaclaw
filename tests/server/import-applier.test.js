@@ -968,5 +968,59 @@ describe("import-applier alignHookTransforms traversal containment (H3)", () => 
       expect(chainResult.ok).toBe(false);
       expect(chainResult.error).toContain("Refusing symlink escaping import root");
     });
+
+    it("refuses intermediate-symlink .. escape (a/sub -> .. and a/escape -> sub/../outside) on both same-FS rename and EXDEV without leaving partial target", () => {
+      const exdevFs = createExdevFs();
+      const outsideParent = createTempDir();
+      fs.writeFileSync(path.join(outsideParent, "outside-secret.txt"), "OUTSIDE");
+
+      // Same-filesystem rename path must reject before moving anything.
+      const tempSameFs = createTempDir();
+      const targetSameFs = path.join(createTempDir(), "promoted");
+      fs.mkdirSync(path.join(tempSameFs, "a"), { recursive: true });
+      fs.symlinkSync("..", path.join(tempSameFs, "a", "sub"));
+      fs.symlinkSync("sub/../outside-secret.txt", path.join(tempSameFs, "a", "escape"));
+      const sameFsRes = promoteCloneToTarget({
+        fs,
+        tempDir: tempSameFs,
+        targetDir: targetSameFs,
+      });
+      expect(sameFsRes.ok).toBe(false);
+      expect(sameFsRes.error).toContain("Refusing symlink escaping import root");
+      expect(fs.existsSync(targetSameFs)).toBe(false);
+
+      // EXDEV copy path must reject before touching targetDir.
+      const tempExdev = createTempDir();
+      const targetExdev = path.join(createTempDir(), "promoted");
+      fs.mkdirSync(path.join(tempExdev, "a"), { recursive: true });
+      fs.writeFileSync(path.join(tempExdev, "safe.txt"), "ok");
+      fs.symlinkSync("..", path.join(tempExdev, "a", "sub"));
+      fs.symlinkSync("sub/../outside-secret.txt", path.join(tempExdev, "a", "escape"));
+      const exdevRes = promoteCloneToTarget({
+        fs: exdevFs,
+        tempDir: tempExdev,
+        targetDir: targetExdev,
+      });
+      expect(exdevRes.ok).toBe(false);
+      expect(exdevRes.error).toContain("Refusing symlink escaping import root");
+      expect(fs.existsSync(targetExdev)).toBe(false);
+
+      // EXDEV merge into existing target must validate intact tree before deleting/moving any entry.
+      const tempMerge = createTempDir();
+      const existingTarget = createTempDir();
+      fs.writeFileSync(path.join(existingTarget, "keep.txt"), "keep");
+      fs.mkdirSync(path.join(tempMerge, "a"), { recursive: true });
+      fs.symlinkSync("..", path.join(tempMerge, "a", "sub"));
+      fs.symlinkSync("a/sub/../outside-secret.txt", path.join(tempMerge, "z-escape"));
+      const mergeRes = promoteCloneToTarget({
+        fs: exdevFs,
+        tempDir: tempMerge,
+        targetDir: existingTarget,
+      });
+      expect(mergeRes.ok).toBe(false);
+      expect(mergeRes.error).toContain("Refusing symlink escaping import root");
+      expect(fs.existsSync(path.join(existingTarget, "a"))).toBe(false);
+      expect(fs.readFileSync(path.join(existingTarget, "keep.txt"), "utf8")).toBe("keep");
+    });
   });
 });
