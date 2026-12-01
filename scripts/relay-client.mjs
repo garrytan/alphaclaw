@@ -19,8 +19,8 @@
 //   Exit 0 on success, 1 on an error ({error, message} on stderr, the server's
 //   code unchanged), 2 on a usage error.
 //   Liaison key (GST-2323 PR4): keygen writes an Ed25519 key to a 0600 file
-//   and prints only its public key; with --key-file, send, history, result
-//   and renew are signed requests to POST <box>/relay/key/call, with no OIDC
+//   and prints only its public key; with --key-file, send, reply, history,
+//   result and renew are signed requests to POST <box>/relay/key/call, with no OIDC
 //   token, capability or access token, and a key file anyone else can read
 //   is refused.
 //   Tailnet route (GST-2368): --via <url> (or RELAY_CLIENT_VIA) sends every
@@ -47,7 +47,7 @@ const kSecretKeys = new Set(["capability", "handoff_code", "access_token"]);
 const kCommands = ["bind", "renew", "unbind", "send", "reply", "inbox", "history", "result", "handoff", "claim", "keygen"];
 // The commands the liaison-key path serves (--key-file), and its wire
 // contract with the box (lib/server/relay/key-auth.js): change both together.
-const kKeyCommands = new Set(["send", "history", "result", "renew"]);
+const kKeyCommands = new Set(["send", "reply", "history", "result", "renew"]);
 const kKeyPath = "/relay/key/call";
 const kKeyContentType = "application/vnd.alphaclaw.relay-key+json";
 const keySigningInput = ({ method, path: urlPath, agent, timestamp, nonce, bodyHash }) =>
@@ -308,8 +308,8 @@ const main = async () => {
 
   // The liaison key (GST-2323 PR4): an Ed25519 private key that lives only
   // in a 0600 file on this machine. keygen makes it and prints only the
-  // public key; with --key-file, send, history and result are signed with
-  // it, and no capability or token is read or sent.
+  // public key; with --key-file, send, reply, history, result and renew are
+  // signed with it, and no capability or token is read or sent.
   const keyFileFlag = values["key-file"] ?? process.env.RELAY_CLIENT_KEY_FILE;
   if (command === "keygen") {
     const keyFile = path.resolve(keyFileFlag ?? path.join(os.homedir(), ".capy", "work", "relay", "liaison-key.json"));
@@ -349,6 +349,7 @@ const main = async () => {
     if (key.box !== box) fail("box_mismatch", `The liaison key file ${keyFile} belongs to ${key.box}, not ${box}.`);
     const [keyTool, keyArgs] = {
       send: () => ["relay_send", { to: required("to"), text: readText(), ...messageOptions() }],
+      reply: () => ["relay_reply", { message_id: required("message-id"), text: readText(), ...messageOptions() }],
       history: () => [
         "relay_history",
         {

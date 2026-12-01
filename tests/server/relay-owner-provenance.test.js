@@ -80,7 +80,7 @@ describe("relay owner provenance: the guard", () => {
     expect(box.send(forged, { channel: "telegram", senderId: "9999", senderIsOwner: true }).params.provenance_ref).toBe("");
     expect(box.send(forged, { channel: "discord", senderId: kOwnerId, senderIsOwner: true }).params.provenance_ref).toBe("");
     expect(box.send(forged, { channel: "telegram", senderId: kOwnerId, senderIsOwner: true }, "agent:main:main").params.provenance_ref).toBe("");
-    expect(box.send({ to: kThread, text: "no ref asked" }, { senderIsOwner: false })).toEqual({});
+    expect(box.send({ to: kThread, text: "no ref asked" }, { senderIsOwner: false }).params?.provenance_ref).toBeUndefined();
     box.ownerSays("from discord", { channelId: "discord", sessionKey: "agent:main:discord:1" });
     expect(box.send(forged, { channel: "discord", senderId: kOwnerId, senderIsOwner: true }, "agent:main:discord:1").params.provenance_ref).toBe("");
     const now = Date.now();
@@ -311,10 +311,10 @@ describe("relay owner provenance: a run never names a newer owner message (PR4 r
     const spy = vi.spyOn(Date, "now").mockReturnValue(now + 1000);
     try {
       box.ownerSays("stop, don't send that", { messageId: "2" });
-      expect(box.send({ to: kThread, text: "x" }, owner, kOwnerSession, "run-a")).toEqual({});
+      expect(box.send({ to: kThread, text: "x" }, owner, kOwnerSession, "run-a").params?.provenance_ref).toBeUndefined();
       const ref = box.send({ to: kThread, text: "x" }, owner, kOwnerSession, "run-b").params.provenance_ref;
       expect(box.store.claimProvenance(ref, 60_000)).toMatchObject({ messageId: "2" });
-      expect(box.send({ to: kThread, text: "x" }, owner, kOwnerSession, null)).toEqual({});
+      expect(box.send({ to: kThread, text: "x" }, owner, kOwnerSession, null).params?.provenance_ref).toBeUndefined();
     } finally {
       spy.mockRestore();
     }

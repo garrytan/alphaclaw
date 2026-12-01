@@ -49,6 +49,7 @@ const createRemoteEngine = () => {
       agents.set(name, token);
       return { name, token };
     },
+    trackAgent: (name, token) => agents.set(name, token),
     deleteAgent: async (key, name) => agents.delete(name),
     inbox: async (token) => {
       if (!byToken(token)) throw Object.assign(new Error("401"), { engineStatus: 401 });
@@ -59,10 +60,21 @@ const createRemoteEngine = () => {
       sends.push({ to, text, data });
       return { id: String(sends.length), conversation_id: "conv-1" };
     },
+    reply: async (token, parentId, text, data) => {
+      sends.push({ parentId: String(parentId), text, data });
+      return { id: String(sends.length), thread_id: String(parentId) };
+    },
+    conversations: async () =>
+      [...agents.keys()]
+        .filter((name) => name !== "wintermute")
+        .map((name) => ({ id: "dm_" + name, channel_id: "dmch_" + name, type: "1:1", participants: ["wintermute", name] })),
     dmConversations: async () => [],
     dmMessages: async () => [],
     listAgents: async () => [...agents.keys()].map((name) => ({ name, status: "active" })),
-    getMessage: async (key, id) => ({ id, agent_name: "wintermute", text: "x" }),
+    getMessage: async (key, id) => {
+      const peer = [...agents.keys()].find((name) => name !== "wintermute") || "capy-peer";
+      return { id: String(id), channel_id: "dmch_" + peer, agent_name: "wintermute", text: "x", metadata: {} };
+    },
   };
 };
 
@@ -266,6 +278,7 @@ const setup = ({ env = capyEnv(), routeOf, gate, gatewayConfig, runtimeConfig } 
       remote.clients.insert({ client_id: kOauthClient, client_name: "Capy", redirect_uris: ["https://capy.ai/web/callbacks/mcp"] });
       remote.clients.markConsented(kOauthClient);
     }
+    relayService.engine.trackAgent?.(agent, "at_" + agent);
     remote.bindings.upsert({ agent, threadId, clientId: kOauthClient, webhookUrl: kWebhook, until: clock.now + 24 * kHour, capabilityHash: sha256("arcap_" + agent), agentToken: "at_" + agent });
     if (grant) relayRemote.createGrant({ agent, actor: "legacy" });
     return { agent };
