@@ -1,0 +1,409 @@
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { execSync, spawn } = require("child_process");
+const express = require("express");
+const request = require("supertest");
+const { DatabaseSync } = require("node:sqlite");
+
+const { registerBrowseRoutes } = require("../../lib/server/routes/browse");
+const {
+  readSqliteSummary,
+  readSqliteTableData,
+} = require("../../lib/server/routes/browse/sqlite");
+
+const kAgentBearer = "b".repeat(64);
+const kTempDirs = [];
+
+const createTempRoot = () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "alphaclaw-browse-hardening-"));
+  kTempDirs.push(dir);
+  return dir;
+};
+
+afterEach(() => {
+  while (kTempDirs.length) {
+    fs.rmSync(kTempDirs.pop(), { recursive: true, force: true });
+  }
+});
+
+const createThrottleMock = () => ({
+  getClientKey: vi.fn(() => "client-key"),
+  getOrCreateLoginAttemptState: vi.fn(() => ({ attempts: 0 })),
+  evaluateLoginThrottle: vi.fn(() => ({ blocked: false, retryAfterSec: 0 })),
+  recordLoginFailure: vi.fn(() => ({ lockMs: 0, locked: false })),
+  recordLoginSuccess: vi.fn(),
+  cleanupLoginAttemptStates: vi.fn(),
+});
+
+const createAgentComposedApp = (kRootDir) => {
+  process.env.SETUP_PASSWORD = "owner-secret-for-test";
+  vi.resetModules();
+  const authPath = require.resolve("../../lib/server/routes/auth");
+  delete require.cache[authPath];
+  const enforcePath = require.resolve("../../lib/server/agent-admin/enforcement");
+  delete require.cache[enforcePath];
+  const { registerAuthRoutes } = require(authPath);
+  const { createAgentAdminEnforcement } = require(enforcePath);
+
+  const app = express();
+  app.use(express.json());
+  const throttle = createThrottleMock();
+  const { resolveRequestActor } = registerAuthRoutes({
+    app,
+    loginThrottle: throttle,
+    agentAdmin: {
+      isEnabled: () => true,
+      readToken: () => kAgentBearer,
+      throttle,
+      onAuthEvent: vi.fn(),
+    },
+  });
+  app.use(
+    "/api",
+    createAgentAdminEnforcement({
+      resolveRequestActor,
+    }),
+  );
+  registerBrowseRoutes({ app, fs, kRootDir });
+  return app;
+};
+
+const createDirectBrowseApp = (kRootDir) => {
+  const app = express();
+  app.use(express.json());
+  registerBrowseRoutes({ app, fs, kRootDir });
+  return app;
+};
+
+const withAgent = (req) => req.set("Authorization", `Bearer ${kAgentBearer}`);
+
+const seedSqliteDb = (filePath, setupSql) => {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const db = new DatabaseSync(filePath);
+  db.exec(setupSql);
+  db.close();
+};
+
+const runGit = (cwd, args) =>
+  execSync(`git ${args}`, { cwd, stdio: ["ignore", "pipe", "pipe"] })
+    .toString()
+    .trim();
+
+const holdExclusiveLock = (dbFile, holdMs = 200) => {
+  const readyFile = `${dbFile}.lock-ready-${process.pid}-${Math.random().toString(36).slice(2)}`;
+  const childScript =
+    'const fs = require("fs"); ' +
+    'const { DatabaseSync } = require("node:sqlite"); ' +
+    'const db = new DatabaseSync(process.argv[1]); ' +
+    'db.exec("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; UPDATE items SET label = label;"); ' +
+    'fs.writeFileSync(process.argv[2], "locked"); ' +
+    'setTimeout(() => { db.exec("COMMIT;"); db.exec("PRAGMA locking_mode=NORMAL; SELECT 1 FROM items LIMIT 1;"); db.close(); }, Number(process.argv[3]));';
+  const child = spawn(process.execPath, ["-e", childScript, dbFile, readyFile, String(holdMs)], {
+    stdio: "ignore",
+  });
+  const deadline = Date.now() + 5000;
+  while (!fs.existsSync(readyFile)) {
+    if (Date.now() > deadline) {
+      child.kill("SIGKILL");
+      throw new Error("Timed out waiting for child SQLite lock");
+    }
+  }
+  const done = new Promise((resolve) => child.once("exit", resolve));
+  return { child, done };
+};
+
+describe("server/routes/browse secret-store, symlink, move, and restore hardening", () => {
+  it("denies agent reads and sqlite dumps of OpenClaw 2026.11 credential stores while allowing workspace files", async () => {
+    const rootDir = createTempRoot();
+    seedSqliteDb(
+      path.join(rootDir, "state", "openclaw.sqlite"),
+      "CREATE TABLE secrets (k TEXT, v TEXT); INSERT INTO secrets VALUES ('mcp', 'oauth-value');",
+    );
+    fs.writeFileSync(path.join(rootDir, "state", "openclaw.sqlite-wal"), "wal-bytes");
+    fs.writeFileSync(path.join(rootDir, "state", "openclaw.sqlite-shm"), "shm-bytes");
+    fs.writeFileSync(path.join(rootDir, "state", "openclaw.sqlite-journal"), "journal-bytes");
+    seedSqliteDb(
+      path.join(rootDir, "agents", "main", "agent", "openclaw-agent.sqlite"),
+      "CREATE TABLE auth_profile_store (store_key TEXT, store_json TEXT); INSERT INTO auth_profile_store VALUES ('primary', '{}');",
+    );
+    fs.writeFileSync(path.join(rootDir, "agents", "main", "agent", "openclaw-agent.sqlite-wal"), "wal");
+    fs.mkdirSync(path.join(rootDir, "gh"), { recursive: true });
+    fs.writeFileSync(path.join(rootDir, "gh", "hosts.yml"), "github.com:\n  oauth_token: gho_fake\n");
+    fs.mkdirSync(path.join(rootDir, "circleback"), { recursive: true });
+    fs.writeFileSync(path.join(rootDir, "circleback", "session.json"), '{"session":"secret"}');
+    fs.writeFileSync(path.join(rootDir, "openclaw.json.last-good"), '{"gateway":{"auth":{"token":"tok"}}}');
+    fs.writeFileSync(path.join(rootDir, "openclaw.json.corrupt.2026-12-01"), '{"gateway":{"auth":{"token":"tok"}}}');
+    fs.mkdirSync(path.join(rootDir, "workspace"), { recursive: true });
+    fs.writeFileSync(path.join(rootDir, "workspace", "notes.md"), "public workspace note\n");
+    fs.writeFileSync(path.join(rootDir, "openclaw.json.md"), "docs about config\n");
+    seedSqliteDb(
+      path.join(rootDir, "workspace", "app.sqlite"),
+      "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT); INSERT INTO items (label) VALUES ('ok');",
+    );
+
+    const app = createAgentComposedApp(rootDir);
+
+    const sqliteRes = await withAgent(
+      request(app)
+        .get("/api/browse/sqlite-table")
+        .query({ path: "state/openclaw.sqlite", table: "secrets" }),
+    );
+    expect(sqliteRes.status).toBe(403);
+    expect(sqliteRes.body.code).toBe("denied");
+
+    for (const secretPath of [
+      "state/openclaw.sqlite",
+      "state/openclaw.sqlite-wal",
+      "state/openclaw.sqlite-shm",
+      "state/openclaw.sqlite-journal",
+      "agents/main/agent/openclaw-agent.sqlite",
+      "agents/main/agent/openclaw-agent.sqlite-wal",
+      "gh/hosts.yml",
+      "circleback/session.json",
+      "openclaw.json.last-good",
+      "openclaw.json.corrupt.2026-12-01",
+    ]) {
+      const readRes = await withAgent(
+        request(app).get("/api/browse/read").query({ path: secretPath }),
+      );
+      expect(readRes.status, `read ${secretPath}`).toBe(403);
+      expect(readRes.body.code).toBe("denied");
+
+      const dlRes = await withAgent(
+        request(app).get("/api/browse/download").query({ path: secretPath }),
+      );
+      expect(dlRes.status, `download ${secretPath}`).toBe(403);
+      expect(dlRes.body.code).toBe("denied");
+    }
+
+    // Legitimate sibling/workspace reads still succeed.
+    const okNote = await withAgent(
+      request(app).get("/api/browse/read").query({ path: "workspace/notes.md" }),
+    );
+    expect(okNote.status).toBe(200);
+    expect(okNote.body.content).toBe("public workspace note\n");
+
+    const okDoc = await withAgent(
+      request(app).get("/api/browse/read").query({ path: "openclaw.json.md" }),
+    );
+    expect(okDoc.status).toBe(200);
+
+    const okDb = await withAgent(
+      request(app)
+        .get("/api/browse/sqlite-table")
+        .query({ path: "workspace/app.sqlite", table: "items" }),
+    );
+    expect(okDb.status).toBe(200);
+    expect(okDb.body.rows).toEqual([{ id: 1, label: "ok" }]);
+  });
+
+  it("blocks intra-root symlinks pointing to secret or protected paths for agent reads and writes", async () => {
+    const rootDir = createTempRoot();
+    fs.mkdirSync(path.join(rootDir, ".alphaclaw"), { recursive: true });
+    fs.writeFileSync(path.join(rootDir, ".alphaclaw", "agent-admin-token"), "top-secret-bearer");
+    fs.writeFileSync(path.join(rootDir, "openclaw.json"), '{"gateway":{"auth":{"token":"gw-secret"}}}');
+    seedSqliteDb(
+      path.join(rootDir, "state", "openclaw.sqlite"),
+      "CREATE TABLE secrets (k TEXT); INSERT INTO secrets VALUES ('hidden');",
+    );
+    fs.mkdirSync(path.join(rootDir, "workspace"), { recursive: true });
+    fs.writeFileSync(path.join(rootDir, "workspace", "notes.md"), "safe note");
+
+    fs.symlinkSync("../.alphaclaw/agent-admin-token", path.join(rootDir, "workspace", "link-token"));
+    fs.symlinkSync("../openclaw.json", path.join(rootDir, "workspace", "link-config.json"));
+    fs.symlinkSync("../state/openclaw.sqlite", path.join(rootDir, "workspace", "link-db.sqlite"));
+    fs.symlinkSync("../.alphaclaw", path.join(rootDir, "workspace", "link-dir"));
+    fs.symlinkSync("./notes.md", path.join(rootDir, "workspace", "link-safe.md"));
+
+    const app = createAgentComposedApp(rootDir);
+
+    for (const [label, req] of [
+      ["read symlink to token", request(app).get("/api/browse/read").query({ path: "workspace/link-token" })],
+      ["download symlink to token", request(app).get("/api/browse/download").query({ path: "workspace/link-token" })],
+      ["read symlink to openclaw.json", request(app).get("/api/browse/read").query({ path: "workspace/link-config.json" })],
+      ["sqlite-table symlink to openclaw.sqlite", request(app).get("/api/browse/sqlite-table").query({ path: "workspace/link-db.sqlite", table: "secrets" })],
+      ["write through symlink to openclaw.json", request(app).put("/api/browse/write").send({ path: "workspace/link-config.json", content: "{}" })],
+      ["create-file inside symlinked .alphaclaw", request(app).post("/api/browse/create-file").send({ path: "workspace/link-dir/injected.txt" })],
+    ]) {
+      const res = await withAgent(req);
+      expect(res.status, label).toBe(403);
+      expect(res.body.code).toBe("denied");
+    }
+
+    // Intra-root symlink to an ordinary workspace file still works.
+    const safeRes = await withAgent(
+      request(app).get("/api/browse/read").query({ path: "workspace/link-safe.md" }),
+    );
+    expect(safeRes.status).toBe(200);
+    expect(safeRes.body.content).toBe("safe note");
+  });
+
+  it("refuses POST /api/browse/move on credentials (no trailing slash) and protected secret root dirs", async () => {
+    const rootDir = createTempRoot();
+    for (const dir of ["credentials", "circleback", "gh", "state", "gogcli", "agents/main/agent"]) {
+      fs.mkdirSync(path.join(rootDir, dir), { recursive: true });
+      fs.writeFileSync(path.join(rootDir, dir, "sample.txt"), "secret");
+    }
+    fs.mkdirSync(path.join(rootDir, "workspace"), { recursive: true });
+    fs.writeFileSync(path.join(rootDir, "workspace", "draft.md"), "ok");
+
+    const agentApp = createAgentComposedApp(rootDir);
+    const directApp = createDirectBrowseApp(rootDir);
+
+    for (const dir of ["credentials", "credentials/", "circleback", "gh", "state", "gogcli", "agents", "agents/main", "agents/main/agent"]) {
+      const agentMove = await withAgent(
+        request(agentApp).post("/api/browse/move").send({ from: dir, to: "dumped" }),
+      );
+      expect(agentMove.status, `agent move ${dir}`).toBe(403);
+      expect(agentMove.body.code).toBe("denied");
+
+      const directMove = await request(directApp)
+        .post("/api/browse/move")
+        .send({ from: dir, to: "dumped" });
+      expect(directMove.status, `direct move ${dir}`).toBe(403);
+    }
+
+    expect(fs.existsSync(path.join(rootDir, "credentials", "sample.txt"))).toBe(true);
+    expect(fs.existsSync(path.join(rootDir, "dumped"))).toBe(false);
+
+    // Ordinary workspace move still works.
+    const okMove = await request(directApp)
+      .post("/api/browse/move")
+      .send({ from: "workspace/draft.md", to: "workspace/renamed.md" });
+    expect(okMove.status).toBe(200);
+  });
+
+  it("enforces locked and protected browse policies inside POST /api/browse/restore", async () => {
+    const rootDir = createTempRoot();
+    fs.mkdirSync(path.join(rootDir, "devices"), { recursive: true });
+    fs.mkdirSync(path.join(rootDir, "hooks", "bootstrap"), { recursive: true });
+    fs.mkdirSync(path.join(rootDir, "skills", "gog-cli"), { recursive: true });
+    fs.mkdirSync(path.join(rootDir, "credentials"), { recursive: true });
+    fs.mkdirSync(path.join(rootDir, "workspace"), { recursive: true });
+
+    fs.writeFileSync(path.join(rootDir, "openclaw.json"), '{"v":1}\n');
+    fs.writeFileSync(path.join(rootDir, "devices", "paired.json"), "[]\n");
+    fs.writeFileSync(path.join(rootDir, "hooks", "bootstrap", "AGENTS.md"), "v1\n");
+    fs.writeFileSync(path.join(rootDir, "skills", "gog-cli", "SKILL.md"), "v1\n");
+    fs.writeFileSync(path.join(rootDir, "credentials", "oauth.json"), '{"v":1}\n');
+    fs.writeFileSync(path.join(rootDir, "workspace", "notes.md"), "original\n");
+
+    runGit(rootDir, "init -q");
+    runGit(rootDir, "config user.email test@example.com");
+    runGit(rootDir, "config user.name Test User");
+    runGit(rootDir, "add .");
+    runGit(rootDir, 'commit -q -m "initial"');
+
+    // Mutate tracked files and add a symlink to openclaw.json.
+    fs.writeFileSync(path.join(rootDir, "openclaw.json"), '{"v":2}\n');
+    fs.writeFileSync(path.join(rootDir, "devices", "paired.json"), '[{"id":"d1"}]\n');
+    fs.writeFileSync(path.join(rootDir, "hooks", "bootstrap", "AGENTS.md"), "v2\n");
+    fs.writeFileSync(path.join(rootDir, "skills", "gog-cli", "SKILL.md"), "v2\n");
+    fs.writeFileSync(path.join(rootDir, "credentials", "oauth.json"), '{"v":2}\n');
+    fs.writeFileSync(path.join(rootDir, "workspace", "notes.md"), "edited\n");
+    fs.symlinkSync("../openclaw.json", path.join(rootDir, "workspace", "cfg-link"));
+
+    const app = createDirectBrowseApp(rootDir);
+
+    for (const target of [
+      "openclaw.json",
+      "devices/paired.json",
+      "hooks/bootstrap/AGENTS.md",
+      "skills",
+      "credentials",
+      "workspace/cfg-link",
+    ]) {
+      const res = await request(app).post("/api/browse/restore").send({ path: target });
+      expect(res.status, `restore ${target}`).toBe(403);
+    }
+
+    // None of the protected/locked files were overwritten by git restore.
+    expect(fs.readFileSync(path.join(rootDir, "openclaw.json"), "utf8")).toBe('{"v":2}\n');
+    expect(fs.readFileSync(path.join(rootDir, "hooks", "bootstrap", "AGENTS.md"), "utf8")).toBe("v2\n");
+
+    // Ordinary tracked workspace file still restores cleanly.
+    const okRes = await request(app)
+      .post("/api/browse/restore")
+      .send({ path: "workspace/notes.md" });
+    expect(okRes.status).toBe(200);
+    expect(okRes.body.restored).toBe(true);
+    expect(fs.readFileSync(path.join(rootDir, "workspace", "notes.md"), "utf8")).toBe("original\n");
+  });
+});
+
+describe("server/routes/browse/sqlite hardening", () => {
+  it("caps oversized text cells, previews blobs by byte length, and bounds row counts on large tables", () => {
+    const rootDir = createTempRoot();
+    const dbPath = path.join(rootDir, "large.sqlite");
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT, raw BLOB, score REAL, empty TEXT);
+      CREATE TABLE big (id INTEGER PRIMARY KEY, label TEXT);
+    `);
+    const hugeText = "A".repeat(100_000);
+    const hugeBlob = Buffer.alloc(65_536, 0x42);
+    db.prepare("INSERT INTO docs (body, raw, score, empty) VALUES (?, ?, ?, ?)").run(
+      hugeText,
+      hugeBlob,
+      3.5,
+      null,
+    );
+    db.exec("BEGIN");
+    const insertBig = db.prepare("INSERT INTO big (label) VALUES (?)");
+    for (let i = 0; i < 10_050; i += 1) {
+      insertBig.run(`row-${i}`);
+    }
+    db.exec("COMMIT");
+    db.close();
+
+    const summary = readSqliteSummary(dbPath);
+    const docsObj = summary.objects.find((entry) => entry.name === "docs");
+    expect(docsObj.sampleRows).toHaveLength(1);
+    expect(docsObj.sampleRows[0].raw).toBe("[BLOB 65536 bytes]");
+    expect(typeof docsObj.sampleRows[0].body).toBe("string");
+    expect(docsObj.sampleRows[0].body.length).toBeLessThan(5_000);
+    expect(docsObj.sampleRows[0].body).toContain("truncated");
+    expect(docsObj.sampleRows[0].score).toBe(3.5);
+    expect(docsObj.sampleRows[0].empty).toBeNull();
+
+    const docsPage = readSqliteTableData(dbPath, "docs", 10, 0);
+    expect(docsPage.ok).toBe(true);
+    expect(docsPage.totalRows).toBe(1);
+    expect(docsPage.totalRowsTruncated).toBeUndefined();
+    expect(docsPage.rows[0].raw).toBe("[BLOB 65536 bytes]");
+    expect(docsPage.rows[0].body.length).toBeLessThan(5_000);
+
+    const bigPage = readSqliteTableData(dbPath, "big", 50, 0);
+    expect(bigPage.ok).toBe(true);
+    expect(bigPage.rows).toHaveLength(50);
+    expect(bigPage.totalRows).toBe(10_000);
+    expect(bigPage.totalRowsTruncated).toBe(true);
+  });
+
+  it("waits on busy_timeout instead of failing immediately with SQLITE_BUSY", async () => {
+    const rootDir = createTempRoot();
+    const dbPath = path.join(rootDir, "busy.sqlite");
+    seedSqliteDb(
+      dbPath,
+      "PRAGMA journal_mode=WAL; CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT); INSERT INTO items (label) VALUES ('hello');",
+    );
+
+    const lock1 = holdExclusiveLock(dbPath, 180);
+    try {
+      const tableRes = readSqliteTableData(dbPath, "items", 10, 0);
+      expect(tableRes.ok).toBe(true);
+      expect(tableRes.rows).toEqual([{ id: 1, label: "hello" }]);
+    } finally {
+      await lock1.done;
+    }
+
+    const lock2 = holdExclusiveLock(dbPath, 180);
+    try {
+      const summary = readSqliteSummary(dbPath);
+      expect(summary.objects[0].sampleRows).toEqual([{ id: 1, label: "hello" }]);
+    } finally {
+      await lock2.done;
+    }
+  });
+});
