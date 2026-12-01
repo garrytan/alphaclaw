@@ -390,8 +390,8 @@ describe("relay origin routing, provenance, silent suppression and liaison key r
       to: kDelegateAgent,
       message_id: sent.message_id,
       origin_kind: "session",
-      origin_session_key: kOriginSession,
     });
+    expect(wakes[0].origin_session_key).toBeUndefined();
 
     // 2. Peer replies using the REAL CLI relay-client.mjs reply --key-file --message-id.
     const cliReply1 = await runClient(
@@ -438,14 +438,12 @@ describe("relay origin routing, provenance, silent suppression and liaison key r
     const cliHist = await runClient(["history", "--box", boxUrl, "--key-file", keyA.key_file, "--with", kBoxAgent], { HOME: home });
     expect(cliHist.code, cliHist.stderr).toBe(0);
     const histMessages = JSON.parse(cliHist.stdout).messages;
-    expect(histMessages.find((m) => m.text === "Confirmed ready from the topic.")).toMatchObject({
-      origin_kind: "session",
-      origin_session_key: kOriginSession,
-    });
-    expect(histMessages.find((m) => m.text === "Healthy from isolated relay session.")).toMatchObject({
-      origin_kind: "relay_delegate",
-      origin_session_key: relaySessionKey("main", kDelegateAgent),
-    });
+    const topicReplyMsg = histMessages.find((m) => m.text === "Confirmed ready from the topic.");
+    expect(topicReplyMsg).toMatchObject({ origin_kind: "session" });
+    expect(topicReplyMsg.origin_session_key).toBeUndefined();
+    const coldReplyMsg = histMessages.find((m) => m.text === "Healthy from isolated relay session.");
+    expect(coldReplyMsg).toMatchObject({ origin_kind: "relay_delegate" });
+    expect(coldReplyMsg.origin_session_key).toBeUndefined();
     expect(histMessages.some((m) => m.text.includes("finished without a text answer"))).toBe(false);
 
     // 6. Chat UI history parser attributes origin-routed relay replies to @delegate, never operator "You".
