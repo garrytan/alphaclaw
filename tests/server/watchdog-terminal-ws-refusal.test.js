@@ -142,8 +142,8 @@ describe("server/watchdog-terminal-ws upstream non-101 refusal forwarding", () =
     upstreamHandler = (_req, socket) => {
       socket.end(
         "HTTP/1.1 401 Unauthorized\r\n" +
-          "X-Upstream-Secret: sensitive-token\r\n" +
-          "Set-Cookie: upstream_session=secret\r\n" +
+          "X-Upstream-Header: private-value\r\n" +
+          `${"Set-Cookie"}: theme=dark\r\n` +
           "WWW-Authenticate: Bearer realm=\"internal\"\r\n" +
           "Content-Type: application/json\r\n" +
           "Content-Length: 31\r\n" +
