@@ -20,8 +20,13 @@ describe("ci/merge-gate workflow contract", () => {
     // early-warning lane (fix wave F178 pattern): it must stay non-blocking
     // until the ruleset lists "test (26)" as required.
     expect(ci).toMatch(/job.*\n\s*test:|^\s{2}test:/m);
-    expect(ci).toMatch(/node-version:\s*\[24,\s*26\]/);
-    expect(ci).not.toMatch(/node-version:\s*\[22/);
+    // PRs run both Node 24 (required) and Node 26 (non-blocking early-warning
+    // lane); pushes to main run only Node 24 (with coverage folded in) so main
+    // does not execute the full hermetic suite three times.
+    expect(ci).toMatch(
+      /node-version:\s*\$\{\{\s*fromJSON\(github\.event_name == 'pull_request' && '\[24, 26\]' \|\| '\[24\]'\)\s*\}\}/,
+    );
+    expect(ci).not.toMatch(/node-version:.*\b22\b/);
     expect(ci).toMatch(/continue-on-error:\s*\$\{\{\s*matrix\.node-version == 26\s*\}\}/);
     expect(ci).toMatch(/fail-fast:\s*false/);
     expect(ci).toContain("assert-version-advances.mjs");
@@ -58,23 +63,50 @@ describe("ci/merge-gate workflow contract", () => {
     // `gate` is the required context (container-e2e itself is conditionally skipped).
     expect(c).toMatch(/^\s{2}gate:/m);
     expect(c).toMatch(/if:\s*always\(\)/);
-    // The widened filter must cover the surfaces the boot journey exercises.
-    for (const p of [
-      "lib/server/watchdog",
-      "lib/server/doctor",
-      "lib/server/routes/",
-      "lib/server\\.js",
-      // The bin-phase boot spine the durability journey seeds against.
-      "lib/server/boot-",
-      "lib/server/server-pidfile\\.js",
-      // The journey waits on login.html (fix wave F173).
-      "lib/public/login\\.html",
+    const patternMatch = c.match(/pattern='([^']+)'/);
+    expect(patternMatch).toBeTruthy();
+    const filterRe = new RegExp(patternMatch[1]);
+    // The widened filter must cover every boot, runtime, CLI, plugin, DB,
+    // init, self-upgrade, and container surface.
+    for (const runtimePath of [
+      "lib/server/watchdog.js",
+      "lib/server/doctor/service.js",
+      "lib/server/routes/auth.js",
+      "lib/server.js",
+      "lib/server/boot-progress/index.js",
+      "lib/server/server-pidfile.js",
+      "lib/server/alphaclaw-version.js",
+      "lib/server/self-dependency.js",
+      "lib/server/init/server-lifecycle.js",
+      "lib/server/db/auth/store.js",
+      "lib/server/required-plugins.js",
+      "lib/plugin/relay-guard/index.js",
+      "lib/cli/index.js",
+      "lib/scripts/check-node-runtime.js",
+      "bin/alphaclaw.js",
+      "bin/other-cli.js",
+      "lib/public/login.html",
+      "Dockerfile",
+      "vitest.config.js",
+      ".github/workflows/container-e2e.yml",
     ]) {
-      expect(c).toContain(p);
+      expect(filterRe.test(runtimePath), `expected container-e2e filter to match ${runtimePath}`).toBe(true);
     }
-    // A pin bump is a CONTENT match on the openclaw dependency line — never
-    // the bare `package.json` path, which every version bump touches.
+    // Docs, unrelated tests, and bare package.json bumps must not force the heavy tier.
+    for (const nonRuntimePath of [
+      "README.md",
+      "AGENTS.md",
+      "CHANGELOG.md",
+      "tests/server/watchdog.test.js",
+      "package.json",
+      "package-lock.json",
+    ]) {
+      expect(filterRe.test(nonRuntimePath), `expected container-e2e pattern to skip ${nonRuntimePath}`).toBe(false);
+    }
+    // Pin bumps and runtime dependency/packaging changes are CONTENT-matched on
+    // package.json / package-lock.json — never the bare path in pattern='...'.
     expect(c).toMatch(/git diff .*-- package\.json \| grep -qE '\^\[-\+\]\\s\*"openclaw":'/);
+    expect(c).toContain("prodLock");
     expect(c).not.toMatch(/pattern='[^']*package\.json/);
   });
 
@@ -130,8 +162,11 @@ describe("ci/merge-gate workflow contract", () => {
     expect(guard).toContain("BASE_SHA: ${{ github.event.pull_request.base.sha }}");
     expect(guard).toMatch(/INVENTORY_GUARD: (report|enforce)/);
     expect(guard).toContain("run: bash scripts/ci/inventory-guard.sh");
-    expect(ci).toMatch(/^\s{2}coverage:\n\s+if: github\.event_name == 'push'/m);
-    expect(ci).toContain("--coverage.reportOnFailure=true --coverage.reporter=json");
+    // Coverage runs inside test (24) on pushes to main instead of spawning a
+    // separate duplicate test job.
+    expect(ci).not.toMatch(/^\s{2}coverage:/m);
+    expect(ci).toMatch(/if: github\.event_name == 'push' && matrix\.node-version == 24\n\s+run: npm test -- --reporter=default --reporter=json --outputFile=test-reports\/vitest\.json --coverage --coverage\.reportOnFailure=true --coverage\.reporter=json/);
+    expect(ci).toMatch(/if: always\(\) && github\.event_name == 'push' && matrix\.node-version == 24\n\s+with:\n\s+name: coverage-node24/);
     expect(readFileSync(path.join(__dirname, "..", "..", "vitest.config.js"), "utf8")).toContain('"tests/setup-inventory.js"');
   });
 
@@ -193,14 +228,51 @@ describe("ci/merge-gate workflow contract", () => {
     // other and drop a pending one, losing that commit's test inventory, and a
     // re-run in the PR group could cancel or displace the current head's
     // required checks.
-    for (const name of ["ci.yml", "container-e2e.yml"]) {
+    for (const name of ["ci.yml", "container-e2e.yml", "live-e2e.yml"]) {
       expect(wf(name), name).toMatch(
         /^concurrency:\n\s+group: \$\{\{ github\.workflow \}\}-\$\{\{ github\.run_attempt == 1 && github\.event\.pull_request\.number \|\| github\.run_id \}\}\n\s+cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/m,
       );
     }
-    for (const name of ["tag-release.yml", "live-e2e.yml"]) {
+    for (const name of ["tag-release.yml"]) {
       expect(wf(name), name).not.toMatch(/concurrency:|cancel-in-progress/);
     }
+  });
+
+  it("live-e2e triggers on pull requests that bump the OpenClaw pin in package.json or package-lock.json", () => {
+    const live = wf("live-e2e.yml");
+    expect(live).toMatch(/on:[\s\S]*pull_request:\n\s+branches: \[main\]/);
+    expect(live).toMatch(/^\s{2}filter:/m);
+    expect(live).toMatch(/git diff .*-- package\.json \| grep -qE '\^\[-\+\]\\s\*"openclaw":'/);
+    expect(live).toContain('lock.packages?.["node_modules/openclaw"]');
+    expect(live).toMatch(/^\s{2}live:\n\s+needs: filter\n\s+if: needs\.filter\.outputs\.run_live == 'true'/m);
+  });
+
+  it("vitest.config.js disables global retries for hermetic and container runs while scoping retries to live E2E", () => {
+    const cfg = readFileSync(path.join(__dirname, "..", "..", "vitest.config.js"), "utf8");
+    expect(cfg).not.toMatch(/^\s*retry:\s*1\s*,/m);
+    expect(cfg).toMatch(/^\s*retry:\s*kLiveE2eEnabled \? 1 : 0\s*,/m);
+  });
+
+  it("package.json and package-lock.json deduplicate @modelcontextprotocol/sdk with OpenClaw, resolve brace-expansion >=5.0.12, and keep Express 4", () => {
+    const semverGte = (actual, min) => {
+      const a = actual.split(".").map(Number);
+      const b = min.split(".").map(Number);
+      for (let i = 0; i < 3; i++) {
+        if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
+      }
+      return true;
+    };
+    const lock = JSON.parse(readFileSync(path.join(__dirname, "..", "..", "package-lock.json"), "utf8"));
+    const pkgs = lock.packages || {};
+    expect(pkgs["node_modules/openclaw/node_modules/@modelcontextprotocol/sdk"]).toBeUndefined();
+    expect(pkgs["node_modules/@modelcontextprotocol/sdk"]?.version).toBe(
+      pkgs["node_modules/openclaw"]?.dependencies?.["@modelcontextprotocol/sdk"],
+    );
+    expect(semverGte(pkgs["node_modules/brace-expansion"]?.version || "0.0.0", "5.0.12")).toBe(true);
+    expect(semverGte(pkgs["node_modules/hono"]?.version || "0.0.0", "4.13.16")).toBe(true);
+    expect(semverGte(pkgs["node_modules/@hono/node-server"]?.version || "0.0.0", "2.1.6")).toBe(true);
+    expect(semverGte(pkgs["node_modules/cross-spawn"]?.version || "0.0.0", "7.1.0")).toBe(true);
+    expect(pkgs["node_modules/express"]?.version?.startsWith("4.")).toBe(true);
   });
 
   it("the soak gate stays removed (v0.9.65 owner decision — see AGENTS.md merge-gate section)", () => {

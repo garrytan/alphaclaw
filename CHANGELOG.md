@@ -5,6 +5,16 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.363] - 2026-12-01
+
+Shrinks the root contributor guide below prompt truncation limits, widens end-to-end CI coverage for runtime and OpenClaw updates, removes redundant main-branch test runs, and deduplicates production dependencies.
+
+### Changed
+- Condensed `AGENTS.md` from 182 KB to under 24 KB by moving deep subsystem contracts and OpenClaw pin history into `docs/architecture/subsystems.md` and `docs/architecture/openclaw-pin-history.md`, keeping every coding, merge-gate, Express 4, and UI convention in the root guide and adding a guard test to keep it below 28 KB.
+- Widened Container E2E pull-request filtering to cover all `bin/`, `lib/server/`, `lib/cli/`, `lib/plugin/`, `lib/scripts/`, `lib/setup/`, and production dependency changes in `package*.json` without triggering on version-bump-only changes, and added a pull-request trigger to Live E2E for OpenClaw pin updates.
+- Consolidated `main` push CI so Node 24 runs the hermetic suite once with coverage enabled instead of running three full test suites per merge, and scoped Vitest's automatic retry to the live E2E tier so hermetic timing races fail loudly.
+- Aligned `@modelcontextprotocol/sdk` (`^1.32.2`) with OpenClaw to eliminate the duplicate package copy and added scoped overrides for `brace-expansion` (`^5.0.12`), `hono` (`^4.13.16`), `@hono/node-server` (`^2.1.6`), and `cross-spawn` (`^7.1.0`) while keeping Express 4 at the app root.
+
 ## [0.10.362] - 2026-11-30
 
 WebSocket connections that the OpenClaw gateway refuses now fail right away with the gateway's HTTP status instead of hanging until timeout.

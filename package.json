@@ -1,6 +1,6 @@
 {
   "name": "alphaclaw",
-  "version": "0.10.362",
+  "version": "0.10.363",
   "publishConfig": {
     "access": "public"
   },
@@ -41,7 +41,7 @@
     "prepare": "npm run build:ui"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.32.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "compression": "^1.8.2",
     "express": "^4.22.3",
     "http-proxy-3": "1.20.10",
@@ -65,6 +65,12 @@
     "tailwindcss": "^3.4.17",
     "vitest": "^4.0.18",
     "wouter-preact": "^3.7.1"
+  },
+  "overrides": {
+    "brace-expansion@5": "^5.0.12",
+    "hono@4": "^4.13.16",
+    "@hono/node-server@2": "^2.1.6",
+    "cross-spawn@7": "^7.1.0"
   },
   "engines": {
     "node": ">=24.22.1 <25 || >=26.12.1"
