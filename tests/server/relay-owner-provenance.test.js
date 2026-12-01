@@ -80,7 +80,7 @@ describe("relay owner provenance: the guard", () => {
     expect(box.send(forged, { channel: "telegram", senderId: "9999", senderIsOwner: true }).params.provenance_ref).toBe("");
     expect(box.send(forged, { channel: "discord", senderId: kOwnerId, senderIsOwner: true }).params.provenance_ref).toBe("");
     expect(box.send(forged, { channel: "telegram", senderId: kOwnerId, senderIsOwner: true }, "agent:main:main").params.provenance_ref).toBe("");
-    expect(box.send({ to: kThread, text: "no ref asked" }, { senderIsOwner: false }).params?.provenance_ref).toBeUndefined();
+    expect(box.send({ to: kThread, text: "no ref asked" }, { senderIsOwner: false })).toEqual({});
     box.ownerSays("from discord", { channelId: "discord", sessionKey: "agent:main:discord:1" });
     expect(box.send(forged, { channel: "discord", senderId: kOwnerId, senderIsOwner: true }, "agent:main:discord:1").params.provenance_ref).toBe("");
     const now = Date.now();

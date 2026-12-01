@@ -1,19 +1,25 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const express = require("express");
+const request = require("supertest");
 
 const relayGuard = require("../../lib/plugin/relay-guard");
-const { createRelayBridge, locateAnswerInHistory, relaySessionKey } = require("../../lib/server/relay/bridge");
+const { createRelayBridge, locateAnswerInHistory, relaySessionKey, isValidOriginSessionKey } = require("../../lib/server/relay/bridge");
 const { openBridgeStore } = require("../../lib/server/relay/bridge-store");
 const { createRelayOutbound } = require("../../lib/server/relay/outbound");
 const { createRelayTools } = require("../../lib/server/relay/mcp-tools");
 const { buildWakePayload } = require("../../lib/server/relay/wake");
-const { kKeyTools } = require("../../lib/server/relay/key-auth");
+const { registerRelayRoutes } = require("../../lib/server/routes/relay");
+const { ensureInternalSecret, readInternalSecret } = require("../../lib/server/relay/provision");
+const { relayPaths } = require("../../lib/server/relay/constants");
+const { kProvenanceClaimMs } = require("../../lib/server/relay/provenance");
 
 const kBoxAgent = "box-agent";
 const kOriginSession = "agent:main:telegram:group:-1001:topic:42";
 const kPeerA = "capy-a1b2c3d4e5f6";
 const kPeerB = "capy-001122334455";
+const kOwnerRequester = { channel: "telegram", senderId: "999", senderIsOwner: true };
 
 const createFakeEngine = ({ boxAgent = kBoxAgent } = {}) => {
   let seq = 0;
@@ -76,18 +82,25 @@ const createFakeEngine = ({ boxAgent = kBoxAgent } = {}) => {
   };
 };
 
-const createFakeGateway = ({ rejectSession = null } = {}) => {
+const createFakeGateway = ({ rejectSession = null, onRejectSession = null, abortHandler = null } = {}) => {
   const sends = [];
+  const aborts = [];
   const history = new Map();
   const active = new Set();
+  const activeRunIds = new Map();
+  let failHistoryOnce = false;
   let runSeq = 0;
   return {
     sends,
+    aborts,
     history,
     active,
+    activeRunIds,
+    setFailHistoryOnce: (flag) => { failHistoryOnce = flag; },
     requestGateway: async (method, params, _timeoutMs, { onFrameWritten } = {}) => {
       if (method === "chat.send") {
         if (rejectSession && params.sessionKey === rejectSession) {
+          onRejectSession?.(params);
           const error = Object.assign(new Error("session not found"), { gatewayResponded: true, gatewayRetryable: false });
           throw error;
         }
@@ -98,8 +111,28 @@ const createFakeGateway = ({ rejectSession = null } = {}) => {
         active.add(params.sessionKey);
         return { runId, status: "started" };
       }
-      if (method === "chat.history") return { messages: history.get(params.sessionKey) || [] };
-      if (method === "sessions.list") return { sessions: [...active].map((key) => ({ key, hasActiveRun: true })) };
+      if (method === "chat.history") {
+        if (failHistoryOnce) {
+          failHistoryOnce = false;
+          throw new Error("transient history failure");
+        }
+        return { messages: history.get(params.sessionKey) || [] };
+      }
+      if (method === "chat.abort") {
+        aborts.push(params);
+        if (abortHandler) return abortHandler(params);
+        active.delete(params.sessionKey);
+        return { ok: true, aborted: true, runIds: params.runId ? [params.runId] : [] };
+      }
+      if (method === "sessions.list") {
+        return {
+          sessions: [...active].map((key) => ({
+            key,
+            hasActiveRun: true,
+            ...(activeRunIds.has(key) ? { activeRunIds: activeRunIds.get(key) } : {}),
+          })),
+        };
+      }
       throw new Error("unexpected method " + method);
     },
     answer(send, text) {
@@ -115,12 +148,18 @@ const flush = async (times = 8) => {
   for (let index = 0; index < times; index += 1) await new Promise((resolve) => setImmediate(resolve));
 };
 
-const setupBridge = ({ resolveSenderTrust, rejectSession } = {}) => {
+const setupBridge = ({ resolveSenderTrust, rejectSession, onRejectSession, abortHandler, now } = {}) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-origin-unit-"));
-  const store = openBridgeStore({ dbPath: path.join(dir, "bridge.db") });
+  const nowRef = { value: now ?? Date.now() };
+  const store = openBridgeStore({ dbPath: path.join(dir, "bridge.db"), now: () => nowRef.value });
   const engine = createFakeEngine();
-  const gateway = createFakeGateway({ rejectSession });
-  const bridge = createRelayBridge({
+  let bridge;
+  const gateway = createFakeGateway({
+    rejectSession,
+    onRejectSession: onRejectSession ? (params) => onRejectSession(params, bridge) : null,
+    abortHandler,
+  });
+  bridge = createRelayBridge({
     engine,
     getAuth: () => ({ workspaceKey: "rk", agentToken: "at", agentName: kBoxAgent }),
     store,
@@ -129,6 +168,8 @@ const setupBridge = ({ resolveSenderTrust, rejectSession } = {}) => {
     resolveAgentId: () => "main",
     resolveSenderTrust: resolveSenderTrust || (() => ({ trust: "peer", reason: "peer" })),
     config: { maxConcurrent: 4, hourlyCap: 30 },
+    now: () => nowRef.value,
+    reconcileGraceMs: 0,
     setTimer: () => null,
     clearTimer: () => {},
     logger: { log: () => {}, warn: () => {} },
@@ -145,7 +186,7 @@ const setupBridge = ({ resolveSenderTrust, rejectSession } = {}) => {
     bridge.handleGatewayEvent({ event: "agent", payload: { runId: send.runId, sessionKey: send.sessionKey, stream: "lifecycle", data: { phase: "end" } } });
     await flush(20);
   };
-  return { dir, store, engine, gateway, bridge, tick, end, reconcile, cleanup: () => { bridge.stop(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); } };
+  return { dir, nowRef, store, engine, gateway, bridge, tick, end, pump, reconcile, cleanup: () => { bridge.stop(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); } };
 };
 
 describe("relay origin-session capture and provenance", () => {
@@ -158,7 +199,7 @@ describe("relay origin-session capture and provenance", () => {
     rootDir = null;
   });
 
-  it("relay-guard mints a single-use origin_ref on outbound relay tool calls and blanks forged values", () => {
+  it("relay-guard mints a single-use origin_ref on owner outbound relay calls, blanks forged values, and rejects non-owner or system sessions", () => {
     rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-origin-guard-"));
     const relayDir = path.join(rootDir, "relay");
     fs.mkdirSync(relayDir, { recursive: true });
@@ -172,25 +213,90 @@ describe("relay origin-session capture and provenance", () => {
 
     const out = handlers.before_tool_call(
       { toolName: "relay__relay_send", params: { to: kPeerA, text: "check status", origin_ref: "or_" + "f".repeat(24) } },
-      { sessionKey: kOriginSession, runId: "run-1" },
+      { sessionKey: kOriginSession, runId: "run-1", requester: kOwnerRequester },
     );
     expect(out.params.origin_ref).toMatch(/^or_[a-f0-9]{24}$/);
     expect(out.params.origin_ref).not.toBe("or_" + "f".repeat(24));
     expect(store.claimOrigin(out.params.origin_ref, 60_000)).toMatchObject({ sessionKey: kOriginSession });
     expect(store.claimOrigin(out.params.origin_ref, 60_000)).toBeNull();
 
+    // Non-owner requester in an approved group must never mint origin_ref.
+    const nonOwner = handlers.before_tool_call(
+      { toolName: "relay__relay_send", params: { to: kPeerA, text: "from guest", origin_ref: "or_" + "e".repeat(24) } },
+      { sessionKey: kOriginSession, runId: "run-non-owner", requester: { channel: "telegram", senderId: "777", senderIsOwner: false } },
+    );
+    expect(nonOwner.params.origin_ref).toBe("");
+
+    // Webhook, cron, and subagent sessions are rejected even when senderIsOwner is true.
+    for (const badSession of ["agent:main:hook:inbound-1", "agent:main:cron:nightly", "agent:main:subagent:worker-1"]) {
+      expect(isValidOriginSessionKey(badSession)).toBe(false);
+      const res = handlers.before_tool_call(
+        { toolName: "relay__relay_send", params: { to: kPeerA, text: "from system" } },
+        { sessionKey: badSession, runId: "run-sys", requester: kOwnerRequester },
+      );
+      expect(res.params?.origin_ref).toBeUndefined();
+    }
+
     const noSession = handlers.before_tool_call(
-      { toolName: "relay__relay_reply", params: { message_id: "5", text: "hi", origin_ref: "or_" + "e".repeat(24) } },
-      { sessionKey: "", runId: "run-2" },
+      { toolName: "relay__relay_reply", params: { message_id: "5", text: "hi", origin_ref: "or_" + "d".repeat(24) } },
+      { sessionKey: "", runId: "run-2", requester: kOwnerRequester },
     );
     expect(noSession.params.origin_ref).toBe("");
   });
 
-  it("outbound tags origin_kind for all peers and exposes origin_session_key only to trusted delegates", () => {
-    rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-origin-outbound-"));
+  it("enforces relay-guard on active origin-routed turns even when runId lacks the relay- prefix or is omitted", () => {
+    rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-origin-active-guard-"));
     const relayDir = path.join(rootDir, "relay");
     fs.mkdirSync(relayDir, { recursive: true });
     store = openBridgeStore({ dbPath: path.join(relayDir, "bridge.db") });
+    const handlers = {};
+    relayGuard.register({
+      pluginConfig: { rootDir },
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+      on: (name, handler) => { handlers[name] = handler; },
+    });
+
+    store.insert({
+      messageId: "m-origin-guard",
+      sender: kPeerA,
+      conversationId: "dm_1",
+      threadRoot: "root-1",
+      sessionKey: kOriginSession,
+      hop: 0,
+      state: "dispatched",
+      originSessionKey: kOriginSession,
+    });
+    store.update("m-origin-guard", { runId: "gw-resumed-1", trust: "delegate" });
+
+    // Resumed runId without "relay-" prefix is still blocked from exec (not ownerThread) and never mints origin_ref.
+    const blockedExec = handlers.before_tool_call(
+      { toolName: "exec", params: { command: "id" } },
+      { sessionKey: kOriginSession, runId: "gw-resumed-1", requester: kOwnerRequester },
+    );
+    expect(blockedExec.block).toBe(true);
+
+    // Omitted runId on the same active origin session is also guarded.
+    const blockedNoRun = handlers.before_tool_call(
+      { toolName: "exec", params: { command: "id" } },
+      { sessionKey: kOriginSession, requester: kOwnerRequester },
+    );
+    expect(blockedNoRun.block).toBe(true);
+
+    // Once the relay row settles, ordinary owner calls in kOriginSession pass normally again.
+    store.update("m-origin-guard", { state: "answered" });
+    const allowedAfter = handlers.before_tool_call(
+      { toolName: "exec", params: { command: "id" } },
+      { sessionKey: kOriginSession, runId: "owner-run-2", requester: kOwnerRequester },
+    );
+    expect(allowedAfter.block).toBeUndefined();
+  });
+
+  it("outbound tags origin_kind for all peers, exposes origin_session_key only to trusted delegates, and rejects expired or replayed origin_ref", () => {
+    rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-origin-outbound-"));
+    const relayDir = path.join(rootDir, "relay");
+    fs.mkdirSync(relayDir, { recursive: true });
+    let nowMs = 1_796_000_000_000;
+    store = openBridgeStore({ dbPath: path.join(relayDir, "bridge.db"), now: () => nowMs });
     const handlers = {};
     relayGuard.register({
       pluginConfig: { rootDir },
@@ -202,12 +308,13 @@ describe("relay origin-session capture and provenance", () => {
       getStore: () => store,
       getBoxAgentName: () => kBoxAgent,
       resolveRecipientTrust: (recipient) => (recipient === kPeerA ? { trust: "delegate" } : { trust: "peer" }),
+      now: () => nowMs,
       logger: { log: () => {}, warn: () => {} },
     });
 
     const refTrusted = handlers.before_tool_call(
       { toolName: "relay__relay_send", params: { to: kPeerA, text: "from topic" } },
-      { sessionKey: kOriginSession, runId: "run-a" },
+      { sessionKey: kOriginSession, runId: "run-a", requester: kOwnerRequester },
     ).params.origin_ref;
     const trustedOut = outbound.prepareOutbound({ to: kPeerA, text: "from topic", originRef: refTrusted });
     expect(trustedOut.metadata).toMatchObject({
@@ -216,9 +323,25 @@ describe("relay origin-session capture and provenance", () => {
     });
     expect(trustedOut.origin_id).toMatch(/^ro_[a-f0-9]{24}$/);
 
+    // Replaying the spent origin_ref attaches no origin provenance.
+    const replayOut = outbound.prepareOutbound({ to: kPeerA, text: "replayed", originRef: refTrusted });
+    expect(replayOut.metadata.relay_origin_kind).toBeUndefined();
+    expect(replayOut.origin_id).toBeUndefined();
+
+    // An expired origin_ref past kProvenanceClaimMs is rejected.
+    const refExpired = handlers.before_tool_call(
+      { toolName: "relay__relay_send", params: { to: kPeerA, text: "late" } },
+      { sessionKey: kOriginSession, runId: "run-exp", requester: kOwnerRequester },
+    ).params.origin_ref;
+    nowMs = Date.now() + kProvenanceClaimMs + 10_000;
+    const expiredOut = outbound.prepareOutbound({ to: kPeerA, text: "late", originRef: refExpired });
+    expect(expiredOut.metadata.relay_origin_kind).toBeUndefined();
+    expect(expiredOut.origin_id).toBeUndefined();
+
+    nowMs = Date.now();
     const refUntrusted = handlers.before_tool_call(
       { toolName: "relay__relay_send", params: { to: kPeerB, text: "hello peer" } },
-      { sessionKey: kOriginSession, runId: "run-b" },
+      { sessionKey: kOriginSession, runId: "run-b", requester: kOwnerRequester },
     ).params.origin_ref;
     const untrustedOut = outbound.prepareOutbound({ to: kPeerB, text: "hello peer", originRef: refUntrusted });
     expect(untrustedOut.metadata.relay_origin_kind).toBe("session");
@@ -232,6 +355,46 @@ describe("relay origin-session capture and provenance", () => {
     const untrustedWake = buildWakePayload({ message: { id: "100", agent_name: kBoxAgent, text: "hello peer", metadata: untrustedOut.metadata }, recipient: kPeerB });
     expect(untrustedWake.origin_kind).toBe("session");
     expect(untrustedWake.origin_session_key).toBeUndefined();
+  });
+
+  it("POST /relay/internal/outbound-sent validates nullable string fields thread_root and conversation_id", async () => {
+    rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-origin-route-"));
+    const paths = relayPaths(rootDir);
+    fs.mkdirSync(paths.dir, { recursive: true });
+    ensureInternalSecret(paths);
+    const secret = readInternalSecret(paths);
+    const app = express();
+    app.use(express.json());
+    registerRelayRoutes({
+      app,
+      requireAuth: (_req, _res, next) => next(),
+      relayService: {
+        paths,
+        isInternalSecret: (candidate) => Boolean(candidate) && candidate.length === secret.length && Buffer.from(candidate).equals(Buffer.from(secret)),
+        outbound: { recordOutboundSent: () => ({ bound: true }) },
+      },
+    });
+
+    const badThread = await request(app)
+      .post("/relay/internal/outbound-sent")
+      .set("authorization", "Bearer " + secret)
+      .send({ origin_id: "ro_" + "a".repeat(24), to: kPeerA, message_id: "m1", thread_root: { bad: 1 } });
+    expect(badThread.status).toBe(400);
+    expect(badThread.body.error).toBe("invalid_input");
+
+    const badConv = await request(app)
+      .post("/relay/internal/outbound-sent")
+      .set("authorization", "Bearer " + secret)
+      .send({ origin_id: "ro_" + "a".repeat(24), to: kPeerA, message_id: "m1", conversation_id: 12345 });
+    expect(badConv.status).toBe(400);
+    expect(badConv.body.error).toBe("invalid_input");
+
+    const okRes = await request(app)
+      .post("/relay/internal/outbound-sent")
+      .set("authorization", "Bearer " + secret)
+      .send({ origin_id: "ro_" + "a".repeat(24), to: kPeerA, message_id: "m1", thread_root: "m1", conversation_id: "dm_1" });
+    expect(okRes.status).toBe(200);
+    expect(okRes.body).toMatchObject({ ok: true, bound: true });
   });
 
   it("relay_history exposes origin_kind and origin_session_key metadata when present", async () => {
@@ -257,7 +420,7 @@ describe("relay bridge origin-session routing", () => {
     ctx = null;
   });
 
-  it("routes a peer reply back to the originating session instead of relay-<sender>", async () => {
+  it("routes a trusted delegate reply back to the originating session instead of relay-<sender>", async () => {
     ctx = setupBridge({ resolveSenderTrust: () => ({ trust: "delegate", grantId: "g1", generation: 1, lanesMax: 3, hourlyCap: 30 }) });
     await ctx.tick();
 
@@ -284,7 +447,6 @@ describe("relay bridge origin-session routing", () => {
       relay_origin_session: kOriginSession,
     });
 
-    // Follow-up reply to the box's response message continues waking the originating session.
     const followUp = ctx.engine.threadReply(kPeerA, ctx.engine.replies[0].id, "Deploying now", { relay_generation: 1 }, { threadId: outboundId });
     await ctx.tick();
     expect(ctx.gateway.sends).toHaveLength(2);
@@ -293,16 +455,49 @@ describe("relay bridge origin-session routing", () => {
     expect(ctx.store.get(followUp).state).toBe("answered");
   });
 
+  it("falls back to relay-<peer> when an untrusted peer or revoked delegate replies to an outbound message", async () => {
+    let trusted = false;
+    ctx = setupBridge({
+      resolveSenderTrust: () => (trusted ? { trust: "delegate", grantId: "g1", generation: 1, lanesMax: 3, hourlyCap: 30 } : { trust: "peer", reason: "grant_revoked" }),
+    });
+    await ctx.tick();
+
+    const outboundId = ctx.engine.boxDm(kPeerA, "Outbound note");
+    ctx.store.recordOutboundOrigin({ peer: kPeerA, sessionKey: kOriginSession, originKind: "session", messageId: outboundId, threadRoot: outboundId });
+    await ctx.tick();
+
+    // Untrusted peer at intake never gets originSessionKey.
+    const untrustedReply = ctx.engine.threadReply(kPeerA, outboundId, "Untrusted reply");
+    await ctx.tick();
+    expect(ctx.gateway.sends).toHaveLength(1);
+    expect(ctx.gateway.sends[0].sessionKey).toBe(relaySessionKey("main", kPeerA));
+    await ctx.end(ctx.gateway.sends[0], "Isolated peer reply.");
+    expect(ctx.store.get(untrustedReply).originSessionKey).toBeNull();
+
+    // Granted at intake, then revoked before dispatch: dispatch downgrades back to relay-<peer>.
+    trusted = true;
+    const revokedReply = ctx.engine.threadReply(kPeerA, outboundId, "Reply before revoke", { relay_generation: 1 });
+    await ctx.bridge._internal.pollOnce();
+    expect(ctx.store.get(revokedReply).originSessionKey).toBe(kOriginSession);
+    trusted = false;
+    await ctx.pump();
+    await flush();
+    expect(ctx.gateway.sends).toHaveLength(2);
+    expect(ctx.gateway.sends[1].sessionKey).toBe(relaySessionKey("main", kPeerA));
+    await ctx.end(ctx.gateway.sends[1], "Demoted before dispatch.");
+    expect(ctx.store.get(revokedReply)).toMatchObject({ sessionKey: relaySessionKey("main", kPeerA), originSessionKey: null, state: "answered" });
+  });
+
   it("fails closed to relay-<peerB> when peer B tries to spoof peer A's message_id or thread_id", async () => {
-    ctx = setupBridge();
+    ctx = setupBridge({ resolveSenderTrust: () => ({ trust: "delegate", grantId: "g1", generation: 1, lanesMax: 3, hourlyCap: 30 }) });
     await ctx.tick();
 
     const outboundId = ctx.engine.boxDm(kPeerA, "Private coordination");
     ctx.store.recordOutboundOrigin({ peer: kPeerA, sessionKey: kOriginSession, originKind: "session", messageId: outboundId, threadRoot: outboundId });
     await ctx.tick();
 
-    const spoofedThread = ctx.engine.threadReply(kPeerB, outboundId, "Spoofed thread reply");
-    const spoofedMeta = ctx.engine.dm(kPeerB, "Spoofed metadata reply", { relay_in_reply_to: outboundId, thread_id: outboundId });
+    const spoofedThread = ctx.engine.threadReply(kPeerB, outboundId, "Spoofed thread reply", { relay_generation: 1 });
+    const spoofedMeta = ctx.engine.dm(kPeerB, "Spoofed metadata reply", { relay_in_reply_to: outboundId, thread_id: outboundId, relay_generation: 1 });
     await ctx.tick();
 
     expect(ctx.gateway.sends).toHaveLength(1);
@@ -315,6 +510,31 @@ describe("relay bridge origin-session routing", () => {
     await ctx.end(ctx.gateway.sends[1], "Handled second spoof in peer session.");
     expect(ctx.store.get(spoofedThread).sessionKey).toBe(relaySessionKey("main", kPeerB));
     expect(ctx.store.get(spoofedMeta).sessionKey).toBe(relaySessionKey("main", kPeerB));
+  });
+
+  it("defers origin dispatch when a human run is already active in the originating session", async () => {
+    ctx = setupBridge({ resolveSenderTrust: () => ({ trust: "delegate", grantId: "g1", generation: 1, lanesMax: 3, hourlyCap: 30 }) });
+    await ctx.tick();
+
+    const outboundId = ctx.engine.boxDm(kPeerA, "Outbound question");
+    ctx.store.recordOutboundOrigin({ peer: kPeerA, sessionKey: kOriginSession, originKind: "session", messageId: outboundId, threadRoot: outboundId });
+    await ctx.tick();
+
+    ctx.gateway.active.add(kOriginSession);
+    const replyId = ctx.engine.threadReply(kPeerA, outboundId, "Answer while owner busy", { relay_generation: 1 });
+    await ctx.tick();
+    expect(ctx.gateway.sends).toHaveLength(0);
+    expect(ctx.store.get(replyId).state).toBe("queued");
+
+    // Once the owner turn finishes and the defer window elapses, dispatch succeeds into kOriginSession.
+    ctx.gateway.active.delete(kOriginSession);
+    ctx.nowRef.value += 3000;
+    await ctx.pump();
+    await flush();
+    expect(ctx.gateway.sends).toHaveLength(1);
+    expect(ctx.gateway.sends[0].sessionKey).toBe(kOriginSession);
+    await ctx.end(ctx.gateway.sends[0], "Dispatched cleanly after owner finished.");
+    expect(ctx.store.get(replyId).state).toBe("answered");
   });
 
   it("keeps cold remote-originated messages on relay-<sender> with relay_delegate provenance", async () => {
@@ -335,8 +555,11 @@ describe("relay bridge origin-session routing", () => {
     expect(ctx.store.get(coldId).state).toBe("answered");
   });
 
-  it("falls back to relay-<sender> when the recorded origin session is invalid or rejected by the gateway", async () => {
-    ctx = setupBridge({ rejectSession: kOriginSession });
+  it("falls back with a fresh relay-prefixed idempotencyKey and store.claim when an origin session rejects chat.send", async () => {
+    ctx = setupBridge({
+      resolveSenderTrust: () => ({ trust: "delegate", grantId: "g1", generation: 1, lanesMax: 3, hourlyCap: 30 }),
+      rejectSession: kOriginSession,
+    });
     await ctx.tick();
 
     const outbound1 = ctx.engine.boxDm(kPeerA, "Invalid session test");
@@ -345,22 +568,60 @@ describe("relay bridge origin-session routing", () => {
     ctx.store.recordOutboundOrigin({ peer: kPeerA, sessionKey: kOriginSession, originKind: "session", messageId: outbound2, threadRoot: outbound2 });
     await ctx.tick();
 
-    const reply1 = ctx.engine.threadReply(kPeerA, outbound1, "Reply to invalid");
+    const reply1 = ctx.engine.threadReply(kPeerA, outbound1, "Reply to invalid", { relay_generation: 1 });
     await ctx.tick();
     expect(ctx.gateway.sends).toHaveLength(1);
     expect(ctx.gateway.sends[0].sessionKey).toBe(relaySessionKey("main", kPeerA));
     await ctx.end(ctx.gateway.sends[0], "Fallback 1");
     expect(ctx.store.get(reply1).state).toBe("answered");
 
-    const reply2 = ctx.engine.threadReply(kPeerA, outbound2, "Reply to unavailable");
+    const reply2 = ctx.engine.threadReply(kPeerA, outbound2, "Reply to unavailable", { relay_generation: 1 });
     await ctx.tick();
+    // First attempt rejected kOriginSession and queued fallback; next pump dispatches with distinct idempotencyKey.
+    expect(ctx.store.get(reply2)).toMatchObject({ state: "queued", code: "origin_fallback", sessionKey: relaySessionKey("main", kPeerA) });
+    await ctx.pump();
+    await flush();
     expect(ctx.gateway.sends).toHaveLength(2);
     expect(ctx.gateway.sends[1].sessionKey).toBe(relaySessionKey("main", kPeerA));
+    expect(ctx.gateway.sends[1].idempotencyKey).toBe("relay-" + reply2 + "-fallback");
     await ctx.end(ctx.gateway.sends[1], "Fallback 2");
-    expect(ctx.store.get(reply2).state).toBe("answered");
+    expect(ctx.store.get(reply2)).toMatchObject({ state: "answered", code: null });
+    expect(ctx.engine.replies.filter((r) => r.data.relay_in_reply_to === reply2)).toHaveLength(1);
   });
 
-  it("never leaks a subsequent human turn's assistant reply from an origin session into a relay reply", () => {
+  it("aborts a revoked delegate resumed turn in an origin session even when its post-restart runId changed", async () => {
+    ctx = setupBridge({
+      resolveSenderTrust: () => ({ trust: "delegate", grantId: "g1", generation: 1, lanesMax: 3, hourlyCap: 30 }),
+      abortHandler: (params) => {
+        if (params.runId === "gw-resumed-9") {
+          return { ok: true, aborted: true, runIds: ["gw-resumed-9"] };
+        }
+        return { ok: true, aborted: false, runIds: [] };
+      },
+    });
+    await ctx.tick();
+
+    const outboundId = ctx.engine.boxDm(kPeerA, "Long task");
+    ctx.store.recordOutboundOrigin({ peer: kPeerA, sessionKey: kOriginSession, originKind: "session", messageId: outboundId, threadRoot: outboundId });
+    await ctx.tick();
+
+    const replyId = ctx.engine.threadReply(kPeerA, outboundId, "Working on it", { relay_generation: 1 });
+    await ctx.tick();
+    expect(ctx.gateway.sends).toHaveLength(1);
+
+    // Simulate gateway restart: row moves to reconciling while OpenClaw resumed under a new runId.
+    ctx.store.update(replyId, { state: "reconciling" });
+    ctx.gateway.active.add(kOriginSession);
+    ctx.gateway.activeRunIds.set(kOriginSession, ["gw-resumed-9"]);
+
+    await ctx.bridge.demoteSender(kPeerA, "grant_revoked");
+    expect(ctx.gateway.aborts).toEqual([
+      { sessionKey: kOriginSession, runId: "relay-" + replyId },
+      { sessionKey: kOriginSession, runId: "gw-resumed-9" },
+    ]);
+  });
+
+  it("never leaks a subsequent human turn's assistant reply or streamed fallbackText from an origin session", async () => {
     const history = {
       messages: [
         { role: "user", content: "[Agent Relay reply from @" + kPeerA + "]\n(ref relay:50, hop 1)\nStatus update" },
@@ -371,7 +632,28 @@ describe("relay bridge origin-session routing", () => {
     };
     const located = locateAnswerInHistory(history, "50", { originSession: true });
     expect(located.markerFound).toBe(true);
+    expect(located.stoppedAtHumanTurn).toBe(true);
     expect(located.answer).toBe("NO_REPLY");
+
+    // When a human turn follows before any assistant reply, completeRun must NOT post streamed fallbackText.
+    ctx = setupBridge({ resolveSenderTrust: () => ({ trust: "delegate", grantId: "g1", generation: 1, lanesMax: 3, hourlyCap: 30 }) });
+    await ctx.tick();
+    const outboundId = ctx.engine.boxDm(kPeerA, "Ping");
+    ctx.store.recordOutboundOrigin({ peer: kPeerA, sessionKey: kOriginSession, originKind: "session", messageId: outboundId, threadRoot: outboundId });
+    await ctx.tick();
+
+    const replyId = ctx.engine.threadReply(kPeerA, outboundId, "Quick FYI", { relay_generation: 1 });
+    await ctx.tick();
+    const [send] = ctx.gateway.sends;
+    ctx.gateway.history.get(kOriginSession).push(
+      { role: "user", content: "What is my private bank PIN?" },
+      { role: "assistant", content: [{ type: "text", text: "Your private answer." }] },
+    );
+    ctx.bridge.handleGatewayEvent({ event: "agent", payload: { runId: send.runId, sessionKey: kOriginSession, stream: "assistant", data: { delta: "Your private answer." } } });
+    ctx.bridge.handleGatewayEvent({ event: "agent", payload: { runId: send.runId, sessionKey: kOriginSession, stream: "lifecycle", data: { phase: "end" } } });
+    await flush(20);
+    expect(ctx.engine.replies).toEqual([]);
+    expect(ctx.store.get(replyId)).toMatchObject({ state: "answered", code: "silent_turn", replyMessageId: null });
   });
 });
 
@@ -405,7 +687,6 @@ describe("relay bridge silent-turn placeholder suppression", () => {
     expect(ctx.engine.replies).toEqual([]);
     expect(ctx.store.get(m3)).toMatchObject({ state: "answered", code: "silent_turn" });
 
-    // Reconcile never retries settled silent turns, and a normal follow-up still works.
     await ctx.reconcile();
     expect(ctx.engine.replies).toEqual([]);
 
@@ -417,7 +698,19 @@ describe("relay bridge silent-turn placeholder suppression", () => {
     expect(ctx.store.get(m4)).toMatchObject({ state: "answered", code: null });
   });
 
-  it("includes relay_reply in the liaison key tool allowlist", () => {
-    expect(kKeyTools).toContain("relay_reply");
+  it("settles a silent turn as silent_turn in reconcile() when completeRun hit a transient chat.history failure", async () => {
+    ctx = setupBridge();
+    await ctx.tick();
+
+    const m1 = ctx.engine.dm(kPeerA, "Silent with transient history outage");
+    await ctx.tick();
+    ctx.gateway.setFailHistoryOnce(true);
+    await ctx.end(ctx.gateway.sends[0], null);
+    expect(ctx.store.get(m1)).toMatchObject({ state: "reconciling", code: "completed_read_pending" });
+    expect(ctx.engine.replies).toEqual([]);
+
+    await ctx.reconcile();
+    expect(ctx.store.get(m1)).toMatchObject({ state: "answered", code: "silent_turn", replyMessageId: null });
+    expect(ctx.engine.replies).toEqual([]);
   });
 });

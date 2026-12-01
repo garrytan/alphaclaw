@@ -363,7 +363,7 @@ describe("relay origin routing, provenance, silent suppression and liaison key r
     // 1. Active topic session calls relay_send through relay-guard + mcp-stdio -> outbound HTTP.
     const hookOut = guardHandlers.before_tool_call(
       { toolName: "relay__relay_send", params: { to: kDelegateAgent, text: "Please verify the release branch" } },
-      { sessionKey: kOriginSession, runId: "origin-run-1" },
+      { sessionKey: kOriginSession, runId: "origin-run-1", requester: { channel: "telegram", senderId: "owner-1", senderIsOwner: true } },
     );
     const sendResult = await mcpClient.callTool({ name: "relay_send", arguments: hookOut.params });
     expect(sendResult.isError).toBeFalsy();

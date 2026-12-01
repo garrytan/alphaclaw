@@ -623,9 +623,10 @@ describeLive(`LIVE Agent Relay bridge against the ${kCandidateBinDir ? "candidat
   );
 
   it(
-    "routes a peer reply back to the originating non-relay session, tags session provenance, and suppresses NO_REPLY placeholders against real OpenClaw and Relaycast",
+    "routes a delegate reply back to the originating non-relay session, keeps untrusted peers isolated, tags session provenance, and suppresses NO_REPLY placeholders against real OpenClaw and Relaycast",
     async () => {
       expect(remoteTool).toBeTruthy();
+      const request = require("supertest");
       const kOriginSession = "agent:main:telegram:group:-1001:topic:42";
       const as = { as: remoteBound.agent, capability: remoteBound.capability };
       const boxToken = secrets.agents[secrets.boxAgent].token;
@@ -643,6 +644,20 @@ describeLive(`LIVE Agent Relay bridge against the ${kCandidateBinDir ? "candidat
         messageId: outboundId,
         threadRoot: outboundId,
       });
+
+      // Before re-granting, remoteBound.agent is a revoked/untrusted peer and must stay isolated on relay-<sender>.
+      const peerReply = await remoteTool("relay_reply", { ...as, message_id: outboundId, text: "ping-90 untrusted reply" });
+      expect(peerReply.isError).toBe(false);
+      await waitFor(
+        async () => relay.getStore().get(peerReply.data.message_id)?.state === "answered",
+        180_000,
+        "untrusted peer reply settled on relay-<sender>",
+      );
+      expect(relay.getStore().get(peerReply.data.message_id).sessionKey).toBe("agent:main:relay-" + remoteBound.agent);
+
+      // Re-grant delegate trust: replies now route back to the originating non-relay session.
+      const regranted = await request(remoteApp).post("/api/relay/remote/grants").send({ agent: remoteBound.agent });
+      expect(regranted.status).toBe(200);
 
       const reply = await remoteTool("relay_reply", { ...as, message_id: outboundId, text: "ping-91 reply to origin" });
       expect(reply.isError).toBe(false);
