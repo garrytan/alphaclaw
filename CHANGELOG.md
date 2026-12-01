@@ -5,6 +5,14 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.363] - 2026-12-01
+
+AlphaClaw now runs OpenClaw 2026.11.12, a fix release on the 2026.11.10 line. It declares the same state schema 40 and agent schema 42 as 2026.11.11 and 2026.11.10, so a box already on 2026.11.10 or 2026.11.11 migrates nothing on its first boot. A box on an older pin still makes 2026.11.10's one-way migration, so take a Back up now archive before it upgrades. Among its upstream fixes: Codex workers deliver each finished turn and recover saved conversations, a background command that runs as a durable process is marked complete when its root command exits, the gateway stops when a browser task hangs, a signed-in account keeps its models while its OAuth token refreshes, and Gemini receives attached videos again.
+
+### Changed
+- The pinned OpenClaw moves from 2026.11.11 to 2026.11.12. A box that loads a pinned OpenClaw package (`ALPHACLAW_OPENCLAW_PACKAGES`) needs entries for 2026.11.12 before it deploys this release: with no entry for the pinned version, the start refuses to launch the gateway (`no_entry_for_pin`). Add the 2026.11.12 entries beside the 2026.11.11 and 2026.11.10 ones, or stay on 0.10.362, the newest release that pins 2026.11.11.
+- Going back to 0.10.362 (OpenClaw 2026.11.11) or 0.10.358 (OpenClaw 2026.11.10) needed no restore in our test: a box went from 2026.11.10 to 2026.11.11 to 2026.11.12 on one data volume, survived a restart and a SIGKILL, and then went back to 2026.11.11 and 2026.11.10 with nothing restored. Every database stayed at schema 40 and 42 and turns answered. If an older gateway refuses an `openclaw.json` last written by a newer OpenClaw, put back the `.alphaclaw/openclaw.json.pre-<version>` copy AlphaClaw kept when the box upgraded away from the version you are going back to. The README's OpenClaw Version section has the details.
+
 ## [0.10.362] - 2026-11-30
 
 WebSocket connections that the OpenClaw gateway refuses now fail right away with the gateway's HTTP status instead of hanging until timeout.
