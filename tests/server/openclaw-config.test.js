@@ -246,4 +246,76 @@ describe("server/openclaw-config", () => {
       expect(Object.keys(onDisk.agents.entries).sort()).toEqual(["extra", "main"]);
     });
   });
+
+  describe("stat-validated cache and single-parse updateOpenclawConfig", () => {
+    it("caches repeated readOpenclawConfig calls without re-reading disk and isolates caller mutations", async () => {
+      fs.writeFileSync(configPath(), JSON.stringify({ gateway: { port: 18789 }, nested: { a: 1 } }));
+      // Wait past the 50ms coarse-tick racy-stat window so both mtime and ctime settle.
+      await new Promise((resolve) => setTimeout(resolve, 65));
+      const readSpy = vi.spyOn(fs, "readFileSync");
+      try {
+        const first = readOpenclawConfig({ openclawDir });
+        expect(first).toEqual({ gateway: { port: 18789 }, nested: { a: 1 } });
+        expect(readSpy).toHaveBeenCalledTimes(1);
+
+        // Mutating the returned object must never corrupt the cache.
+        first.gateway.port = 99999;
+        first.nested.a = 999;
+
+        const second = readOpenclawConfig({ openclawDir });
+        expect(second).toEqual({ gateway: { port: 18789 }, nested: { a: 1 } });
+        expect(readSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        readSpy.mockRestore();
+      }
+    });
+
+    it("invalidates the cache on writeOpenclawConfig, updateOpenclawConfig, and external stat changes", () => {
+      fs.writeFileSync(configPath(), JSON.stringify({ v: 1 }));
+      expect(readOpenclawConfig({ openclawDir })).toEqual({ v: 1 });
+
+      writeOpenclawConfig({ openclawDir, config: { v: 2 } });
+      expect(readOpenclawConfig({ openclawDir })).toEqual({ v: 2 });
+
+      updateOpenclawConfig({
+        openclawDir,
+        mutate: (cfg) => {
+          cfg.v = 3;
+        },
+      });
+      expect(readOpenclawConfig({ openclawDir })).toEqual({ v: 3 });
+
+      // External write changing size/mtime invalidates cache immediately.
+      fs.writeFileSync(configPath(), JSON.stringify({ v: 4, extra: "changed" }));
+      expect(readOpenclawConfig({ openclawDir })).toEqual({ v: 4, extra: "changed" });
+    });
+
+    it("does not serve stale cache for same-tick equal-length overwrites within the racy-stat window", () => {
+      fs.writeFileSync(configPath(), JSON.stringify({ token: "aaaa" }));
+      expect(readOpenclawConfig({ openclawDir })).toEqual({ token: "aaaa" });
+      // Same-length overwrite inside the coarse filesystem tick window must not hit stale cache.
+      fs.writeFileSync(configPath(), JSON.stringify({ token: "bbbb" }));
+      expect(readOpenclawConfig({ openclawDir })).toEqual({ token: "bbbb" });
+    });
+
+    it("updateOpenclawConfig reads and parses openclaw.json only once under lock", () => {
+      fs.writeFileSync(
+        configPath(),
+        JSON.stringify({ agents: { entries: { main: { model: { id: "opus" } } } } }),
+      );
+      const readSpy = vi.spyOn(fs, "readFileSync");
+      try {
+        updateOpenclawConfig({
+          openclawDir,
+          mutate: (cfg) => {
+            cfg.touched = true;
+          },
+        });
+        const configReads = readSpy.mock.calls.filter(([p]) => p === configPath());
+        expect(configReads).toHaveLength(1);
+      } finally {
+        readSpy.mockRestore();
+      }
+    });
+  });
 });

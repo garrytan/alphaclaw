@@ -2175,6 +2175,174 @@ describe("server/routes/system", () => {
     }
   });
 
+  it("closes matching /api/events/status SSE streams immediately on logout/revocation events and unrefs the keepalive timer", async () => {
+    vi.useFakeTimers();
+    try {
+      const authSessionEvents = new EventEmitter();
+      const deps = createSystemDeps();
+      deps.authSessionEvents = authSessionEvents;
+      deps.watchdog = {
+        getStatus: vi.fn(() => ({ lifecycle: "running" })),
+        setStatusClientsConnected: vi.fn(),
+      };
+      const realSetInterval = globalThis.setInterval;
+      const unrefSpies = [];
+      vi.spyOn(globalThis, "setInterval").mockImplementation((...args) => {
+        const handle = realSetInterval(...args);
+        const origUnref = handle.unref?.bind(handle);
+        const spy = vi.fn(() => origUnref?.());
+        handle.unref = spy;
+        unrefSpies.push(spy);
+        return handle;
+      });
+
+      const routes = captureRoutes(deps);
+      const handler = routes.get.get("/api/events/status");
+
+      const makeStream = (identity) => {
+        const req = new EventEmitter();
+        req.alphaclawIdentity = identity;
+        const res = {
+          setHeader: vi.fn(),
+          flushHeaders: vi.fn(),
+          write: vi.fn(() => true),
+          destroy: vi.fn(() => { res.destroyed = true; }),
+          end: vi.fn(() => { res.writableEnded = true; }),
+          destroyed: false,
+          writableEnded: false,
+        };
+        return { req, res };
+      };
+
+      const owner = makeStream({ kind: "legacy", role: "admin" });
+      const memberA = makeStream({ kind: "member", memberId: "mem-a", role: "member" });
+      const memberB = makeStream({ kind: "member", memberId: "mem-b", role: "member" });
+
+      await handler(owner.req, owner.res);
+      await handler(memberA.req, memberA.res);
+      await handler(memberB.req, memberB.res);
+
+      // Every SSE keepalive interval was unref'd so idle streams never pin shutdown.
+      expect(unrefSpies.length).toBeGreaterThanOrEqual(3);
+      expect(unrefSpies.every((spy) => spy.mock.calls.length >= 1)).toBe(true);
+
+      // Revoking memberA closes ONLY memberA's stream.
+      authSessionEvents.emit("logout", { kind: "member", memberId: "mem-a" });
+      expect(memberA.res.end).toHaveBeenCalledTimes(1);
+      expect(memberB.res.end).not.toHaveBeenCalled();
+      expect(owner.res.end).not.toHaveBeenCalled();
+
+      // Legacy lockdown closes the owner stream and keeps memberB open.
+      authSessionEvents.emit("logout", { kind: "legacy_lockdown" });
+      expect(owner.res.end).toHaveBeenCalledTimes(1);
+      expect(memberB.res.end).not.toHaveBeenCalled();
+
+      // Legacy logout closes remaining memberB too, flipping statusClientsConnected to false.
+      authSessionEvents.emit("logout", { kind: "legacy" });
+      expect(memberB.res.end).toHaveBeenCalledTimes(1);
+      expect(deps.watchdog.setStatusClientsConnected).toHaveBeenLastCalledWith(false);
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+
+  it("detaches SSE client and stops keepalive immediately on backpressure destroy without waiting for req close", async () => {
+    vi.useFakeTimers();
+    try {
+      const deps = createSystemDeps();
+      deps.watchdog = {
+        getStatus: vi.fn(() => ({ lifecycle: "running" })),
+        setStatusClientsConnected: vi.fn(),
+      };
+      const routes = captureRoutes(deps);
+      const handler = routes.get.get("/api/events/status");
+      const req = new EventEmitter();
+      const res = {
+        setHeader: vi.fn(),
+        flushHeaders: vi.fn(),
+        write: vi.fn(() => false),
+        end: vi.fn(),
+        destroyed: false,
+        writableEnded: false,
+      };
+      res.destroy = vi.fn(() => {
+        res.destroyed = true;
+      });
+
+      await handler(req, res);
+      expect(deps.watchdog.setStatusClientsConnected).toHaveBeenLastCalledWith(true);
+
+      await vi.advanceTimersByTimeAsync(20000);
+      expect(res.destroy).toHaveBeenCalledTimes(1);
+      // Already detached BEFORE req emits "close".
+      expect(deps.watchdog.setStatusClientsConnected).toHaveBeenLastCalledWith(false);
+
+      res.write.mockClear();
+      await vi.advanceTimersByTimeAsync(30000);
+      expect(res.write).not.toHaveBeenCalled();
+
+      // Late req close is idempotent and does not call res.end() on a destroyed socket.
+      req.emit("close");
+      expect(res.end).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cleans up /api/events/status immediately when already disconnected before listeners attach or when res.write throws synchronously", async () => {
+    vi.useFakeTimers();
+    try {
+      const deps = createSystemDeps();
+      deps.watchdog = {
+        getStatus: vi.fn(() => ({ lifecycle: "running" })),
+        setStatusClientsConnected: vi.fn(),
+      };
+      const routes = captureRoutes(deps);
+      const handler = routes.get.get("/api/events/status");
+
+      // Case 1: req already destroyed before route runs
+      const deadReq = new EventEmitter();
+      deadReq.destroyed = true;
+      const deadRes = {
+        setHeader: vi.fn(),
+        flushHeaders: vi.fn(),
+        write: vi.fn(() => true),
+        destroy: vi.fn(),
+        end: vi.fn(),
+        destroyed: false,
+        writableEnded: false,
+      };
+      await handler(deadReq, deadRes);
+      await vi.advanceTimersByTimeAsync(20000);
+      expect(deadRes.write).not.toHaveBeenCalled();
+
+      // Case 2: res.write throws synchronously on keepalive
+      const liveReq = new EventEmitter();
+      let writes = 0;
+      const throwingRes = {
+        setHeader: vi.fn(),
+        flushHeaders: vi.fn(),
+        write: vi.fn(() => {
+          writes += 1;
+          if (writes > 2) throw new Error("write EPIPE");
+          return true;
+        }),
+        destroy: vi.fn(() => { throwingRes.destroyed = true; }),
+        end: vi.fn(),
+        destroyed: false,
+        writableEnded: false,
+      };
+      await handler(liveReq, throwingRes);
+      expect(deps.watchdog.setStatusClientsConnected).toHaveBeenLastCalledWith(true);
+      await expect(vi.advanceTimersByTimeAsync(20000)).resolves.not.toThrow();
+      expect(throwingRes.destroy).toHaveBeenCalledTimes(1);
+      expect(deps.watchdog.setStatusClientsConnected).toHaveBeenLastCalledWith(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("falls back to the default schedule when the cron config is invalid", async () => {
     const deps = createSystemDeps();
     deps.fs.readFileSync.mockImplementation((targetPath) => {

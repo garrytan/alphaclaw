@@ -5,6 +5,16 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.367] - 2026-12-01
+
+Clean shutdowns now stop every background watcher and close every SQLite database, proxied `/v1/*` requests and status streams tear down promptly, state files write atomically, config reads use a stat-validated cache, and expired Setup UI sessions and Envars saves stop dropping unrelated browser or `.env` data.
+
+### Fixed
+- **Ordered shutdown disposal and SQLite WAL closes:** Added a two-phase disposable registry so graceful shutdown stops all background timers, watchers, and services (including the `.env` file watcher, watchdog crash-loop retry timers, and awaited tailnet teardown) in reverse startup order before closing all eight WAL-mode SQLite databases cleanly.
+- **`/v1/*` proxy disconnect/timeout handling and SSE logout teardown:** Aborting a client connection to `/v1/*` now destroys the upstream gateway request immediately instead of letting the model run continue in the background, and stalled upstream requests time out after 15 minutes of inactivity. `GET /api/events/status` now closes active streams on session logout and cleans up intervals and listeners cleanly when clients disconnect or hit backpressure.
+- **Atomic state writes and cross-device import symlink safety:** Replaced eight non-atomic state-file writes (sync-cron config, pairing stores and markers, webhook transforms, sidecar PIDs, local Claude Code config, and onboarding/import config rewrites) with atomic temp-file renames, preserving `0600` permissions on credential and config files. Onboarding import promotion now validates `sourceSubdir` containment and rejects symlinks escaping the import root on both rename and cross-device (`EXDEV`) copy paths while preserving valid internal relative symlinks without dereferencing.
+- **Cached `readOpenclawConfig()` and single-parse writes:** Added a stat-validated, bounded cache for `readOpenclawConfig()` returning cloned objects and invalidated on write, avoiding redundant synchronous reads on hot paths. `updateOpenclawConfig()` now parses `openclaw.json` once per write lock instead of twice.
+- **Setup UI `401` storage preservation and delta Envars saves:** Expired sessions (`401`) now clear only AlphaClaw server caches and member-owned drafts/outbox instead of calling `window.localStorage.clear()`, preserving same-origin `/openclaw` Control UI state, UI preferences, and unrelated origin keys. Saving in Envars now sends only changed, added, or explicitly deleted keys through batch `PATCH /api/env` (failing closed on unreadable `.env`) so secrets added concurrently (for example through Secret Drop or Connect Slack) are never overwritten.
 ## [0.10.366] - 2026-12-01
 
 File-browser secret checks now cover OpenClaw 2026.11 SQLite stores and symlinks, Team Mode chat and session lists are restricted to admins, cross-process SQLite readers wait on locks instead of failing immediately, and Codex runtime model migration reads OpenClaw's shared state database.

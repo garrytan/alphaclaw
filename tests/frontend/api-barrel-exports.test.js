@@ -149,6 +149,7 @@ const kExpectedApiExports = [
   "openRelayConsentWindow",
   "overrideRequiredPlugins",
   "patchEnvVar",
+  "patchEnvVars",
   "reapplyAutotune",
   "refreshModels",
   "rejectDevice",
@@ -239,7 +240,7 @@ describe("api.js barrel", () => {
   it("re-exports exactly the pre-split export set", async () => {
     const api = await import("../../lib/public/js/lib/api.js");
     expect(Object.keys(api).sort()).toEqual(kExpectedApiExports);
-    expect(kExpectedApiExports).toHaveLength(228);
+    expect(kExpectedApiExports).toHaveLength(229);
   });
 
   it("keeps the envelope parsers internal to the api modules", async () => {

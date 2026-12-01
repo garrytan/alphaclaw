@@ -235,6 +235,26 @@ describe("frontend/api", () => {
     );
   });
 
+  it("patchEnvVars sends PATCH /api/env with delta changes and surfaces errors", async () => {
+    const changes = [{ key: "FOO", value: "bar" }, { key: "OLD", delete: true }];
+    global.fetch.mockResolvedValueOnce(mockJsonResponse(200, { ok: true, changed: true }));
+    const api = await loadApiModule();
+
+    const result = await api.patchEnvVars(changes);
+    expect(global.fetch).toHaveBeenCalledWith(
+      "/api/env",
+      expect.objectContaining({
+        method: "PATCH",
+        body: JSON.stringify({ changes }),
+        headers: expect.any(Headers),
+      }),
+    );
+    expect(result).toEqual({ ok: true, changed: true });
+
+    global.fetch.mockResolvedValueOnce(mockJsonResponse(400, { ok: false, error: "PORT is reserved" }));
+    await expect(api.patchEnvVars([{ key: "PORT", value: "1" }])).rejects.toThrow("PORT is reserved");
+  });
+
   it("fetchOnboardStatus rejects on a JSON-bodied 5xx instead of resolving it as data (F141)", async () => {
     // A proxy 502 / the server's JSON error middleware used to resolve as
     // `{ error }`, which the shell read as `onboarded: false` — dropping an
@@ -1401,6 +1421,52 @@ describe("frontend/api behaviors", () => {
     const api = await loadApiModule();
 
     await expect(api.fetchStatus()).rejects.toThrow("Unauthorized");
+    expect(window.location.href).toBe("/setup");
+  });
+
+  it("on 401 clears AlphaClaw server caches and member drafts/outbox while preserving Control UI storage and UI preferences", async () => {
+    const entries = new Map([
+      ["openclaw.control.settings.v1", '{"theme":"dark"}'],
+      ["other.app.key", "keep-me"],
+      ["alphaclaw.browse.draft.notes.md", "unsaved edits"],
+      ["alphaclaw.browse.draftIndex", '["notes.md"]'],
+      ["alphaclaw.chat.sessionDrafts", '{"main":"draft msg"}'],
+      ["alphaclaw.chat.sendOutbox", '[{"id":"1","text":"queued"}]'],
+      ["alphaclaw.ui.theme", "dark"],
+      ["alphaclaw.ui.settings", '{"compact":true}'],
+      ["alphaclaw.agent.sessionsCache.v4", "stale-sessions"],
+      ["alphaclaw.features.openAiCompatApi.enabled", "true"],
+      ["alphaclaw.telegram.workspaceCache", "stale-default"],
+      ["alphaclaw.telegram.workspaceCache.work", "stale-work"],
+    ]);
+    const clearSpy = vi.fn();
+    global.window.localStorage = {
+      get length() {
+        return entries.size;
+      },
+      key: (index) => Array.from(entries.keys())[index] ?? null,
+      getItem: (k) => entries.get(k) ?? null,
+      setItem: (k, v) => entries.set(k, String(v)),
+      removeItem: (k) => entries.delete(k),
+      clear: clearSpy,
+    };
+    global.fetch.mockResolvedValue(mockJsonResponse(401, {}));
+    const api = await loadApiModule();
+
+    await expect(api.fetchStatus()).rejects.toThrow("Unauthorized");
+    expect(clearSpy).not.toHaveBeenCalled();
+    expect(entries.has("alphaclaw.agent.sessionsCache.v4")).toBe(false);
+    expect(entries.has("alphaclaw.features.openAiCompatApi.enabled")).toBe(false);
+    expect(entries.has("alphaclaw.telegram.workspaceCache")).toBe(false);
+    expect(entries.has("alphaclaw.telegram.workspaceCache.work")).toBe(false);
+    expect(entries.has("alphaclaw.browse.draft.notes.md")).toBe(false);
+    expect(entries.has("alphaclaw.browse.draftIndex")).toBe(false);
+    expect(entries.has("alphaclaw.chat.sessionDrafts")).toBe(false);
+    expect(entries.has("alphaclaw.chat.sendOutbox")).toBe(false);
+    expect(entries.get("openclaw.control.settings.v1")).toBe('{"theme":"dark"}');
+    expect(entries.get("other.app.key")).toBe("keep-me");
+    expect(entries.get("alphaclaw.ui.theme")).toBe("dark");
+    expect(entries.get("alphaclaw.ui.settings")).toBe('{"compact":true}');
     expect(window.location.href).toBe("/setup");
   });
 

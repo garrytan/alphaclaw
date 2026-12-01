@@ -32,6 +32,7 @@ const createApp = ({
   openAiCompatApiEnabled = true,
   openAiCompatApiThrottle = null,
   trustedProxyGateway = false,
+  openAiCompatProxyIdleTimeoutMs,
 }) => {
   const app = express();
   const openAiParser = express.json({ limit: openAiJsonLimit });
@@ -56,6 +57,9 @@ const createApp = ({
     oauthCallbackMiddleware: (_req, res) => res.status(204).end(),
     webhookMiddleware: (_req, res) => res.status(204).end(),
     isTrustedProxyGateway: () => trustedProxyGateway,
+    ...(openAiCompatProxyIdleTimeoutMs !== undefined
+      ? { openAiCompatProxyIdleTimeoutMs }
+      : {}),
   });
   return app;
 };
@@ -969,6 +973,363 @@ describe("server/routes/proxy gateway passthrough body handling", () => {
           },
         }),
       ).not.toThrow();
+    });
+  });
+
+  describe("/v1/* disconnect abort and idle timeout", () => {
+    let upstream;
+    let proxyServer;
+
+    afterEach(async () => {
+      if (proxyServer) {
+        await close(proxyServer);
+        proxyServer = null;
+      }
+      if (upstream) {
+        await close(upstream);
+        upstream = null;
+      }
+    });
+
+    it("destroys the upstream /v1 request immediately when the client disconnects mid-stream", async () => {
+      let upstreamClosedResolve;
+      const upstreamClosed = new Promise((resolve) => {
+        upstreamClosedResolve = resolve;
+      });
+      upstream = http.createServer((req, res) => {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write("data: hello\n\n");
+        req.on("close", () => upstreamClosedResolve(true));
+        res.on("close", () => upstreamClosedResolve(true));
+      });
+      const upstreamPort = await listen(upstream);
+      const app = createApp({ gatewayUrl: `http://127.0.0.1:${upstreamPort}` });
+      proxyServer = http.createServer(app);
+      const proxyPort = await listen(proxyServer);
+
+      await new Promise((resolve) => {
+        const clientReq = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: proxyPort,
+            path: "/v1/chat/completions",
+            method: "POST",
+            headers: {
+              Authorization: "Bearer gateway-token",
+              "Content-Type": "application/json",
+            },
+          },
+          (clientRes) => {
+            clientRes.once("data", () => {
+              clientReq.destroy();
+              resolve();
+            });
+          },
+        );
+        clientReq.on("error", () => {});
+        clientReq.end(JSON.stringify({ model: "openclaw/default", stream: true }));
+      });
+
+      const closed = await Promise.race([
+        upstreamClosed,
+        new Promise((resolve) => setTimeout(() => resolve(false), 1500)),
+      ]);
+      expect(closed).toBe(true);
+    });
+
+    it("returns 504 when a hung /v1 upstream exceeds the idle timeout before sending headers", async () => {
+      const openSockets = new Set();
+      upstream = http.createServer((_req, res) => {
+        openSockets.add(res.socket);
+      });
+      const upstreamPort = await listen(upstream);
+      const app = createApp({
+        gatewayUrl: `http://127.0.0.1:${upstreamPort}`,
+        openAiCompatProxyIdleTimeoutMs: 80,
+      });
+
+      const res = await request(app)
+        .post("/v1/chat/completions")
+        .set("Authorization", "Bearer gateway-token")
+        .send({ model: "openclaw/default" });
+
+      expect(res.status).toBe(504);
+      expect(res.body).toEqual({ error: "Gateway timed out" });
+      for (const sock of openSockets) sock.destroy();
+    });
+
+    it("tears down a stalled /v1 stream after headers when the idle timeout elapses", async () => {
+      const openSockets = new Set();
+      upstream = http.createServer((_req, res) => {
+        openSockets.add(res.socket);
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write("data: chunk-1\n\n");
+      });
+      const upstreamPort = await listen(upstream);
+      const app = createApp({
+        gatewayUrl: `http://127.0.0.1:${upstreamPort}`,
+        openAiCompatProxyIdleTimeoutMs: 80,
+      });
+      proxyServer = http.createServer(app);
+      const proxyPort = await listen(proxyServer);
+
+      const outcome = await new Promise((resolve) => {
+        let received = "";
+        const clientReq = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: proxyPort,
+            path: "/v1/chat/completions",
+            method: "POST",
+            headers: {
+              Authorization: "Bearer gateway-token",
+              "Content-Type": "application/json",
+            },
+          },
+          (clientRes) => {
+            clientRes.on("data", (chunk) => {
+              received += chunk.toString("utf8");
+            });
+            clientRes.on("aborted", () => resolve({ closed: true, received }));
+            clientRes.on("close", () => resolve({ closed: true, received }));
+            clientRes.on("error", () => resolve({ closed: true, received }));
+          },
+        );
+        clientReq.on("error", () => resolve({ closed: true, received }));
+        clientReq.end(JSON.stringify({ model: "openclaw/default", stream: true }));
+      });
+
+      expect(outcome.closed).toBe(true);
+      expect(outcome.received).toContain("data: chunk-1");
+      for (const sock of openSockets) sock.destroy();
+    });
+
+    it("flushes streaming response headers immediately so a stalled headers-only upstream does not send 504 JSON under text/event-stream", async () => {
+      const openSockets = new Set();
+      upstream = http.createServer((_req, res) => {
+        openSockets.add(res.socket);
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.flushHeaders();
+      });
+      const upstreamPort = await listen(upstream);
+      const app = createApp({
+        gatewayUrl: `http://127.0.0.1:${upstreamPort}`,
+        openAiCompatProxyIdleTimeoutMs: 80,
+      });
+      proxyServer = http.createServer(app);
+      const proxyPort = await listen(proxyServer);
+
+      const outcome = await new Promise((resolve) => {
+        let status = null;
+        let contentType = null;
+        let received = "";
+        const clientReq = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: proxyPort,
+            path: "/v1/chat/completions",
+            method: "POST",
+            headers: {
+              Authorization: "Bearer gateway-token",
+              "Content-Type": "application/json",
+            },
+          },
+          (clientRes) => {
+            status = clientRes.statusCode;
+            contentType = clientRes.headers["content-type"];
+            clientRes.on("data", (chunk) => {
+              received += chunk.toString("utf8");
+            });
+            clientRes.on("aborted", () => resolve({ closed: true, status, contentType, received }));
+            clientRes.on("close", () => resolve({ closed: true, status, contentType, received }));
+            clientRes.on("error", () => resolve({ closed: true, status, contentType, received }));
+          },
+        );
+        clientReq.on("error", () => resolve({ closed: true, status, contentType, received }));
+        clientReq.end(JSON.stringify({ model: "openclaw/default", stream: true }));
+      });
+
+      expect(outcome.closed).toBe(true);
+      expect(outcome.status).toBe(200);
+      expect(outcome.contentType).toContain("text/event-stream");
+      expect(outcome.received).not.toContain("Gateway timed out");
+      for (const sock of openSockets) sock.destroy();
+    });
+
+    it("unpipes and destroys upstream/response cleanly without ERR_STREAM_WRITE_AFTER_END when upstream sends malformed chunks after headers", async () => {
+      const net = require("net");
+      const rawUpstream = net.createServer((socket) => {
+        socket.once("data", () => {
+          socket.end(
+            "HTTP/1.1 200 OK\r\n" +
+              "Content-Type: text/event-stream\r\n" +
+              "Transfer-Encoding: chunked\r\n\r\n" +
+              "5\r\nhello\r\nZZZZ\r\n",
+          );
+        });
+      });
+      await new Promise((resolve) => rawUpstream.listen(0, "127.0.0.1", resolve));
+      const rawPort = rawUpstream.address().port;
+      const app = createApp({ gatewayUrl: `http://127.0.0.1:${rawPort}` });
+      proxyServer = http.createServer(app);
+      const proxyPort = await listen(proxyServer);
+
+      const uncaught = [];
+      const onUncaught = (err) => uncaught.push(err);
+      process.on("uncaughtException", onUncaught);
+      try {
+        const result = await new Promise((resolve) => {
+          const clientReq = http.request(
+            {
+              hostname: "127.0.0.1",
+              port: proxyPort,
+              path: "/v1/chat/completions",
+              method: "POST",
+              headers: {
+                Authorization: "Bearer gateway-token",
+                "Content-Type": "application/json",
+              },
+            },
+            (clientRes) => {
+              let errored = false;
+              let aborted = false;
+              clientRes.on("data", () => {});
+              clientRes.on("aborted", () => {
+                aborted = true;
+              });
+              clientRes.on("error", () => {
+                errored = true;
+              });
+              clientRes.on("close", () =>
+                resolve({
+                  complete: clientRes.complete,
+                  aborted,
+                  errored,
+                }),
+              );
+            },
+          );
+          clientReq.on("error", () => resolve({ complete: false, aborted: true, errored: true }));
+          clientReq.end(JSON.stringify({ model: "openclaw/default", stream: true }));
+        });
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(uncaught).toEqual([]);
+        expect(result.complete).toBe(false);
+      } finally {
+        process.off("uncaughtException", onUncaught);
+        await new Promise((resolve) => rawUpstream.close(resolve));
+      }
+    });
+
+    it("does not invoke upstream /v1 request when client response is already destroyed before dispatch", () => {
+      const requestSpy = vi.spyOn(http, "request").mockImplementation(() => {
+        throw new Error("should not call upstream");
+      });
+      try {
+        const routes = [];
+        const fakeApp = {
+          all: (p, ...handlers) => routes.push({ p, handler: handlers.at(-1) }),
+          use: () => {},
+          get: () => {},
+          post: () => {},
+        };
+        registerProxyRoutes({
+          app: fakeApp,
+          proxy: { web: vi.fn() },
+          getGatewayUrl: () => "http://127.0.0.1:18789",
+          getGatewayToken: () => "gateway-token",
+          isOpenAiCompatApiEnabled: () => true,
+          SETUP_API_PREFIXES: [],
+          requireAuth: (_req, _res, next) => next(),
+          oauthCallbackMiddleware: () => {},
+          webhookMiddleware: () => {},
+        });
+        const v1Route = routes.find(
+          (r) => r.p instanceof RegExp && r.p.test("/v1/chat/completions"),
+        );
+        expect(v1Route).toBeTruthy();
+        const req = {
+          method: "POST",
+          url: "/v1/chat/completions",
+          originalUrl: "/v1/chat/completions",
+          headers: { authorization: "Bearer gateway-token" },
+          body: { model: "openclaw/default" },
+          destroyed: false,
+          socket: { remoteAddress: "127.0.0.1" },
+        };
+        const res = {
+          destroyed: true,
+          writableEnded: false,
+          status: vi.fn(() => res),
+          json: vi.fn(),
+          on: vi.fn(),
+        };
+        v1Route.handler(req, res);
+        expect(requestSpy).not.toHaveBeenCalled();
+      } finally {
+        requestSpy.mockRestore();
+      }
+    });
+
+    it.each([
+      ["gzip", (buf) => zlib.gzipSync(buf)],
+      ["deflate", (buf) => zlib.deflateSync(buf)],
+    ])("forwards %s-compressed JSON POST /v1/chat/completions after express.json() drains req", async (encoding, compress) => {
+      let receivedBody = null;
+      const upstream = http.createServer((req, res) => {
+        const chunks = [];
+        req.on("data", (chunk) => chunks.push(chunk));
+        req.on("end", () => {
+          receivedBody = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, echoed: receivedBody.model }));
+        });
+      });
+      const upstreamPort = await listen(upstream);
+      try {
+        const app = createApp({ gatewayUrl: `http://127.0.0.1:${upstreamPort}` });
+        proxyServer = http.createServer(app);
+        const proxyPort = await listen(proxyServer);
+
+        const payload = compress(Buffer.from(JSON.stringify({ model: "openclaw/default", messages: [] }), "utf8"));
+        const response = await new Promise((resolve, reject) => {
+          const clientReq = http.request(
+            {
+              hostname: "127.0.0.1",
+              port: proxyPort,
+              path: "/v1/chat/completions",
+              method: "POST",
+              headers: {
+                Authorization: "Bearer gateway-token",
+                "Content-Type": "application/json",
+                "Content-Encoding": encoding,
+                "Content-Length": payload.length,
+              },
+            },
+            (clientRes) => {
+              const chunks = [];
+              clientRes.on("data", (chunk) => chunks.push(chunk));
+              clientRes.on("end", () =>
+                resolve({
+                  status: clientRes.statusCode,
+                  body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+                }),
+              );
+            },
+          );
+          clientReq.setTimeout(5000, () => {
+            clientReq.destroy(new Error("Request hung"));
+          });
+          clientReq.on("error", reject);
+          clientReq.end(payload);
+        });
+
+        expect(response.status).toBe(200);
+        expect(response.body).toEqual({ ok: true, echoed: "openclaw/default" });
+        expect(receivedBody).toEqual({ model: "openclaw/default", messages: [] });
+      } finally {
+        await close(upstream);
+      }
     });
   });
 });

@@ -458,6 +458,7 @@ describe("server/routes/pairings", () => {
         null,
         2,
       ),
+      { mode: 0o600 },
     );
   });
 
@@ -1106,6 +1107,7 @@ describe("server/routes/pairings", () => {
     expect(fsModule.writeFileSync).toHaveBeenCalledWith(
       "/tmp/openclaw/credentials/telegram-pairing.json",
       JSON.stringify({ version: 1, requests: [] }, null, 2),
+      { mode: 0o600 },
     );
   });
 

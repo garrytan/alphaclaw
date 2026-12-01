@@ -497,4 +497,35 @@ describe("server/env", { retry: 0 }, () => {
       ),
     ).toHaveLength(1);
   });
+
+  it("stopEnvWatcher unwatches the .env file and cancels any pending debounced reload", () => {
+    vi.useFakeTimers();
+    fs.writeFileSync(path.join(tmpDir, ".env"), "OPENAI_API_KEY=initial\n");
+    const env = loadEnvModule(tmpDir);
+    let watchHandler = null;
+    const watchSpy = vi
+      .spyOn(fs, "watchFile")
+      .mockImplementation((_filePath, _options, handler) => {
+        watchHandler = handler;
+      });
+    const unwatchSpy = vi
+      .spyOn(fs, "unwatchFile")
+      .mockImplementation(() => {});
+
+    env.startEnvWatcher();
+    expect(watchSpy).toHaveBeenCalledTimes(1);
+
+    fs.writeFileSync(path.join(tmpDir, ".env"), "OPENAI_API_KEY=changed\n");
+    watchHandler();
+    env.stopEnvWatcher();
+
+    expect(unwatchSpy).toHaveBeenCalledTimes(1);
+    expect(unwatchSpy).toHaveBeenCalledWith(
+      path.join(tmpDir, ".env"),
+      watchHandler,
+    );
+
+    vi.advanceTimersByTime(1000);
+    expect(process.env.OPENAI_API_KEY).toBeUndefined();
+  });
 });

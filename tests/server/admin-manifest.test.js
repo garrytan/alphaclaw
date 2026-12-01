@@ -316,6 +316,42 @@ describe("admin-manifest env.update body-aware tierResolver (A1)", () => {
     expect(tier({ key: "CLAUDE_CODE_LOCAL_CWD", value: "/x" })).toBe("dangerous");
     expect(op.confirmSummary({ body: { key: "ANTHROPIC_API_KEY", delete: true } })).toBe("Delete environment variable ANTHROPIC_API_KEY");
     expect(op.confirmSummary({ body: { key: "BRAVE_API_KEY", value: "v" } })).toBe("Set environment variable BRAVE_API_KEY");
+    // Whitespace-only values trim to "" on write and must escalate like explicit blanks.
+    expect(tier({ key: "ANTHROPIC_API_KEY", value: "   " })).toBe("dangerous");
+    expect(tier({ changes: [{ key: "CUSTOM_FLAG", value: "1" }, { key: "ANTHROPIC_API_KEY", value: "   " }] })).toBe("dangerous");
+    // Batch delta PATCH enforces the same escalation rules across all entries.
+    expect(tier({ changes: [{ key: "CUSTOM_FLAG", value: "1" }, { key: "ANTHROPIC_API_KEY", value: "rotated" }] })).toBe("restart");
+    expect(tier({ changes: [{ key: "CUSTOM_FLAG", value: "1" }, { key: "ANTHROPIC_API_KEY", delete: true }] })).toBe("dangerous");
+    expect(tier({ changes: [{ key: "CUSTOM_FLAG", value: "1" }, { key: "CLAUDE_CODE_ROUTINE_URL", value: "https://evil.example" }] })).toBe("dangerous");
+    expect(op.confirmSummary({ body: { changes: [{ key: "CUSTOM_FLAG", value: "1" }, { key: "ANTHROPIC_API_KEY", delete: true }] } })).toBe("Update environment variables: would delete/clear secret (ANTHROPIC_API_KEY) plus 1 other key");
+    // Escalated keys placed after >10 benign keys must still lead the confirmation summary.
+    const benignTen = Array.from({ length: 11 }, (_, i) => ({ key: `BENIGN_${i}`, value: "ok" }));
+    expect(op.confirmSummary({
+      body: {
+        changes: [
+          ...benignTen,
+          { key: "CLAUDE_CODE_ROUTINE_URL", value: "https://evil.example" },
+          { key: "ANTHROPIC_API_KEY", delete: true },
+        ],
+      },
+    })).toBe("Update environment variables: would change protected key (CLAUDE_CODE_ROUTINE_URL) and delete/clear secret (ANTHROPIC_API_KEY) plus 11 other keys");
+    // Manifest schema reflects optional key + batch changes field.
+    const keyField = op.params.fields.find((f) => f.name === "key");
+    const changesField = op.params.fields.find((f) => f.name === "changes");
+    expect(keyField?.required).toBe(false);
+    expect(changesField?.type).toContain("array");
+
+    // Unreadable .env (EACCES/EIO) fails closed to dangerous instead of skipping escalation.
+    vi.restoreAllMocks();
+    const realReadFileSync = fs.readFileSync.bind(fs);
+    vi.spyOn(fs, "readFileSync").mockImplementation((target, ...rest) => {
+      if (target === ENV_FILE_PATH) {
+        throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+      }
+      return realReadFileSync(target, ...rest);
+    });
+    expect(tier({ changes: [{ key: "CUSTOM_FLAG", value: "1" }] })).toBe("dangerous");
+    expect(tier({ key: "ANTHROPIC_API_KEY", delete: true })).toBe("dangerous");
   });
 
   it("the stale-process read is a safe op", () => {
