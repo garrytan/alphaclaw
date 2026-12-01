@@ -98,6 +98,63 @@ describe("PATCH /api/env", () => {
     expect(deps.writeEnvFile).not.toHaveBeenCalled();
   });
 
+  it("applies batch delta changes atomically while preserving concurrently added secrets", async () => {
+    const deps = createDeps([
+      { key: "FOO", value: "1" },
+      { key: "REMOVE_ME", value: "x" },
+      { key: "SLACK_USER_TOKEN_YC", value: "xoxp-live-token" },
+      { key: "NEW_SECRET", value: "drop-secret" },
+    ]);
+    const res = await request(createApp(deps)).patch("/api/env").send({
+      changes: [
+        { key: "FOO", value: "2" },
+        { key: "ADDED_KEY", value: "hello" },
+        { key: "REMOVE_ME", delete: true },
+      ],
+    });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ ok: true, changed: true });
+    expect(deps.writeEnvFile).toHaveBeenCalledTimes(1);
+    expect(deps.writeEnvFile).toHaveBeenCalledWith([
+      { key: "SLACK_USER_TOKEN_YC", value: "xoxp-live-token" },
+      { key: "NEW_SECRET", value: "drop-secret" },
+      { key: "FOO", value: "2" },
+      { key: "ADDED_KEY", value: "hello" },
+    ]);
+  });
+
+  it("rejects batch delta changes atomically when any entry is invalid, reserved, or unwritable", async () => {
+    const deps = createDeps([{ key: "FOO", value: "1" }]);
+    const app = createApp(deps);
+
+    const badShape = await request(app).patch("/api/env").send({ changes: "not-array" });
+    expect(badShape.status).toBe(400);
+
+    const withReserved = await request(app).patch("/api/env").send({
+      changes: [
+        { key: "FOO", value: "2" },
+        { key: "PORT", value: "9999" },
+      ],
+    });
+    expect(withReserved.status).toBe(400);
+    expect(withReserved.body.error).toContain("PORT is reserved");
+
+    const withLineBreak = await request(app).patch("/api/env").send({
+      changes: [
+        { key: "FOO", value: "2" },
+        { key: "BAD_VAL", value: "line1\nline2" },
+      ],
+    });
+    expect(withLineBreak.status).toBe(400);
+    expect(deps.writeEnvFile).not.toHaveBeenCalled();
+
+    const empty = await request(app).patch("/api/env").send({ changes: [] });
+    expect(empty.status).toBe(200);
+    expect(empty.body).toEqual({ ok: true, changed: false, restartRequired: false });
+    expect(deps.writeEnvFile).not.toHaveBeenCalled();
+  });
+
   it.each([
     [{}, "Missing key"],
     [{ key: 7, value: "x" }, "Missing key"],

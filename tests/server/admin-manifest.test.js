@@ -316,6 +316,11 @@ describe("admin-manifest env.update body-aware tierResolver (A1)", () => {
     expect(tier({ key: "CLAUDE_CODE_LOCAL_CWD", value: "/x" })).toBe("dangerous");
     expect(op.confirmSummary({ body: { key: "ANTHROPIC_API_KEY", delete: true } })).toBe("Delete environment variable ANTHROPIC_API_KEY");
     expect(op.confirmSummary({ body: { key: "BRAVE_API_KEY", value: "v" } })).toBe("Set environment variable BRAVE_API_KEY");
+    // Batch delta PATCH enforces the same escalation rules across all entries.
+    expect(tier({ changes: [{ key: "CUSTOM_FLAG", value: "1" }, { key: "ANTHROPIC_API_KEY", value: "rotated" }] })).toBe("restart");
+    expect(tier({ changes: [{ key: "CUSTOM_FLAG", value: "1" }, { key: "ANTHROPIC_API_KEY", delete: true }] })).toBe("dangerous");
+    expect(tier({ changes: [{ key: "CUSTOM_FLAG", value: "1" }, { key: "CLAUDE_CODE_ROUTINE_URL", value: "https://evil.example" }] })).toBe("dangerous");
+    expect(op.confirmSummary({ body: { changes: [{ key: "CUSTOM_FLAG", value: "1" }, { key: "ANTHROPIC_API_KEY", delete: true }] } })).toBe("Update 2 environment variables (CUSTOM_FLAG, ANTHROPIC_API_KEY)");
   });
 
   it("the stale-process read is a safe op", () => {

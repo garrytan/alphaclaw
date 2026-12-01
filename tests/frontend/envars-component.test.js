@@ -43,6 +43,7 @@ vi.mock("preact/hooks", () => {
 
 vi.mock("../../lib/public/js/lib/api.js", () => ({
   fetchEnvVars: vi.fn(),
+  patchEnvVars: vi.fn(),
   saveEnvVars: vi.fn(),
   fetchOpenclawCapabilities: vi.fn(),
 }));
@@ -60,9 +61,9 @@ import * as preactHooks from "preact/hooks";
 import { useCachedFetch } from "../../lib/public/js/hooks/use-cached-fetch.js";
 import { ActionButton } from "../../lib/public/js/components/action-button.js";
 import { InlineErrorChip } from "../../lib/public/js/components/inline-error-chip.js";
-import { Envars } from "../../lib/public/js/components/envars.js";
+import { Envars, computeEnvVarChanges } from "../../lib/public/js/components/envars.js";
 import { EnvarsStaleProcesses } from "../../lib/public/js/components/envars-stale-processes.js";
-import { saveEnvVars } from "../../lib/public/js/lib/api.js";
+import { patchEnvVars } from "../../lib/public/js/lib/api.js";
 import { showToast } from "../../lib/public/js/components/toast.js";
 
 const harness = preactHooks.__harness;
@@ -193,7 +194,7 @@ describe("frontend/envars component", () => {
         { pid: 202, command: "worker.js", gateway: false, state: "differs" },
       ] }],
     };
-    saveEnvVars.mockResolvedValue({
+    patchEnvVars.mockResolvedValue({
       ok: true,
       changed: true,
       restartRequired: true,
@@ -201,9 +202,33 @@ describe("frontend/envars component", () => {
       staleProcesses,
     });
 
+    renderEnvars();
+    for (const effect of [...harness.effects]) {
+      try {
+        effect?.();
+      } catch {}
+    }
     let tree = renderEnvars();
+    const keyInput = collectNodes(tree).find(
+      (vnode) => vnode.type === "input" && vnode.props.placeholder === "KEY",
+    );
+    const valueInput = collectNodes(tree).find(
+      (vnode) => vnode.type === "input" && vnode.props.placeholder === "value",
+    );
+    (keyInput.props.oninput || keyInput.props.onInput)({ target: { value: "FOO" } });
+    (valueInput.props.oninput || valueInput.props.onInput)({ target: { value: "2" } });
+    tree = renderEnvars();
+    collectNodes(tree)
+      .find(
+        (vnode) =>
+          vnode.type === "button" &&
+          JSON.stringify(vnode.props.children || "").includes("+ Add"),
+      )
+      .props.onclick();
+    tree = renderEnvars();
     const save = findAllByType(tree, ActionButton).find((vnode) => vnode.props.idleLabel === "Save changes");
     await save.props.onClick();
+    expect(patchEnvVars).toHaveBeenCalledWith([{ key: "FOO", value: "2" }]);
     expect(showToast).toHaveBeenCalledWith("PORT is reserved and was not saved.", "warning");
 
     tree = renderEnvars();
@@ -335,5 +360,27 @@ describe("frontend/envars component", () => {
     expect(showToast).toHaveBeenLastCalledWith("NPM_TOKEN is deployment-only: set it in the deployment environment, not here", "error");
     add("PORT");
     expect(showToast).toHaveBeenLastCalledWith("Reserved var can't be added: PORT", "error");
+  });
+
+  it("computeEnvVarChanges sends only edited, added, and explicitly deleted keys so untouched/concurrent keys are never clobbered", () => {
+    const baseline = [
+      { key: "OPENAI_API_KEY", value: "sk-1", editable: true },
+      { key: "BRAVE_API_KEY", value: "", editable: true },
+      { key: "CUSTOM_KEEP", value: "same", editable: true },
+      { key: "CUSTOM_EDIT", value: "old", editable: true },
+      { key: "CUSTOM_DEL", value: "bye", editable: true },
+    ];
+    const current = [
+      { key: "OPENAI_API_KEY", value: "sk-1", editable: true },
+      { key: "BRAVE_API_KEY", value: "", editable: true },
+      { key: "CUSTOM_KEEP", value: "same", editable: true },
+      { key: "CUSTOM_EDIT", value: "new", editable: true },
+      { key: "CUSTOM_ADD", value: "fresh", editable: true },
+    ];
+    expect(computeEnvVarChanges(baseline, current)).toEqual([
+      { key: "CUSTOM_EDIT", value: "new" },
+      { key: "CUSTOM_ADD", value: "fresh" },
+      { key: "CUSTOM_DEL", delete: true },
+    ]);
   });
 });

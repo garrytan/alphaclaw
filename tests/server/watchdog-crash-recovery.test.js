@@ -403,4 +403,32 @@ describe("watchdog retained crash recovery", () => {
     expect(launch).toHaveBeenCalledTimes(1);
     expect(watchdog.getStatus().crashCountInWindow).toBe(0);
   });
+
+  it("stop() cancels pending crash_loop_retry timers so no repair runs after shutdown", async () => {
+    vi.stubEnv("WATCHDOG_AUTO_REPAIR", "true");
+    const { lock, events } = setup();
+    // Hold the lifecycle lock so the crash-loop auto-repair skips with
+    // operation_in_progress and arms the 2s crash_loop_retry timer.
+    const release = lock.tryAcquire("env_sync");
+    try {
+      for (let i = 0; i < 4; i += 1) {
+        watchdog.onGatewayLaunch({ startedAt: Date.now() - 1000, pid: 100 + i, generation: i + 1 });
+        watchdog.onGatewayExit({ code: 1, expectedExit: false, pid: 100 + i, generation: i + 1 });
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      expect(watchdog.getStatus().lifecycle).toBe("crash_loop");
+
+      await watchdog.stop();
+      release();
+      events.mockClear();
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      const retryEvents = events.mock.calls
+        .map(([e]) => e)
+        .filter((e) => e?.source === "crash_loop_retry");
+      expect(retryEvents).toEqual([]);
+    } finally {
+      release();
+    }
+  });
 });

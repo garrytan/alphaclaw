@@ -32,6 +32,7 @@ const createApp = ({
   openAiCompatApiEnabled = true,
   openAiCompatApiThrottle = null,
   trustedProxyGateway = false,
+  openAiCompatProxyIdleTimeoutMs,
 }) => {
   const app = express();
   const openAiParser = express.json({ limit: openAiJsonLimit });
@@ -56,6 +57,9 @@ const createApp = ({
     oauthCallbackMiddleware: (_req, res) => res.status(204).end(),
     webhookMiddleware: (_req, res) => res.status(204).end(),
     isTrustedProxyGateway: () => trustedProxyGateway,
+    ...(openAiCompatProxyIdleTimeoutMs !== undefined
+      ? { openAiCompatProxyIdleTimeoutMs }
+      : {}),
   });
   return app;
 };
@@ -969,6 +973,135 @@ describe("server/routes/proxy gateway passthrough body handling", () => {
           },
         }),
       ).not.toThrow();
+    });
+  });
+
+  describe("/v1/* disconnect abort and idle timeout", () => {
+    let upstream;
+    let proxyServer;
+
+    afterEach(async () => {
+      if (proxyServer) {
+        await close(proxyServer);
+        proxyServer = null;
+      }
+      if (upstream) {
+        await close(upstream);
+        upstream = null;
+      }
+    });
+
+    it("destroys the upstream /v1 request immediately when the client disconnects mid-stream", async () => {
+      let upstreamClosedResolve;
+      const upstreamClosed = new Promise((resolve) => {
+        upstreamClosedResolve = resolve;
+      });
+      upstream = http.createServer((req, res) => {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write("data: hello\n\n");
+        req.on("close", () => upstreamClosedResolve(true));
+        res.on("close", () => upstreamClosedResolve(true));
+      });
+      const upstreamPort = await listen(upstream);
+      const app = createApp({ gatewayUrl: `http://127.0.0.1:${upstreamPort}` });
+      proxyServer = http.createServer(app);
+      const proxyPort = await listen(proxyServer);
+
+      await new Promise((resolve) => {
+        const clientReq = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: proxyPort,
+            path: "/v1/chat/completions",
+            method: "POST",
+            headers: {
+              Authorization: "Bearer gateway-token",
+              "Content-Type": "application/json",
+            },
+          },
+          (clientRes) => {
+            clientRes.once("data", () => {
+              clientReq.destroy();
+              resolve();
+            });
+          },
+        );
+        clientReq.on("error", () => {});
+        clientReq.end(JSON.stringify({ model: "openclaw/default", stream: true }));
+      });
+
+      const closed = await Promise.race([
+        upstreamClosed,
+        new Promise((resolve) => setTimeout(() => resolve(false), 1500)),
+      ]);
+      expect(closed).toBe(true);
+    });
+
+    it("returns 504 when a hung /v1 upstream exceeds the idle timeout before sending headers", async () => {
+      const openSockets = new Set();
+      upstream = http.createServer((_req, res) => {
+        openSockets.add(res.socket);
+      });
+      const upstreamPort = await listen(upstream);
+      const app = createApp({
+        gatewayUrl: `http://127.0.0.1:${upstreamPort}`,
+        openAiCompatProxyIdleTimeoutMs: 80,
+      });
+
+      const res = await request(app)
+        .post("/v1/chat/completions")
+        .set("Authorization", "Bearer gateway-token")
+        .send({ model: "openclaw/default" });
+
+      expect(res.status).toBe(504);
+      expect(res.body).toEqual({ error: "Gateway timed out" });
+      for (const sock of openSockets) sock.destroy();
+    });
+
+    it("tears down a stalled /v1 stream after headers when the idle timeout elapses", async () => {
+      const openSockets = new Set();
+      upstream = http.createServer((_req, res) => {
+        openSockets.add(res.socket);
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write("data: chunk-1\n\n");
+      });
+      const upstreamPort = await listen(upstream);
+      const app = createApp({
+        gatewayUrl: `http://127.0.0.1:${upstreamPort}`,
+        openAiCompatProxyIdleTimeoutMs: 80,
+      });
+      proxyServer = http.createServer(app);
+      const proxyPort = await listen(proxyServer);
+
+      const outcome = await new Promise((resolve) => {
+        let received = "";
+        const clientReq = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: proxyPort,
+            path: "/v1/chat/completions",
+            method: "POST",
+            headers: {
+              Authorization: "Bearer gateway-token",
+              "Content-Type": "application/json",
+            },
+          },
+          (clientRes) => {
+            clientRes.on("data", (chunk) => {
+              received += chunk.toString("utf8");
+            });
+            clientRes.on("aborted", () => resolve({ closed: true, received }));
+            clientRes.on("close", () => resolve({ closed: true, received }));
+            clientRes.on("error", () => resolve({ closed: true, received }));
+          },
+        );
+        clientReq.on("error", () => resolve({ closed: true, received }));
+        clientReq.end(JSON.stringify({ model: "openclaw/default", stream: true }));
+      });
+
+      expect(outcome.closed).toBe(true);
+      expect(outcome.received).toContain("data: chunk-1");
+      for (const sock of openSockets) sock.destroy();
     });
   });
 });
