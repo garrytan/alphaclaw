@@ -623,7 +623,7 @@ describeLive(`LIVE Agent Relay bridge against the ${kCandidateBinDir ? "candidat
   );
 
   it(
-    "routes a delegate reply back to the originating non-relay session, keeps untrusted peers isolated, tags session provenance, and suppresses NO_REPLY placeholders against real OpenClaw and Relaycast",
+    "routes an owner-thread delegate reply back to the originating non-relay session, keeps peers and non-owner delegates isolated, tags session provenance, and suppresses NO_REPLY placeholders against real OpenClaw and Relaycast",
     async () => {
       expect(remoteTool).toBeTruthy();
       const request = require("supertest");
@@ -645,7 +645,7 @@ describeLive(`LIVE Agent Relay bridge against the ${kCandidateBinDir ? "candidat
         threadRoot: outboundId,
       });
 
-      // Before re-granting, remoteBound.agent is a revoked/untrusted peer and must stay isolated on relay-<sender>.
+      // 1. Before re-granting, remoteBound.agent is a revoked/untrusted peer and stays isolated on relay-<sender>.
       const peerReply = await remoteTool("relay_reply", { ...as, message_id: outboundId, text: "ping-90 untrusted reply" });
       expect(peerReply.isError).toBe(false);
       await waitFor(
@@ -655,42 +655,58 @@ describeLive(`LIVE Agent Relay bridge against the ${kCandidateBinDir ? "candidat
       );
       expect(relay.getStore().get(peerReply.data.message_id).sessionKey).toBe("agent:main:relay-" + remoteBound.agent);
 
-      // Re-grant delegate trust: replies now route back to the originating non-relay session.
+      // 2. Plain granted delegate (not owner-thread pinned/attested) also stays isolated on relay-<sender>.
       const regranted = await request(remoteApp).post("/api/relay/remote/grants").send({ agent: remoteBound.agent });
       expect(regranted.status).toBe(200);
-
-      const reply = await remoteTool("relay_reply", { ...as, message_id: outboundId, text: "ping-91 reply to origin" });
-      expect(reply.isError).toBe(false);
+      const plainDelegateReply = await remoteTool("relay_reply", { ...as, message_id: outboundId, text: "ping-92 plain delegate reply" });
+      expect(plainDelegateReply.isError).toBe(false);
       await waitFor(
-        async () => relay.getStore().get(reply.data.message_id)?.state === "answered",
+        async () => relay.getStore().get(plainDelegateReply.data.message_id)?.state === "answered",
         180_000,
-        "origin-routed reply answered by real OpenClaw",
+        "non-owner-thread delegate reply settled on relay-<sender>",
       );
-      expect(relay.getStore().get(reply.data.message_id).sessionKey).toBe(kOriginSession);
-      expect(userRowOf(kOriginSession, reply.data.message_id)).not.toBeNull();
-      expect(userRowOf("agent:main:relay-" + remoteBound.agent, reply.data.message_id)).toBeNull();
-      const threadReplies = await repliesOf(boxToken, outboundId);
-      const answeredReply = threadReplies.find((entry) => entry?.metadata?.relay_in_reply_to === reply.data.message_id);
-      expect(answeredReply?.text).toContain("pong-91 from the box");
-      expect(answeredReply?.metadata?.relay_origin_kind).toBe("session");
+      expect(relay.getStore().get(plainDelegateReply.data.message_id).sessionKey).toBe("agent:main:relay-" + remoteBound.agent);
 
-      const repliesBeforeSilent = threadReplies.length;
-      const silent = await remoteTool("relay_reply", { ...as, message_id: outboundId, text: "silent-probe-1 fyi only" });
-      expect(silent.isError).toBe(false);
-      await waitFor(
-        async () => relay.getStore().get(silent.data.message_id)?.state === "answered",
-        180_000,
-        "silent NO_REPLY turn settled in real OpenClaw",
-      );
-      expect(relay.getStore().get(silent.data.message_id)).toMatchObject({
-        sessionKey: kOriginSession,
-        state: "answered",
-        code: "silent_turn",
-        replyMessageId: null,
-      });
-      const afterSilent = await repliesOf(boxToken, outboundId);
-      expect(afterSilent).toHaveLength(repliesBeforeSilent);
-      expect(afterSilent.some((entry) => String(entry?.text || "").includes("finished without a text answer"))).toBe(false);
+      // 3. Pinned owner-thread delegate routes back to the originating non-relay session.
+      const prevConfig = relay.config;
+      relay.config = { ...prevConfig, trustedBindings: [...(prevConfig.trustedBindings || []), remoteBound.agent.toLowerCase()] };
+      try {
+        const reply = await remoteTool("relay_reply", { ...as, message_id: outboundId, text: "ping-91 reply to origin" });
+        expect(reply.isError).toBe(false);
+        await waitFor(
+          async () => relay.getStore().get(reply.data.message_id)?.state === "answered",
+          180_000,
+          "origin-routed reply answered by real OpenClaw",
+        );
+        expect(relay.getStore().get(reply.data.message_id).sessionKey).toBe(kOriginSession);
+        expect(userRowOf(kOriginSession, reply.data.message_id)).not.toBeNull();
+        expect(userRowOf("agent:main:relay-" + remoteBound.agent, reply.data.message_id)).toBeNull();
+        const threadReplies = await repliesOf(boxToken, outboundId);
+        const answeredReply = threadReplies.find((entry) => entry?.metadata?.relay_in_reply_to === reply.data.message_id);
+        expect(answeredReply?.text).toContain("pong-91 from the box");
+        expect(answeredReply?.metadata?.relay_origin_kind).toBe("session");
+        expect(answeredReply?.metadata?.relay_origin_session).toBe(kOriginSession);
+
+        const repliesBeforeSilent = threadReplies.length;
+        const silent = await remoteTool("relay_reply", { ...as, message_id: outboundId, text: "silent-probe-1 fyi only" });
+        expect(silent.isError).toBe(false);
+        await waitFor(
+          async () => relay.getStore().get(silent.data.message_id)?.state === "answered",
+          180_000,
+          "silent NO_REPLY turn settled in real OpenClaw",
+        );
+        expect(relay.getStore().get(silent.data.message_id)).toMatchObject({
+          sessionKey: kOriginSession,
+          state: "answered",
+          code: "silent_turn",
+          replyMessageId: null,
+        });
+        const afterSilent = await repliesOf(boxToken, outboundId);
+        expect(afterSilent).toHaveLength(repliesBeforeSilent);
+        expect(afterSilent.some((entry) => String(entry?.text || "").includes("finished without a text answer"))).toBe(false);
+      } finally {
+        relay.config = prevConfig;
+      }
     },
     kTestTimeoutMs,
   );

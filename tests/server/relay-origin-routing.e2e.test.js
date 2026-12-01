@@ -23,6 +23,7 @@ const kScript = path.resolve(__dirname, "../../scripts/relay-client.mjs");
 const kBoxAgent = "box-agent";
 const kOriginSession = "agent:main:telegram:group:-1001:topic:42";
 const kDelegateAgent = "capy-25cf4e98b5b6";
+const kPlainDelegateAgent = "capy-5566778899aa";
 const kOtherAgent = "capy-998877665544";
 const kOauthClient = "d1df4e9e-8f1b-4520-98f6-2db9ab5d035f";
 const kWebhook = "https://api.capy.ai/webhooks/automations/tok_e2eoriginrouting";
@@ -207,6 +208,7 @@ describe("relay origin routing, provenance, silent suppression and liaison key r
 
     const sharedEngine = createSharedEngine();
     sharedEngine.client.registerAgent(kDelegateAgent, "at_live_delegate");
+    sharedEngine.client.registerAgent(kPlainDelegateAgent, "at_live_plain");
     sharedEngine.client.registerAgent(kOtherAgent, "at_live_other");
     engineServer = await listen(sharedEngine.app);
     const enginePort = engineServer.address().port;
@@ -302,6 +304,16 @@ describe("relay origin routing, provenance, silent suppression and liaison key r
       agentToken: "at_live_delegate",
     });
     relayRemote.createGrant({ agent: kDelegateAgent, tier: "delegate", lanesMax: 3, hourlyCap: 30, actor: "owner" });
+    remoteStore.bindings.upsert({
+      agent: kPlainDelegateAgent,
+      threadId: "thread-plain-delegate",
+      clientId: kOauthClient,
+      webhookUrl: kWebhook,
+      until: Date.now() + 86_400_000,
+      capabilityHash: sha256("arcap_" + kPlainDelegateAgent),
+      agentToken: "at_live_plain",
+    });
+    relayRemote.createGrant({ agent: kPlainDelegateAgent, tier: "delegate", lanesMax: 3, hourlyCap: 30, actor: "owner" });
     remoteStore.bindings.upsert({
       agent: kOtherAgent,
       threadId: "thread-other",
@@ -436,7 +448,38 @@ describe("relay origin routing, provenance, silent suppression and liaison key r
     });
     expect(histMessages.some((m) => m.text.includes("finished without a text answer"))).toBe(false);
 
-    // 6. Cross-peer injection attempt by peer B using peer A's message_id fails closed.
+    // 6. Chat UI history parser attributes origin-routed relay replies to @delegate, never operator "You".
+    const { buildHistoryMessages } = require("../../lib/server/chat/history");
+    const parsedOriginHistory = buildHistoryMessages({ history: { messages: gatewayHistory.get(kOriginSession) || [] } });
+    const firstOriginUser = parsedOriginHistory.messages.find((entry) => entry.role === "user");
+    expect(firstOriginUser?.speaker).toEqual({ kind: "relay", label: "@" + kDelegateAgent });
+    expect(firstOriginUser?.relay?.sender).toBe(kDelegateAgent);
+
+    // 7. Plain non-owner-thread granted delegate stays isolated in relay-<sender> and never receives relay_origin_session.
+    const hookPlain = guardHandlers.before_tool_call(
+      { toolName: "relay__relay_send", params: { to: kPlainDelegateAgent, text: "Status ping to plain delegate" } },
+      { sessionKey: kOriginSession, runId: "origin-run-plain", requester: { channel: "telegram", senderId: "owner-1", senderIsOwner: true } },
+    );
+    const sentPlainRes = await mcpClient.callTool({ name: "relay_send", arguments: hookPlain.params });
+    expect(sentPlainRes.isError).toBeFalsy();
+    const sentPlain = JSON.parse(sentPlainRes.content[0].text);
+    await tick();
+    await flush(20);
+    const plainWake = wakes.find((w) => w.message_id === sentPlain.message_id);
+    expect(plainWake).toMatchObject({ to: kPlainDelegateAgent, origin_kind: "session" });
+    expect(plainWake.origin_session_key).toBeUndefined();
+
+    const plainReply = await relayRemote.ensureOpen().tools.call({
+      clientId: kOauthClient,
+      name: "relay_reply",
+      args: { as: kPlainDelegateAgent, capability: "arcap_" + kPlainDelegateAgent, message_id: sentPlain.message_id, text: "Reply from plain delegate" },
+    });
+    expect(plainReply.isError).toBeFalsy();
+    await tick();
+    expect(gatewaySends.at(-1).sessionKey).toBe(relaySessionKey("main", kPlainDelegateAgent));
+    await endTurn(gatewaySends.at(-1), "Isolated answer for plain delegate");
+
+    // 8. Cross-peer injection attempt by peer B using peer A's message_id fails closed.
     const spoofCli = await runClient(
       ["reply", "--box", boxUrl, "--key-file", keyB.key_file, "--message-id", sent.message_id, "--text", "Injected cross-peer"],
       { HOME: home },
