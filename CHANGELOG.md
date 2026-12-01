@@ -5,16 +5,24 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.363] - 2026-12-01
+## [0.10.364] - 2026-12-01
 
 Stop sending GitHub tokens to npm, lock update and notification URLs to the deployment environment with public HTTPS webhook validation, fix same-origin checks behind reverse proxies, and harden self-updates.
 
 ### Fixed
 - Version checks against `registry.npmjs.org` no longer send `GITHUB_TOKEN` or `GH_TOKEN` in an `Authorization` header. GitHub authorization headers are now attached only to `api.github.com` and `raw.githubusercontent.com` requests.
 - `ALPHACLAW_MANAGED_UPDATE_URL`, `ALPHACLAW_TEMPLATE_REPO_URL`, `ALPHACLAW_TEMPLATE_BRANCH`, `ALPHACLAW_DEPLOYMENT_PROVIDER`, and `ALPHACLAW_NOTIFY_WEBHOOK_URL` are now deployment-environment-only settings, so `.env`, `/api/env`, secret drop, and onboarding imports cannot redirect update tokens or operational alerts.
-- Out-of-band notifications to `ALPHACLAW_NOTIFY_WEBHOOK_URL` now require a public HTTPS URL without embedded credentials, verify that every resolved DNS address is public, pin the HTTPS connection to the verified address, and refuse redirects.
+- Out-of-band notifications to `ALPHACLAW_NOTIFY_WEBHOOK_URL` now require a public HTTPS URL without embedded credentials, verify that every resolved DNS address is public, pin a dedicated non-pooled HTTPS connection to the verified address, and refuse redirects.
 - Same-origin checks for Secret Drop, Relay confirmation links, and Connect Slack now delegate to the shared browser-origin classifier, rejecting `http://` origins on HTTPS deployments while accepting legitimate `X-Forwarded-Host` custom-domain proxies even when `ALPHACLAW_SETUP_URL` is unset.
-- Self-update restarts now kill the managed OpenClaw gateway child if the 10-second drain deadline expires or fails, preventing an orphaned gateway from holding the port. Self-update `npm install` runs now receive a minimal allowlisted environment without production secrets and swap `node_modules` atomically on the same filesystem with rollback on failure.
+- Self-update restarts now kill the managed OpenClaw gateway child if the 10-second drain deadline expires or fails, preventing an orphaned gateway from holding the port. Both live self-update and pending-update boot `npm install` runs now receive a minimal allowlisted environment without production secrets, and live updates swap `node_modules` atomically on the same filesystem with rollback on failure.
+
+## [0.10.363] - 2026-12-01
+
+AlphaClaw now runs OpenClaw 2026.11.12, a fix release on the 2026.11.10 line. It declares the same state schema 40 and agent schema 42 as 2026.11.11 and 2026.11.10, so a box already on 2026.11.10 or 2026.11.11 migrates nothing on its first boot. A box on an older pin still makes 2026.11.10's one-way migration, so take a Back up now archive before it upgrades. Among its upstream fixes: Codex workers deliver each finished turn and recover saved conversations, a background command that runs as a durable process is marked complete when its root command exits, the gateway stops when a browser task hangs, a signed-in account keeps its models while its OAuth token refreshes, and Gemini receives attached videos again.
+
+### Changed
+- The pinned OpenClaw moves from 2026.11.11 to 2026.11.12. A box that loads a pinned OpenClaw package (`ALPHACLAW_OPENCLAW_PACKAGES`) needs entries for 2026.11.12 before it deploys this release: with no entry for the pinned version, the start refuses to launch the gateway (`no_entry_for_pin`). Add the 2026.11.12 entries beside the 2026.11.11 and 2026.11.10 ones, or stay on 0.10.362, the newest release that pins 2026.11.11.
+- Going back to 0.10.362 (OpenClaw 2026.11.11) or 0.10.358 (OpenClaw 2026.11.10) needed no restore in our test: a box went from 2026.11.10 to 2026.11.11 to 2026.11.12 on one data volume, survived a restart and a SIGKILL, and then went back to 2026.11.11 and 2026.11.10 with nothing restored. Every database stayed at schema 40 and 42 and turns answered. If an older gateway refuses an `openclaw.json` last written by a newer OpenClaw, put back the `.alphaclaw/openclaw.json.pre-<version>` copy AlphaClaw kept when the box upgraded away from the version you are going back to. The README's OpenClaw Version section has the details.
 
 ## [0.10.362] - 2026-11-30
 
