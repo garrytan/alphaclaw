@@ -248,9 +248,12 @@ describe("node-runtime — the floor, the pin and the image move together (v0.9.
 
   it("CI's required lane runs a Node line inside the range", () => {
     const ci = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "ci.yml"), "utf8");
-    const matrix = ci.match(/node-version:\s*\[([^\]]+)\]/);
-    expect(matrix).not.toBeNull();
-    const majors = matrix[1].split(",").map((s) => Number(s.trim()));
+    const lineMatch = ci.match(/^\s*node-version:\s*(.+)$/m);
+    expect(lineMatch).not.toBeNull();
+    const arrays = [...lineMatch[1].matchAll(/\[([0-9,\s]+)\]/g)];
+    expect(arrays.length).toBeGreaterThan(0);
+    const majors = [...new Set(arrays.flatMap((m) => m[1].split(",").map((s) => Number(s.trim()))))];
+    expect(majors.length).toBeGreaterThan(0);
     // Every lane must be able to run the suite at its newest patch level.
     for (const major of majors) {
       expect(satisfiesEngines(kAlphaclawNodeEngines, `${major}.999.0`), `node ${major}`).toBe(true);

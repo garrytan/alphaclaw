@@ -37,10 +37,14 @@ jobs:
     # newest patch of each line (check-latest) instead of the toolcache copy.
     continue-on-error: ${{ matrix.node-version == 26 }}
 
+    # On pull requests run both Node 24 (required) and Node 26 (non-blocking
+    # early-warning lane). On pushes to main run Node 24 once with coverage
+    # enabled so main emits tested-tree, test-inventory-node24, and
+    # coverage-node24 in a single pass instead of running the suite 3x.
     strategy:
       fail-fast: false
       matrix:
-        node-version: [24, 26]
+        node-version: ${{ fromJSON(github.event_name == 'pull_request' && '[24, 26]' || '[24]') }}
 
     steps:
       - uses: actions/checkout@v4
@@ -80,8 +84,18 @@ jobs:
         run: command -v zsh || (sudo apt-get update -qq && sudo apt-get install -y -qq zsh)
 
       # The JSON report is this run's test inventory (tests/setup-inventory.js
-      # adds assertion and retry counts).
-      - run: npm test -- --reporter=default --reporter=json --outputFile=test-reports/vitest.json
+      # adds assertion and retry counts). On pushes to main, collect v8
+      # coverage in the same Node 24 pass (scripts/ci/coverage-diff.mjs
+      # compares two coverage-final.json files location by location) so main
+      # emits tested-tree, test-inventory-node24, and coverage-node24 in one
+      # run instead of executing the suite three times.
+      - name: Run hermetic test suite
+        if: github.event_name != 'push' || matrix.node-version != 24
+        run: npm test -- --reporter=default --reporter=json --outputFile=test-reports/vitest.json
+
+      - name: Run hermetic test suite with coverage
+        if: github.event_name == 'push' && matrix.node-version == 24
+        run: npm test -- --reporter=default --reporter=json --outputFile=test-reports/vitest.json --coverage --coverage.reportOnFailure=true --coverage.reporter=json --coverage.reporter=json-summary --coverage.reporter=text-summary --coverage.reportsDirectory=coverage
 
       - name: Build the test inventory
         if: always() && matrix.node-version == 24 && hashFiles('test-reports/vitest.json') != ''
@@ -113,6 +127,17 @@ jobs:
           name: test-inventory-node24
           path: test-reports/inventory.json
 
+      # Hermetic coverage for every commit on main (collected in the same
+      # Node 24 pass above).
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event_name == 'push' && matrix.node-version == 24
+        with:
+          name: coverage-node24
+          path: |
+            coverage/coverage-final.json
+            coverage/coverage-summary.json
+          if-no-files-found: ignore
+
       # A test or test file that disappears, or a passing test that becomes
       # skipped, is a coverage loss unless a commit in the PR declares it
       # (Removed-test-file: / Removed-test: / Skipped-test: lines; see
@@ -125,38 +150,3 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           INVENTORY_GUARD: enforce
         run: bash scripts/ci/inventory-guard.sh
-
-  # Hermetic coverage for every commit on main: the before/after reference for
-  # changes to the test setup (scripts/ci/coverage-diff.mjs compares two
-  # coverage-final.json files location by location).
-  coverage:
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          check-latest: true
-          cache: npm
-
-      - run: npm ci
-
-      - run: npm run build:ui
-
-      - run: npm install --global pnpm@11.15.1
-
-      - name: Install zsh
-        run: command -v zsh || (sudo apt-get update -qq && sudo apt-get install -y -qq zsh)
-
-      - run: npx vitest run --coverage --coverage.reportOnFailure=true --coverage.reporter=json --coverage.reporter=json-summary --coverage.reporter=text-summary --coverage.reportsDirectory=coverage
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: coverage-node24
-          path: |
-            coverage/coverage-final.json
-            coverage/coverage-summary.json
-          if-no-files-found: ignore

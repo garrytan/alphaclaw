@@ -82,7 +82,7 @@ CI (`.github/workflows/ci.yml`) runs `npm test` on Node 24 and Node 26. The `mai
 - `bin/` - CLI entrypoint (`alphaclaw.js`)
 - `lib/` - Core library (gateway manager, watchdog, setup UI, webhooks, etc.)
 - `tests/` - Test suites
-- `docs/` - Design documents (`docs/designs/`), plans (`docs/plans/`) and operator runbooks (e.g. `docs/upgrade-troubleshooting.md`)
+- `docs/` - Architecture contracts (`docs/architecture/`), design documents (`docs/designs/`), plans (`docs/plans/`) and operator runbooks (e.g. `docs/upgrade-troubleshooting.md`)
 - `scripts/` - Build and CI helpers: `build-ui.mjs` (Setup UI bundle), `ci/assert-version-advances.mjs` (the PR version guard), `refresh-model-bootstrap.mjs` (regenerates the onboarding model catalog) and `dev/` (operator harnesses)
 
 ## Submitting Changes

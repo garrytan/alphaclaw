@@ -5,16 +5,44 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.363] - 2026-11-30
+## [0.10.366] - 2026-12-01
 
-Clean shutdowns now stop every background watcher and close every SQLite database, proxied `/v1/*` requests and status streams tear down promptly, state files write atomically, config reads use a stat-validated cache, and Setup UI sign-outs and Envars saves stop dropping unrelated browser or `.env` data.
+Clean shutdowns now stop every background watcher and close every SQLite database, proxied `/v1/*` requests and status streams tear down promptly, state files write atomically, config reads use a stat-validated cache, and expired Setup UI sessions and Envars saves stop dropping unrelated browser or `.env` data.
 
 ### Fixed
 - **Ordered shutdown disposal and SQLite WAL closes:** Added a two-phase disposable registry so graceful shutdown stops all background timers, watchers, and services (including the `.env` file watcher, watchdog crash-loop retry timers, and awaited tailnet teardown) in reverse startup order before closing all eight WAL-mode SQLite databases cleanly.
 - **`/v1/*` proxy disconnect/timeout handling and SSE logout teardown:** Aborting a client connection to `/v1/*` now destroys the upstream gateway request immediately instead of letting the model run continue in the background, and stalled upstream requests time out after 15 minutes of inactivity. `GET /api/events/status` now closes active streams on session logout and cleans up intervals and listeners cleanly when clients disconnect or hit backpressure.
-- **Atomic state writes and cross-device import symlink safety:** Replaced eight non-atomic state-file writes (sync-cron config, pairing stores and markers, webhook transforms, sidecar PIDs, local Claude Code config, and onboarding/import config rewrites) with atomic temp-file renames, preserving `0600` permissions on credential and config files. Cross-device (`EXDEV`) import fallback now preserves valid internal relative symlinks without dereferencing and rejects symlinks that escape the import root.
+- **Atomic state writes and cross-device import symlink safety:** Replaced eight non-atomic state-file writes (sync-cron config, pairing stores and markers, webhook transforms, sidecar PIDs, local Claude Code config, and onboarding/import config rewrites) with atomic temp-file renames, preserving `0600` permissions on credential and config files. Onboarding import promotion now validates `sourceSubdir` containment and rejects symlinks escaping the import root on both rename and cross-device (`EXDEV`) copy paths while preserving valid internal relative symlinks without dereferencing.
 - **Cached `readOpenclawConfig()` and single-parse writes:** Added a stat-validated, bounded cache for `readOpenclawConfig()` returning cloned objects and invalidated on write, avoiding redundant synchronous reads on hot paths. `updateOpenclawConfig()` now parses `openclaw.json` once per write lock instead of twice.
-- **Setup UI `401` storage preservation and delta Envars saves:** Expired sessions (`401`) now clear only AlphaClaw's own server-data cache keys instead of calling `window.localStorage.clear()`, preserving same-origin `/openclaw` Control UI state, preferences, and unsaved drafts. Saving in Envars now sends only changed, added, or explicitly deleted keys through batch `PATCH /api/env` so secrets added concurrently (for example through Secret Drop or Connect Slack) are never overwritten.
+- **Setup UI `401` storage preservation and delta Envars saves:** Expired sessions (`401`) now clear only AlphaClaw server caches and member-owned drafts/outbox instead of calling `window.localStorage.clear()`, preserving same-origin `/openclaw` Control UI state, UI preferences, and unrelated origin keys. Saving in Envars now sends only changed, added, or explicitly deleted keys through batch `PATCH /api/env` (failing closed on unreadable `.env`) so secrets added concurrently (for example through Secret Drop or Connect Slack) are never overwritten.
+## [0.10.365] - 2026-12-01
+
+Shrinks the root contributor guide below prompt truncation limits, widens end-to-end CI coverage for runtime and OpenClaw updates, removes redundant main-branch test runs, and deduplicates production dependencies.
+
+### Changed
+- Condensed `AGENTS.md` from 182 KB to under 24 KB by moving deep subsystem contracts and OpenClaw pin history into `docs/architecture/subsystems.md` and `docs/architecture/openclaw-pin-history.md`, keeping every coding, merge-gate, Express 4, and UI convention in the root guide and adding a guard test to keep it below 28 KB.
+- Widened Container E2E pull-request filtering to cover all `bin/`, `lib/server/`, `lib/cli/`, `lib/plugin/`, `lib/scripts/`, `lib/setup/`, package ignore files, and production dependency or lifecycle-script changes in `package*.json` without triggering on version-bump-only changes, and added a pull-request trigger to Live E2E for OpenClaw pin updates.
+- Consolidated `main` push CI so Node 24 runs the hermetic suite once with coverage enabled instead of running three full test suites per merge, and scoped Vitest's automatic retry to the live E2E tier so hermetic timing races fail loudly.
+- Pinned `@modelcontextprotocol/sdk` to `1.32.2` matching OpenClaw so published installs and this repository's lockfile both avoid duplicate copies, and added scoped `overrides` in this repository's lockfile/CI tree for `brace-expansion` (`^5.0.12`), `hono` (`^4.13.16`), `@hono/node-server` (`^2.1.6`), and `cross-spawn` (`^7.1.0`) while keeping Express 4 at the app root.
+
+## [0.10.364] - 2026-12-01
+
+Stop sending GitHub tokens to npm, lock update and notification URLs to the deployment environment with public HTTPS webhook validation, fix same-origin checks behind reverse proxies, and harden self-updates.
+
+### Fixed
+- Version checks against `registry.npmjs.org` no longer send `GITHUB_TOKEN` or `GH_TOKEN` in an `Authorization` header. GitHub authorization headers are now attached only to `api.github.com` and `raw.githubusercontent.com` requests.
+- `ALPHACLAW_MANAGED_UPDATE_URL`, `ALPHACLAW_TEMPLATE_REPO_URL`, `ALPHACLAW_TEMPLATE_BRANCH`, `ALPHACLAW_DEPLOYMENT_PROVIDER`, and `ALPHACLAW_NOTIFY_WEBHOOK_URL` are now deployment-environment-only settings, so `.env`, `/api/env`, secret drop, and onboarding imports cannot redirect update tokens or operational alerts.
+- Out-of-band notifications to `ALPHACLAW_NOTIFY_WEBHOOK_URL` now require a public HTTPS URL without embedded credentials, verify that every resolved DNS address is public, pin a dedicated non-pooled HTTPS connection to the verified address, and refuse redirects.
+- Same-origin checks for Secret Drop, Relay confirmation links, and Connect Slack now delegate to the shared browser-origin classifier, rejecting `http://` origins on HTTPS deployments while accepting legitimate `X-Forwarded-Host` custom-domain proxies even when `ALPHACLAW_SETUP_URL` is unset.
+- Self-update restarts now kill the managed OpenClaw gateway child if the 10-second drain deadline expires or fails, preventing an orphaned gateway from holding the port. Both live self-update and pending-update boot `npm install` runs now receive a minimal allowlisted environment without production secrets, and live updates swap `node_modules` atomically on the same filesystem with rollback on failure.
+
+## [0.10.363] - 2026-12-01
+
+AlphaClaw now runs OpenClaw 2026.11.12, a fix release on the 2026.11.10 line. It declares the same state schema 40 and agent schema 42 as 2026.11.11 and 2026.11.10, so a box already on 2026.11.10 or 2026.11.11 migrates nothing on its first boot. A box on an older pin still makes 2026.11.10's one-way migration, so take a Back up now archive before it upgrades. Among its upstream fixes: Codex workers deliver each finished turn and recover saved conversations, a background command that runs as a durable process is marked complete when its root command exits, the gateway stops when a browser task hangs, a signed-in account keeps its models while its OAuth token refreshes, and Gemini receives attached videos again.
+
+### Changed
+- The pinned OpenClaw moves from 2026.11.11 to 2026.11.12. A box that loads a pinned OpenClaw package (`ALPHACLAW_OPENCLAW_PACKAGES`) needs entries for 2026.11.12 before it deploys this release: with no entry for the pinned version, the start refuses to launch the gateway (`no_entry_for_pin`). Add the 2026.11.12 entries beside the 2026.11.11 and 2026.11.10 ones, or stay on 0.10.362, the newest release that pins 2026.11.11.
+- Going back to 0.10.362 (OpenClaw 2026.11.11) or 0.10.358 (OpenClaw 2026.11.10) needed no restore in our test: a box went from 2026.11.10 to 2026.11.11 to 2026.11.12 on one data volume, survived a restart and a SIGKILL, and then went back to 2026.11.11 and 2026.11.10 with nothing restored. Every database stayed at schema 40 and 42 and turns answered. If an older gateway refuses an `openclaw.json` last written by a newer OpenClaw, put back the `.alphaclaw/openclaw.json.pre-<version>` copy AlphaClaw kept when the box upgraded away from the version you are going back to. The README's OpenClaw Version section has the details.
 
 ## [0.10.362] - 2026-11-30
 

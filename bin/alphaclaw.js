@@ -490,11 +490,14 @@ if (fs.existsSync(pendingUpdateMarker)) {
       `[alphaclaw] Pending update detected, installing ${selfUpdatePackageName}@latest...`,
     );
     try {
+      const { buildNpmInstallEnv } = require("../lib/server/alphaclaw-version");
+      const { getDeploymentEnvBaseline } = require("../lib/server/deployment-only-env");
       execFileSync(
         "npm",
         ["install", `${selfUpdatePackageName}@latest`, "--omit=dev", "--prefer-online"],
         {
           cwd: selfDep.installDir,
+          env: buildNpmInstallEnv(getDeploymentEnvBaseline() || process.env),
           stdio: kJsonOutput ? ["inherit", 2, "inherit"] : "inherit",
           timeout: 180000,
         },
