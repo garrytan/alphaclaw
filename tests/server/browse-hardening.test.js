@@ -8,6 +8,10 @@ const { DatabaseSync } = require("node:sqlite");
 
 const { registerBrowseRoutes } = require("../../lib/server/routes/browse");
 const {
+  isSecretBearingBrowsePath,
+  isDeniedBrowseMutationPath,
+} = require("../../lib/server/routes/browse/path-utils");
+const {
   readSqliteSummary,
   readSqliteTableData,
 } = require("../../lib/server/routes/browse/sqlite");
@@ -257,7 +261,10 @@ describe("server/routes/browse secret-store, symlink, move, and restore hardenin
       );
       expect(agentMove.status, `agent move ${dir}`).toBe(403);
       expect(agentMove.body.code).toBe("denied");
+    }
 
+    for (const dir of ["credentials", "credentials/", "devices", ".alphaclaw"]) {
+      fs.mkdirSync(path.join(rootDir, dir.replace(/\/+$/, "")), { recursive: true });
       const directMove = await request(directApp)
         .post("/api/browse/move")
         .send({ from: dir, to: "dumped" });
@@ -330,6 +337,122 @@ describe("server/routes/browse secret-store, symlink, move, and restore hardenin
     expect(okRes.body.restored).toBe(true);
     expect(fs.readFileSync(path.join(rootDir, "workspace", "notes.md"), "utf8")).toBe("original\n");
   });
+
+  it("denies named gog OAuth clients, gog keyring, pre-doctor/medic config backups, and legacy auth.json to the agent", async () => {
+    const { gogClientCredentialsPath, OPENCLAW_DIR } = require("../../lib/server/constants");
+    const namedGogRel = path
+      .relative(OPENCLAW_DIR, gogClientCredentialsPath("work"))
+      .replace(/\\/g, "/");
+    const rootDir = createTempRoot();
+    const extraSecretPaths = [
+      namedGogRel,
+      "gogcli/keyring/default.bin",
+      "openclaw.json.pre-doctor.bak",
+      "openclaw.json.pre-doctor-1700000000000.bak",
+      "openclaw.json.medic-2026-12-01T00-00-00-000Z.bak",
+      "agents/main/agent/auth.json",
+    ];
+    for (const rel of extraSecretPaths) {
+      const full = path.join(rootDir, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, "secret-payload\n", "utf8");
+    }
+
+    const agentApp = createAgentComposedApp(rootDir);
+    for (const rel of extraSecretPaths) {
+      expect(isSecretBearingBrowsePath(rel)).toBe(true);
+      expect(isDeniedBrowseMutationPath(rel)).toBe(true);
+      const readRes = await withAgent(
+        request(agentApp).get("/api/browse/read").query({ path: rel }),
+      );
+      expect(readRes.status, `agent read ${rel}`).toBe(403);
+      const writeRes = await withAgent(
+        request(agentApp).put("/api/browse/write").send({ path: rel, content: "tampered" }),
+      );
+      expect(writeRes.status, `agent write ${rel}`).toBe(403);
+    }
+  });
+
+  it("lets a human admin delete a retired agent folder while keeping agent mutations denied", async () => {
+    const rootDir = createTempRoot();
+    fs.mkdirSync(path.join(rootDir, "agents", "retired", "sessions"), { recursive: true });
+    fs.writeFileSync(
+      path.join(rootDir, "agents", "retired", "sessions", "s1.jsonl"),
+      "{}\n",
+      "utf8",
+    );
+
+    const agentApp = createAgentComposedApp(rootDir);
+    const agentDel = await withAgent(
+      request(agentApp).delete("/api/browse/delete").send({ path: "agents/retired" }),
+    );
+    expect(agentDel.status).toBe(403);
+    expect(fs.existsSync(path.join(rootDir, "agents", "retired"))).toBe(true);
+
+    const humanApp = createDirectBrowseApp(rootDir);
+    const humanDel = await request(humanApp)
+      .delete("/api/browse/delete")
+      .send({ path: "agents/retired" });
+    expect(humanDel.status).toBe(200);
+    expect(fs.existsSync(path.join(rootDir, "agents", "retired"))).toBe(false);
+  });
+
+  it("treats git pathspecs literally and refuses directory targets in restore and git-diff", async () => {
+    const rootDir = createTempRoot();
+    fs.mkdirSync(path.join(rootDir, "workspace"), { recursive: true });
+    fs.writeFileSync(path.join(rootDir, "openclaw.json"), '{"v":1}\n', "utf8");
+    fs.writeFileSync(path.join(rootDir, "workspace", "notes.md"), "v1\n", "utf8");
+    runGit(rootDir, "init -q");
+    runGit(rootDir, 'config user.email "test@example.com"');
+    runGit(rootDir, 'config user.name "Test"');
+    runGit(rootDir, "add .");
+    runGit(rootDir, 'commit -q -m "init"');
+    fs.writeFileSync(path.join(rootDir, "openclaw.json"), '{"v":2}\n', "utf8");
+    fs.writeFileSync(path.join(rootDir, "workspace", "notes.md"), "v2\n", "utf8");
+
+    const app = createDirectBrowseApp(rootDir);
+
+    const dirRestore = await request(app)
+      .post("/api/browse/restore")
+      .send({ path: "workspace" });
+    expect(dirRestore.status).toBe(400);
+
+    const globRestore = await request(app)
+      .post("/api/browse/restore")
+      .send({ path: "*" });
+    expect(globRestore.status).toBe(500);
+    expect(fs.readFileSync(path.join(rootDir, "openclaw.json"), "utf8")).toBe('{"v":2}\n');
+    expect(fs.readFileSync(path.join(rootDir, "workspace", "notes.md"), "utf8")).toBe("v2\n");
+
+    const magicRestore = await request(app)
+      .post("/api/browse/restore")
+      .send({ path: ":(top)openclaw.json" });
+    expect(magicRestore.status).toBe(500);
+    expect(fs.readFileSync(path.join(rootDir, "openclaw.json"), "utf8")).toBe('{"v":2}\n');
+
+    const agentApp = createAgentComposedApp(rootDir);
+    const dirDiff = await withAgent(
+      request(agentApp).get("/api/browse/git-diff").query({ path: "workspace" }),
+    );
+    expect(dirDiff.status).toBe(400);
+
+    const magicDiff = await withAgent(
+      request(agentApp).get("/api/browse/git-diff").query({ path: ":(top)openclaw.json" }),
+    );
+    expect(magicDiff.status).toBe(200);
+    expect(magicDiff.body.content).toBe("");
+
+    // Deleting a tracked directory from disk must still reject directory restore/diff.
+    fs.rmSync(path.join(rootDir, "workspace"), { recursive: true, force: true });
+    const deletedDirRestore = await request(app)
+      .post("/api/browse/restore")
+      .send({ path: "workspace" });
+    expect(deletedDirRestore.status).toBe(400);
+    const deletedDirDiff = await withAgent(
+      request(agentApp).get("/api/browse/git-diff").query({ path: "workspace" }),
+    );
+    expect(deletedDirDiff.status).toBe(400);
+  });
 });
 
 describe("server/routes/browse/sqlite hardening", () => {
@@ -379,6 +502,36 @@ describe("server/routes/browse/sqlite hardening", () => {
     expect(bigPage.rows).toHaveLength(50);
     expect(bigPage.totalRows).toBe(10_000);
     expect(bigPage.totalRowsTruncated).toBe(true);
+  });
+
+  it("caps text cells containing embedded NUL bytes and preserves exact spaced column identifiers", () => {
+    const rootDir = createTempRoot();
+    const dbPath = path.join(rootDir, "edge-cells.sqlite");
+    const db = new DatabaseSync(dbPath);
+    db.exec('CREATE TABLE " spaced " (id INTEGER PRIMARY KEY, nul_text TEXT, " lead " TEXT);');
+    const nulPayload = "abc" + String.fromCharCode(0) + "x".repeat(50_000);
+    db.prepare('INSERT INTO " spaced " (nul_text, " lead ") VALUES (?, ?)').run(
+      nulPayload,
+      "ok-spaced",
+    );
+    db.close();
+
+    const summary = readSqliteSummary(dbPath);
+    expect(summary.objects).toHaveLength(1);
+    expect(summary.objects[0].name).toBe(" spaced ");
+    expect(summary.objects[0].columns.map((c) => c.name)).toEqual(["id", "nul_text", " lead "]);
+    expect(summary.objects[0].sampleRows).toHaveLength(1);
+    expect(summary.objects[0].sampleRows[0][" lead "]).toBe("ok-spaced");
+    expect(summary.objects[0].sampleRows[0].nul_text.length).toBeLessThan(2_000);
+    expect(summary.objects[0].sampleRows[0].nul_text).toContain("truncated");
+    expect(summary.objects[0].sampleRows[0].nul_text).toContain("50004 bytes");
+
+    const page = readSqliteTableData(dbPath, " spaced ", 10, 0);
+    expect(page.ok).toBe(true);
+    expect(page.rows).toHaveLength(1);
+    expect(page.rows[0][" lead "]).toBe("ok-spaced");
+    expect(page.rows[0].nul_text.length).toBeLessThan(2_000);
+    expect(page.rows[0].nul_text).toContain("truncated");
   });
 
   it("waits on busy_timeout instead of failing immediately with SQLITE_BUSY", async () => {
