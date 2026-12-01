@@ -66,6 +66,25 @@ describe("server/init/disposable-registry", () => {
     expect(logger.error).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps the event loop alive for bounded disposal timeouts so DB closers run even with no other ref'd handles", () => {
+    const { execFileSync } = require("child_process");
+    const regPath = path.join(__dirname, "..", "..", "lib", "server", "init", "disposable-registry.js");
+    const script = `
+      const { createDisposableRegistry } = require(${JSON.stringify(regPath)});
+      const reg = createDisposableRegistry({ logger: { error: () => {} }, defaultTimeoutMs: 60 });
+      let dbClosed = false;
+      reg.registerDisposable("authDb", () => { dbClosed = true; }, { phase: "database" });
+      reg.registerDisposable("stuckSvc", () => new Promise(() => {}));
+      const outer = setTimeout(() => {}, 5000);
+      outer.unref();
+      reg.disposeAll().then(() => {
+        console.log("DB_CLOSED=" + dbClosed);
+      });
+    `;
+    const out = execFileSync(process.execPath, ["-e", script], { encoding: "utf8", timeout: 5000 });
+    expect(out.trim()).toBe("DB_CLOSED=true");
+  });
+
   it("is idempotent across repeated disposeAll calls", async () => {
     const stop = vi.fn();
     const registry = createDisposableRegistry({ logger: { error: vi.fn() } });

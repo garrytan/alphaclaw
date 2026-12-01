@@ -1155,5 +1155,70 @@ describe("server/routes/proxy gateway passthrough body handling", () => {
       expect(outcome.received).not.toContain("Gateway timed out");
       for (const sock of openSockets) sock.destroy();
     });
+
+    it("unpipes and destroys upstream/response cleanly without ERR_STREAM_WRITE_AFTER_END when upstream sends malformed chunks after headers", async () => {
+      const net = require("net");
+      const rawUpstream = net.createServer((socket) => {
+        socket.once("data", () => {
+          socket.end(
+            "HTTP/1.1 200 OK\r\n" +
+              "Content-Type: text/event-stream\r\n" +
+              "Transfer-Encoding: chunked\r\n\r\n" +
+              "5\r\nhello\r\nZZZZ\r\n",
+          );
+        });
+      });
+      await new Promise((resolve) => rawUpstream.listen(0, "127.0.0.1", resolve));
+      const rawPort = rawUpstream.address().port;
+      const app = createApp({ gatewayUrl: `http://127.0.0.1:${rawPort}` });
+      proxyServer = http.createServer(app);
+      const proxyPort = await listen(proxyServer);
+
+      const uncaught = [];
+      const onUncaught = (err) => uncaught.push(err);
+      process.on("uncaughtException", onUncaught);
+      try {
+        const result = await new Promise((resolve) => {
+          const clientReq = http.request(
+            {
+              hostname: "127.0.0.1",
+              port: proxyPort,
+              path: "/v1/chat/completions",
+              method: "POST",
+              headers: {
+                Authorization: "Bearer gateway-token",
+                "Content-Type": "application/json",
+              },
+            },
+            (clientRes) => {
+              let errored = false;
+              let aborted = false;
+              clientRes.on("data", () => {});
+              clientRes.on("aborted", () => {
+                aborted = true;
+              });
+              clientRes.on("error", () => {
+                errored = true;
+              });
+              clientRes.on("close", () =>
+                resolve({
+                  complete: clientRes.complete,
+                  aborted,
+                  errored,
+                }),
+              );
+            },
+          );
+          clientReq.on("error", () => resolve({ complete: false, aborted: true, errored: true }));
+          clientReq.end(JSON.stringify({ model: "openclaw/default", stream: true }));
+        });
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(uncaught).toEqual([]);
+        expect(result.complete).toBe(false);
+      } finally {
+        process.off("uncaughtException", onUncaught);
+        await new Promise((resolve) => rawUpstream.close(resolve));
+      }
+    });
   });
 });

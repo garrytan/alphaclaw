@@ -1022,5 +1022,35 @@ describe("import-applier alignHookTransforms traversal containment (H3)", () => 
       expect(fs.existsSync(path.join(existingTarget, "a"))).toBe(false);
       expect(fs.readFileSync(path.join(existingTarget, "keep.txt"), "utf8")).toBe("keep");
     });
+
+    it("refuses intermediate-symlink .. escape after a missing-dir/.. step and POSIX backslash filename segments", () => {
+      // Missing-dir + .. step back into existing symlink during merge into existing target
+      const sourceDir = createTempDir();
+      const parentDir = createTempDir();
+      const targetDir = path.join(parentDir, "target");
+      fs.writeFileSync(path.join(parentDir, "outside-secret.txt"), "TOP_SECRET");
+      fs.mkdirSync(path.join(targetDir, "keep-dir"), { recursive: true });
+      fs.mkdirSync(path.join(sourceDir, "a"), { recursive: true });
+      fs.symlinkSync("..", path.join(sourceDir, "a", "sub"));
+      fs.symlinkSync("../keep-dir/../a/sub/../outside-secret.txt", path.join(sourceDir, "a", "escape"));
+      const missingDirRes = promoteCloneToTarget({ fs, tempDir: sourceDir, targetDir });
+      expect(missingDirRes.ok).toBe(false);
+      expect(missingDirRes.error).toContain("Refusing symlink escaping import root");
+
+      // POSIX literal backslash in directory name (a\b is depth 1, not 2)
+      if (process.platform !== "win32") {
+        const bsSource = createTempDir();
+        const bsTargetBase = createTempDir();
+        const bsTarget = path.join(bsTargetBase, ".openclaw");
+        fs.mkdirSync(path.join(bsTargetBase, "relay"), { recursive: true });
+        fs.writeFileSync(path.join(bsTargetBase, "relay", "secrets.json"), "SECRET");
+        fs.mkdirSync(path.join(bsSource, "a\\b"), { recursive: true });
+        fs.symlinkSync("a\\b/../../relay/secrets.json", path.join(bsSource, "escape.txt"));
+        const bsRes = promoteCloneToTarget({ fs, tempDir: bsSource, targetDir: bsTarget });
+        expect(bsRes.ok).toBe(false);
+        expect(bsRes.error).toContain("Refusing symlink escaping import root");
+        expect(fs.existsSync(bsTarget)).toBe(false);
+      }
+    });
   });
 });
