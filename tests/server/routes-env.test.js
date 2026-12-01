@@ -155,6 +155,20 @@ describe("PATCH /api/env", () => {
     expect(deps.writeEnvFile).not.toHaveBeenCalled();
   });
 
+  it("fails closed with 500 and writes nothing when strict .env read fails", async () => {
+    const deps = createDeps([{ key: "EXISTING_SECRET", value: "keep" }]);
+    deps.readEnvFileStrict = vi.fn(() => {
+      throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+    });
+    const res = await request(createApp(deps)).patch("/api/env").send({
+      changes: [{ key: "FOO", value: "2" }],
+    });
+    expect(res.status).toBe(500);
+    expect(res.body.ok).toBe(false);
+    expect(res.body.error).toContain("EACCES");
+    expect(deps.writeEnvFile).not.toHaveBeenCalled();
+  });
+
   it.each([
     [{}, "Missing key"],
     [{ key: 7, value: "x" }, "Missing key"],

@@ -122,6 +122,9 @@ describe("atomic state writers (writeFileAtomic)", () => {
       .send({ channel: "telegram", accountId: "default" });
     expect(res.status).toBe(200);
     expect(renames.some((r) => r.to === storePath)).toBe(true);
+    if (process.platform !== "win32") {
+      expect(fs.statSync(storePath).mode & 0o777).toBe(0o600);
+    }
     const next = JSON.parse(fs.readFileSync(storePath, "utf8"));
     expect(next.requests).toHaveLength(1);
     expect(next.requests[0].code).toBe("KEEP5678");

@@ -1052,5 +1052,66 @@ describe("import-applier alignHookTransforms traversal containment (H3)", () => 
         expect(fs.existsSync(bsTarget)).toBe(false);
       }
     });
+
+    it("refuses when sourceSubdir is a symlink escaping tempDir or traverses with ..", () => {
+      const outside = createTempDir();
+      fs.writeFileSync(path.join(outside, "secret.txt"), "HOST_SECRET");
+
+      // Direct symlink sourceSubdir (workspace -> outside) on same-FS rename
+      const tempDir = createTempDir();
+      fs.symlinkSync(outside, path.join(tempDir, "workspace"));
+      const targetDir = path.join(createTempDir(), "promoted");
+      const res = promoteCloneToTarget({ fs, tempDir, targetDir, sourceSubdir: "workspace" });
+      expect(res.ok).toBe(false);
+      expect(res.error).toContain("Refusing symlink escaping import root");
+      expect(fs.existsSync(targetDir)).toBe(false);
+
+      // Same attack under EXDEV fallback
+      const exdevFs = createExdevFs();
+      const targetExdev = path.join(createTempDir(), "promoted-exdev");
+      const exdevRes = promoteCloneToTarget({
+        fs: exdevFs,
+        tempDir,
+        targetDir: targetExdev,
+        sourceSubdir: "workspace",
+      });
+      expect(exdevRes.ok).toBe(false);
+      expect(exdevRes.error).toContain("Refusing symlink escaping import root");
+      expect(fs.existsSync(targetExdev)).toBe(false);
+
+      // Lexical .. traversal in sourceSubdir
+      const travTemp = createTempDir();
+      const travTarget = path.join(createTempDir(), "promoted-trav");
+      const travRes = promoteCloneToTarget({
+        fs,
+        tempDir: travTemp,
+        targetDir: travTarget,
+        sourceSubdir: "../outside",
+      });
+      expect(travRes.ok).toBe(false);
+      expect(travRes.error).toContain("Refusing import sourceSubdir escaping temp directory");
+      expect(fs.existsSync(travTarget)).toBe(false);
+    });
+
+    it("fails closed when lstatSync throws EACCES during symlink target validation", () => {
+      const tempDir = createTempDir();
+      fs.mkdirSync(path.join(tempDir, "a"), { recursive: true });
+      fs.writeFileSync(path.join(tempDir, "a", "ok.txt"), "ok");
+      fs.symlinkSync("a/ok.txt", path.join(tempDir, "link.txt"));
+      const targetDir = path.join(createTempDir(), "promoted-eacces");
+      const failingFs = {
+        ...fs,
+        lstatSync: (p, ...rest) => {
+          if (String(p).endsWith(path.join("a", "ok.txt"))) {
+            throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+          }
+          return fs.lstatSync(p, ...rest);
+        },
+      };
+      const res = promoteCloneToTarget({ fs: failingFs, tempDir, targetDir });
+      expect(res.ok).toBe(false);
+      expect(res.error).toContain("permission denied");
+      expect(fs.existsSync(targetDir)).toBe(false);
+    });
   });
 });

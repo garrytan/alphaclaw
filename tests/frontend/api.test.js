@@ -1424,14 +1424,16 @@ describe("frontend/api behaviors", () => {
     expect(window.location.href).toBe("/setup");
   });
 
-  it("on 401 removes only AlphaClaw cache keys and never wipes same-origin Control UI storage or user drafts", async () => {
+  it("on 401 clears AlphaClaw server caches and member drafts/outbox while preserving Control UI storage and UI preferences", async () => {
     const entries = new Map([
       ["openclaw.control.settings.v1", '{"theme":"dark"}'],
+      ["other.app.key", "keep-me"],
       ["alphaclaw.browse.draft.notes.md", "unsaved edits"],
       ["alphaclaw.browse.draftIndex", '["notes.md"]'],
       ["alphaclaw.chat.sessionDrafts", '{"main":"draft msg"}'],
-      ["alphaclaw.chat.sendOutbox", "[]"],
+      ["alphaclaw.chat.sendOutbox", '[{"id":"1","text":"queued"}]'],
       ["alphaclaw.ui.theme", "dark"],
+      ["alphaclaw.ui.settings", '{"compact":true}'],
       ["alphaclaw.agent.sessionsCache.v4", "stale-sessions"],
       ["alphaclaw.features.openAiCompatApi.enabled", "true"],
       ["alphaclaw.telegram.workspaceCache", "stale-default"],
@@ -1457,12 +1459,14 @@ describe("frontend/api behaviors", () => {
     expect(entries.has("alphaclaw.features.openAiCompatApi.enabled")).toBe(false);
     expect(entries.has("alphaclaw.telegram.workspaceCache")).toBe(false);
     expect(entries.has("alphaclaw.telegram.workspaceCache.work")).toBe(false);
+    expect(entries.has("alphaclaw.browse.draft.notes.md")).toBe(false);
+    expect(entries.has("alphaclaw.browse.draftIndex")).toBe(false);
+    expect(entries.has("alphaclaw.chat.sessionDrafts")).toBe(false);
+    expect(entries.has("alphaclaw.chat.sendOutbox")).toBe(false);
     expect(entries.get("openclaw.control.settings.v1")).toBe('{"theme":"dark"}');
-    expect(entries.get("alphaclaw.browse.draft.notes.md")).toBe("unsaved edits");
-    expect(entries.get("alphaclaw.browse.draftIndex")).toBe('["notes.md"]');
-    expect(entries.get("alphaclaw.chat.sessionDrafts")).toBe('{"main":"draft msg"}');
-    expect(entries.get("alphaclaw.chat.sendOutbox")).toBe("[]");
+    expect(entries.get("other.app.key")).toBe("keep-me");
     expect(entries.get("alphaclaw.ui.theme")).toBe("dark");
+    expect(entries.get("alphaclaw.ui.settings")).toBe('{"compact":true}');
     expect(window.location.href).toBe("/setup");
   });
 

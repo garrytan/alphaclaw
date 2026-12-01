@@ -340,6 +340,18 @@ describe("admin-manifest env.update body-aware tierResolver (A1)", () => {
     const changesField = op.params.fields.find((f) => f.name === "changes");
     expect(keyField?.required).toBe(false);
     expect(changesField?.type).toContain("array");
+
+    // Unreadable .env (EACCES/EIO) fails closed to dangerous instead of skipping escalation.
+    vi.restoreAllMocks();
+    const realReadFileSync = fs.readFileSync.bind(fs);
+    vi.spyOn(fs, "readFileSync").mockImplementation((target, ...rest) => {
+      if (target === ENV_FILE_PATH) {
+        throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+      }
+      return realReadFileSync(target, ...rest);
+    });
+    expect(tier({ changes: [{ key: "CUSTOM_FLAG", value: "1" }] })).toBe("dangerous");
+    expect(tier({ key: "ANTHROPIC_API_KEY", delete: true })).toBe("dangerous");
   });
 
   it("the stale-process read is a safe op", () => {

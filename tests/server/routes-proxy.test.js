@@ -1220,5 +1220,55 @@ describe("server/routes/proxy gateway passthrough body handling", () => {
         await new Promise((resolve) => rawUpstream.close(resolve));
       }
     });
+
+    it("does not invoke upstream /v1 request when client response is already destroyed before dispatch", () => {
+      const requestSpy = vi.spyOn(http, "request").mockImplementation(() => {
+        throw new Error("should not call upstream");
+      });
+      try {
+        const routes = [];
+        const fakeApp = {
+          all: (p, ...handlers) => routes.push({ p, handler: handlers.at(-1) }),
+          use: () => {},
+          get: () => {},
+          post: () => {},
+        };
+        registerProxyRoutes({
+          app: fakeApp,
+          proxy: { web: vi.fn() },
+          getGatewayUrl: () => "http://127.0.0.1:18789",
+          getGatewayToken: () => "gateway-token",
+          isOpenAiCompatApiEnabled: () => true,
+          SETUP_API_PREFIXES: [],
+          requireAuth: (_req, _res, next) => next(),
+          oauthCallbackMiddleware: () => {},
+          webhookMiddleware: () => {},
+        });
+        const v1Route = routes.find(
+          (r) => r.p instanceof RegExp && r.p.test("/v1/chat/completions"),
+        );
+        expect(v1Route).toBeTruthy();
+        const req = {
+          method: "POST",
+          url: "/v1/chat/completions",
+          originalUrl: "/v1/chat/completions",
+          headers: { authorization: "Bearer gateway-token" },
+          body: { model: "openclaw/default" },
+          destroyed: false,
+          socket: { remoteAddress: "127.0.0.1" },
+        };
+        const res = {
+          destroyed: true,
+          writableEnded: false,
+          status: vi.fn(() => res),
+          json: vi.fn(),
+          on: vi.fn(),
+        };
+        v1Route.handler(req, res);
+        expect(requestSpy).not.toHaveBeenCalled();
+      } finally {
+        requestSpy.mockRestore();
+      }
+    });
   });
 });

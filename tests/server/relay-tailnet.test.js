@@ -413,6 +413,70 @@ describe("tailnet service", () => {
     t.cleanup();
   });
 
+  it("resets serve and leaves no timers or ready phase when stop() races an in-flight serve --bg", async () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "tailnet-race-"));
+    try {
+      const calls = [];
+      let releaseServeBg = null;
+      const serveBgStarted = new Promise((resolve) => {
+        releaseServeBg = resolve;
+      });
+      let finishServeBg = null;
+      const serveBgDone = new Promise((resolve) => {
+        finishServeBg = resolve;
+      });
+      const runTailscale = async ({ args }) => {
+        calls.push(args.join(" "));
+        if (args[0] === "status") {
+          return JSON.stringify({
+            BackendState: "Running",
+            Self: { DNSName: "alphaclaw-relay.tail1234.ts.net.", TailscaleIPs: ["100.64.0.1"], Tags: ["tag:relay-liaison"] },
+          });
+        }
+        if (args[0] === "serve" && args[1] === "--bg") {
+          releaseServeBg();
+          await serveBgDone;
+        }
+        return "";
+      };
+      const activeTimers = new Set();
+      let nextTimerId = 1;
+      const config = readRelayConfig({ env: { ALPHACLAW_RELAY_TAILNET: "required", ALPHACLAW_RELAY_TAILNET_TAGS: "tag:relay-liaison" } });
+      const service = createTailnetService({
+        config,
+        relayDir: relayPaths(rootDir).dir,
+        env: {},
+        getSupervisor: () => ({ start: vi.fn(), getStatus: () => ({ status: "running", starts: 1, pid: 42 }) }),
+        ingress: { listen: async () => 45678, close: async () => {} },
+        tailscale: "/usr/bin/tailscale",
+        tailscaled: "/usr/sbin/tailscaled",
+        runTailscale,
+        setTimer: () => {
+          const id = nextTimerId++;
+          activeTimers.add(id);
+          return id;
+        },
+        clearTimer: (id) => activeTimers.delete(id),
+        sleep: async () => {},
+        logger: quiet,
+      });
+
+      service.start();
+      await serveBgStarted;
+      const stopPromise = service.stop();
+      finishServeBg();
+      await stopPromise;
+      await settle();
+      await settle();
+
+      expect(service.getStatus().phase).not.toBe("ready");
+      expect(activeTimers.size).toBe(0);
+      expect(calls.filter((c) => c === "serve reset").length).toBeGreaterThanOrEqual(2);
+    } finally {
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
   it("destroys open pre-HTTP raw TCP sockets promptly on ingress.close()", async () => {
     const httpServer = http.createServer((_req, res) => res.end("ok"));
     const ingress = createTailnetIngress({
