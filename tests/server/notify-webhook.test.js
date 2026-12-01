@@ -200,10 +200,15 @@ describe("server/notify-webhook", () => {
       }),
     ).toBe(true);
     expect(okReq.calls).toHaveLength(1);
+    const https = require("https");
     const { options, body } = okReq.calls[0];
     expect(options.hostname).toBe("hooks.example");
     expect(options.port).toBe(443);
     expect(options.path).toBe("/notify?v=1");
+    expect(options.agent).toBeInstanceOf(https.Agent);
+    expect(options.agent).not.toBe(https.globalAgent);
+    expect(options.agent.keepAlive).toBe(false);
+    expect(options.agent.options.proxyEnv).toEqual({});
     expect(JSON.parse(body)).toEqual({ text: confirmMsg });
     const pinnedAll = await new Promise((resolve) =>
       options.lookup("hooks.example", { all: true }, (err, addresses) => resolve({ err, addresses })),

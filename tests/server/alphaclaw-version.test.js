@@ -1467,4 +1467,157 @@ describe("server/alphaclaw-version", () => {
       fs.rmSync(installRoot, { recursive: true, force: true });
     }
   });
+
+  it("preserves directory permission modes on sibling packages during atomic node_modules swap", async () => {
+    const installRoot = fs.mkdtempSync(path.join(os.tmpdir(), "alphaclaw-dirmode-"));
+    const destModules = path.join(installRoot, "node_modules");
+    const privateDir = path.join(destModules, "other", "restricted");
+    fs.mkdirSync(path.join(destModules, "alphaclaw"), { recursive: true });
+    fs.writeFileSync(path.join(destModules, "alphaclaw", "package.json"), '{"version":"1.0.0"}');
+    fs.mkdirSync(privateDir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(privateDir, 0o700);
+    fs.writeFileSync(path.join(privateDir, "item.txt"), "data", { mode: 0o600 });
+
+    const originalWriteMarker = path.join(kRootDir, ".alphaclaw-update-pending");
+    const fsWithSafeMarker = {
+      ...fs,
+      writeFileSync: (target, data, ...rest) => {
+        if (target === originalWriteMarker) return;
+        return fs.writeFileSync(target, data, ...rest);
+      },
+    };
+    const execMock = vi.fn((_cmd, opts, callback) => {
+      const stagedPkg = path.join(opts.cwd, "node_modules", "alphaclaw");
+      fs.mkdirSync(stagedPkg, { recursive: true });
+      fs.writeFileSync(path.join(stagedPkg, "package.json"), '{"version":"2.0.0"}');
+      callback(null, "added 1 package", "");
+    });
+    const execFileMock = vi.fn((_file, _args, _opts, cb) => cb(null, "", ""));
+
+    try {
+      const { service } = createService({
+        execMock,
+        execFileMock,
+        fsImpl: fsWithSafeMarker,
+        resolveSelfDependency: () => ({ installDir: installRoot, key: "alphaclaw", spec: "1.0.0", isGit: false }),
+      });
+      const result = await service.updateAlphaclaw();
+      expect(result.status).toBe(200);
+      expect(fs.statSync(privateDir).mode & 0o777).toBe(0o700);
+      expect(fs.statSync(path.join(privateDir, "item.txt")).mode & 0o777).toBe(0o600);
+    } finally {
+      fs.rmSync(installRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("aborts without overwriting live node_modules when cross-device staging mkdtempSync fails with ENOSPC", async () => {
+    const installRoot = fs.mkdtempSync(path.join(os.tmpdir(), "alphaclaw-enospc-"));
+    const destModules = path.join(installRoot, "node_modules");
+    fs.mkdirSync(path.join(destModules, "alphaclaw"), { recursive: true });
+    fs.writeFileSync(path.join(destModules, "alphaclaw", "package.json"), '{"version":"1.0.0"}');
+
+    const originalWriteMarker = path.join(kRootDir, ".alphaclaw-update-pending");
+    const fsEnospc = {
+      ...fs,
+      writeFileSync: (target, data, ...rest) => {
+        if (target === originalWriteMarker) return;
+        return fs.writeFileSync(target, data, ...rest);
+      },
+      statSync: (target, ...rest) => {
+        const st = fs.statSync(target, ...rest);
+        if (String(target) === installRoot) {
+          return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { dev: st.dev + 999 });
+        }
+        return st;
+      },
+      lstatSync: (target, ...rest) => {
+        const st = fs.lstatSync(target, ...rest);
+        if (String(target) === destModules) {
+          return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { dev: st.dev + 999 });
+        }
+        return st;
+      },
+      mkdtempSync: (prefix, ...rest) => {
+        if (String(prefix).startsWith(path.join(installRoot, ".node_modules-stage-"))) {
+          throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+        }
+        return fs.mkdtempSync(prefix, ...rest);
+      },
+    };
+    const execMock = vi.fn((_cmd, opts, callback) => {
+      const stagedPkg = path.join(opts.cwd, "node_modules", "alphaclaw");
+      fs.mkdirSync(stagedPkg, { recursive: true });
+      fs.writeFileSync(path.join(stagedPkg, "package.json"), '{"version":"2.0.0"}');
+      callback(null, "added 1 package", "");
+    });
+    const execFileMock = vi.fn((_file, _args, _opts, cb) => cb(null, "", ""));
+
+    try {
+      const { service } = createService({
+        execMock,
+        execFileMock,
+        fsImpl: fsEnospc,
+        resolveSelfDependency: () => ({ installDir: installRoot, key: "alphaclaw", spec: "1.0.0", isGit: false }),
+      });
+      const result = await service.updateAlphaclaw();
+      expect(result.status).toBe(500);
+      expect(result.body.error).toMatch(/staging directory/i);
+      expect(execFileMock).not.toHaveBeenCalled();
+      expect(fs.readFileSync(path.join(destModules, "alphaclaw", "package.json"), "utf8")).toBe('{"version":"1.0.0"}');
+    } finally {
+      fs.rmSync(installRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("strips production secrets from the pending-update boot npm install subprocess in bin/alphaclaw.js", () => {
+    const scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), "alphaclaw-pending-env-"));
+    const rootDir = path.join(scratchDir, "root");
+    const fakeNpmDir = path.join(scratchDir, "fake-npm");
+    const capturedPath = path.join(scratchDir, "captured-env.json");
+    fs.mkdirSync(rootDir, { recursive: true });
+    fs.mkdirSync(fakeNpmDir, { recursive: true });
+    fs.writeFileSync(path.join(rootDir, ".alphaclaw-update-pending"), JSON.stringify({ from: "0.10.363" }));
+    fs.writeFileSync(
+      path.join(fakeNpmDir, "npm"),
+      [
+        `#!${process.execPath}`,
+        'const fs = require("fs");',
+        `fs.writeFileSync(${JSON.stringify(capturedPath)}, JSON.stringify({ keys: Object.keys(process.env).sort(), registry: process.env.npm_config_registry || null, updateNotifier: process.env.npm_config_update_notifier || null }));`,
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    const binPath = path.resolve(__dirname, "../../bin/alphaclaw.js");
+    try {
+      const result = childProcess.spawnSync(
+        process.execPath,
+        [binPath, "--root-dir", rootDir, "admin", "manifest", "--json"],
+        {
+          encoding: "utf8",
+          env: {
+            PATH: `${fakeNpmDir}${path.delimiter}${process.env.PATH || ""}`,
+            HOME: rootDir,
+            SETUP_PASSWORD: "secret-setup-password",
+            GITHUB_TOKEN: "ghp_secret_boot_token",
+            ANTHROPIC_API_KEY: "sk-ant-boot-secret",
+            npm_config__authToken: "npm_secret_boot_token",
+            npm_config_registry: "https://registry.npmjs.org/",
+          },
+          timeout: 30000,
+        },
+      );
+      expect(result.status).toBe(0);
+      expect(fs.existsSync(capturedPath)).toBe(true);
+      const captured = JSON.parse(fs.readFileSync(capturedPath, "utf8"));
+      expect(captured.keys).not.toContain("SETUP_PASSWORD");
+      expect(captured.keys).not.toContain("GITHUB_TOKEN");
+      expect(captured.keys).not.toContain("ANTHROPIC_API_KEY");
+      expect(captured.keys).not.toContain("npm_config__authToken");
+      expect(captured.keys).toContain("PATH");
+      expect(captured.registry).toBe("https://registry.npmjs.org/");
+      expect(captured.updateNotifier).toBe("false");
+    } finally {
+      fs.rmSync(scratchDir, { recursive: true, force: true });
+    }
+  });
 });
