@@ -8,7 +8,7 @@ const { classifySecretDropKey } = require("../../lib/server/utils/env-keys");
 const { createSecretDropRequests, kSecretDropStateFileName } = require("../../lib/server/secret-drop/requests");
 const { createTeamStateStore } = require("../../lib/server/team/state");
 const { createSecretDropApplier, normalizeSecretValue, configReferencesStoreId } = require("../../lib/server/secret-drop/apply");
-const { registerSecretDropRoutes } = require("../../lib/server/routes/secret-drop");
+const { registerSecretDropRoutes, isSameOriginRequest } = require("../../lib/server/routes/secret-drop");
 const { createTerminalErrorHandler } = require("../../lib/server/terminal-error-handler");
 
 const kCanary = "cnry7Q2xVb9LmZp4Wt8sK3dF";
@@ -720,6 +720,119 @@ it("refuses a save it cannot record on disk, so a restart can never reopen it", 
     const requests = createSecretDropRequests({ store, nowFn: () => 0 });
     expect(requests.get("sd_nothex")).toBeNull();
     expect(requests.get("sd_" + "a".repeat(18))).toBeNull();
+  });
+});
+
+describe("isSameOriginRequest (shared by secret-drop, relay-confirm, slack-connect)", () => {
+  const reqWith = (headers = {}, { secure = false } = {}) => ({
+    headers: Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v])),
+    secure,
+    get(name) {
+      return this.headers[String(name || "").toLowerCase()];
+    },
+  });
+
+  it("refuses http Origin on https deployments (via proxy headers, req.secure, or https base)", () => {
+    expect(
+      isSameOriginRequest(
+        reqWith({ host: "box.example.com", "x-forwarded-proto": "https", origin: "http://box.example.com" }),
+        "",
+      ),
+    ).toBe(false);
+    expect(
+      isSameOriginRequest(
+        reqWith({ host: "box.example.com", forwarded: "for=10.0.0.1;proto=https", origin: "http://box.example.com" }),
+        "",
+      ),
+    ).toBe(false);
+    expect(
+      isSameOriginRequest(
+        reqWith({ host: "box.example.com", "cf-visitor": '{"scheme":"https"}', origin: "http://box.example.com" }),
+        "",
+      ),
+    ).toBe(false);
+    expect(
+      isSameOriginRequest(
+        reqWith({ host: "box.example.com", origin: "http://box.example.com" }, { secure: true }),
+        "",
+      ),
+    ).toBe(false);
+    expect(
+      isSameOriginRequest(
+        reqWith({ host: "box.example.com", origin: "http://box.example.com" }),
+        "https://box.example.com",
+      ),
+    ).toBe(false);
+  });
+
+  it("accepts custom-domain X-Forwarded-Host proxy posts even when ALPHACLAW_SETUP_URL is unset", () => {
+    expect(
+      isSameOriginRequest(
+        reqWith({
+          host: "127.0.0.1:3000",
+          "x-forwarded-host": "custom.example.com",
+          "x-forwarded-proto": "https",
+          origin: "https://custom.example.com",
+        }),
+        "http://localhost:3000",
+      ),
+    ).toBe(true);
+    expect(
+      isSameOriginRequest(
+        reqWith({
+          host: "127.0.0.1:3000",
+          "x-forwarded-host": "custom.example.com",
+          "x-forwarded-proto": "https",
+          origin: "http://custom.example.com",
+        }),
+        "http://localhost:3000",
+      ),
+    ).toBe(false);
+  });
+
+  it("refuses port-scheme mismatches and preserves Sec-Fetch-Site fallback for absent or null Origin", () => {
+    expect(
+      isSameOriginRequest(reqWith({ host: "box.example.com", origin: "http://box.example.com:443" }), ""),
+    ).toBe(false);
+    expect(
+      isSameOriginRequest(reqWith({ host: "box.example.com", origin: "https://box.example.com:80" }), ""),
+    ).toBe(false);
+    expect(isSameOriginRequest(reqWith({ host: "box.example.com", "sec-fetch-site": "same-origin" }), "")).toBe(true);
+    expect(
+      isSameOriginRequest(reqWith({ host: "box.example.com", origin: "null", "sec-fetch-site": "same-origin" }), ""),
+    ).toBe(true);
+    expect(isSameOriginRequest(reqWith({ host: "box.example.com", "sec-fetch-site": "cross-site" }), "")).toBe(false);
+    expect(isSameOriginRequest(reqWith({ host: "box.example.com" }), "")).toBe(false);
+    expect(isSameOriginRequest(reqWith({ host: "box.example.com", origin: "null" }), "")).toBe(false);
+  });
+
+  it("accepts a secret-drop save behind an X-Forwarded-Host proxy and rejects an http downgrade", async () => {
+    const h = createHarness();
+    const { token } = await askForLink(h);
+    const { csrf } = await openPage(h, token);
+
+    const downgrade = await request(h.app)
+      .post(`/secret/${token}`)
+      .type("form")
+      .set("x-test-identity", "admin")
+      .set("Host", "box.example.com")
+      .set("X-Forwarded-Proto", "https")
+      .set("Origin", "http://box.example.com")
+      .send({ csrf, value: kCanary });
+    expect(downgrade.status).toBe(403);
+    expect(h.envWrites).toEqual([]);
+
+    const proxied = await request(h.app)
+      .post(`/secret/${token}`)
+      .type("form")
+      .set("x-test-identity", "admin")
+      .set("Host", "127.0.0.1:3000")
+      .set("X-Forwarded-Host", "custom.example.com")
+      .set("X-Forwarded-Proto", "https")
+      .set("Origin", "https://custom.example.com")
+      .send({ csrf, value: kCanary });
+    expect(proxied.status).toBe(200);
+    expect(h.envWrites).toEqual([{ key: "GITHUB_TOKEN", value: kCanary }]);
   });
 });
 
