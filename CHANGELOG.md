@@ -5,6 +5,16 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.365] - 2026-12-01
+
+Shrinks the root contributor guide below prompt truncation limits, widens end-to-end CI coverage for runtime and OpenClaw updates, removes redundant main-branch test runs, and deduplicates production dependencies.
+
+### Changed
+- Condensed `AGENTS.md` from 182 KB to under 24 KB by moving deep subsystem contracts and OpenClaw pin history into `docs/architecture/subsystems.md` and `docs/architecture/openclaw-pin-history.md`, keeping every coding, merge-gate, Express 4, and UI convention in the root guide and adding a guard test to keep it below 28 KB.
+- Widened Container E2E pull-request filtering to cover all `bin/`, `lib/server/`, `lib/cli/`, `lib/plugin/`, `lib/scripts/`, `lib/setup/`, package ignore files, and production dependency or lifecycle-script changes in `package*.json` without triggering on version-bump-only changes, and added a pull-request trigger to Live E2E for OpenClaw pin updates.
+- Consolidated `main` push CI so Node 24 runs the hermetic suite once with coverage enabled instead of running three full test suites per merge, and scoped Vitest's automatic retry to the live E2E tier so hermetic timing races fail loudly.
+- Pinned `@modelcontextprotocol/sdk` to `1.32.2` matching OpenClaw so published installs and this repository's lockfile both avoid duplicate copies, and added scoped `overrides` in this repository's lockfile/CI tree for `brace-expansion` (`^5.0.12`), `hono` (`^4.13.16`), `@hono/node-server` (`^2.1.6`), and `cross-spawn` (`^7.1.0`) while keeping Express 4 at the app root.
+
 ## [0.10.364] - 2026-12-01
 
 Stop sending GitHub tokens to npm, lock update and notification URLs to the deployment environment with public HTTPS webhook validation, fix same-origin checks behind reverse proxies, and harden self-updates.
