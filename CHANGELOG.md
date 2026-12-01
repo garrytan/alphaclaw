@@ -12,6 +12,13 @@ WebSocket connections that the OpenClaw gateway refuses now fail right away with
 ### Fixed
 - When the OpenClaw gateway rejects a proxied WebSocket upgrade with a non-101 HTTP status (such as `401 Unauthorized` for an expired or invalid `/browser/screencast` token), AlphaClaw now writes that status line with `Connection: close`, discards and closes the upstream connection, and closes the client socket cleanly without forwarding upstream response headers or bodies. Previously, the WebSocket proxy only listened for `101` upgrades and errors, leaving the client waiting until its own timeout expired.
 
+## [0.10.361] - 2026-12-01
+
+Relay sessions keep working when OpenClaw 2026.11 runs tools through Code Mode.
+
+### Fixed
+- With OpenClaw's Code Mode on the QuickJS executor, the relay guard no longer refuses the code cell that now carries every tool call, or the wait that resumes it. Delegates other than the owner's own thread, and peers, had lost every tool. The owner's thread had a cell refused when its code merely named a protected file. Each call inside the cell is still judged on its own, exactly as a direct call is. On OpenClaw's default Node executor, which is not a security boundary, a cell stays a program that only the owner's own thread may run. The executor is read from the gateway's current config, so a hot-reloaded switch to Node takes effect for the guard at once.
+
 ## [0.10.360] - 2026-11-30
 
 The agent's injected rules stop contradicting themselves in four places.

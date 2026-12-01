@@ -126,7 +126,7 @@ const guardedConfig = (rootDir, extra = {}) => ({
   ...extra,
 });
 
-const setup = ({ env = capyEnv(), routeOf, gate } = {}) => {
+const setup = ({ env = capyEnv(), routeOf, gate, gatewayConfig, runtimeConfig } = {}) => {
   // The fake clock starts at the real time: the MCP SDK's bearer check
   // (requireBearerAuth) compares a token's expiry with the real clock, so a
   // fixed start date expires every access token an hour after that date.
@@ -222,6 +222,8 @@ const setup = ({ env = capyEnv(), routeOf, gate } = {}) => {
   const guardLogs = [];
   createRelayGuardPlugin().register({
     pluginConfig: { rootDir },
+    ...(gatewayConfig ? { config: gatewayConfig } : {}),
+    ...(runtimeConfig ? { runtime: { config: { current: () => { const c = runtimeConfig(); return typeof c === "function" ? c() : c; } } } } : {}),
     logger: { info: (line) => guardLogs.push(line), warn: (line) => guardLogs.push(line), error: (line) => guardLogs.push(line) },
     on: (name, handler) => (handlers[name] = handler),
   });
@@ -284,7 +286,7 @@ const setup = ({ env = capyEnv(), routeOf, gate } = {}) => {
     await tick();
     return { messageId, ctx: { sessionKey: relaySessionKey("main", sender, lane), runId: "relay-" + messageId } };
   };
-  const call = (run, toolName, params) => handlers.before_tool_call({ toolName, params }, run.ctx);
+  const call = (run, toolName, params, event = {}) => handlers.before_tool_call({ toolName, params, ...event }, run.ctx);
   const alphaclawJson = path.join(rootDir, "alphaclaw.json");
   const wmGuard = path.join(rootDir, ".openclaw", "extensions", "wm-guards", "index.js");
   const configWrite = JSON.stringify(guardedConfig(rootDir, { gateway: { bind: "lan" } }));
