@@ -714,3 +714,260 @@ describe("relay bridge silent-turn placeholder suppression", () => {
     expect(ctx.engine.replies).toEqual([]);
   });
 });
+
+describe("relay origin-session Pass 2 hardening regressions", () => {
+  let rootDir;
+  let store;
+  let ctx;
+  afterEach(() => {
+    ctx?.cleanup();
+    ctx = null;
+    store?.close();
+    store = null;
+    if (rootDir) fs.rmSync(rootDir, { recursive: true, force: true });
+    rootDir = null;
+  });
+
+  it("defers origin-routed turn to reconciling instead of posting streamed fallbackText on transient chat.history failure", async () => {
+    ctx = setupBridge({ resolveSenderTrust: () => ({ trust: "delegate", grantId: "g1", generation: 1, lanesMax: 3, hourlyCap: 30 }) });
+    await ctx.tick();
+
+    const outboundId = ctx.engine.boxDm(kPeerA, "Check status");
+    ctx.store.recordOutboundOrigin({ peer: kPeerA, sessionKey: kOriginSession, originKind: "session", messageId: outboundId, threadRoot: outboundId });
+    await ctx.tick();
+
+    const replyId = ctx.engine.threadReply(kPeerA, outboundId, "FYI update", { relay_generation: 1 });
+    await ctx.tick();
+    const [send] = ctx.gateway.sends;
+    ctx.gateway.setFailHistoryOnce(true);
+    ctx.gateway.history.get(kOriginSession).push(
+      { role: "user", content: "Private follow-up from owner" },
+      { role: "assistant", content: [{ type: "text", text: "Private owner answer" }] },
+    );
+    ctx.bridge.handleGatewayEvent({ event: "agent", payload: { runId: send.runId, sessionKey: kOriginSession, stream: "assistant", data: { delta: "Private owner answer" } } });
+    ctx.bridge.handleGatewayEvent({ event: "agent", payload: { runId: send.runId, sessionKey: kOriginSession, stream: "lifecycle", data: { phase: "end" } } });
+    await flush(20);
+
+    expect(ctx.store.get(replyId)).toMatchObject({ state: "reconciling", code: "completed_read_pending" });
+    expect(ctx.engine.replies).toEqual([]);
+
+    ctx.gateway.active.delete(kOriginSession);
+    await ctx.reconcile();
+    expect(ctx.store.get(replyId)).toMatchObject({ state: "answered", code: "silent_turn", replyMessageId: null });
+    expect(ctx.engine.replies).toEqual([]);
+  });
+
+  it("keeps the -fallback idempotencyKey when an origin_fallback dispatch hits a retryable error and retries", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-origin-fallback-retry-"));
+    const nowRef = { value: Date.now() };
+    const localStore = openBridgeStore({ dbPath: path.join(dir, "bridge.db"), now: () => nowRef.value });
+    const engine = createFakeEngine();
+    const sends = [];
+    const history = new Map();
+    let failedFallbackOnce = false;
+    const bridge = createRelayBridge({
+      engine,
+      getAuth: () => ({ workspaceKey: "rk", agentToken: "at", agentName: kBoxAgent }),
+      store: localStore,
+      requestGateway: async (method, params, _timeoutMs, { onFrameWritten } = {}) => {
+        if (method === "sessions.list") return { sessions: [] };
+        if (method === "chat.history") return { messages: history.get(params.sessionKey) || [] };
+        if (method === "chat.send") {
+          if (params.sessionKey === kOriginSession) {
+            throw Object.assign(new Error("session closed"), { gatewayResponded: true, gatewayRetryable: false });
+          }
+          if (!failedFallbackOnce) {
+            failedFallbackOnce = true;
+            throw Object.assign(new Error("busy"), { gatewayResponded: true, gatewayRetryable: true, gatewayRetryAfterMs: 1000 });
+          }
+          onFrameWritten?.();
+          sends.push(params);
+          history.set(params.sessionKey, [{ role: "user", content: params.message }, { role: "assistant", content: [{ type: "text", text: "Recovered on fallback" }] }]);
+          return { runId: params.idempotencyKey, status: "started" };
+        }
+        throw new Error("unexpected " + method);
+      },
+      requestPeerGateway: async () => { throw new Error("unexpected peer socket"); },
+      resolveAgentId: () => "main",
+      resolveSenderTrust: () => ({ trust: "delegate", grantId: "g1", generation: 1, lanesMax: 3, hourlyCap: 30 }),
+      config: { maxConcurrent: 4, hourlyCap: 30 },
+      now: () => nowRef.value,
+      setTimer: () => null,
+      clearTimer: () => {},
+      logger: { log: () => {}, warn: () => {} },
+    });
+    bridge.start();
+    try {
+      await bridge._internal.pollOnce();
+      const outboundId = engine.boxDm(kPeerA, "Check");
+      localStore.recordOutboundOrigin({ peer: kPeerA, sessionKey: kOriginSession, originKind: "session", messageId: outboundId, threadRoot: outboundId });
+      await bridge._internal.pollOnce();
+
+      const replyId = engine.threadReply(kPeerA, outboundId, "Reply", { relay_generation: 1 });
+      await bridge._internal.pollOnce();
+      await bridge._internal.pump();
+      expect(localStore.get(replyId)).toMatchObject({ state: "queued", code: "origin_fallback" });
+
+      // First fallback attempt hits retryable error and must preserve code: "origin_fallback".
+      await bridge._internal.pump();
+      expect(localStore.get(replyId)).toMatchObject({ state: "queued", code: "origin_fallback" });
+
+      nowRef.value += 10_000;
+      await bridge._internal.pump();
+      expect(sends).toHaveLength(1);
+      expect(sends[0].idempotencyKey).toBe("relay-" + replyId + "-fallback");
+      bridge.handleGatewayEvent({ event: "agent", payload: { runId: sends[0].idempotencyKey, sessionKey: sends[0].sessionKey, stream: "lifecycle", data: { phase: "end" } } });
+      await flush(20);
+      expect(localStore.get(replyId)).toMatchObject({ state: "answered", code: null });
+    } finally {
+      bridge.stop();
+      localStore.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("re-checks sender trust after await readSessions so a concurrent demoteSender prevents origin-session admin dispatch", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-origin-toctou-"));
+    const localStore = openBridgeStore({ dbPath: path.join(dir, "bridge.db") });
+    const engine = createFakeEngine();
+    const adminSends = [];
+    const peerSends = [];
+    let trusted = true;
+    let releaseSessions;
+    const sessionsWait = new Promise((resolve) => { releaseSessions = resolve; });
+    const bridge = createRelayBridge({
+      engine,
+      getAuth: () => ({ workspaceKey: "rk", agentToken: "at", agentName: kBoxAgent }),
+      store: localStore,
+      requestGateway: async (method, params) => {
+        if (method === "sessions.list") {
+          await sessionsWait;
+          return { sessions: [] };
+        }
+        if (method === "chat.send") {
+          adminSends.push(params);
+          return { runId: params.idempotencyKey, status: "started" };
+        }
+        return { messages: [] };
+      },
+      requestPeerGateway: async (method, params) => {
+        if (method === "chat.send") {
+          peerSends.push(params);
+          return { runId: params.idempotencyKey, status: "started" };
+        }
+        return { messages: [] };
+      },
+      resolveAgentId: () => "main",
+      resolveSenderTrust: () => (trusted ? { trust: "delegate", grantId: "g1", generation: 1, lanesMax: 3, hourlyCap: 30 } : { trust: "peer", reason: "grant_revoked" }),
+      config: { maxConcurrent: 4, hourlyCap: 30 },
+      setTimer: () => null,
+      clearTimer: () => {},
+      logger: { log: () => {}, warn: () => {} },
+    });
+    bridge.start();
+    try {
+      await bridge._internal.pollOnce();
+      const outboundId = engine.boxDm(kPeerA, "Check");
+      localStore.recordOutboundOrigin({ peer: kPeerA, sessionKey: kOriginSession, originKind: "session", messageId: outboundId, threadRoot: outboundId });
+      await bridge._internal.pollOnce();
+
+      const replyId = engine.threadReply(kPeerA, outboundId, "Revoked mid-sessions-list", { relay_generation: 1 });
+      await bridge._internal.pollOnce();
+
+      const pumpPromise = bridge._internal.pump();
+      await flush(4);
+      trusted = false;
+      await bridge.demoteSender(kPeerA, "grant_revoked");
+      releaseSessions();
+      await pumpPromise;
+
+      expect(adminSends).toEqual([]);
+      expect(peerSends).toHaveLength(1);
+      expect(peerSends[0].sessionKey).toBe(relaySessionKey("main", kPeerA));
+      expect(localStore.get(replyId)).toMatchObject({ trust: "peer", sessionKey: relaySessionKey("main", kPeerA), originSessionKey: null });
+    } finally {
+      bridge.stop();
+      localStore.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not abort a different active owner run in an origin session during demoteSender when the relay row is not reconciling", async () => {
+    ctx = setupBridge({
+      resolveSenderTrust: () => ({ trust: "delegate", grantId: "g1", generation: 1, lanesMax: 3, hourlyCap: 30 }),
+      abortHandler: () => ({ ok: true, aborted: false, runIds: [] }),
+    });
+    await ctx.tick();
+
+    const outboundId = ctx.engine.boxDm(kPeerA, "Task");
+    ctx.store.recordOutboundOrigin({ peer: kPeerA, sessionKey: kOriginSession, originKind: "session", messageId: outboundId, threadRoot: outboundId });
+    await ctx.tick();
+
+    const replyId = ctx.engine.threadReply(kPeerA, outboundId, "Working", { relay_generation: 1 });
+    await ctx.tick();
+    ctx.gateway.active.add(kOriginSession);
+    ctx.gateway.activeRunIds.set(kOriginSession, ["owner-run-live"]);
+
+    await ctx.bridge.demoteSender(kPeerA, "grant_revoked");
+    expect(ctx.gateway.aborts).toEqual([{ sessionKey: kOriginSession, runId: "relay-" + replyId }]);
+  });
+
+  it("refuses Google Workspace owner gate for non-owner delegate turns in an origin session and avoids trapping finished turns in relay-guard", () => {
+    const { ownerOf } = require("../../lib/plugin/google-workspace/gate");
+    rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-origin-gw-gate-"));
+    const relayDir = path.join(rootDir, "relay");
+    fs.mkdirSync(relayDir, { recursive: true });
+    store = openBridgeStore({ dbPath: path.join(relayDir, "bridge.db") });
+    const handlers = {};
+    relayGuard.register({
+      pluginConfig: { rootDir },
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+      on: (name, handler) => { handlers[name] = handler; },
+    });
+
+    // Normal owner turn with no active origin relay row passes Google Workspace gate.
+    expect(ownerOf({ rootDir, sessionKey: kOriginSession, senderIsOwner: true })).toMatchObject({ owner: true, basis: "sender" });
+
+    // Active non-owner delegate row in kOriginSession blocks Google Workspace even with omitted or resumed runId.
+    store.insert({
+      messageId: "m-gw-1",
+      sender: kPeerA,
+      conversationId: "dm_1",
+      threadRoot: "root-1",
+      sessionKey: kOriginSession,
+      hop: 0,
+      state: "dispatched",
+      originSessionKey: kOriginSession,
+    });
+    store.update("m-gw-1", { runId: "relay-m-gw-1", trust: "delegate" });
+    expect(ownerOf({ rootDir, sessionKey: kOriginSession, senderIsOwner: true })).toMatchObject({ owner: false, reason: "relay_not_owner_thread" });
+    expect(ownerOf({ rootDir, sessionKey: kOriginSession, runId: "resumed-uuid-1", senderIsOwner: true })).toMatchObject({ owner: false, reason: "relay_not_owner_thread" });
+
+    // Finished / waiting origin rows (completing, completed_read_pending, mediaWaitUntil) never trap subsequent owner turns.
+    for (const patch of [
+      { state: "completing", code: null, mediaWaitUntil: null },
+      { state: "reconciling", code: "completed_read_pending", mediaWaitUntil: null },
+      { state: "reconciling", code: null, mediaWaitUntil: Date.now() + 60_000 },
+    ]) {
+      store.update("m-gw-1", patch);
+      expect(ownerOf({ rootDir, sessionKey: kOriginSession, runId: "owner-turn-1", senderIsOwner: true })).toMatchObject({ owner: true, basis: "sender" });
+      const res = handlers.before_tool_call(
+        { toolName: "exec", params: { command: "id" } },
+        { sessionKey: kOriginSession, runId: "owner-turn-1", requester: kOwnerRequester },
+      );
+      expect(res.block).toBeUndefined();
+    }
+
+    // Corrupt bridge.db does not throw uncaught out of before_tool_call for an ordinary non-relay session.
+    store.close();
+    store = null;
+    fs.writeFileSync(path.join(relayDir, "bridge.db"), "not-a-sqlite-db");
+    expect(() =>
+      handlers.before_tool_call(
+        { toolName: "read", params: { path: "README.md" } },
+        { sessionKey: "agent:main:main", runId: "owner-run-clean", requester: kOwnerRequester },
+      ),
+    ).not.toThrow();
+    expect(ownerOf({ rootDir, sessionKey: "agent:main:main", senderIsOwner: true })).toMatchObject({ owner: false, reason: "relay_check_failed" });
+  });
+});
