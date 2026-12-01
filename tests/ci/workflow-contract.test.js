@@ -88,6 +88,10 @@ describe("ci/merge-gate workflow contract", () => {
       "bin/alphaclaw.js",
       "bin/other-cli.js",
       "lib/public/login.html",
+      "lib/public/.npmignore",
+      "lib/public/.gitignore",
+      ".npmignore",
+      ".gitignore",
       "Dockerfile",
       "vitest.config.js",
       ".github/workflows/container-e2e.yml",
@@ -289,13 +293,23 @@ describe("ci/merge-gate workflow contract", () => {
     expect(wf("container-e2e.yml")).toContain('elif [ "$rc" -eq 3 ]; then');
     expect(wf("live-e2e.yml")).toContain('elif [ "$rc" -eq 3 ]; then');
 
+    const cleanGitEnv = (dir, extra = {}) => {
+      const env = { ...process.env, ...extra, HOME: dir, GIT_CONFIG_NOSYSTEM: "1" };
+      for (const key of Object.keys(env)) {
+        if (key.startsWith("GIT_") && key !== "GIT_CONFIG_NOSYSTEM") delete env[key];
+      }
+      return env;
+    };
+
     const runDetector = (script, baseFiles, headFiles, baseRef = "main") => {
       const dir = mkdtempSync(path.join(os.tmpdir(), "wf-detector-"));
       try {
-        const git = (...args) => execFileSync("git", args, { cwd: dir, stdio: "pipe" });
+        const gitEnv = cleanGitEnv(dir);
+        const git = (...args) => execFileSync("git", args, { cwd: dir, env: gitEnv, stdio: "pipe" });
         git("init", "-b", "main");
         git("config", "user.email", "test@example.com");
         git("config", "user.name", "Test");
+        git("config", "core.hooksPath", "/dev/null");
         for (const [f, content] of Object.entries(baseFiles)) {
           writeFileSync(path.join(dir, f), content);
         }
@@ -307,7 +321,7 @@ describe("ci/merge-gate workflow contract", () => {
         }
         const res = spawnSync(process.execPath, ["-e", script], {
           cwd: dir,
-          env: { ...process.env, BASE_REF: baseRef },
+          env: cleanGitEnv(dir, { BASE_REF: baseRef }),
           encoding: "utf8",
         });
         return res.status;
