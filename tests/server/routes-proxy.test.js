@@ -1270,5 +1270,66 @@ describe("server/routes/proxy gateway passthrough body handling", () => {
         requestSpy.mockRestore();
       }
     });
+
+    it.each([
+      ["gzip", (buf) => zlib.gzipSync(buf)],
+      ["deflate", (buf) => zlib.deflateSync(buf)],
+    ])("forwards %s-compressed JSON POST /v1/chat/completions after express.json() drains req", async (encoding, compress) => {
+      let receivedBody = null;
+      const upstream = http.createServer((req, res) => {
+        const chunks = [];
+        req.on("data", (chunk) => chunks.push(chunk));
+        req.on("end", () => {
+          receivedBody = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, echoed: receivedBody.model }));
+        });
+      });
+      const upstreamPort = await listen(upstream);
+      try {
+        const app = createApp({ gatewayUrl: `http://127.0.0.1:${upstreamPort}` });
+        proxyServer = http.createServer(app);
+        const proxyPort = await listen(proxyServer);
+
+        const payload = compress(Buffer.from(JSON.stringify({ model: "openclaw/default", messages: [] }), "utf8"));
+        const response = await new Promise((resolve, reject) => {
+          const clientReq = http.request(
+            {
+              hostname: "127.0.0.1",
+              port: proxyPort,
+              path: "/v1/chat/completions",
+              method: "POST",
+              headers: {
+                Authorization: "Bearer gateway-token",
+                "Content-Type": "application/json",
+                "Content-Encoding": encoding,
+                "Content-Length": payload.length,
+              },
+            },
+            (clientRes) => {
+              const chunks = [];
+              clientRes.on("data", (chunk) => chunks.push(chunk));
+              clientRes.on("end", () =>
+                resolve({
+                  status: clientRes.statusCode,
+                  body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+                }),
+              );
+            },
+          );
+          clientReq.setTimeout(5000, () => {
+            clientReq.destroy(new Error("Request hung"));
+          });
+          clientReq.on("error", reject);
+          clientReq.end(payload);
+        });
+
+        expect(response.status).toBe(200);
+        expect(response.body).toEqual({ ok: true, echoed: "openclaw/default" });
+        expect(receivedBody).toEqual({ model: "openclaw/default", messages: [] });
+      } finally {
+        await close(upstream);
+      }
+    });
   });
 });

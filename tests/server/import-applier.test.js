@@ -1091,6 +1091,20 @@ describe("import-applier alignHookTransforms traversal containment (H3)", () => 
       expect(travRes.ok).toBe(false);
       expect(travRes.error).toContain("Refusing import sourceSubdir escaping temp directory");
       expect(fs.existsSync(travTarget)).toBe(false);
+
+      // Valid sourceSubdir with a trailing slash on tempDir still succeeds
+      const slashTemp = createTempDir();
+      fs.mkdirSync(path.join(slashTemp, "workspace"), { recursive: true });
+      fs.writeFileSync(path.join(slashTemp, "workspace", "README.md"), "ok");
+      const slashTarget = path.join(createTempDir(), "promoted-slash");
+      const slashRes = promoteCloneToTarget({
+        fs,
+        tempDir: slashTemp + path.sep,
+        targetDir: slashTarget,
+        sourceSubdir: "workspace",
+      });
+      expect(slashRes.ok).toBe(true);
+      expect(fs.readFileSync(path.join(slashTarget, "README.md"), "utf8")).toBe("ok");
     });
 
     it("fails closed when lstatSync throws EACCES during symlink target validation", () => {
