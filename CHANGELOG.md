@@ -12,6 +12,7 @@ AlphaClaw now runs OpenClaw 2026.11.12, a fix release on the 2026.11.10 line. It
 ### Changed
 - The pinned OpenClaw moves from 2026.11.11 to 2026.11.12. A box that loads a pinned OpenClaw package (`ALPHACLAW_OPENCLAW_PACKAGES`) needs entries for 2026.11.12 before it deploys this release: with no entry for the pinned version, the start refuses to launch the gateway (`no_entry_for_pin`). Add the 2026.11.12 entries beside the 2026.11.11 and 2026.11.10 ones, or stay on 0.10.362, the newest release that pins 2026.11.11.
 - Going back to 0.10.362 (OpenClaw 2026.11.11) or 0.10.358 (OpenClaw 2026.11.10) needed no restore in our test: a box went from 2026.11.10 to 2026.11.11 to 2026.11.12 on one data volume, survived a restart and a SIGKILL, and then went back to 2026.11.11 and 2026.11.10 with nothing restored. Every database stayed at schema 40 and 42 and turns answered. If an older gateway refuses an `openclaw.json` last written by a newer OpenClaw, put back the `.alphaclaw/openclaw.json.pre-<version>` copy AlphaClaw kept when the box upgraded away from the version you are going back to. The README's OpenClaw Version section has the details.
+
 ## [0.10.362] - 2026-11-30
 
 WebSocket connections that the OpenClaw gateway refuses now fail right away with the gateway's HTTP status instead of hanging until timeout.
