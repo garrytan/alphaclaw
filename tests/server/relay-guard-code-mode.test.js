@@ -61,6 +61,15 @@ describe("relay guard: OpenClaw Code Mode cells (GST-4500)", () => {
     }
   });
 
+  it("reads the executor from the gateway's current config, which a hot reload changes without registering the plugin again", async () => {
+    let live = { tools: { codeMode: { executor: "node" } } };
+    ctx = setup({ env: { ALPHACLAW_RELAY_TRUSTED_BINDINGS: kPinned }, gatewayConfig: kQuickjs, runtimeConfig: () => live });
+    const other = await ctx.deliver(ctx.oauthDelegate(kOther, { threadId: "jam_B" }).agent);
+    expect((await ctx.call(other, "exec", kCell, kCellMark)).block).toBe(true);
+    live = kQuickjs;
+    expect(await ctx.call(other, "exec", kCell, kCellMark)).toEqual({});
+  });
+
   it("counts only OpenClaw's mark: an exec carrying code but no toolKind is a shell exec", async () => {
     ctx = setup({ env: { ALPHACLAW_RELAY_TRUSTED_BINDINGS: kPinned }, gatewayConfig: kQuickjs });
     const run = await ctx.deliver(ctx.oauthDelegate(kOther, { threadId: "jam_B" }).agent);

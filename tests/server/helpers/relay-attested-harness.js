@@ -126,7 +126,7 @@ const guardedConfig = (rootDir, extra = {}) => ({
   ...extra,
 });
 
-const setup = ({ env = capyEnv(), routeOf, gate, gatewayConfig } = {}) => {
+const setup = ({ env = capyEnv(), routeOf, gate, gatewayConfig, runtimeConfig } = {}) => {
   // The fake clock starts at the real time: the MCP SDK's bearer check
   // (requireBearerAuth) compares a token's expiry with the real clock, so a
   // fixed start date expires every access token an hour after that date.
@@ -223,6 +223,7 @@ const setup = ({ env = capyEnv(), routeOf, gate, gatewayConfig } = {}) => {
   createRelayGuardPlugin().register({
     pluginConfig: { rootDir },
     ...(gatewayConfig ? { config: gatewayConfig } : {}),
+    ...(runtimeConfig ? { runtime: { config: { current: () => runtimeConfig() } } } : {}),
     logger: { info: (line) => guardLogs.push(line), warn: (line) => guardLogs.push(line), error: (line) => guardLogs.push(line) },
     on: (name, handler) => (handlers[name] = handler),
   });

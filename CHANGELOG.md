@@ -10,7 +10,7 @@ Versions follow this repository's `package.json` release counter.
 Relay sessions keep working when OpenClaw 2026.11 runs tools through Code Mode.
 
 ### Fixed
-- With OpenClaw's Code Mode on the QuickJS executor, the relay guard no longer refuses the code cell that now carries every tool call, or the wait that resumes it. Delegates other than the owner's own thread, and peers, had lost every tool. The owner's thread had a cell refused when its code merely named a protected file. Each call inside the cell is still judged on its own, exactly as a direct call is. On OpenClaw's default Node executor, which is not a security boundary, a cell stays a program that only the owner's own thread may run.
+- With OpenClaw's Code Mode on the QuickJS executor, the relay guard no longer refuses the code cell that now carries every tool call, or the wait that resumes it. Delegates other than the owner's own thread, and peers, had lost every tool. The owner's thread had a cell refused when its code merely named a protected file. Each call inside the cell is still judged on its own, exactly as a direct call is. On OpenClaw's default Node executor, which is not a security boundary, a cell stays a program that only the owner's own thread may run. The executor is read from the gateway's current config, so a hot-reloaded switch to Node takes effect for the guard at once.
 
 ## [0.10.360] - 2026-11-30
 
