@@ -127,4 +127,82 @@ describe.runIf(kRuntimeSupported)("server/openclaw-codex-migration", () => {
     const second = await migrateLegacyCodexState({ configPath, env });
     expect(second.changed).toBe(false);
   });
+
+  it("restores canonical Codex runtime models when main's OAuth profile lives in shared state/openclaw.sqlite", async () => {
+    const { DatabaseSync } = require("node:sqlite");
+    const {
+      resolveCodexMigrationBuild,
+      loadOpenclawMigrationApi,
+    } = require("../../lib/server/openclaw-codex-migration-runtime");
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "alphaclaw-codex-shared-db-"));
+    const configPath = path.join(stateDir, "openclaw.json");
+    const env = {
+      ...process.env,
+      OPENCLAW_STATE_DIR: stateDir,
+      OPENCLAW_CONFIG_PATH: configPath,
+    };
+    const build = resolveCodexMigrationBuild();
+    const sqliteApi = await loadOpenclawMigrationApi({
+      build,
+      prefix: "sqlite",
+      functionNames: ["runAuthProfileWriteTransaction"],
+    });
+    sqliteApi.runAuthProfileWriteTransaction(undefined, () => {}, { env });
+
+    const stateDbPath = path.join(stateDir, "state", "openclaw.sqlite");
+    const db = new DatabaseSync(stateDbPath);
+    db.prepare("INSERT INTO config_machine_state (state_key, value_json, updated_at_ms) VALUES (?, ?, ?)").run(
+      "authProfiles.store",
+      JSON.stringify({
+        version: 1,
+        profiles: {
+          "openai:chatgpt-codex-cli": {
+            type: "oauth",
+            provider: "openai",
+            access: "shared-access",
+            refresh: "shared-refresh",
+            expires: Date.now() + 3_600_000,
+          },
+        },
+      }),
+      Date.now(),
+    );
+    db.prepare("INSERT INTO config_machine_state (state_key, value_json, updated_at_ms) VALUES (?, ?, ?)").run(
+      "authProfiles.state",
+      JSON.stringify({ version: 1 }),
+      Date.now(),
+    );
+    db.close();
+
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        agents: {
+          defaults: {
+            model: { primary: "openai/gpt-5.5" },
+            models: { "openai/gpt-5.5": {} },
+          },
+        },
+        auth: {
+          profiles: {
+            "openai:chatgpt-codex-cli": {
+              provider: "openai",
+              mode: "oauth",
+            },
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const result = await migrateLegacyCodexState({ configPath, env });
+    expect(result.changed).toBe(true);
+    const cfg = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    expect(cfg.agents.defaults.models["openai/gpt-5.5"]).toEqual({
+      agentRuntime: { id: "codex" },
+    });
+
+    const again = await migrateLegacyCodexState({ configPath, env });
+    expect(again.changed).toBe(false);
+  });
 });
