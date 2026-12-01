@@ -263,12 +263,16 @@ describe("server/routes/browse secret-store, symlink, move, and restore hardenin
       expect(agentMove.body.code).toBe("denied");
     }
 
-    for (const dir of ["credentials", "credentials/", "devices", ".alphaclaw"]) {
+    for (const dir of ["credentials", "credentials/", "devices", "state", ".alphaclaw"]) {
       fs.mkdirSync(path.join(rootDir, dir.replace(/\/+$/, "")), { recursive: true });
       const directMove = await request(directApp)
         .post("/api/browse/move")
         .send({ from: dir, to: "dumped" });
       expect(directMove.status, `direct move ${dir}`).toBe(403);
+      const directDelete = await request(directApp)
+        .delete("/api/browse/delete")
+        .send({ path: dir });
+      expect(directDelete.status, `direct delete ${dir}`).toBe(403);
     }
 
     expect(fs.existsSync(path.join(rootDir, "credentials", "sample.txt"))).toBe(true);
@@ -346,11 +350,15 @@ describe("server/routes/browse secret-store, symlink, move, and restore hardenin
     const rootDir = createTempRoot();
     const extraSecretPaths = [
       namedGogRel,
+      "gogcli/credentials_backup.json",
       "gogcli/keyring/default.bin",
       "openclaw.json.pre-doctor.bak",
       "openclaw.json.pre-doctor-1700000000000.bak",
       "openclaw.json.medic-2026-12-01T00-00-00-000Z.bak",
+      "openclaw.json.clobbered.2026-12-01T00-00-00Z",
+      "openclaw.json.12345.ab12cd34.tmp",
       "agents/main/agent/auth.json",
+      "agents/main/agent/auth-profiles.json~",
     ];
     for (const rel of extraSecretPaths) {
       const full = path.join(rootDir, rel);
@@ -504,24 +512,27 @@ describe("server/routes/browse/sqlite hardening", () => {
     expect(bigPage.totalRowsTruncated).toBe(true);
   });
 
-  it("caps text cells containing embedded NUL bytes and preserves exact spaced column identifiers", () => {
+  it("caps text cells containing embedded NUL bytes and preserves exact spaced and empty identifiers over HTTP", async () => {
     const rootDir = createTempRoot();
     const dbPath = path.join(rootDir, "edge-cells.sqlite");
     const db = new DatabaseSync(dbPath);
-    db.exec('CREATE TABLE " spaced " (id INTEGER PRIMARY KEY, nul_text TEXT, " lead " TEXT);');
+    db.exec('CREATE TABLE " spaced " (id INTEGER PRIMARY KEY, nul_text TEXT, " lead " TEXT, "" TEXT);');
     const nulPayload = "abc" + String.fromCharCode(0) + "x".repeat(50_000);
-    db.prepare('INSERT INTO " spaced " (nul_text, " lead ") VALUES (?, ?)').run(
+    db.prepare('INSERT INTO " spaced " (nul_text, " lead ", "") VALUES (?, ?, ?)').run(
       nulPayload,
       "ok-spaced",
+      "A".repeat(20_000),
     );
     db.close();
 
     const summary = readSqliteSummary(dbPath);
     expect(summary.objects).toHaveLength(1);
     expect(summary.objects[0].name).toBe(" spaced ");
-    expect(summary.objects[0].columns.map((c) => c.name)).toEqual(["id", "nul_text", " lead "]);
+    expect(summary.objects[0].columns.map((c) => c.name)).toEqual(["id", "nul_text", " lead ", ""]);
     expect(summary.objects[0].sampleRows).toHaveLength(1);
     expect(summary.objects[0].sampleRows[0][" lead "]).toBe("ok-spaced");
+    expect(summary.objects[0].sampleRows[0][""].length).toBeLessThan(5_000);
+    expect(summary.objects[0].sampleRows[0][""]).toContain("truncated");
     expect(summary.objects[0].sampleRows[0].nul_text.length).toBeLessThan(2_000);
     expect(summary.objects[0].sampleRows[0].nul_text).toContain("truncated");
     expect(summary.objects[0].sampleRows[0].nul_text).toContain("50004 bytes");
@@ -530,8 +541,18 @@ describe("server/routes/browse/sqlite hardening", () => {
     expect(page.ok).toBe(true);
     expect(page.rows).toHaveLength(1);
     expect(page.rows[0][" lead "]).toBe("ok-spaced");
+    expect(page.rows[0][""].length).toBeLessThan(5_000);
     expect(page.rows[0].nul_text.length).toBeLessThan(2_000);
     expect(page.rows[0].nul_text).toContain("truncated");
+
+    const httpApp = createDirectBrowseApp(rootDir);
+    const httpRes = await request(httpApp)
+      .get("/api/browse/sqlite-table")
+      .query({ path: "edge-cells.sqlite", table: " spaced ", limit: 10, offset: 0 });
+    expect(httpRes.status).toBe(200);
+    expect(httpRes.body.table).toBe(" spaced ");
+    expect(httpRes.body.rows[0][" lead "]).toBe("ok-spaced");
+    expect(httpRes.body.rows[0][""].length).toBeLessThan(5_000);
   });
 
   it("waits on busy_timeout instead of failing immediately with SQLITE_BUSY", async () => {
