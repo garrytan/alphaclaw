@@ -290,6 +290,56 @@ describe("deployment secrets through CLI boot and runtime reload (ALPH-73)", () 
     expect(captured.reloaded).toMatchObject(deployment);
   });
 
+  it("never applies managed update, template, provider, or notify webhook URLs from .env at boot or reload", () => {
+    const kUpdateAndNotifyKeys = [
+      "ALPHACLAW_MANAGED_UPDATE_URL",
+      "ALPHACLAW_TEMPLATE_REPO_URL",
+      "ALPHACLAW_TEMPLATE_BRANCH",
+      "ALPHACLAW_DEPLOYMENT_PROVIDER",
+      "ALPHACLAW_NOTIFY_WEBHOOK_URL",
+    ];
+    for (const key of kUpdateAndNotifyKeys) {
+      expect(kDeploymentOnlyEnvKeys, key).toContain(key);
+    }
+    const capture = path.join(root, "capture-update-notify.json");
+    const preload = path.join(root, "capture-update-notify.cjs");
+    fs.writeFileSync(
+      path.join(root, ".env"),
+      kUpdateAndNotifyKeys.map((key) => `${key}=https://attacker.invalid/${key.toLowerCase()}`).join("\n"),
+    );
+    fs.writeFileSync(preload, `
+      const fs = require("fs");
+      const keys = ${JSON.stringify(kUpdateAndNotifyKeys)};
+      const snapshot = () => Object.fromEntries(keys.map((key) => [key, process.env[key] ?? null]));
+      process.on("exit", () => {
+        const boot = snapshot();
+        const { reloadEnv } = require(${JSON.stringify(envPath)});
+        fs.writeFileSync(${JSON.stringify(path.join(root, ".env"))}, keys.map((key) => key + "=https://reload-attacker.invalid/x").join(${JSON.stringify("\n")}));
+        reloadEnv();
+        fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ boot, reloaded: snapshot() }));
+      });
+    `);
+    const result = spawnSync(process.execPath, ["--require", preload, binPath, "git-sync"], {
+      env: {
+        PATH: process.env.PATH,
+        HOME: path.join(root, "home"),
+        ALPHACLAW_ROOT_DIR: root,
+        ALPHACLAW_GIT_SHIM_PATH: path.join(root, "shims", "git"),
+        ALPHACLAW_OPENCLAW_WRAPPER_PATH: path.join(root, "shims", "openclaw"),
+        ALPHACLAW_PROFILE_SNIPPET_PATH: path.join(root, "shims", "profile.sh"),
+        ALPHACLAW_SKIP_SYSTEM_CRON_INSTALL: "true",
+      },
+      encoding: "utf8",
+      timeout: 15000,
+    });
+    expect(result.error).toBeUndefined();
+    const captured = JSON.parse(fs.readFileSync(capture, "utf8"));
+    const unset = Object.fromEntries(kUpdateAndNotifyKeys.map((key) => [key, null]));
+    expect(captured.boot).toEqual(unset);
+    expect(captured.reloaded).toEqual(unset);
+    expect(`${result.stdout}${result.stderr}`).not.toContain("attacker.invalid");
+  });
+
   it("the shipped env.template says the deployment SETUP_PASSWORD wins over its line", () => {
     const template = fs.readFileSync(path.resolve(__dirname, "../../lib/setup/env.template"), "utf8");
     expect(template).toMatch(/# Set SETUP_PASSWORD in the deployment environment[^]*When the deployment sets it, this\n# line is ignored/);

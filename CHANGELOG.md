@@ -5,6 +5,17 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.363] - 2026-12-01
+
+Stop sending GitHub tokens to npm, lock update and notification URLs to the deployment environment with public HTTPS webhook validation, fix same-origin checks behind reverse proxies, and harden self-updates.
+
+### Fixed
+- Version checks against `registry.npmjs.org` no longer send `GITHUB_TOKEN` or `GH_TOKEN` in an `Authorization` header. GitHub authorization headers are now attached only to `api.github.com` and `raw.githubusercontent.com` requests.
+- `ALPHACLAW_MANAGED_UPDATE_URL`, `ALPHACLAW_TEMPLATE_REPO_URL`, `ALPHACLAW_TEMPLATE_BRANCH`, `ALPHACLAW_DEPLOYMENT_PROVIDER`, and `ALPHACLAW_NOTIFY_WEBHOOK_URL` are now deployment-environment-only settings, so `.env`, `/api/env`, secret drop, and onboarding imports cannot redirect update tokens or operational alerts.
+- Out-of-band notifications to `ALPHACLAW_NOTIFY_WEBHOOK_URL` now require a public HTTPS URL without embedded credentials, verify that every resolved DNS address is public, pin the HTTPS connection to the verified address, and refuse redirects.
+- Same-origin checks for Secret Drop, Relay confirmation links, and Connect Slack now delegate to the shared browser-origin classifier, rejecting `http://` origins on HTTPS deployments while accepting legitimate `X-Forwarded-Host` custom-domain proxies even when `ALPHACLAW_SETUP_URL` is unset.
+- Self-update restarts now kill the managed OpenClaw gateway child if the 10-second drain deadline expires or fails, preventing an orphaned gateway from holding the port. Self-update `npm install` runs now receive a minimal allowlisted environment without production secrets and swap `node_modules` atomically on the same filesystem with rollback on failure.
+
 ## [0.10.362] - 2026-11-30
 
 WebSocket connections that the OpenClaw gateway refuses now fail right away with the gateway's HTTP status instead of hanging until timeout.

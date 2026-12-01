@@ -45,6 +45,9 @@ const createService = ({
   drain,
   markExiting,
   onRestart,
+  killGatewayNow,
+  drainTimeoutMs,
+  resolveSelfDependency,
 } = {}) => {
   const { createAlphaclawVersionService } = loadVersionModule({ execMock, execFileMock });
   const service = createAlphaclawVersionService({
@@ -58,6 +61,9 @@ const createService = ({
     ...(drain ? { drain } : {}),
     ...(markExiting ? { markExiting } : {}),
     ...(onRestart ? { onRestart } : {}),
+    ...(killGatewayNow ? { killGatewayNow } : {}),
+    ...(drainTimeoutMs !== undefined ? { drainTimeoutMs } : {}),
+    ...(resolveSelfDependency ? { resolveSelfDependency } : {}),
   });
   return { service, fetchMock, execMock, execFileMock };
 };
@@ -1140,5 +1146,248 @@ describe("server/alphaclaw-version", () => {
     const markerData = JSON.parse(markerCall[1]);
     expect(markerData).toHaveProperty("from");
     expect(markerData).toHaveProperty("ts");
+  });
+
+  it("never sends GITHUB_TOKEN or GH_TOKEN to registry.npmjs.org on direct or template-fallback checks", async () => {
+    vi.stubEnv("GITHUB_TOKEN", "gh-token");
+    vi.stubEnv("GH_TOKEN", "gh-alt");
+    try {
+      const seen = [];
+      const fetchMock = vi.fn(async (url, options = {}) => {
+        seen.push({ url: String(url), headers: options.headers || {} });
+        if (String(url).includes("raw.githubusercontent.com")) {
+          return createFetchResponse({
+            body: { dependencies: { "@chrysb/alphaclaw": "0.9.2" } },
+          });
+        }
+        return createFetchResponse({
+          body: {
+            "dist-tags": { latest: "99.0.0" },
+            versions: { "0.9.2": { dependencies: { openclaw: "2026.4.11" } } },
+          },
+        });
+      });
+
+      const { service: selfHosted } = createService({
+        env: { GITHUB_TOKEN: "gh-token" },
+        fetchMock,
+        fsImpl: { ...fs, existsSync: vi.fn(() => false) },
+      });
+      await selfHosted.getVersionStatus(true);
+
+      const { service: templateFallback } = createService({
+        env: { RAILWAY_ENVIRONMENT: "production", GITHUB_TOKEN: "gh-token" },
+        fetchMock,
+      });
+      await templateFallback.getVersionStatus(true);
+
+      const npmCalls = seen.filter((entry) => entry.url.startsWith("https://registry.npmjs.org/"));
+      expect(npmCalls.length).toBe(2);
+      for (const call of npmCalls) {
+        expect(call.headers).toEqual({
+          Accept: "application/vnd.npm.install-v1+json",
+          "User-Agent": "alphaclaw",
+        });
+        expect(call.headers.Authorization).toBeUndefined();
+      }
+      const rawCalls = seen.filter((entry) => entry.url.startsWith("https://raw.githubusercontent.com/"));
+      expect(rawCalls.length).toBe(1);
+      expect(rawCalls[0].headers.Authorization).toBe("Bearer gh-token");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("calls killGatewayNow when restartProcess drain exceeds its deadline, and skips it when drain finishes in time", async () => {
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation((code) => {
+      throw new Error(`exit ${code}`);
+    });
+    const killOnTimeout = vi.fn();
+    const { service: slowService } = createService({
+      env: { RENDER: "true" },
+      drain: () => new Promise(() => {}),
+      killGatewayNow: killOnTimeout,
+      drainTimeoutMs: 25,
+    });
+    await expect(slowService.restartProcess()).rejects.toThrow("exit 75");
+    expect(killOnTimeout).toHaveBeenCalledTimes(1);
+
+    const killOnFast = vi.fn();
+    const { service: fastService } = createService({
+      env: { RENDER: "true" },
+      drain: async () => {},
+      killGatewayNow: killOnFast,
+      drainTimeoutMs: 500,
+    });
+    await expect(fastService.restartProcess()).rejects.toThrow("exit 75");
+    expect(killOnFast).not.toHaveBeenCalled();
+
+    const killOnReject = vi.fn();
+    const { service: failingService } = createService({
+      env: { RENDER: "true" },
+      drain: async () => {
+        throw new Error("drain boom");
+      },
+      killGatewayNow: killOnReject,
+      drainTimeoutMs: 500,
+    });
+    await expect(failingService.restartProcess()).rejects.toThrow("exit 75");
+    expect(killOnReject).toHaveBeenCalledTimes(1);
+    expect(exitSpy).toHaveBeenCalledTimes(3);
+
+    const serverSource = fs.readFileSync(
+      path.join(__dirname, "..", "..", "lib", "server.js"),
+      "utf8",
+    );
+    const wireStart = serverSource.indexOf("const alphaclawVersionService = createAlphaclawVersionService({");
+    expect(wireStart).toBeGreaterThan(-1);
+    const wireBlock = serverSource.slice(wireStart, serverSource.indexOf("\n});", wireStart));
+    expect(wireBlock).toContain("killGatewayNow: killManagedGatewayChildNow");
+  });
+
+  it("passes only an allowlisted environment to npm install, excluding production secrets", async () => {
+    const execMock = vi.fn((cmd, opts, callback) => {
+      callback(null, "added 1 package", "");
+    });
+    const { service } = createService({
+      env: {
+        PATH: "/usr/local/bin:/usr/bin",
+        HOME: "/home/tester",
+        TMPDIR: "/tmp/custom",
+        NODE_ENV: "production",
+        HTTPS_PROXY: "http://proxy.example:8080",
+        no_proxy: "localhost,127.0.0.1",
+        npm_config_registry: "https://registry.npmjs.org/",
+        npm_config_cache: "/tmp/npm-cache",
+        npm_config__authToken: "dummy-npm-auth",
+        "npm_config_//registry.npmjs.org/:_authToken": "dummy-scoped-auth",
+        SETUP_PASSWORD: "dummy-setup-password",
+        OPENCLAW_GATEWAY_TOKEN: "dummy-gateway-token",
+        OPENAI_API_KEY: "dummy-openai-key",
+        ANTHROPIC_API_KEY: "dummy-anthropic-key",
+        GITHUB_TOKEN: "dummy-github-token",
+        ALPHACLAW_MANAGED_UPDATE_TOKEN: "dummy-managed-token",
+        NPM_TOKEN: "dummy-npm-token",
+      },
+      execMock,
+      fsImpl: createFsMock({ existsSync: vi.fn(() => false) }),
+    });
+
+    const result = await service.updateAlphaclaw();
+    expect(result.status).toBe(200);
+    const npmEnv = execMock.mock.calls[0][1].env;
+    expect(npmEnv).toMatchObject({
+      PATH: "/usr/local/bin:/usr/bin",
+      HOME: "/home/tester",
+      TMPDIR: "/tmp/custom",
+      NODE_ENV: "production",
+      HTTPS_PROXY: "http://proxy.example:8080",
+      no_proxy: "localhost,127.0.0.1",
+      npm_config_registry: "https://registry.npmjs.org/",
+      npm_config_cache: "/tmp/npm-cache",
+      npm_config_update_notifier: "false",
+      npm_config_fund: "false",
+      npm_config_audit: "false",
+    });
+    for (const secretKey of [
+      "SETUP_PASSWORD",
+      "OPENCLAW_GATEWAY_TOKEN",
+      "OPENAI_API_KEY",
+      "ANTHROPIC_API_KEY",
+      "GITHUB_TOKEN",
+      "ALPHACLAW_MANAGED_UPDATE_TOKEN",
+      "NPM_TOKEN",
+      "npm_config__authToken",
+      "npm_config_//registry.npmjs.org/:_authToken",
+    ]) {
+      expect(npmEnv).not.toHaveProperty(secretKey);
+    }
+  });
+
+  it("atomically swaps node_modules on the same filesystem while preserving sibling packages and rolling back on rename failure", async () => {
+    const installRoot = fs.mkdtempSync(path.join(os.tmpdir(), "alphaclaw-atomic-install-"));
+    const originalWriteMarker = path.join(kRootDir, ".alphaclaw-update-pending");
+    try {
+      const destModules = path.join(installRoot, "node_modules");
+      fs.mkdirSync(path.join(destModules, "alphaclaw"), { recursive: true });
+      fs.mkdirSync(path.join(destModules, "other"), { recursive: true });
+      fs.mkdirSync(path.join(destModules, ".bin"), { recursive: true });
+      fs.writeFileSync(path.join(destModules, "alphaclaw", "package.json"), '{"version":"1.0.0"}');
+      fs.writeFileSync(path.join(destModules, "other", "keep.txt"), "kept");
+      fs.symlinkSync("../alphaclaw/bin.js", path.join(destModules, ".bin", "alphaclaw"));
+      fs.symlinkSync("../other/cli.js", path.join(destModules, ".bin", "other-cli"));
+
+      const populateStaged = (cwd, version) => {
+        const staged = path.join(cwd, "node_modules");
+        fs.mkdirSync(path.join(staged, "alphaclaw"), { recursive: true });
+        fs.mkdirSync(path.join(staged, ".bin"), { recursive: true });
+        fs.writeFileSync(path.join(staged, "alphaclaw", "package.json"), JSON.stringify({ version }));
+        fs.writeFileSync(path.join(staged, ".package-lock.json"), "{}");
+        fs.symlinkSync("../alphaclaw/new-bin.js", path.join(staged, ".bin", "alphaclaw"));
+      };
+
+      const fsWithSafeMarker = {
+        ...fs,
+        existsSync: (p) => (p === "/.dockerenv" ? false : fs.existsSync(p)),
+        writeFileSync: (p, data, opts) => {
+          if (p === originalWriteMarker) return;
+          return fs.writeFileSync(p, data, opts);
+        },
+      };
+
+      const execMock = vi.fn((cmd, opts, callback) => {
+        populateStaged(opts.cwd, "2.0.0");
+        callback(null, "added 1 package", "");
+      });
+      const execFileMock = vi.fn((file, args, opts, callback) => callback(null, "", ""));
+
+      const { service } = createService({
+        execMock,
+        execFileMock,
+        fsImpl: fsWithSafeMarker,
+        resolveSelfDependency: () => ({ installDir: installRoot, key: "alphaclaw", spec: "1.0.0", isGit: false }),
+      });
+
+      const res = await service.updateAlphaclaw();
+      expect(res.status).toBe(200);
+      expect(execFileMock).not.toHaveBeenCalled();
+      expect(fs.readFileSync(path.join(destModules, "alphaclaw", "package.json"), "utf8")).toBe('{"version":"2.0.0"}');
+      expect(fs.readFileSync(path.join(destModules, "other", "keep.txt"), "utf8")).toBe("kept");
+      expect(fs.existsSync(path.join(destModules, ".package-lock.json"))).toBe(true);
+      expect(fs.readlinkSync(path.join(destModules, ".bin", "alphaclaw"))).toBe("../alphaclaw/new-bin.js");
+      expect(fs.readlinkSync(path.join(destModules, ".bin", "other-cli"))).toBe("../other/cli.js");
+      expect(fs.readdirSync(installRoot)).toEqual(["node_modules"]);
+
+      // Simulate a failure on the second rename (stage -> dest): backup must roll back to dest.
+      let renameCalls = 0;
+      const fsRollback = {
+        ...fsWithSafeMarker,
+        renameSync: (from, to) => {
+          renameCalls += 1;
+          if (renameCalls === 2) {
+            throw Object.assign(new Error("simulated swap failure"), { code: "EIO" });
+          }
+          return fs.renameSync(from, to);
+        },
+      };
+      const execMockFail = vi.fn((cmd, opts, callback) => {
+        populateStaged(opts.cwd, "3.0.0");
+        callback(null, "added 1 package", "");
+      });
+      const { service: rollbackService } = createService({
+        execMock: execMockFail,
+        execFileMock,
+        fsImpl: fsRollback,
+        resolveSelfDependency: () => ({ installDir: installRoot, key: "alphaclaw", spec: "2.0.0", isGit: false }),
+      });
+
+      const failed = await rollbackService.updateAlphaclaw();
+      expect(failed.status).toBe(500);
+      expect(fs.readFileSync(path.join(destModules, "alphaclaw", "package.json"), "utf8")).toBe('{"version":"2.0.0"}');
+      expect(fs.readFileSync(path.join(destModules, "other", "keep.txt"), "utf8")).toBe("kept");
+      expect(fs.readdirSync(installRoot)).toEqual(["node_modules"]);
+    } finally {
+      fs.rmSync(installRoot, { recursive: true, force: true });
+    }
   });
 });

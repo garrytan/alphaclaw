@@ -98,4 +98,123 @@ describe("server/notify-webhook", () => {
     });
     expect(JSON.parse(fetchImpl.mock.calls[0][1].body)).toEqual({ text: "" });
   });
+
+  it("refuses non-HTTPS, credentialed, localhost, and private/metadata IP webhook URLs", async () => {
+    const blockedUrls = [
+      "http://hooks.example/notify",
+      "file:///etc/passwd",
+      "https://" + "u:p" + "@hooks.example/notify",
+      "https://hooks.example/notify#frag",
+      "https://localhost/notify",
+      "https://sub.localhost/notify",
+      "https://localhost./notify",
+      "https://127.0.0.1/notify",
+      "https://0x7f000001/notify",
+      "https://10.0.0.5/notify",
+      "https://172.16.0.1/notify",
+      "https://192.168.1.1/notify",
+      "https://169.254.169.254/latest/meta-data/",
+      "https://100.64.0.1/notify",
+      "https://[::1]/notify",
+      "https://[fe80::1]/notify",
+      "https://[fc00::1]/notify",
+      "https://[::ffff:127.0.0.1]/notify",
+    ];
+    for (const url of blockedUrls) {
+      const fetchImpl = vi.fn(async () => ({ ok: true }));
+      const lookup = vi.fn(async () => [{ address: "203.0.113.10", family: 4 }]);
+      const requestImpl = vi.fn();
+      expect(
+        await postNotifyWebhookDirect("alert", {
+          fetchImpl,
+          env: { ALPHACLAW_NOTIFY_WEBHOOK_URL: url },
+        }),
+        `fetchImpl path should reject ${url}`,
+      ).toBe(false);
+      expect(fetchImpl, url).not.toHaveBeenCalled();
+
+      expect(
+        await postNotifyWebhookDirect("alert", {
+          lookup,
+          requestImpl,
+          env: { ALPHACLAW_NOTIFY_WEBHOOK_URL: url },
+        }),
+        `pinned path should reject ${url}`,
+      ).toBe(false);
+      expect(lookup, url).not.toHaveBeenCalled();
+      expect(requestImpl, url).not.toHaveBeenCalled();
+    }
+  });
+
+  it("DNS-pins the default HTTPS request to a verified public address, rejects private DNS answers and 3xx redirects, and preserves rcl_ confirmation links", async () => {
+    const { EventEmitter } = require("events");
+    const makeRequestMock = (statusCode) => {
+      const calls = [];
+      const requestImpl = vi.fn((options, onResponse) => {
+        const req = new EventEmitter();
+        let body = "";
+        req.destroy = vi.fn();
+        req.end = (chunk) => {
+          body = String(chunk || "");
+          calls.push({ options, body });
+          const res = new EventEmitter();
+          res.statusCode = statusCode;
+          res.resume = () => {};
+          setImmediate(() => {
+            onResponse(res);
+            res.emit("end");
+          });
+        };
+        return req;
+      });
+      return { requestImpl, calls };
+    };
+
+    // Reject if ANY resolved address is private (mixed public + private records).
+    const privateLookup = vi.fn(async () => [
+      { address: "203.0.113.10", family: 4 },
+      { address: "169.254.169.254", family: 4 },
+    ]);
+    const blockedReq = makeRequestMock(200);
+    expect(
+      await postNotifyWebhookDirect("alert", {
+        lookup: privateLookup,
+        requestImpl: blockedReq.requestImpl,
+        env: { ALPHACLAW_NOTIFY_WEBHOOK_URL: "https://rebind.example/hook" },
+      }),
+    ).toBe(false);
+    expect(blockedReq.requestImpl).not.toHaveBeenCalled();
+
+    // Public DNS resolution succeeds and pins the socket lookup to the checked IP.
+    const publicLookup = vi.fn(async () => [{ address: "203.0.113.10", family: 4 }]);
+    const okReq = makeRequestMock(200);
+    const confirmMsg = "Approve: https://box.example.com/relay/confirm/rcl_" + "a".repeat(48);
+    expect(
+      await postNotifyWebhookDirect(confirmMsg, {
+        lookup: publicLookup,
+        requestImpl: okReq.requestImpl,
+        env: { ALPHACLAW_NOTIFY_WEBHOOK_URL: "https://hooks.example/notify?v=1" },
+      }),
+    ).toBe(true);
+    expect(okReq.calls).toHaveLength(1);
+    const { options, body } = okReq.calls[0];
+    expect(options.hostname).toBe("hooks.example");
+    expect(options.port).toBe(443);
+    expect(options.path).toBe("/notify?v=1");
+    expect(JSON.parse(body)).toEqual({ text: confirmMsg });
+    const pinnedResult = await new Promise((resolve) =>
+      options.lookup("hooks.example", {}, (err, address, family) => resolve({ err, address, family })),
+    );
+    expect(pinnedResult).toEqual({ err: null, address: "203.0.113.10", family: 4 });
+
+    // 3xx redirects are never followed and return false.
+    const redirectReq = makeRequestMock(302);
+    expect(
+      await postNotifyWebhookDirect("alert", {
+        lookup: publicLookup,
+        requestImpl: redirectReq.requestImpl,
+        env: { ALPHACLAW_NOTIFY_WEBHOOK_URL: "https://hooks.example/notify" },
+      }),
+    ).toBe(false);
+  });
 });
