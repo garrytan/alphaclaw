@@ -13,7 +13,7 @@ Shrinks the root contributor guide below prompt truncation limits, widens end-to
 - Condensed `AGENTS.md` from 182 KB to under 24 KB by moving deep subsystem contracts and OpenClaw pin history into `docs/architecture/subsystems.md` and `docs/architecture/openclaw-pin-history.md`, keeping every coding, merge-gate, Express 4, and UI convention in the root guide and adding a guard test to keep it below 28 KB.
 - Widened Container E2E pull-request filtering to cover all `bin/`, `lib/server/`, `lib/cli/`, `lib/plugin/`, `lib/scripts/`, `lib/setup/`, and production dependency changes in `package*.json` without triggering on version-bump-only changes, and added a pull-request trigger to Live E2E for OpenClaw pin updates.
 - Consolidated `main` push CI so Node 24 runs the hermetic suite once with coverage enabled instead of running three full test suites per merge, and scoped Vitest's automatic retry to the live E2E tier so hermetic timing races fail loudly.
-- Aligned `@modelcontextprotocol/sdk` (`^1.32.2`) with OpenClaw to eliminate the duplicate package copy and added scoped overrides for `brace-expansion` (`^5.0.12`), `hono` (`^4.13.16`), `@hono/node-server` (`^2.1.6`), and `cross-spawn` (`^7.1.0`) while keeping Express 4 at the app root.
+- Pinned `@modelcontextprotocol/sdk` to `1.32.2` matching OpenClaw so published installs and this repository's lockfile both avoid duplicate copies, and added scoped `overrides` in this repository's lockfile/CI tree for `brace-expansion` (`^5.0.12`), `hono` (`^4.13.16`), `@hono/node-server` (`^2.1.6`), and `cross-spawn` (`^7.1.0`) while keeping Express 4 at the app root.
 
 ## [0.10.362] - 2026-11-30
 

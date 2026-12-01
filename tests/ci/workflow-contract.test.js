@@ -1,4 +1,6 @@
-const { readFileSync, readdirSync } = require("node:fs");
+const { execFileSync, spawnSync } = require("node:child_process");
+const { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 
 // Structural guards over the merge-gate CI (which cannot be executed in the
@@ -262,17 +264,134 @@ describe("ci/merge-gate workflow contract", () => {
       }
       return true;
     };
+    const pkg = JSON.parse(readFileSync(path.join(__dirname, "..", "..", "package.json"), "utf8"));
     const lock = JSON.parse(readFileSync(path.join(__dirname, "..", "..", "package-lock.json"), "utf8"));
     const pkgs = lock.packages || {};
+    const openclawSdkPin = pkgs["node_modules/openclaw"]?.dependencies?.["@modelcontextprotocol/sdk"];
+    expect(pkg.dependencies["@modelcontextprotocol/sdk"]).toBe(openclawSdkPin);
     expect(pkgs["node_modules/openclaw/node_modules/@modelcontextprotocol/sdk"]).toBeUndefined();
-    expect(pkgs["node_modules/@modelcontextprotocol/sdk"]?.version).toBe(
-      pkgs["node_modules/openclaw"]?.dependencies?.["@modelcontextprotocol/sdk"],
-    );
+    expect(pkgs["node_modules/@modelcontextprotocol/sdk"]?.version).toBe(openclawSdkPin);
     expect(semverGte(pkgs["node_modules/brace-expansion"]?.version || "0.0.0", "5.0.12")).toBe(true);
     expect(semverGte(pkgs["node_modules/hono"]?.version || "0.0.0", "4.13.16")).toBe(true);
     expect(semverGte(pkgs["node_modules/@hono/node-server"]?.version || "0.0.0", "2.1.6")).toBe(true);
     expect(semverGte(pkgs["node_modules/cross-spawn"]?.version || "0.0.0", "7.1.0")).toBe(true);
     expect(pkgs["node_modules/express"]?.version?.startsWith("4.")).toBe(true);
+  });
+
+  it("container-e2e and live-e2e inline package detectors distinguish version/dev bumps from runtime changes and fail closed on error", () => {
+    const extractInlineNode = (yml) => {
+      const m = yml.match(/node -e '([\s\S]*?)' \|\| rc=\$\?/);
+      expect(m).toBeTruthy();
+      return m[1];
+    };
+    const containerScript = extractInlineNode(wf("container-e2e.yml"));
+    const liveScript = extractInlineNode(wf("live-e2e.yml"));
+    expect(wf("container-e2e.yml")).toContain('elif [ "$rc" -eq 3 ]; then');
+    expect(wf("live-e2e.yml")).toContain('elif [ "$rc" -eq 3 ]; then');
+
+    const runDetector = (script, baseFiles, headFiles, baseRef = "main") => {
+      const dir = mkdtempSync(path.join(os.tmpdir(), "wf-detector-"));
+      try {
+        const git = (...args) => execFileSync("git", args, { cwd: dir, stdio: "pipe" });
+        git("init", "-b", "main");
+        git("config", "user.email", "test@example.com");
+        git("config", "user.name", "Test");
+        for (const [f, content] of Object.entries(baseFiles)) {
+          writeFileSync(path.join(dir, f), content);
+        }
+        git("add", ".");
+        git("commit", "-m", "base");
+        git("update-ref", "refs/remotes/origin/main", "HEAD");
+        for (const [f, content] of Object.entries(headFiles)) {
+          writeFileSync(path.join(dir, f), content);
+        }
+        const res = spawnSync(process.execPath, ["-e", script], {
+          cwd: dir,
+          env: { ...process.env, BASE_REF: baseRef },
+          encoding: "utf8",
+        });
+        return res.status;
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+
+    const basePkg = {
+      name: "alphaclaw",
+      version: "0.10.362",
+      dependencies: { express: "^4.22.3", openclaw: "2026.11.11" },
+      devDependencies: { vitest: "^4.0.18" },
+      scripts: { start: "node bin/alphaclaw.js start", "test:container": "vitest" },
+    };
+    const baseLock = {
+      name: "alphaclaw",
+      version: "0.10.362",
+      packages: {
+        "": { name: "alphaclaw", version: "0.10.362", dependencies: { openclaw: "2026.11.11" } },
+        "node_modules/openclaw": { version: "2026.11.11", resolved: "https://example.test/oc-11.tgz", integrity: "sha512-aaa" },
+        "node_modules/vitest": { version: "4.0.18", dev: true, resolved: "https://example.test/v.tgz", integrity: "sha512-vvv" },
+      },
+    };
+    const baseFiles = {
+      "package.json": JSON.stringify(basePkg, null, 2),
+      "package-lock.json": JSON.stringify(baseLock, null, 2),
+    };
+
+    // 1. Version-only bump skips both container and live tiers (exit 3)
+    const verOnlyFiles = {
+      "package.json": JSON.stringify({ ...basePkg, version: "0.10.363" }, null, 2),
+      "package-lock.json": JSON.stringify({
+        ...baseLock,
+        version: "0.10.363",
+        packages: { ...baseLock.packages, "": { ...baseLock.packages[""], version: "0.10.363" } },
+      }, null, 2),
+    };
+    expect(runDetector(containerScript, baseFiles, verOnlyFiles)).toBe(3);
+    expect(runDetector(liveScript, baseFiles, verOnlyFiles)).toBe(3);
+
+    // 2. Dev-only dependency change skips container and live tiers (exit 3)
+    const devOnlyFiles = {
+      "package.json": JSON.stringify({ ...basePkg, devDependencies: { vitest: "^4.1.0" } }, null, 2),
+      "package-lock.json": JSON.stringify({
+        ...baseLock,
+        packages: { ...baseLock.packages, "node_modules/vitest": { ...baseLock.packages["node_modules/vitest"], version: "4.1.0" } },
+      }, null, 2),
+    };
+    expect(runDetector(containerScript, baseFiles, devOnlyFiles)).toBe(3);
+    expect(runDetector(liveScript, baseFiles, devOnlyFiles)).toBe(3);
+
+    // 3. Production override / lock entry change triggers container (exit 0) but not live (exit 3)
+    const prodOverrideFiles = {
+      "package.json": JSON.stringify({ ...basePkg, overrides: { "brace-expansion@5": "^5.0.12" } }, null, 2),
+      "package-lock.json": JSON.stringify({
+        ...baseLock,
+        packages: { ...baseLock.packages, "node_modules/brace-expansion": { version: "5.1.2", resolved: "https://example.test/be.tgz", integrity: "sha512-bbb" } },
+      }, null, 2),
+    };
+    expect(runDetector(containerScript, baseFiles, prodOverrideFiles)).toBe(0);
+    expect(runDetector(liveScript, baseFiles, prodOverrideFiles)).toBe(3);
+
+    // 4. OpenClaw lockfile update triggers both container and live (exit 0)
+    const openclawBumpFiles = {
+      "package.json": JSON.stringify(basePkg, null, 2),
+      "package-lock.json": JSON.stringify({
+        ...baseLock,
+        packages: {
+          ...baseLock.packages,
+          "node_modules/openclaw": { version: "2026.11.12", resolved: "https://example.test/oc-12.tgz", integrity: "sha512-ccc" },
+        },
+      }, null, 2),
+    };
+    expect(runDetector(containerScript, baseFiles, openclawBumpFiles)).toBe(0);
+    expect(runDetector(liveScript, baseFiles, openclawBumpFiles)).toBe(0);
+
+    // 5. Missing base ref or corrupt JSON fails closed (exit !== 0 && exit !== 3)
+    const missingBaseRcContainer = runDetector(containerScript, baseFiles, verOnlyFiles, "nonexistent-branch");
+    expect(missingBaseRcContainer).not.toBe(0);
+    expect(missingBaseRcContainer).not.toBe(3);
+    const corruptRcLive = runDetector(liveScript, baseFiles, { "package-lock.json": "{corrupt" });
+    expect(corruptRcLive).not.toBe(0);
+    expect(corruptRcLive).not.toBe(3);
   });
 
   it("the soak gate stays removed (v0.9.65 owner decision — see AGENTS.md merge-gate section)", () => {

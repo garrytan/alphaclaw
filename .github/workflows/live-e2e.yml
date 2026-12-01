@@ -64,28 +64,40 @@ jobs:
           if git diff "origin/${BASE_REF}...HEAD" -- package.json | grep -qE '^[-+]\s*"openclaw":'; then
             echo "run_live=true" >> "$GITHUB_OUTPUT"
             echo "openclaw pin changed in package.json → live tier runs"
-          elif echo "$changed" | grep -qE '^package-lock\.json$' && node -e '
-            const { execFileSync } = require("node:child_process");
-            const fs = require("node:fs");
-            const baseRef = process.env.BASE_REF;
-            const baseLock = JSON.parse(execFileSync("git", ["show", `origin/${baseRef}:package-lock.json`], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }));
-            const headLock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
-            const pick = (lock) => {
-              const pkg = lock.packages?.["node_modules/openclaw"] || {};
-              return {
-                dep: lock.packages?.[""]?.dependencies?.openclaw ?? null,
-                version: pkg.version ?? null,
-                resolved: pkg.resolved ?? null,
-                integrity: pkg.integrity ?? null,
-              };
-            };
-            process.exit(JSON.stringify(pick(baseLock)) !== JSON.stringify(pick(headLock)) ? 0 : 1);
-          '; then
-            echo "run_live=true" >> "$GITHUB_OUTPUT"
-            echo "openclaw entry changed in package-lock.json → live tier runs"
           elif echo "$changed" | grep -qE '^(tests/live/|scripts/ci/balance-live-shards\.mjs)'; then
             echo "run_live=true" >> "$GITHUB_OUTPUT"
             echo "live suite or shard map changed → live tier runs"
+          # Exit codes: 0 = openclaw entry changed → run; 3 = unchanged → skip;
+          # any other exit (e.g. 1 on parse/git error) → fail closed and run.
+          elif echo "$changed" | grep -qE '^package-lock\.json$'; then
+            rc=0
+            node -e '
+              const { execFileSync } = require("node:child_process");
+              const fs = require("node:fs");
+              const baseRef = process.env.BASE_REF;
+              const baseLock = JSON.parse(execFileSync("git", ["show", `origin/${baseRef}:package-lock.json`], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }));
+              const headLock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+              const pick = (lock) => {
+                const pkg = lock.packages?.["node_modules/openclaw"] || {};
+                return {
+                  dep: lock.packages?.[""]?.dependencies?.openclaw ?? null,
+                  version: pkg.version ?? null,
+                  resolved: pkg.resolved ?? null,
+                  integrity: pkg.integrity ?? null,
+                };
+              };
+              process.exit(JSON.stringify(pick(baseLock)) !== JSON.stringify(pick(headLock)) ? 0 : 3);
+            ' || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "run_live=true" >> "$GITHUB_OUTPUT"
+              echo "openclaw entry changed in package-lock.json → live tier runs"
+            elif [ "$rc" -eq 3 ]; then
+              echo "run_live=false" >> "$GITHUB_OUTPUT"
+              echo "openclaw entry unchanged in package-lock.json → live tier skipped"
+            else
+              echo "run_live=true" >> "$GITHUB_OUTPUT"
+              echo "::warning::package-lock.json openclaw detector exited $rc; failing closed → live tier runs"
+            fi
           else
             echo "run_live=false" >> "$GITHUB_OUTPUT"
             echo "no OpenClaw pin or live-suite changes → live tier skipped"

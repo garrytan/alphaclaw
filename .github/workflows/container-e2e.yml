@@ -81,48 +81,61 @@ jobs:
             echo "test:container script changed in package.json → heavy job runs"
           # Any other runtime packaging or production dependency change in
           # package.json or package-lock.json (ignoring routine PR version bumps
-          # and dev-only changes) also runs the container tier.
-          elif echo "$changed" | grep -qE '^package(-lock)?\.json$' && node -e '
-            const { execFileSync } = require("node:child_process");
-            const fs = require("node:fs");
-            const baseRef = process.env.BASE_REF;
-            const sortKeys = (o) => Object.fromEntries(Object.keys(o || {}).sort().map((k) => [k, o[k]]));
-            const readBase = (file) => JSON.parse(execFileSync("git", ["show", `origin/${baseRef}:${file}`], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }));
-            const readHead = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
-            const runtimePkg = (pkg) => ({
-              dependencies: sortKeys(pkg.dependencies),
-              optionalDependencies: sortKeys(pkg.optionalDependencies),
-              overrides: sortKeys(pkg.overrides),
-              engines: sortKeys(pkg.engines),
-              bin: typeof pkg.bin === "string" ? pkg.bin : sortKeys(pkg.bin),
-              files: Array.isArray(pkg.files) ? [...pkg.files].sort() : [],
-              scripts: {
-                start: pkg.scripts?.start ?? null,
-                preinstall: pkg.scripts?.preinstall ?? null,
-                prepack: pkg.scripts?.prepack ?? null,
-                prepare: pkg.scripts?.prepare ?? null,
-                "test:container": pkg.scripts?.["test:container"] ?? null,
-              },
-            });
-            if (JSON.stringify(runtimePkg(readBase("package.json"))) !== JSON.stringify(runtimePkg(readHead("package.json")))) {
-              process.exit(0);
-            }
-            const prodLock = (lock) => {
-              const out = {};
-              for (const k of Object.keys(lock.packages || {}).sort()) {
-                const v = lock.packages[k];
-                if (!k || v.dev) continue;
-                out[k] = { version: v.version ?? null, resolved: v.resolved ?? null, integrity: v.integrity ?? null };
+          # and dev-only changes) also runs the container tier. Exit codes:
+          #   0 = runtime change detected → run heavy job
+          #   3 = verified version/dev-only change → skip heavy job
+          #   any other exit (e.g. 1 on parse/git error) → fail closed, run heavy job
+          elif echo "$changed" | grep -qE '^package(-lock)?\.json$'; then
+            rc=0
+            node -e '
+              const { execFileSync } = require("node:child_process");
+              const fs = require("node:fs");
+              const baseRef = process.env.BASE_REF;
+              const sortKeys = (o) => Object.fromEntries(Object.keys(o || {}).sort().map((k) => [k, o[k]]));
+              const readBase = (file) => JSON.parse(execFileSync("git", ["show", `origin/${baseRef}:${file}`], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }));
+              const readHead = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+              const runtimePkg = (pkg) => ({
+                dependencies: sortKeys(pkg.dependencies),
+                optionalDependencies: sortKeys(pkg.optionalDependencies),
+                overrides: sortKeys(pkg.overrides),
+                engines: sortKeys(pkg.engines),
+                bin: typeof pkg.bin === "string" ? pkg.bin : sortKeys(pkg.bin),
+                files: Array.isArray(pkg.files) ? [...pkg.files].sort() : [],
+                scripts: {
+                  start: pkg.scripts?.start ?? null,
+                  preinstall: pkg.scripts?.preinstall ?? null,
+                  prepack: pkg.scripts?.prepack ?? null,
+                  prepare: pkg.scripts?.prepare ?? null,
+                  "test:container": pkg.scripts?.["test:container"] ?? null,
+                },
+              });
+              if (JSON.stringify(runtimePkg(readBase("package.json"))) !== JSON.stringify(runtimePkg(readHead("package.json")))) {
+                process.exit(0);
               }
-              return out;
-            };
-            if (JSON.stringify(prodLock(readBase("package-lock.json"))) !== JSON.stringify(prodLock(readHead("package-lock.json")))) {
-              process.exit(0);
-            }
-            process.exit(1);
-          '; then
-            echo "run_heavy=true" >> "$GITHUB_OUTPUT"
-            echo "runtime dependencies or packaging changed in package*.json → heavy job runs"
+              const prodLock = (lock) => {
+                const out = {};
+                for (const k of Object.keys(lock.packages || {}).sort()) {
+                  const v = lock.packages[k];
+                  if (!k || v.dev) continue;
+                  out[k] = { version: v.version ?? null, resolved: v.resolved ?? null, integrity: v.integrity ?? null };
+                }
+                return out;
+              };
+              if (JSON.stringify(prodLock(readBase("package-lock.json"))) !== JSON.stringify(prodLock(readHead("package-lock.json")))) {
+                process.exit(0);
+              }
+              process.exit(3);
+            ' || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "run_heavy=true" >> "$GITHUB_OUTPUT"
+              echo "runtime dependencies or packaging changed in package*.json → heavy job runs"
+            elif [ "$rc" -eq 3 ]; then
+              echo "run_heavy=false" >> "$GITHUB_OUTPUT"
+              echo "only version or dev dependencies changed in package*.json → heavy job skipped (gate reports success)"
+            else
+              echo "run_heavy=true" >> "$GITHUB_OUTPUT"
+              echo "::warning::package*.json runtime detector exited $rc; failing closed → heavy job runs"
+            fi
           else
             echo "run_heavy=false" >> "$GITHUB_OUTPUT"
             echo "no matching paths → heavy job skipped (gate reports success)"
