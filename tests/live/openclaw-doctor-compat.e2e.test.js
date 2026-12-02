@@ -58,7 +58,7 @@ const writeDoctorPlugin = (stateDir, { id, validContract = true }) => {
   );
   const contractSource = validContract
     ? 'export const providerRenames = [{ from: "demo-old", to: "demo-new", baseUrl: "https://example.invalid/v1" }];\nexport const legacyConfigRules = [];\n'
-    : 'export const providerRenames = [{ from: "demo-old", to: "demo-new" }];\n';
+    : 'export const broken = (() => { throw new Error("intentional broken doctor contract"); })();\n';
   fs.writeFileSync(path.join(pluginDir, "doctor-contract-api.mjs"), contractSource);
   return pluginDir;
 };
@@ -147,6 +147,7 @@ describeLive("LIVE openclaw #203442 Doctor plugin preparation compatibility", ()
         encoding: "utf8",
         timeout: 45_000,
       });
+      expect(unpatched.error).toBeUndefined();
       expect(unpatched.status).not.toBe(0);
       expect(unpatched.stderr).toContain("Doctor source must be prepared before loading");
 
@@ -157,6 +158,7 @@ describeLive("LIVE openclaw #203442 Doctor plugin preparation compatibility", ()
         encoding: "utf8",
         timeout: 45_000,
       });
+      expect(patched.error).toBeUndefined();
       expect(patched.status, patched.stderr).toBe(0);
       expect(JSON.parse(patched.stdout.trim())).toEqual({
         ok: true,
@@ -198,6 +200,7 @@ describeLive("LIVE openclaw #203442 Doctor plugin preparation compatibility", ()
         encoding: "utf8",
         timeout: 60_000,
       });
+      expect(validRun.error).toBeUndefined();
       expect(validRun.status, validRun.stderr).toBe(0);
       const repaired = JSON.parse(fs.readFileSync(validConfig, "utf8"));
       expect(repaired.agents?.entries?.main).toBeTruthy();
@@ -229,8 +232,11 @@ describeLive("LIVE openclaw #203442 Doctor plugin preparation compatibility", ()
         encoding: "utf8",
         timeout: 30_000,
       });
+      expect(brokenRun.error).toBeUndefined();
       expect(brokenRun.signal).toBeNull();
       expect(brokenRun.status).not.toBe(0);
+      expect(brokenRun.stderr).toContain("broken-doctor-plugin");
+      expect(brokenRun.stderr).toContain("repeated preparation request");
     },
   );
 });

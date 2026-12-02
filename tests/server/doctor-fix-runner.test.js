@@ -904,4 +904,29 @@ describe("server/doctor-fix-runner — OpenClaw Doctor compat hook scoping", () 
     });
     expect(logger.log).toHaveBeenCalledWith(expect.stringContaining("hash mismatch"));
   });
+
+  it("falls back to the unmodified child env if compat package resolution throws unexpectedly", async () => {
+    const openclawDir = mkOpenclawDir();
+    const runStream = { runStreamed: vi.fn(async () => ({ ok: true, tail: "Doctor complete\n" })) };
+    const logger = { log: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const run = createDoctorFixRunner({
+      openclawDir,
+      doctorGuard: passthroughGuard(),
+      runStream,
+      gatewayEnv: () => ({ OPENCLAW_HOME: openclawDir }),
+      notifier: { notify: vi.fn() },
+      resolveOpenclawPackage: () => {
+        throw new Error("simulated probe failure");
+      },
+      logger,
+    });
+
+    await expect(run()).resolves.toMatchObject({ ok: true });
+    const passedEnv = runStream.runStreamed.mock.calls[0][0].env;
+    expect(passedEnv).toEqual({
+      OPENCLAW_HOME: openclawDir,
+      OPENCLAW_GATEWAY_STARTUP_TRACE: "1",
+    });
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("simulated probe failure"));
+  });
 });
