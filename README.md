@@ -1019,6 +1019,8 @@ the operator runbook for gateway failure states after a deploy or pin bump
 is up but not ready, state-directory ownership conflicts, expired repair
 leases, the prelaunch hook, `alphaclaw diagnose`, auto-repair pauses) is
 [docs/upgrade-troubleshooting.md](docs/upgrade-troubleshooting.md);
+the OpenClaw Doctor plugin preparation compatibility note is
+[docs/openclaw-doctor-plugin-compatibility.md](docs/openclaw-doctor-plugin-compatibility.md);
 architecture notes and conventions for coding agents are in
 [AGENTS.md](AGENTS.md).
 
