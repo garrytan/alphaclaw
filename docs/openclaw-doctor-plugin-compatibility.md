@@ -21,17 +21,20 @@ initialization fails fast instead of retrying indefinitely. Upstream source
 custody, capability checks, error handling, and configuration migration stay
 intact; no configuration keys are discarded.
 
-Before arming the hook, AlphaClaw resolves the active OpenClaw package using
-bounded regular-file reads (`readRegularFileBounded`), skips any custom package
-marked with `.alphaclaw-package.json` (such as `ALPHACLAW_OPENCLAW_PACKAGES`
-overrides), and verifies the exact byte limit and SHA-256 of both the target
-repair module and its setup-preparation helper module against the pinned table
-in `lib/server/openclaw-doctor-compat.js` (currently OpenClaw `2026.11.12`).
-Custom, rebuilt, or already-patched packages pass through cleanly with a log
-note instead of loading the hook. When armed, AlphaClaw logs the active version
-and package root, and the hook re-verifies both SHA-256 digests in memory,
-failing closed if the loaded bytes unexpectedly differ. It never edits
-`node_modules`. Remove each entry once an upstream OpenClaw release ships the
-fix.
+Before arming the hook, AlphaClaw resolves the active OpenClaw package (using
+symlink-following bounded reads for ancestor consumer manifests and
+`readRegularFileBounded` for OpenClaw package metadata and chunks), skips any
+custom package marked with `.alphaclaw-package.json` (such as
+`ALPHACLAW_OPENCLAW_PACKAGES` overrides), and verifies the exact byte limit and
+SHA-256 of both the target repair module and its setup-preparation helper
+module against the pinned table in `lib/server/openclaw-doctor-compat.js`
+(currently OpenClaw `2026.11.12`). Custom, rebuilt, or already-patched
+packages pass through cleanly with a log note instead of loading the hook. When
+armed, AlphaClaw logs the active version and package root; the ESM `resolve`
+hook pins both the armed repair module and its injected helper import to their
+exact canonical paths before symlink resolution, and the `load` hook
+re-verifies both paths and SHA-256 digests in memory, failing closed on
+redirects or unexpected bytes. It never edits `node_modules`. Remove each entry
+once an upstream OpenClaw release ships the fix.
 
 Reference: https://github.com/openclaw/openclaw/issues/203442

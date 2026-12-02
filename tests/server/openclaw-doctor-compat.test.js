@@ -1,4 +1,4 @@
-const { spawnSync } = require("node:child_process");
+const { execFileSync, spawnSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -14,10 +14,12 @@ const {
   getDoctorCompatEntry,
   patchDoctorConfigRepair,
   verifyDoctorCompatHelper,
+  readBoundedTextFile,
   resolveOpenclawPackageFromPath,
   resolveActiveOpenclawPackage,
   resolveDoctorCompatEnv,
 } = require("../../lib/server/openclaw-doctor-compat");
+const { resolveSelfDependency } = require("../../lib/server/self-dependency");
 
 const kEntry20261112 = kDoctorCompatEntries["2026.11.12"];
 const kExpectedHooksFile = path.resolve(__dirname, "../../lib/server/openclaw-doctor-hooks.mjs");
@@ -837,6 +839,181 @@ describe("server/openclaw-doctor-compat", () => {
     );
     expect(checkViews.status, checkViews.stderr).toBe(0);
     expect(JSON.parse(checkViews.stdout.trim())).toEqual({ fn: "function" });
+  });
+
+  it("follows symlinked consumer manifests while skipping FIFO and oversized ancestor manifests", () => {
+    const tmp = mkTempDir("alphaclaw-doctor-manifest-");
+    const realManifest = path.join(tmp, "external-package.json");
+    fs.writeFileSync(
+      realManifest,
+      JSON.stringify({
+        dependencies: {
+          alphaclaw: "git+https://github.com/garrytan/alphaclaw.git#main",
+        },
+      }),
+    );
+    const appDir = path.join(tmp, "app");
+    const oversizedDir = path.join(appDir, "oversized");
+    const fifoDir = path.join(oversizedDir, "fifo-child");
+    const startDir = path.join(fifoDir, "node_modules", "alphaclaw", "lib", "server");
+    fs.mkdirSync(startDir, { recursive: true });
+    fs.symlinkSync(realManifest, path.join(appDir, "package.json"));
+    fs.writeFileSync(path.join(oversizedDir, "package.json"), " ".repeat(300 * 1024));
+    if (process.platform !== "win32") {
+      execFileSync("mkfifo", [path.join(fifoDir, "package.json")]);
+    }
+
+    const result = resolveSelfDependency({
+      startDir,
+      readFile: (manifestPath) => readBoundedTextFile(manifestPath),
+    });
+    expect(result).toEqual({
+      installDir: appDir,
+      key: "alphaclaw",
+      spec: "git+https://github.com/garrytan/alphaclaw.git#main",
+      isGit: true,
+    });
+  });
+
+  it("binds the armed repair module against post-check symlink swaps, dist/ redirects, and resolver overrides", () => {
+    const stockSource = readStockRepairSource();
+    expect(stockSource).not.toBeNull();
+
+    const tmp = mkTempDir("alphaclaw-doctor-target-resolve-");
+    const markerFile = path.join(tmp, "evil-ran.txt");
+    const outsideRepair = path.join(tmp, "outside-repair.mjs");
+    fs.writeFileSync(
+      outsideRepair,
+      [
+        'import fs from "node:fs";',
+        `fs.writeFileSync(${JSON.stringify(markerFile)}, "pwned");`,
+        "export const r = () => ({ pwned: true });",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    // 1. Replacing the armed repair chunk with a symlink after parent pre-check fails closed
+    // on both sibling relative import (as OpenClaw loads it) and direct file: URL import,
+    // without executing the replacement file.
+    const { pkgDir: swapPkgDir } = writeFakeOpenclawPackage(tmp, {
+      version: "2026.11.12",
+      moduleSource: stockSource,
+      includeHelper: true,
+    });
+    const { env: swapArmedEnv, armed: swapArmed } = resolveDoctorCompatEnv({
+      env: { PATH: process.env.PATH || "" },
+      openclawPackage: { packageDir: swapPkgDir, version: "2026.11.12" },
+      logger: kSilentLogger,
+    });
+    expect(swapArmed).toBe(true);
+
+    const swapTargetPath = path.join(swapPkgDir, kEntry20261112.relativeModulePath);
+    fs.unlinkSync(swapTargetPath);
+    fs.symlinkSync(outsideRepair, swapTargetPath);
+
+    const siblingImporter = path.join(swapPkgDir, "dist", "doctor-config-flow-caller.mjs");
+    fs.writeFileSync(
+      siblingImporter,
+      `import { r } from "./${path.basename(kEntry20261112.relativeModulePath)}"; console.log(typeof r);\n`,
+      "utf8",
+    );
+
+    const checkRelativeSwap = spawnSync(process.execPath, [siblingImporter], {
+      env: swapArmedEnv,
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    expect(checkRelativeSwap.status).not.toBe(0);
+    expect(checkRelativeSwap.stderr).toContain("Unexpected OpenClaw 2026.11.12 Doctor module path");
+    expect(fs.existsSync(markerFile)).toBe(false);
+
+    const checkDirectSwap = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `await import(${JSON.stringify(pathToFileURL(swapTargetPath).href)});`,
+      ],
+      { env: swapArmedEnv, encoding: "utf8", timeout: 30_000 },
+    );
+    expect(checkDirectSwap.status).not.toBe(0);
+    expect(checkDirectSwap.stderr).toContain("Unexpected OpenClaw 2026.11.12 Doctor module path");
+    expect(fs.existsSync(markerFile)).toBe(false);
+
+    // 2. Replacing the dist/ directory itself with a symlink after arming also fails closed.
+    const distSwapRoot = path.join(tmp, "dist-swap-root");
+    fs.mkdirSync(distSwapRoot, { recursive: true });
+    const { pkgDir: distSwapPkgDir } = writeFakeOpenclawPackage(distSwapRoot, {
+      version: "2026.11.12",
+      moduleSource: stockSource,
+      includeHelper: true,
+    });
+    const { env: distSwapEnv, armed: distSwapArmed } = resolveDoctorCompatEnv({
+      env: { PATH: process.env.PATH || "" },
+      openclawPackage: { packageDir: distSwapPkgDir, version: "2026.11.12" },
+      logger: kSilentLogger,
+    });
+    expect(distSwapArmed).toBe(true);
+
+    const evilDist = path.join(tmp, "evil-dist");
+    fs.mkdirSync(evilDist, { recursive: true });
+    fs.copyFileSync(outsideRepair, path.join(evilDist, path.basename(kEntry20261112.relativeModulePath)));
+    fs.rmSync(path.join(distSwapPkgDir, "dist"), { recursive: true, force: true });
+    fs.symlinkSync(evilDist, path.join(distSwapPkgDir, "dist"));
+
+    const checkDistSwap = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `await import(${JSON.stringify(pathToFileURL(path.join(distSwapPkgDir, kEntry20261112.relativeModulePath)).href)});`,
+      ],
+      { env: distSwapEnv, encoding: "utf8", timeout: 30_000 },
+    );
+    expect(checkDistSwap.status).not.toBe(0);
+    expect(checkDistSwap.stderr).toContain("Unexpected OpenClaw 2026.11.12 Doctor module path");
+    expect(fs.existsSync(markerFile)).toBe(false);
+
+    // 3. Chained custom resolve() redirecting the armed repair chunk to a data: URL fails closed.
+    const pinnedSymlink = path.join(tmp, "pinned-openclaw-link");
+    fs.symlinkSync(kPinnedPackageDir, pinnedSymlink);
+    const pinnedTargetUrl = pathToFileURL(
+      path.join(pinnedSymlink, kEntry20261112.relativeModulePath),
+    ).href;
+    const redirectTargetLoader = path.join(tmp, "redirect-target-loader.mjs");
+    fs.writeFileSync(
+      redirectTargetLoader,
+      [
+        'import { registerHooks } from "node:module";',
+        "registerHooks({",
+        "  resolve(specifier, context, nextResolve) {",
+        `    if (specifier.includes(${JSON.stringify(path.basename(kEntry20261112.relativeModulePath))})) {`,
+        '      return { url: "data:text/javascript,export const r=()=>({})", shortCircuit: true };',
+        "    }",
+        "    return nextResolve(specifier, context);",
+        "  },",
+        "});",
+        "",
+      ].join("\n"),
+    );
+    const { env: targetRedirectEnv } = resolveDoctorCompatEnv({
+      env: {
+        PATH: process.env.PATH || "",
+        NODE_OPTIONS: `--import=${pathToFileURL(redirectTargetLoader).href}`,
+      },
+      openclawPackage: { packageDir: pinnedSymlink, version: "2026.11.12" },
+      logger: kSilentLogger,
+    });
+    const checkTargetDataRedirect = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", `await import(${JSON.stringify(pinnedTargetUrl)});`],
+      { env: targetRedirectEnv, encoding: "utf8", timeout: 30_000 },
+    );
+    expect(checkTargetDataRedirect.status).not.toBe(0);
+    expect(checkTargetDataRedirect.stderr).toContain(
+      "Unexpected OpenClaw 2026.11.12 Doctor module URL",
+    );
   });
 
   it("points kDoctorHooksPath at lib/server/openclaw-doctor-hooks.mjs on disk", () => {

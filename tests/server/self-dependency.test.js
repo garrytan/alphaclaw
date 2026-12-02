@@ -1,4 +1,3 @@
-const { execFileSync } = require("node:child_process");
 const fs = require("fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -88,33 +87,55 @@ describe("server/self-dependency", () => {
       expect(result.isGit).toBe(false);
     });
 
-    it("skips FIFO and oversized ancestor package.json files without blocking", () => {
+    it("follows a symlinked consumer package.json by default", () => {
       const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "alphaclaw-self-dep-"));
       try {
-        // Real parent manifest declares alphaclaw above a poisoned child directory.
+        const realManifest = path.join(tmpRoot, "real-package.json");
         fs.writeFileSync(
-          path.join(tmpRoot, "package.json"),
-          JSON.stringify({ dependencies: { alphaclaw: "0.10.369" } }),
+          realManifest,
+          JSON.stringify({
+            dependencies: {
+              alphaclaw: "git+https://github.com/garrytan/alphaclaw.git#main",
+            },
+          }),
         );
-        const oversizedDir = path.join(tmpRoot, "oversized");
-        const fifoDir = path.join(oversizedDir, "fifo-child");
-        const startDir = path.join(fifoDir, "node_modules", "alphaclaw", "lib", "server");
+        const appDir = path.join(tmpRoot, "app");
+        const startDir = path.join(appDir, "node_modules", "alphaclaw", "lib", "server");
         fs.mkdirSync(startDir, { recursive: true });
-        fs.writeFileSync(path.join(oversizedDir, "package.json"), " ".repeat(300 * 1024));
-        if (process.platform !== "win32") {
-          execFileSync("mkfifo", [path.join(fifoDir, "package.json")]);
-        }
+        fs.symlinkSync(realManifest, path.join(appDir, "package.json"));
 
         const result = resolveSelfDependency({ startDir });
         expect(result).toEqual({
-          installDir: tmpRoot,
+          installDir: appDir,
           key: "alphaclaw",
-          spec: "0.10.369",
-          isGit: false,
+          spec: "git+https://github.com/garrytan/alphaclaw.git#main",
+          isGit: true,
         });
       } finally {
         fs.rmSync(tmpRoot, { recursive: true, force: true });
       }
+    });
+
+    it("uses an optional readFile override when supplied", () => {
+      const seen = [];
+      const fsImpl = makeFs({
+        "/app/package.json": { dependencies: { alphaclaw: "0.10.369" } },
+      });
+      const result = resolveSelfDependency({
+        fsImpl,
+        startDir: "/app/node_modules/alphaclaw/lib/server",
+        readFile: (pkgPath) => {
+          seen.push(pkgPath);
+          return JSON.stringify({ dependencies: { alphaclaw: "0.10.369" } });
+        },
+      });
+      expect(seen).toEqual(["/app/package.json"]);
+      expect(result).toEqual({
+        installDir: "/app",
+        key: "alphaclaw",
+        spec: "0.10.369",
+        isGit: false,
+      });
     });
   });
 });
