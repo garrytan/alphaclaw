@@ -1,4 +1,6 @@
 const fs = require("fs");
+const os = require("node:os");
+const path = require("node:path");
 
 const {
   looksLikeGitDependency,
@@ -83,6 +85,57 @@ describe("server/self-dependency", () => {
       expect(result.key).toBeNull();
       expect(result.spec).toBeNull();
       expect(result.isGit).toBe(false);
+    });
+
+    it("follows a symlinked consumer package.json by default", () => {
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "alphaclaw-self-dep-"));
+      try {
+        const realManifest = path.join(tmpRoot, "real-package.json");
+        fs.writeFileSync(
+          realManifest,
+          JSON.stringify({
+            dependencies: {
+              alphaclaw: "git+https://github.com/garrytan/alphaclaw.git#main",
+            },
+          }),
+        );
+        const appDir = path.join(tmpRoot, "app");
+        const startDir = path.join(appDir, "node_modules", "alphaclaw", "lib", "server");
+        fs.mkdirSync(startDir, { recursive: true });
+        fs.symlinkSync(realManifest, path.join(appDir, "package.json"));
+
+        const result = resolveSelfDependency({ startDir });
+        expect(result).toEqual({
+          installDir: appDir,
+          key: "alphaclaw",
+          spec: "git+https://github.com/garrytan/alphaclaw.git#main",
+          isGit: true,
+        });
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      }
+    });
+
+    it("uses an optional readFile override when supplied", () => {
+      const seen = [];
+      const fsImpl = makeFs({
+        "/app/package.json": { dependencies: { alphaclaw: "0.10.369" } },
+      });
+      const result = resolveSelfDependency({
+        fsImpl,
+        startDir: "/app/node_modules/alphaclaw/lib/server",
+        readFile: (pkgPath) => {
+          seen.push(pkgPath);
+          return JSON.stringify({ dependencies: { alphaclaw: "0.10.369" } });
+        },
+      });
+      expect(seen).toEqual(["/app/package.json"]);
+      expect(result).toEqual({
+        installDir: "/app",
+        key: "alphaclaw",
+        spec: "0.10.369",
+        isGit: false,
+      });
     });
   });
 });

@@ -1,6 +1,6 @@
 # OpenClaw Pin History, Invariants & Runbooks
 
-Detailed OpenClaw pin invariants, verified relaunch/repair contracts, watchdog/memory/overseer/doctor subsystems, and operator runbooks extracted from the root [AGENTS.md](../../AGENTS.md). See also [docs/upgrade-troubleshooting.md](../upgrade-troubleshooting.md) and [docs/designs/gateway-state-model.md](../designs/gateway-state-model.md).
+Detailed OpenClaw pin invariants, verified relaunch/repair contracts, watchdog/memory/overseer/doctor subsystems, and operator runbooks extracted from the root [AGENTS.md](../../AGENTS.md). See also [docs/upgrade-troubleshooting.md](../upgrade-troubleshooting.md), [docs/openclaw-doctor-plugin-compatibility.md](../openclaw-doctor-plugin-compatibility.md), and [docs/designs/gateway-state-model.md](../designs/gateway-state-model.md).
 
 ### OpenClaw Version (pinned in code)
 
