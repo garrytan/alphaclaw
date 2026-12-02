@@ -18,6 +18,7 @@ const {
 } = require("../../lib/server/openclaw-doctor-compat");
 
 const kEntry20261112 = kDoctorCompatEntries["2026.11.12"];
+const kExpectedHooksFile = path.resolve(__dirname, "../../lib/server/openclaw-doctor-hooks.mjs");
 const kPinnedPackageDir = path.resolve(__dirname, "../../node_modules/openclaw");
 const kSilentLogger = { log: vi.fn(), warn: vi.fn(), error: vi.fn() };
 
@@ -516,7 +517,7 @@ describe("server/openclaw-doctor-compat", () => {
     expect(checkPinnedLoad.status, checkPinnedLoad.stderr).toBe(0);
     expect(JSON.parse(checkPinnedLoad.stdout.trim())).toEqual({ fn: "function" });
 
-    // Subprocess 2 (TOCTOU fail-closed): if target module bytes change after arming,
+    // Subprocess 3 (TOCTOU fail-closed): if target module bytes change after arming,
     // importing the target module through the hook fails closed instead of running unpatched.
     fs.writeFileSync(
       path.join(pkgDir, kEntry20261112.relativeModulePath),
@@ -531,6 +532,11 @@ describe("server/openclaw-doctor-compat", () => {
     );
     expect(checkTampered.status).not.toBe(0);
     expect(checkTampered.stderr).toContain("refusing compatibility shim");
+  });
+
+  it("points kDoctorHooksPath at lib/server/openclaw-doctor-hooks.mjs on disk", () => {
+    expect(path.resolve(kDoctorHooksPath)).toBe(kExpectedHooksFile);
+    expect(fs.existsSync(kExpectedHooksFile)).toBe(true);
   });
 
   it("never wires the Doctor compat hook into gatewayEnv or gateway launch modules", () => {
