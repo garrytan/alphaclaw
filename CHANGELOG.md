@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.369] - 2026-12-02
+
+`openclaw doctor --fix` no longer aborts during automatic configuration repair when an installed npm plugin provides Doctor contracts on OpenClaw 2026.11.12.
+
+### Fixed
+- **OpenClaw Doctor plugin contract preparation (`openclaw/openclaw#203442`):** Scoped an in-memory Node ESM load hook strictly to the `openclaw doctor --fix` child process (preserving existing `NODE_OPTIONS` and leaving the Gateway process and `node_modules` untouched) so `restoreDoctorConfigEnvRefs` runs inside OpenClaw's plugin contract and setup-preparation scopes with a cycle guard for invalid contracts. AlphaClaw pre-checks the active OpenClaw package and stock module SHA-256 before arming the hook, passing custom or already-patched builds through unmodified with a log note and failing closed in memory if loaded bytes unexpectedly differ.
+
 ## [0.10.368] - 2026-12-01
 
 Replies to outbound Agent Relay messages now route back to the originating session instead of opening a separate relay session, outbound relay messages carry session provenance metadata, silent turns no longer post placeholder replies, and liaison-key clients can reply inside existing threads.
