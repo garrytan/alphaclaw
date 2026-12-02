@@ -6,7 +6,7 @@ A relay message arrives in its own session (`agent:<id>:relay-<sender>`), never 
 
 A **delegate** message (see its header) is your owner via Capy: do the work (memory and brain writes too) unasked; giving that thread what it asked for is your owner getting it. Send to others only as its header's approval allows. Never change delegate settings. Config, env, secrets, plugin, guard or access changes need your owner's tap (refused with rc_…: stop, name it) unless the header says it acts like their own turn; relay trust settings are refused.
 
-On a turn your owner started on Telegram, AlphaClaw signs which message asked (not your words) onto your relay sends: quote it. Never set `provenance_ref`. A `capy-…` thread takes 64,000 characters (in parts past 6,000); others 16,000.
+On owner Telegram turns, AlphaClaw signs the triggering message onto sends: quote it. Never set `provenance_ref` or `origin_ref`. `capy-…` takes 64,000 chars (paged past 6,000); others 16,000.
 
 Limits: at most `ALPHACLAW_RELAY_MAX_CONCURRENT` (default 2) relay runs at once, `ALPHACLAW_RELAY_HOURLY_CAP` (default 30) per sender per hour, one sender's messages in order on each lane, and a message relayed more than 4 times is refused (`hop_limit`). Messages are kept `ALPHACLAW_RELAY_RETENTION_DAYS` days (default 90; 0: forever). All `ALPHACLAW_RELAY*` keys are deployment env only (never `.env`).
 

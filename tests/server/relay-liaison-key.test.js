@@ -212,7 +212,7 @@ describe("relay liaison key (GST-2323 PR4)", () => {
     const privateKey = holderKey();
     const unbound = await post(signed({ privateKey, body: JSON.stringify({ tool: "relay_result", args: { result_ref: "rr_nope" } }) }));
     expect(unbound.status).toBe(404);
-    for (const tool of ["relay_bind", "relay_unbind", "relay_handoff", "relay_claim", "relay_inbox", "relay_reply", "relay_agents"]) {
+    for (const tool of ["relay_bind", "relay_unbind", "relay_handoff", "relay_claim", "relay_inbox", "relay_agents"]) {
       const res = await post(signed({ privateKey, body: JSON.stringify({ tool, args: {} }) }));
       expect(res.status, tool).toBe(400);
       expect(res.body.error, tool).toBe("invalid_input");
@@ -220,6 +220,16 @@ describe("relay liaison key (GST-2323 PR4)", () => {
     const history = await runClient(["history", "--box", box, "--key-file", keyFile, "--with", "wintermute"], { HOME: home });
     expect(history.code).toBe(0);
     expect(JSON.parse(history.stdout)).toBeTypeOf("object");
+  });
+
+  it("authenticates reply --key-file --message-id and preserves in_reply_to and thread_id", async () => {
+    await start();
+    const replied = await runClient(["reply", "--box", box, "--key-file", keyFile, "--message-id", "msg-77", "--text", "signed reply body"], { HOME: home });
+    expect(replied.code, replied.stderr).toBe(0);
+    const out = JSON.parse(replied.stdout);
+    expect(out).toMatchObject({ in_reply_to: "msg-77", thread_id: "msg-77", trust: "delegate" });
+    expect(ctx.remoteSends.at(-1)).toMatchObject({ parentId: "msg-77", text: "signed reply body" });
+    expect(ctx.remoteSends.at(-1).data.relay_key).toMatch(/^[a-f0-9]{16}$/);
   });
 
   it("pages a long answer over the key path by part number and answers 400 past the last part (GST-3410)", async () => {

@@ -5,6 +5,16 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.368] - 2026-12-01
+
+Replies to outbound Agent Relay messages now route back to the originating session instead of opening a separate relay session, outbound relay messages carry session provenance metadata, silent turns no longer post placeholder replies, and liaison-key clients can reply inside existing threads.
+
+### Fixed
+- **Originating-session reply routing:** When an active non-relay session sends an outbound message over Agent Relay, AlphaClaw now mints a single-use session claim in the relay guard and binds the resulting message and thread root to the originating session and peer. Replies matching that peer and message or thread route back into the originating session with per-session serialization, turn-boundary isolation against subsequent human turns, and fallback to the isolated `relay-<sender>` session when the originating session is unavailable or for unsolicited messages.
+- **Outbound session provenance:** Outbound relay sends and bridged replies now tag `relay_origin_kind` (`session` vs `relay_delegate`) for all peers and include `relay_origin_session` only for trusted delegates, surfaced across wake payloads, `relay_history`, and conversation views.
+- **Silent-turn placeholder suppression:** Empty, host-notice-only, and `NO_REPLY` turns now settle cleanly as `answered` (`code: "silent_turn"`) without posting `"(The agent finished without a text answer.)"` or stalling the sender queue.
+- **Liaison-key `reply` support:** `relay-client.mjs reply --key-file` and `POST /relay/key/call` now authorize `relay_reply`, allowing Ed25519 liaison clients to answer inside existing threads and preserve `in_reply_to` and `thread_id`.
+
 ## [0.10.367] - 2026-12-01
 
 Clean shutdowns now stop every background watcher and close every SQLite database, proxied `/v1/*` requests and status streams tear down promptly, state files write atomically, config reads use a stat-validated cache, and expired Setup UI sessions and Envars saves stop dropping unrelated browser or `.env` data.

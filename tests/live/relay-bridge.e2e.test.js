@@ -140,8 +140,14 @@ describeLive(`LIVE Agent Relay bridge against the ${kCandidateBinDir ? "candidat
           return;
         }
         if (!slow) {
-          const asked = [...body.matchAll(/ping-(\d+)/g)].pop();
-          res.write(chunk({ role: "assistant", content: "pong-" + (asked ? asked[1] : "none") + " from the box" }));
+          const asked = [...body.matchAll(/(ping|silent-probe)-(\d+)/g)].pop();
+          if (asked?.[1] === "silent-probe") {
+            res.write(chunk({ role: "assistant", content: "NO_REPLY" }));
+            res.write(chunk({}, "stop"));
+            res.end("data: [DONE]\n\n");
+            return;
+          }
+          res.write(chunk({ role: "assistant", content: "pong-" + (asked ? asked[2] : "none") + " from the box" }));
           res.write(chunk({}, "stop"));
           res.end("data: [DONE]\n\n");
           return;
@@ -612,6 +618,95 @@ describeLive(`LIVE Agent Relay bridge against the ${kCandidateBinDir ? "candidat
         kSlowTurnSeconds * 1000 - 5_000,
         "the aborted turn settling before the slow model would have finished",
       );
+    },
+    kTestTimeoutMs,
+  );
+
+  it(
+    "routes an owner-thread delegate reply back to the originating non-relay session, keeps peers and non-owner delegates isolated, tags session provenance, and suppresses NO_REPLY placeholders against real OpenClaw and Relaycast",
+    async () => {
+      expect(remoteTool).toBeTruthy();
+      const request = require("supertest");
+      const kOriginSession = "agent:main:telegram:group:-1001:topic:42";
+      const as = { as: remoteBound.agent, capability: remoteBound.capability };
+      const boxToken = secrets.agents[secrets.boxAgent].token;
+      const outbound = await relayCall("POST", "/v1/dm", boxToken, {
+        to: remoteBound.agent,
+        text: "Outbound from topic 42",
+        data: { relay_origin_kind: "session" },
+      });
+      const outboundId = String(outbound?.message?.id || outbound?.id || "");
+      expect(outboundId).toBeTruthy();
+      relay.getStore().recordOutboundOrigin({
+        peer: remoteBound.agent,
+        sessionKey: kOriginSession,
+        originKind: "session",
+        messageId: outboundId,
+        threadRoot: outboundId,
+      });
+
+      // 1. Before re-granting, remoteBound.agent is a revoked/untrusted peer and stays isolated on relay-<sender>.
+      const peerReply = await remoteTool("relay_reply", { ...as, message_id: outboundId, text: "ping-90 untrusted reply" });
+      expect(peerReply.isError).toBe(false);
+      await waitFor(
+        async () => relay.getStore().get(peerReply.data.message_id)?.state === "answered",
+        180_000,
+        "untrusted peer reply settled on relay-<sender>",
+      );
+      expect(relay.getStore().get(peerReply.data.message_id).sessionKey).toBe("agent:main:relay-" + remoteBound.agent);
+
+      // 2. Plain granted delegate (not owner-thread pinned/attested) also stays isolated on relay-<sender>.
+      const regranted = await request(remoteApp).post("/api/relay/remote/grants").send({ agent: remoteBound.agent });
+      expect(regranted.status).toBe(200);
+      const plainDelegateReply = await remoteTool("relay_reply", { ...as, message_id: outboundId, text: "ping-92 plain delegate reply" });
+      expect(plainDelegateReply.isError).toBe(false);
+      await waitFor(
+        async () => relay.getStore().get(plainDelegateReply.data.message_id)?.state === "answered",
+        180_000,
+        "non-owner-thread delegate reply settled on relay-<sender>",
+      );
+      expect(relay.getStore().get(plainDelegateReply.data.message_id).sessionKey).toBe("agent:main:relay-" + remoteBound.agent);
+
+      // 3. Pinned owner-thread delegate routes back to the originating non-relay session.
+      const prevConfig = relay.config;
+      relay.config = { ...prevConfig, trustedBindings: [...(prevConfig.trustedBindings || []), remoteBound.agent.toLowerCase()] };
+      try {
+        const reply = await remoteTool("relay_reply", { ...as, message_id: outboundId, text: "ping-91 reply to origin" });
+        expect(reply.isError).toBe(false);
+        await waitFor(
+          async () => relay.getStore().get(reply.data.message_id)?.state === "answered",
+          180_000,
+          "origin-routed reply answered by real OpenClaw",
+        );
+        expect(relay.getStore().get(reply.data.message_id).sessionKey).toBe(kOriginSession);
+        expect(userRowOf(kOriginSession, reply.data.message_id)).not.toBeNull();
+        expect(userRowOf("agent:main:relay-" + remoteBound.agent, reply.data.message_id)).toBeNull();
+        const threadReplies = await repliesOf(boxToken, outboundId);
+        const answeredReply = threadReplies.find((entry) => entry?.metadata?.relay_in_reply_to === reply.data.message_id);
+        expect(answeredReply?.text).toContain("pong-91 from the box");
+        expect(answeredReply?.metadata?.relay_origin_kind).toBe("session");
+        expect(answeredReply?.metadata?.relay_origin_session).toBe(kOriginSession);
+
+        const repliesBeforeSilent = threadReplies.length;
+        const silent = await remoteTool("relay_reply", { ...as, message_id: outboundId, text: "silent-probe-1 fyi only" });
+        expect(silent.isError).toBe(false);
+        await waitFor(
+          async () => relay.getStore().get(silent.data.message_id)?.state === "answered",
+          180_000,
+          "silent NO_REPLY turn settled in real OpenClaw",
+        );
+        expect(relay.getStore().get(silent.data.message_id)).toMatchObject({
+          sessionKey: kOriginSession,
+          state: "answered",
+          code: "silent_turn",
+          replyMessageId: null,
+        });
+        const afterSilent = await repliesOf(boxToken, outboundId);
+        expect(afterSilent).toHaveLength(repliesBeforeSilent);
+        expect(afterSilent.some((entry) => String(entry?.text || "").includes("finished without a text answer"))).toBe(false);
+      } finally {
+        relay.config = prevConfig;
+      }
     },
     kTestTimeoutMs,
   );

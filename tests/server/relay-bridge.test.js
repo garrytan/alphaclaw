@@ -179,7 +179,7 @@ describe("relay bridge", () => {
     expect(send.message).toContain("list agents");
     await ctx.end(send, "Up 3 days.");
     expect(ctx.engine.replies).toEqual([
-      { parentId: messageId, text: "Up 3 days.", data: { relay_status: "answered", relay_in_reply_to: messageId, relay_hop: 1 } },
+      { parentId: messageId, text: "Up 3 days.", data: { relay_status: "answered", relay_in_reply_to: messageId, relay_hop: 1, relay_origin_kind: "relay_delegate" } },
     ]);
     expect(ctx.store.get(messageId).state).toBe("answered");
     // A late duplicate end changes nothing.

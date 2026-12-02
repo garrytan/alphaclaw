@@ -311,10 +311,10 @@ describe("relay owner provenance: a run never names a newer owner message (PR4 r
     const spy = vi.spyOn(Date, "now").mockReturnValue(now + 1000);
     try {
       box.ownerSays("stop, don't send that", { messageId: "2" });
-      expect(box.send({ to: kThread, text: "x" }, owner, kOwnerSession, "run-a")).toEqual({});
+      expect(box.send({ to: kThread, text: "x" }, owner, kOwnerSession, "run-a").params?.provenance_ref).toBeUndefined();
       const ref = box.send({ to: kThread, text: "x" }, owner, kOwnerSession, "run-b").params.provenance_ref;
       expect(box.store.claimProvenance(ref, 60_000)).toMatchObject({ messageId: "2" });
-      expect(box.send({ to: kThread, text: "x" }, owner, kOwnerSession, null)).toEqual({});
+      expect(box.send({ to: kThread, text: "x" }, owner, kOwnerSession, null).params?.provenance_ref).toBeUndefined();
     } finally {
       spy.mockRestore();
     }
