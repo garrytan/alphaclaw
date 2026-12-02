@@ -112,12 +112,36 @@ describe("server/openclaw-doctor-compat", () => {
     expect(patched).toContain(kEntry20261112.patchedStatement);
     expect(patched).not.toContain(kEntry20261112.originalStatement);
 
-    // Accepts Buffer and Uint8Array inputs (matching Node registerHooks load() results).
-    expect(patchDoctorConfigRepair(Buffer.from(stockSource, "utf8"))).toBe(patched);
-    expect(patchDoctorConfigRepair(new TextEncoder().encode(stockSource))).toBe(patched);
+    // Accepts string, Buffer, Uint8Array, ArrayBuffer, and sliced ArrayBufferView
+    // inputs (matching every Node registerHooks load() source representation).
+    const stockBuf = Buffer.from(stockSource, "utf8");
+    const stockArrayBuffer = stockBuf.buffer.slice(stockBuf.byteOffset, stockBuf.byteOffset + stockBuf.byteLength);
+    const paddedRepair = new Uint8Array(stockBuf.byteLength + 11);
+    paddedRepair.fill(0x20);
+    paddedRepair.set(stockBuf, 5);
+    const stockDataView = new DataView(paddedRepair.buffer, 5, stockBuf.byteLength);
+    const stockInt8View = new Int8Array(paddedRepair.buffer, 5, stockBuf.byteLength);
 
-    // Fails closed on modified bytes or unsupported versions.
+    expect(patchDoctorConfigRepair(stockBuf)).toBe(patched);
+    expect(patchDoctorConfigRepair(new TextEncoder().encode(stockSource))).toBe(patched);
+    expect(patchDoctorConfigRepair(stockArrayBuffer)).toBe(patched);
+    expect(patchDoctorConfigRepair(stockDataView)).toBe(patched);
+    expect(patchDoctorConfigRepair(stockInt8View)).toBe(patched);
+
+    // Fails closed on modified bytes, non-matching TypedArrays, unsupported types, or versions.
     expect(() => patchDoctorConfigRepair(`${stockSource}\n`, { version: "2026.11.12" })).toThrow(
+      /refusing compatibility shim/,
+    );
+    expect(() => patchDoctorConfigRepair(new Uint16Array([0x6162, 0x6364]), { version: "2026.11.12" })).toThrow(
+      /refusing compatibility shim/,
+    );
+    expect(() => patchDoctorConfigRepair(null, { version: "2026.11.12" })).toThrow(
+      /refusing compatibility shim/,
+    );
+    expect(() => patchDoctorConfigRepair(undefined, { version: "2026.11.12" })).toThrow(
+      /refusing compatibility shim/,
+    );
+    expect(() => patchDoctorConfigRepair({}, { version: "2026.11.12" })).toThrow(
       /refusing compatibility shim/,
     );
     expect(() => patchDoctorConfigRepair(stockSource, { version: "2026.12.2" })).toThrow(
@@ -125,13 +149,32 @@ describe("server/openclaw-doctor-compat", () => {
     );
     expect(getDoctorCompatEntry("2026.12.2")).toBeNull();
 
-    // Helper chunk SHA-256 verification accepts stock bytes and rejects drifted bytes.
+    // Helper chunk SHA-256 verification accepts all binary/string views and rejects drift or invalid types.
     const stockHelper = readStockHelperBytes();
     expect(stockHelper).not.toBeNull();
+    const helperArrayBuffer = stockHelper.buffer.slice(
+      stockHelper.byteOffset,
+      stockHelper.byteOffset + stockHelper.byteLength,
+    );
+    const paddedHelper = new Uint8Array(stockHelper.byteLength + 13);
+    paddedHelper.fill(0x20);
+    paddedHelper.set(stockHelper, 7);
+    const helperDataView = new DataView(paddedHelper.buffer, 7, stockHelper.byteLength);
+    const helperInt8View = new Int8Array(paddedHelper.buffer, 7, stockHelper.byteLength);
+
     expect(() => verifyDoctorCompatHelper(stockHelper, { version: "2026.11.12" })).not.toThrow();
     expect(() => verifyDoctorCompatHelper(stockHelper.toString("utf8"), { version: "2026.11.12" })).not.toThrow();
     expect(() => verifyDoctorCompatHelper(new Uint8Array(stockHelper), { version: "2026.11.12" })).not.toThrow();
+    expect(() => verifyDoctorCompatHelper(helperArrayBuffer, { version: "2026.11.12" })).not.toThrow();
+    expect(() => verifyDoctorCompatHelper(helperDataView, { version: "2026.11.12" })).not.toThrow();
+    expect(() => verifyDoctorCompatHelper(helperInt8View, { version: "2026.11.12" })).not.toThrow();
     expect(() => verifyDoctorCompatHelper(`${stockHelper.toString("utf8")}\n`, { version: "2026.11.12" })).toThrow(
+      /Doctor helper module; refusing compatibility shim/,
+    );
+    expect(() => verifyDoctorCompatHelper(new Uint16Array([0x6162, 0x6364]), { version: "2026.11.12" })).toThrow(
+      /Doctor helper module; refusing compatibility shim/,
+    );
+    expect(() => verifyDoctorCompatHelper(undefined, { version: "2026.11.12" })).toThrow(
       /Doctor helper module; refusing compatibility shim/,
     );
     expect(() => verifyDoctorCompatHelper(stockHelper, { version: "2026.12.2" })).toThrow(
@@ -637,6 +680,163 @@ describe("server/openclaw-doctor-compat", () => {
     );
     expect(checkTamperedHelper.status).not.toBe(0);
     expect(checkTamperedHelper.stderr).toContain("Doctor helper module; refusing compatibility shim");
+  });
+
+  it("binds the injected helper import against symlink/resolver redirects and accepts ArrayBuffer/DataView load sources", () => {
+    const stockSource = readStockRepairSource();
+    expect(stockSource).not.toBeNull();
+
+    const tmp = mkTempDir("alphaclaw-doctor-resolve-");
+
+    // 1. Helper symlink swap after arming: replacing dist/plugin-setup-module-ClPG_aI5.mjs
+    // with a symlink to an outside file fails closed when the patched repair module imports it.
+    const { pkgDir: swapPkgDir } = writeFakeOpenclawPackage(tmp, {
+      version: "2026.11.12",
+      moduleSource: stockSource,
+      includeHelper: true,
+    });
+    const { env: swapArmedEnv, armed: swapArmed } = resolveDoctorCompatEnv({
+      env: { PATH: process.env.PATH || "" },
+      openclawPackage: { packageDir: swapPkgDir, version: "2026.11.12" },
+      logger: kSilentLogger,
+    });
+    expect(swapArmed).toBe(true);
+
+    const outsideHelper = path.join(tmp, "outside-helper.mjs");
+    fs.writeFileSync(outsideHelper, "export const a = () => {}; export class t extends Error {}\n", "utf8");
+    const swapHelperPath = path.join(swapPkgDir, kEntry20261112.relativeHelperPath);
+    fs.unlinkSync(swapHelperPath);
+    fs.symlinkSync(outsideHelper, swapHelperPath);
+
+    const swapTargetUrl = pathToFileURL(path.join(swapPkgDir, kEntry20261112.relativeModulePath)).href;
+    const checkSymlinkRedirect = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", `await import(${JSON.stringify(swapTargetUrl)});`],
+      { env: swapArmedEnv, encoding: "utf8", timeout: 30_000 },
+    );
+    expect(checkSymlinkRedirect.status).not.toBe(0);
+    expect(checkSymlinkRedirect.stderr).toContain("refusing compatibility shim");
+
+    // 2. Chained custom resolve() redirecting the injected helper import to a data: URL
+    // or another file: URL fails closed.
+    const pinnedSymlink = path.join(tmp, "pinned-openclaw-link");
+    fs.symlinkSync(kPinnedPackageDir, pinnedSymlink);
+    const pinnedTargetUrl = pathToFileURL(
+      path.join(pinnedSymlink, kEntry20261112.relativeModulePath),
+    ).href;
+
+    const redirectDataLoader = path.join(tmp, "redirect-data-loader.mjs");
+    fs.writeFileSync(
+      redirectDataLoader,
+      [
+        'import { registerHooks } from "node:module";',
+        "registerHooks({",
+        "  resolve(specifier, context, nextResolve) {",
+        `    if (specifier === ${JSON.stringify(kEntry20261112.helperSpecifier)}) {`,
+        '      return { url: "data:text/javascript,export const a=()=>{};export class t extends Error{}", shortCircuit: true };',
+        "    }",
+        "    return nextResolve(specifier, context);",
+        "  },",
+        "});",
+        "",
+      ].join("\n"),
+    );
+    const { env: dataRedirectEnv } = resolveDoctorCompatEnv({
+      env: {
+        PATH: process.env.PATH || "",
+        NODE_OPTIONS: `--import=${pathToFileURL(redirectDataLoader).href}`,
+      },
+      openclawPackage: { packageDir: pinnedSymlink, version: "2026.11.12" },
+      logger: kSilentLogger,
+    });
+    const checkDataRedirect = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", `await import(${JSON.stringify(pinnedTargetUrl)});`],
+      { env: dataRedirectEnv, encoding: "utf8", timeout: 30_000 },
+    );
+    expect(checkDataRedirect.status).not.toBe(0);
+    expect(checkDataRedirect.stderr).toContain("Unexpected OpenClaw 2026.11.12 Doctor helper module URL");
+
+    const redirectFileLoader = path.join(tmp, "redirect-file-loader.mjs");
+    fs.writeFileSync(
+      redirectFileLoader,
+      [
+        'import { registerHooks } from "node:module";',
+        "registerHooks({",
+        "  resolve(specifier, context, nextResolve) {",
+        `    if (specifier === ${JSON.stringify(kEntry20261112.helperSpecifier)}) {`,
+        `      return { url: ${JSON.stringify(pathToFileURL(outsideHelper).href)}, shortCircuit: true };`,
+        "    }",
+        "    return nextResolve(specifier, context);",
+        "  },",
+        "});",
+        "",
+      ].join("\n"),
+    );
+    const { env: fileRedirectEnv } = resolveDoctorCompatEnv({
+      env: {
+        PATH: process.env.PATH || "",
+        NODE_OPTIONS: `--import=${pathToFileURL(redirectFileLoader).href}`,
+      },
+      openclawPackage: { packageDir: pinnedSymlink, version: "2026.11.12" },
+      logger: kSilentLogger,
+    });
+    const checkFileRedirect = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", `await import(${JSON.stringify(pinnedTargetUrl)});`],
+      { env: fileRedirectEnv, encoding: "utf8", timeout: 30_000 },
+    );
+    expect(checkFileRedirect.status).not.toBe(0);
+    expect(checkFileRedirect.stderr).toContain("Unexpected OpenClaw 2026.11.12 Doctor helper module path");
+
+    // 3. Chained custom load() returning ArrayBuffer for the repair module and a sliced
+    // DataView (non-zero byteOffset) for the helper module succeeds end-to-end.
+    const viewLoader = path.join(tmp, "arraybuffer-view-loader.mjs");
+    fs.writeFileSync(
+      viewLoader,
+      [
+        'import { registerHooks } from "node:module";',
+        "registerHooks({",
+        "  load(url, context, nextLoad) {",
+        "    const result = nextLoad(url, context);",
+        '    if (!url.startsWith("file:") || result?.source == null) return result;',
+        `    if (url.includes(${JSON.stringify(path.basename(kEntry20261112.relativeModulePath))})) {`,
+        '      const buf = Buffer.isBuffer(result.source) ? result.source : Buffer.from(result.source);',
+        "      const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);",
+        "      return { ...result, source: ab };",
+        "    }",
+        `    if (url.includes(${JSON.stringify(path.basename(kEntry20261112.relativeHelperPath))})) {`,
+        '      const buf = Buffer.isBuffer(result.source) ? result.source : Buffer.from(result.source);',
+        "      const padded = new Uint8Array(buf.byteLength + 9);",
+        "      padded.fill(0x20);",
+        "      padded.set(buf, 4);",
+        "      return { ...result, source: new DataView(padded.buffer, 4, buf.byteLength) };",
+        "    }",
+        "    return result;",
+        "  },",
+        "});",
+        "",
+      ].join("\n"),
+    );
+    const { env: viewEnv } = resolveDoctorCompatEnv({
+      env: {
+        PATH: process.env.PATH || "",
+        NODE_OPTIONS: `--import=${pathToFileURL(viewLoader).href}`,
+      },
+      openclawPackage: { packageDir: pinnedSymlink, version: "2026.11.12" },
+      logger: kSilentLogger,
+    });
+    const checkViews = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `const mod = await import(${JSON.stringify(pinnedTargetUrl)}); console.log(JSON.stringify({ fn: typeof mod.r }));`,
+      ],
+      { env: viewEnv, encoding: "utf8", timeout: 30_000 },
+    );
+    expect(checkViews.status, checkViews.stderr).toBe(0);
+    expect(JSON.parse(checkViews.stdout.trim())).toEqual({ fn: "function" });
   });
 
   it("points kDoctorHooksPath at lib/server/openclaw-doctor-hooks.mjs on disk", () => {
