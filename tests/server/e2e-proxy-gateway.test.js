@@ -241,6 +241,23 @@ const serveControlUi = (req, res) => {
     );
     return true;
   }
+  if (
+    pathname === "/openclaw/community-art/community-invite-light.webp" ||
+    pathname === "/openclaw/app-art/macos.webp"
+  ) {
+    send(
+      { "content-type": "image/webp" },
+      Buffer.from("RIFF\x14\x00\x00\x00WEBPVP8 \x08\x00\x00\x00\x00\x00\x00\x00", "binary"),
+    );
+    return true;
+  }
+  if (pathname === "/openclaw/control-ui-config.json") {
+    send(
+      { "content-type": "application/json; charset=utf-8" },
+      JSON.stringify({ basePath: "/openclaw" }),
+    );
+    return true;
+  }
   return false;
 };
 
@@ -893,6 +910,18 @@ describe("gateway proxy real-process e2e", () => {
       contentType: "application/json; charset=utf-8",
     },
     { path: "/openclaw/avatar/main", contentType: "image/svg+xml" },
+    {
+      path: "/openclaw/community-art/community-invite-light.webp?v=b1",
+      contentType: "image/webp",
+    },
+    {
+      path: "/openclaw/app-art/macos.webp?v=b1",
+      contentType: "image/webp",
+    },
+    {
+      path: "/openclaw/control-ui-config.json",
+      contentType: "application/json; charset=utf-8",
+    },
     { path: "/openclaw/dashboards", contentType: "text/html; charset=utf-8" },
   ];
   for (const { path: requestPath, contentType } of kControlUiTransportCases) {
@@ -1012,15 +1041,43 @@ describe("gateway proxy real-process e2e", () => {
 
   it("401s an unauthenticated asset-shaped Control UI path with no fetch metadata at all", async () => {
     // Asset namespaces are header-independent: curl, Node and old browsers
-    // send no Sec-Fetch-Dest, and a redirect is never right for a font.
-    const res = await httpRequest(serverPort, {
-      path: "/openclaw/fonts/jetbrains-mono.css",
-    });
-    expect(res.status).toBe(401);
-    expect(JSON.parse(res.body.toString("utf8"))).toEqual({
-      error: "Unauthorized",
-    });
+    // send no Sec-Fetch-Dest, and a redirect is never right for a font or image.
+    for (const assetPath of [
+      "/openclaw/fonts/jetbrains-mono.css",
+      "/openclaw/community-art/community-invite-light.webp?v=b1",
+      "/openclaw/app-art/macos.webp?v=b1",
+      "/openclaw/control-ui-config.json",
+    ]) {
+      const res = await httpRequest(serverPort, { path: assetPath });
+      expect(res.status).toBe(401);
+      expect(JSON.parse(res.body.toString("utf8"))).toEqual({
+        error: "Unauthorized",
+      });
+    }
     expect(gatewayState.requests).toHaveLength(0);
+  });
+
+  it("advertises a 125s Keep-Alive timeout on real server responses", async () => {
+    const agent = new http.Agent({ keepAlive: true });
+    try {
+      const res = await new Promise((resolve, reject) => {
+        const req = http.get(
+          { host: "127.0.0.1", port: serverPort, path: "/health", agent },
+          (response) => {
+            response.resume();
+            response.on("end", () =>
+              resolve({ status: response.statusCode, headers: response.headers }),
+            );
+          },
+        );
+        req.on("error", reject);
+      });
+      expect(res.status).toBe(200);
+      expect(res.headers.connection).toBe("keep-alive");
+      expect(res.headers["keep-alive"]).toBe("timeout=125");
+    } finally {
+      agent.destroy();
+    }
   });
 
   it("redirects an unauthenticated Control UI document navigation to the login page", async () => {
