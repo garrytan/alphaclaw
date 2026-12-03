@@ -1,3 +1,6 @@
+const fs = require("fs");
+const path = require("path");
+
 const kModulePath = require.resolve("../../lib/server/control-ui-mount");
 
 // Fresh copy per call: kControlUiMount is resolved at module load, so the
@@ -254,25 +257,77 @@ describe("control-ui-mount: auth response classifier", () => {
     classifyControlUiAuthResponse({ method, path, headers });
 
   it("recognizes asset-shaped Control UI paths", () => {
-    for (const path of [
+    for (const resourcePath of [
       "/openclaw/assets/index-abc.js",
       "/openclaw/fonts/instrument-sans.css?v=b1",
       "/openclaw/themes/dash.css",
+      "/openclaw/app-art/macos.webp?v=b1",
+      "/openclaw/community-art/community-invite-light.webp?v=b1",
+      "/openclaw/provider-icons/ProviderIcon-codex.svg",
+      "/openclaw/cloud-provider-icons/aws.svg",
+      "/openclaw/file-icons/compact/dark/js.svg",
       "/openclaw/sw.js",
       "/openclaw/manifest.webmanifest",
+      "/openclaw/apple-touch-icon.png",
+      "/openclaw/pdf-preview-worker.js",
+      "/openclaw/control-ui-config.json",
+      "/openclaw/diagram-NOTICE.txt",
       "/openclaw/favicon.svg",
       "/openclaw/favicon-32.png",
-      "/openclaw/apple-touch-icon.png",
       "/openclaw/__openclaw/control-ui-config.json",
       "/openclaw/__openclaw__/catalog-icon/x",
       "/openclaw/avatar/main",
+      "/openclaw/api/users/gateway-owner/avatar",
+      "/openclaw/api/artifacts/download/a1",
+      "/openclaw/api/chat/media/outgoing/123",
       "/openclaw/share/card.png",
+      "/openclaw/share/preview-v1.mp4",
+      "/openclaw/share/session/card.png",
+      "/openclaw/share/session/media?token=v1.abc",
+      "/openclaw/social-card.png",
+      "/openclaw/social-preview-v1.mp4",
       "/assets/anything.css",
     ]) {
-      expect({ path, resource: isControlUiResourcePath(path) }).toEqual({ path, resource: true });
+      expect({ path: resourcePath, resource: isControlUiResourcePath(resourcePath) }).toEqual({
+        path: resourcePath,
+        resource: true,
+      });
     }
-    for (const path of ["/openclaw", "/openclaw/", "/openclaw/dashboards", "/openclaw/settings/secrets", "/login.html", "/api/x"]) {
-      expect({ path, resource: isControlUiResourcePath(path) }).toEqual({ path, resource: false });
+    for (const nonResourcePath of [
+      "/openclaw",
+      "/openclaw/",
+      "/openclaw/dashboards",
+      "/openclaw/settings/secrets",
+      "/openclaw/share/session",
+      "/login.html",
+      "/api/x",
+    ]) {
+      expect({ path: nonResourcePath, resource: isControlUiResourcePath(nonResourcePath) }).toEqual({
+        path: nonResourcePath,
+        resource: false,
+      });
+    }
+  });
+
+  it("recognizes every top-level static asset directory and non-HTML file shipped by OpenClaw Control UI", () => {
+    const controlUiDir = path.resolve(
+      __dirname,
+      "../../node_modules/openclaw/dist/control-ui",
+    );
+    expect(fs.existsSync(controlUiDir)).toBe(true);
+
+    const entries = fs.readdirSync(controlUiDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name.startsWith(".") || entry.name === "index.html" || entry.name.endsWith(".gz")) {
+        continue;
+      }
+      const probePath = entry.isDirectory()
+        ? "/openclaw/" + entry.name + "/probe.webp"
+        : "/openclaw/" + entry.name;
+      expect({ probePath, resource: isControlUiResourcePath(probePath) }).toEqual({
+        probePath,
+        resource: true,
+      });
     }
   });
 
@@ -287,6 +342,14 @@ describe("control-ui-mount: auth response classifier", () => {
     ["GET", "/openclaw/fonts/x.css", {}, "unauthorized"],
     ["GET", "/openclaw/fonts/x.css", { accept: "*/*" }, "unauthorized"],
     ["GET", "/openclaw/assets/chunk.js", { "sec-fetch-dest": "document" }, "unauthorized"],
+    ["GET", "/openclaw/community-art/community-invite-light.webp?v=b1", {}, "unauthorized"],
+    ["GET", "/openclaw/community-art/community-invite-light.webp?v=b1", { accept: "*/*" }, "unauthorized"],
+    ["GET", "/openclaw/app-art/macos.webp?v=b1", { "sec-fetch-dest": "document" }, "unauthorized"],
+    ["GET", "/openclaw/control-ui-config.json", {}, "unauthorized"],
+    ["GET", "/openclaw/api/chat/media/outgoing/123", {}, "unauthorized"],
+    ["GET", "/openclaw/share/session/media?token=v1.abc", {}, "unauthorized"],
+    ["GET", "/openclaw/share/session/card.png?token=v1.abc", {}, "unauthorized"],
+    ["GET", "/openclaw/share/session?token=v1.abc", {}, "redirect"],
     ["GET", "/assets/app.js", {}, "unauthorized"],
     // Document-shaped → fetch metadata decides.
     ["GET", "/openclaw/dashboards", { "sec-fetch-dest": "document" }, "redirect"],
@@ -339,6 +402,8 @@ describe("control-ui-mount: auth response classifier", () => {
     ["GET", "/openclaw/dashboards", { accept: "application/json" }, "unauthorized"],
     ["GET", "/openclaw/dashboards", { accept: "font/woff2" }, "unauthorized"],
     ["GET", "/openclaw/dashboards", { accept: "image/avif,image/webp" }, "unauthorized"],
+    ["GET", "/openclaw/dashboards", { accept: "video/mp4" }, "unauthorized"],
+    ["GET", "/openclaw/dashboards", { accept: "audio/mpeg" }, "unauthorized"],
     // Absolute-form request-targets (Node accepts them; Express routes by
     // pathname) classify by their pathname, never by the raw scheme+host.
     ["GET", "http://host/openclaw/fonts/x.css", { "sec-fetch-dest": "style" }, "unauthorized"],

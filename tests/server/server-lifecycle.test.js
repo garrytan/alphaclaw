@@ -113,12 +113,48 @@ describe("server/init/server-lifecycle", () => {
       shutdownDeadlineMs: 200,
     });
 
-    // keepAliveTimeout must outlive a platform LB's ~60s idle timeout,
+    // keepAliveTimeout must outlive a platform LB's 75s-120s idle timeout,
     // headersTimeout must exceed keepAliveTimeout, and requestTimeout pins
     // Node's default explicitly.
-    expect(server.keepAliveTimeout).toBe(65000);
-    expect(server.headersTimeout).toBe(66000);
+    expect(server.keepAliveTimeout).toBe(125000);
+    expect(server.headersTimeout).toBe(130000);
     expect(server.requestTimeout).toBe(300000);
+  });
+
+  it("advertises Keep-Alive timeout=125 over HTTP/1.1 connections", async () => {
+    const server = trackServer(
+      http.createServer((_req, res) => {
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("ok");
+      }),
+    );
+    createServerLifecycle({
+      server,
+      PORT: 0,
+      exitImpl: vi.fn(),
+      logger: createSilentLogger(),
+      listenRetryDelayMs: 1,
+      shutdownDeadlineMs: 200,
+    });
+    const port = await listenOnEphemeralPort(server);
+
+    const agent = new http.Agent({ keepAlive: true });
+    try {
+      const headers = await new Promise((resolve, reject) => {
+        const req = http.get(
+          { host: "127.0.0.1", port, path: "/health", agent },
+          (res) => {
+            res.resume();
+            res.on("end", () => resolve(res.headers));
+          },
+        );
+        req.on("error", reject);
+      });
+      expect(headers.connection).toBe("keep-alive");
+      expect(headers["keep-alive"]).toBe("timeout=125");
+    } finally {
+      agent.destroy();
+    }
   });
 
   it("a throwing disposeServices step is logged and does not prevent the log flush", async () => {

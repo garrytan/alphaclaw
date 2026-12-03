@@ -5,6 +5,14 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.370] - 2026-12-03
+
+Control UI images and API requests behind platform load balancers no longer fail intermittently with 502 responses after idle gaps, and unauthenticated requests for OpenClaw 2026.11 Control UI assets consistently return 401 instead of a login redirect.
+
+### Fixed
+- **HTTP keep-alive and headers timeouts behind load balancers:** Raised the HTTP server `keepAliveTimeout` from 65 seconds to 125 seconds and `headersTimeout` from 66 seconds to 130 seconds so idle sockets outlive reverse-proxy connection pools instead of racing into intermittent 502 responses on Control UI images and API routes.
+- **OpenClaw 2026.11 Control UI asset auth classification:** Added OpenClaw 2026.11's static asset directories (`app-art/`, `community-art/`, `provider-icons/`, `cloud-provider-icons/`, `file-icons/`), resource API prefixes (`api/users/`, `api/artifacts/`, `api/chat/media/`), root/share files (`pdf-preview-worker.js`, `control-ui-config.json`, `diagram-NOTICE.txt`, `share/preview-v1.mp4`, `share/session/card.png`, `share/session/media`, `social-card.png`, `social-preview-v1.mp4`), and `video/*`/`audio/*` Accept types to the unauthenticated resource classifier so missing-metadata asset requests always return 401 JSON instead of redirecting to `/login.html`.
+
 ## [0.10.369] - 2026-12-02
 
 `openclaw doctor --fix` no longer aborts during automatic configuration repair when an installed npm plugin provides Doctor contracts on OpenClaw 2026.11.12.
