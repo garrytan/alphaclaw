@@ -5,6 +5,15 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.371] - 2026-12-06
+
+AlphaClaw now runs OpenClaw 2026.12.3, supports its shared auth store schema (state 41, agent 43), and retires the temporary 2026.11.12 Doctor plugin-preparation compatibility entry now that upstream OpenClaw ships the fix.
+
+### Changed
+- **OpenClaw 2026.12.3 pin:** Updated the bundled `openclaw` dependency from `2026.11.12` to `2026.12.3` (one-way database migration: state schema 40 → 41, agent schema 42 → 43). Press **Back up now** before upgrading; boxes still on 2026.9.x should upgrade through 2026.11.x first, and deployments using `ALPHACLAW_OPENCLAW_PACKAGES` need 2026.12.3 entries beside their 2026.11.12 entries.
+- **Shared auth store schema range:** Raised AlphaClaw's supported shared OpenClaw auth store schema range from `12–40` to `12–41` so credential reads and writes continue working after 2026.12.3 migrates `state/openclaw.sqlite` to schema 41.
+- **Doctor plugin-preparation shim retired for 2026.12.3:** Removed the `2026.11.12` entry from `lib/server/openclaw-doctor-compat.js` now that upstream OpenClaw #211459 fixes #203442 natively in `2026.12.3`, keeping the hook loader dormant until needed for a future stock OpenClaw regression.
+
 ## [0.10.370] - 2026-12-03
 
 Control UI images and API requests behind platform load balancers no longer fail intermittently with 502 responses after idle gaps, and unauthenticated requests for OpenClaw 2026.11 Control UI assets consistently return 401 instead of a login redirect.
