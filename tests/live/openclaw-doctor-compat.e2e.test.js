@@ -269,26 +269,54 @@ describeLive("LIVE openclaw #203442 Doctor plugin preparation compatibility", ()
       expect(repaired.agents?.entries?.main).toBeTruthy();
       expect(repaired.plugins?.entries?.["demo-valid-plugin"]?.enabled).toBe(true);
 
-      // 2. Broken plugin contract fails fast instead of hanging when unarmed on stock 2026.12.3.
+      // 2. Broken plugin contract installed through the same archive path fails
+      // fast with contract-execution error evidence instead of hanging when unarmed.
       const brokenRoot = mkTemp("alphaclaw-live-doctor-compat-broken-");
       const brokenState = path.join(brokenRoot, ".openclaw");
       fs.mkdirSync(brokenState, { recursive: true, mode: 0o700 });
       const brokenConfig = path.join(brokenState, "openclaw.json");
-      writeDoctorPlugin(brokenState, { id: "broken-doctor-plugin", validContract: false });
       fs.writeFileSync(
         brokenConfig,
         JSON.stringify(
           {
-            meta: { lastTouchedVersion: "2026.10.2" },
-            agents: { list: [{ id: "main", default: true }] },
-            plugins: { entries: { "broken-doctor-plugin": { enabled: true } } },
+            meta: { lastTouchedVersion: "2026.12.3" },
+            agents: { entries: { main: {} } },
           },
           null,
           2,
         ),
       );
+      const brokenPkgSrc = path.join(brokenRoot, "broken-doctor-plugin-src");
+      writeDoctorPluginFiles(brokenPkgSrc, {
+        id: "broken-doctor-plugin",
+        validContract: false,
+      });
+      const brokenPacked = spawnSync("npm", ["pack", "--pack-destination", brokenRoot], {
+        cwd: brokenPkgSrc,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      expect(brokenPacked.status, brokenPacked.stderr).toBe(0);
+      const brokenTgzPath = path.join(brokenRoot, brokenPacked.stdout.trim().split("\n").pop());
 
       const brokenEnv = baseLiveEnv(brokenRoot, brokenState, brokenConfig);
+      const brokenInstall = spawnSync(
+        "openclaw",
+        ["plugins", "install", "--force", "--accept-capabilities", brokenTgzPath],
+        {
+          env: brokenEnv,
+          encoding: "utf8",
+          timeout: 60_000,
+        },
+      );
+      expect(brokenInstall.error).toBeUndefined();
+      expect(brokenInstall.status, brokenInstall.stderr).toBe(0);
+
+      const brokenCfgAfterInstall = JSON.parse(fs.readFileSync(brokenConfig, "utf8"));
+      brokenCfgAfterInstall.meta = { lastTouchedVersion: "2026.10.2" };
+      brokenCfgAfterInstall.agents = { list: [{ id: "main", default: true }] };
+      fs.writeFileSync(brokenConfig, JSON.stringify(brokenCfgAfterInstall, null, 2));
+
       const { env: unarmedBrokenEnv, armed: brokenArmed } = resolveDoctorCompatEnv({
         env: brokenEnv,
       });
@@ -301,7 +329,9 @@ describeLive("LIVE openclaw #203442 Doctor plugin preparation compatibility", ()
       expect(brokenRun.error).toBeUndefined();
       expect(brokenRun.signal).toBeNull();
       expect(brokenRun.status).not.toBe(0);
-      expect(brokenRun.stderr).toContain("broken-doctor-plugin");
+      const brokenOutput = `${brokenRun.stderr || ""}\n${brokenRun.stdout || ""}`;
+      expect(brokenOutput).toContain("broken-doctor-plugin");
+      expect(brokenOutput).toMatch(/intentional broken doctor contract|doctor-contract-api/i);
     },
   );
 });

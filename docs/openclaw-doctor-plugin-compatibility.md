@@ -8,10 +8,14 @@ throw `PluginSetupPreparationRequiredError` and abort `openclaw doctor --fix`
 before the Gateway started.
 
 Upstream OpenClaw #211459 fixed this in OpenClaw `2026.12.3`, so AlphaClaw
-retired the `2026.11.12` entry from `kDoctorCompatEntries` when it moved the
-pin to `2026.12.3`. The hook mechanism remains in place (inactive by default)
-so future stock OpenClaw regressions can be mitigated without editing
-`node_modules`.
+intentionally retired the `2026.11.12` entry from `kDoctorCompatEntries` when it
+moved the pin to `2026.12.3`. The hook mechanism remains in place (inactive by
+default) so future stock OpenClaw regressions can be mitigated without editing
+`node_modules`. Deployments using `overrides.openclaw: "2026.11.12"` that
+already migrated on `2026.11.12` do not re-run boot Doctor on subsequent
+restarts; deployments still performing a fresh `doctor --fix` migration onto a
+held stock `2026.11.12` build should complete that migration on AlphaClaw
+`v0.10.370` first or drop the hold and upgrade to `2026.12.3`.
 
 When an entry is active in `lib/server/openclaw-doctor-compat.js`, AlphaClaw's
 `doctor --fix` runner (`lib/server/doctor-fix-runner.js`) attaches a Node ESM
