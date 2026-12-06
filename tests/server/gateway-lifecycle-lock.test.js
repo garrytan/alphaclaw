@@ -441,5 +441,32 @@ describe("server/gateway-lifecycle-lock", () => {
       release();
       expect(lock.getActiveOperation()).toBeNull();
     });
+
+    it("unlinks cancelled waiters immediately even while a holder stays cleanup_blocked", async () => {
+      const lock = createGatewayLifecycleLock({ leaseMs: 10_000, logger: { warn: vi.fn() } });
+      let unblockCleanup;
+      const cleanup = {
+        cancel: vi.fn(),
+        wait: () => new Promise((resolve) => { unblockCleanup = resolve; }),
+        describe: () => ({ cleanupBlocked: true }),
+      };
+      const releaseHolder = lock.tryAcquire("repair", { cleanup });
+      const releasePromise = releaseHolder();
+
+      for (let i = 0; i < 50; i += 1) {
+        const controller = new AbortController();
+        const queued = lock.acquire("env_sync", { signal: controller.signal });
+        controller.abort();
+        await expect(queued).rejects.toMatchObject({ code: "lifecycle_lock_aborted" });
+      }
+
+      // Unblock cleanup and confirm no ghost waiters remain before tryAcquire or a new acquire.
+      unblockCleanup();
+      await releasePromise;
+      const immediate = lock.tryAcquire("crash_restart");
+      expect(typeof immediate).toBe("function");
+      immediate();
+      expect(lock.getActiveOperation()).toBeNull();
+    });
   });
 });

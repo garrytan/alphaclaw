@@ -569,6 +569,13 @@ describe("PATCH /api/env and the operator box lock", () => {
     const port = server.address().port;
 
     const releaseHolder = await deps.gatewayLifecycleLock.acquire("restart");
+    let markQueued;
+    const queuedPromise = new Promise((resolve) => { markQueued = resolve; });
+    const origAcquire = deps.gatewayLifecycleLock.acquire;
+    deps.gatewayLifecycleLock.acquire = (kind, opts = {}) => {
+      markQueued();
+      return origAcquire(kind, opts);
+    };
     try {
       const body = JSON.stringify({ key: "QUEUED_API_TOKEN", value: "ghost-queued" });
       const clientReq = http.request({
@@ -584,8 +591,7 @@ describe("PATCH /api/env and the operator box lock", () => {
       clientReq.on("error", () => {});
       clientReq.end(body);
 
-      // Give the request time to reach gatewayLifecycleLock.acquire and queue.
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await queuedPromise;
       clientReq.destroy();
       await new Promise((resolve) => setTimeout(resolve, 100));
 
@@ -625,6 +631,124 @@ describe("PATCH /api/env and the operator box lock", () => {
       expect(deps.writeEnvFile).not.toHaveBeenCalled();
     } finally {
       releaseHolder();
+    }
+  });
+
+  it("fails fast with 409 operation_in_progress when lifecycleLockWaitMs is 0 and the lifecycle lock is held", async () => {
+    const { createGatewayLifecycleLock } = require("../../lib/server/gateway-lifecycle-lock");
+
+    const deps = createDeps([{ key: "EXISTING_KEY", value: "1" }]);
+    deps.gatewayLifecycleLock = createGatewayLifecycleLock({ leaseMs: 60_000 });
+    deps.lifecycleLockWaitMs = 0;
+    const app = createApp(deps);
+
+    const releaseHolder = await deps.gatewayLifecycleLock.acquire("restart");
+    try {
+      const startedAt = Date.now();
+      const res = await request(app).patch("/api/env").send({ key: "EXAMPLE_API_TOKEN", value: "val" });
+      expect(res.status).toBe(409);
+      expect(Date.now() - startedAt).toBeLessThan(500);
+      expect(res.body).toMatchObject({ ok: false, code: "operation_in_progress" });
+      expect(deps.writeEnvFile).not.toHaveBeenCalled();
+    } finally {
+      releaseHolder();
+    }
+  });
+
+  it("acquires the box lock before reading .env so a queued PATCH preserves updates written by the prior lock holder", async () => {
+    let releaseBoxLock;
+    let markWaiting;
+    const waitingPromise = new Promise((resolve) => { markWaiting = resolve; });
+    const fakeBoxLock = {
+      enabled: true,
+      config: { waitMs: 120_000 },
+      acquire: vi.fn(async () => {
+        markWaiting();
+        await new Promise((resolve) => { releaseBoxLock = resolve; });
+        return { release: vi.fn(), run: (fn) => fn() };
+      }),
+    };
+    setBoxLockForTests(fakeBoxLock);
+
+    const store = [{ key: "KEY_A", value: "old_a" }];
+    const deps = createDeps(store);
+    deps.readEnvFile = vi.fn(() => store.map((entry) => ({ ...entry })));
+    deps.readEnvFileStrict = vi.fn(() => store.map((entry) => ({ ...entry })));
+    deps.writeEnvFile = vi.fn((vars) => {
+      store.splice(0, store.length, ...vars.map((entry) => ({ ...entry })));
+    });
+    const app = createApp(deps);
+
+    const patchPromise = request(app)
+      .patch("/api/env")
+      .send({ key: "KEY_B", value: "new_b" })
+      .then((res) => res);
+
+    await waitingPromise;
+    // Prior lock holder updates KEY_A while PATCH is waiting on boxLock.
+    store[0].value = "external_new_a";
+    releaseBoxLock();
+
+    const res = await patchPromise;
+    expect(res.status).toBe(200);
+    expect(store).toEqual(
+      expect.arrayContaining([
+        { key: "KEY_A", value: "external_new_a" },
+        { key: "KEY_B", value: "new_b" },
+      ]),
+    );
+  });
+
+  it("logs a real write failure even when the client disconnected after locks were acquired", async () => {
+    const http = require("http");
+    let triggerDisconnect;
+    const writeStarted = new Promise((resolve) => { triggerDisconnect = resolve; });
+    let continueWrite;
+    const resumeWrite = new Promise((resolve) => { continueWrite = resolve; });
+
+    const deps = createDeps([{ key: "EXISTING_KEY", value: "1" }]);
+    deps.syncChannelConfig = vi.fn(async (_vars, mode) => {
+      if (mode === "remove") {
+        triggerDisconnect();
+        await resumeWrite;
+      }
+    });
+    deps.writeEnvFile = vi.fn(() => {
+      throw new Error("ENOSPC: no space left on device");
+    });
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const app = createApp(deps);
+    const server = http.createServer(app);
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+    try {
+      const body = JSON.stringify({ key: "EXAMPLE_API_TOKEN", value: "val" });
+      const clientReq = http.request({
+        host: "127.0.0.1",
+        port,
+        method: "PATCH",
+        path: "/api/env",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(body),
+        },
+      });
+      clientReq.on("error", () => {});
+      clientReq.end(body);
+
+      await writeStarted;
+      clientReq.destroy();
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      continueWrite();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("Env save failed after client disconnect: ENOSPC"),
+      );
+    } finally {
+      warnSpy.mockRestore();
+      await new Promise((resolve) => server.close(resolve));
     }
   });
 });

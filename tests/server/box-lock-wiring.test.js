@@ -203,6 +203,65 @@ describe.runIf(hasFlock)("watchdog repair and crash relaunch under an operator's
     h.watchdog.stop();
   });
 
+  it("manual POST /api/watchdog/repair aborts its box-lock wait on client disconnect and never runs Doctor when the lock frees", async () => {
+    const http = require("http");
+    const { registerWatchdogRoutes } = require("../../lib/server/routes/watchdog");
+    const lock = installRealBoxLock({ waitSeconds: 120 });
+    const h = createHarness(lock);
+    const app = express();
+    app.use(express.json());
+    registerWatchdogRoutes({ app, requireAuth: (_req, _res, next) => next(), watchdog: h.watchdog });
+    const operator = await holdAsOperator(lock.lockPath, { seconds: 30 });
+
+    const server = http.createServer(app);
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+    try {
+      const body = JSON.stringify({ force: false });
+      const clientReq = http.request({
+        host: "127.0.0.1",
+        port,
+        method: "POST",
+        path: "/api/watchdog/repair",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(body),
+        },
+      });
+      clientReq.on("error", () => {});
+      clientReq.end(body);
+
+      const waitDeadline = Date.now() + 3000;
+      let waiting = false;
+      while (Date.now() < waitDeadline) {
+        const status = await lock.boxLock.readStatus();
+        if (status.waits.length > 0) {
+          waiting = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      expect(waiting).toBe(true);
+      expect((await lock.boxLock.readStatus()).waits[0].waitSeconds).toBeLessThanOrEqual(5);
+
+      clientReq.destroy();
+      const releaseDeadline = Date.now() + 2000;
+      while (Date.now() < releaseDeadline) {
+        if ((await lock.boxLock.readStatus()).waits.length === 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      expect((await lock.boxLock.readStatus()).waits).toEqual([]);
+
+      operator.child.kill("SIGKILL");
+      await operator.exited;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(h.doctorRuns()).toBe(0);
+    } finally {
+      h.watchdog.stop();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
   it("a crash relaunch never waits for (or is blocked by) the box lock", async () => {
     const lock = installRealBoxLock({ waitSeconds: 60 });
     const operator = await holdAsOperator(lock.lockPath, { seconds: 30 });
