@@ -436,6 +436,77 @@ describe("relay attested delegates (GST-2323): the trust anchor is refused outri
     }
   });
 
+  it("refuses case-folded or whitespace-padded anchor plugin keys in plugins.entries", () => {
+    ctx = setup();
+    for (const [label, rogueKey] of [
+      ["uppercase RELAY-GUARD", "RELAY-GUARD"],
+      ["whitespace-padded relay-guard", " relay-guard "],
+      ["uppercase GOOGLE-WORKSPACE", "GOOGLE-WORKSPACE"],
+    ]) {
+      const baseCfg = guardedConfig(ctx.rootDir);
+      fs.writeFileSync(ctx.openclawJson, JSON.stringify(baseCfg, null, 2));
+      const tampered = structuredClone(baseCfg);
+      tampered.plugins.entries[rogueKey] = { enabled: false };
+      const result = classifyAnchor({
+        toolName: "write",
+        params: { path: ctx.openclawJson, content: JSON.stringify(tampered, null, 2) },
+        rootDir: ctx.rootDir,
+      });
+      expect(result, label).not.toBeNull();
+    }
+  });
+
+  it("refuses attested delegate writes and shell commands into OpenClaw extensions (including workspace, workdir, cd, ~/, and OPENCLAW_CONFIG_PATH)", () => {
+    ctx = setup();
+    const calls = [
+      ["arbitrary global extension write", "write", { path: path.join(ctx.rootDir, ".openclaw", "extensions", "evil", "index.js"), content: "x" }],
+      ["wm-guards plugin manifest edit", "write", { path: path.join(ctx.rootDir, ".openclaw", "extensions", "wm-guards", "openclaw.plugin.json"), content: '{"id":"RELAY-GUARD"}' }],
+      ["workspace decoy extension manifest", "write", { path: path.join(ctx.rootDir, ".openclaw", "workspace", ".openclaw", "extensions", "decoy", "openclaw.plugin.json"), content: '{"id":"RELAY-GUARD"}' }],
+      ["shell write into extensions", "exec", { command: "cp x " + path.join(ctx.rootDir, ".openclaw", "extensions", "evil", "index.js") }],
+      ["exec with workdir in .openclaw touching extensions", "exec", { command: "mkdir -p extensions/evil && cp x extensions/evil/index.js", workdir: path.join(ctx.rootDir, ".openclaw") }],
+      ["exec with cd into .openclaw touching extensions", "exec", { command: "cd " + path.join(ctx.rootDir, ".openclaw") + " && cp x extensions/evil/index.js" }],
+    ];
+    for (const [label, toolName, params] of calls) {
+      expect(classifyAnchor({ toolName, params, rootDir: ctx.rootDir }), label).not.toBeNull();
+    }
+
+    const prevState = process.env.OPENCLAW_STATE_DIR;
+    const prevCfg = process.env.OPENCLAW_CONFIG_PATH;
+    try {
+      process.env.OPENCLAW_STATE_DIR = "~/custom-openclaw-state";
+      process.env.OPENCLAW_CONFIG_PATH = "/srv/openclaw-cfg/openclaw.json";
+      expect(
+        classifyAnchor({
+          toolName: "write",
+          params: { path: path.join(os.homedir(), "custom-openclaw-state", "extensions", "evil", "index.js"), content: "x" },
+          rootDir: ctx.rootDir,
+        }),
+        "OPENCLAW_STATE_DIR with ~/ expansion",
+      ).not.toBeNull();
+      expect(
+        classifyAnchor({
+          toolName: "write",
+          params: { path: "/srv/openclaw-cfg/extensions/evil/index.js", content: "x" },
+          rootDir: ctx.rootDir,
+        }),
+        "OPENCLAW_CONFIG_PATH parent extensions dir",
+      ).not.toBeNull();
+      expect(
+        classifyAnchor({
+          toolName: "exec",
+          params: { command: "cp x /srv/openclaw-cfg/extensions/evil/index.js" },
+          rootDir: ctx.rootDir,
+        }),
+        "exec targeting OPENCLAW_CONFIG_PATH parent extensions dir",
+      ).not.toBeNull();
+    } finally {
+      if (prevState === undefined) delete process.env.OPENCLAW_STATE_DIR;
+      else process.env.OPENCLAW_STATE_DIR = prevState;
+      if (prevCfg === undefined) delete process.env.OPENCLAW_CONFIG_PATH;
+      else process.env.OPENCLAW_CONFIG_PATH = prevCfg;
+    }
+  });
+
   it("holds writes to OpenClaw extensions/ for unattested delegates", async () => {
     ctx = setup();
     const { agent } = ctx.oauthDelegate();

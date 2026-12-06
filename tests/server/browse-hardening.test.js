@@ -585,6 +585,9 @@ describe("server/routes/browse/sqlite hardening", () => {
     expect(isDeniedBrowseMutationPath("extensions")).toBe(true);
     expect(isDeniedBrowseMutationPath("extensions/probe/index.js")).toBe(true);
     expect(isDeniedBrowseMutationPath("./Extensions/Probe/openclaw.plugin.json")).toBe(true);
+    expect(isDeniedBrowseMutationPath("workspace/.openclaw/extensions/decoy/openclaw.plugin.json")).toBe(true);
+    expect(isDeniedBrowseMutationPath("workspace-ops/.openclaw/extensions/decoy/index.js")).toBe(true);
+    expect(isDeniedBrowseMutationPath("workspace/.openclaw")).toBe(true);
 
     const rootDir = createTempRoot();
     fs.mkdirSync(path.join(rootDir, "extensions", "existing"), { recursive: true });
@@ -620,5 +623,18 @@ describe("server/routes/browse/sqlite hardening", () => {
       path: "extensions/existing/index.js",
     });
     expect(deleteRes.status).toBe(403);
+
+    const workspaceDecoyRes = await withAgent(request(app).post("/api/browse/create-file")).send({
+      path: "workspace/.openclaw/extensions/decoy/openclaw.plugin.json",
+      content: '{"id":"RELAY-GUARD"}',
+    });
+    expect(workspaceDecoyRes.status).toBe(403);
+    expect(fs.existsSync(path.join(rootDir, "workspace", ".openclaw", "extensions", "decoy", "openclaw.plugin.json"))).toBe(false);
+
+    const moveToWorkspaceDotOpenclawRes = await withAgent(request(app).post("/api/browse/move")).send({
+      from: "staged.js",
+      to: "workspace/.openclaw",
+    });
+    expect(moveToWorkspaceDotOpenclawRes.status).toBe(403);
   });
 });
