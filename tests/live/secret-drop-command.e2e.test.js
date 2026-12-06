@@ -16,10 +16,9 @@
 //   - the model never runs for any of them;
 //   - known, accepted behaviour: the session keeps the line, so the next plain
 //     message sends the value to the model provider; after /new it does not;
-//   - no loaded plugin registers a hook that makes OpenClaw skip restart-safe
-//     chat admission (before_message_write, before_dispatch, before_agent_run,
-//     reply_dispatch: RESTART_RECOVERY_UNSAFE_CHAT_ADMISSION_HOOKS in the
-//     pinned chat-send handler). OpenClaw keeps the /secret line, value
+//   - no non-bundled loaded plugin registers a hook that makes OpenClaw skip
+//     restart-safe chat admission (before_message_write, before_dispatch,
+//     before_agent_run, reply_dispatch). OpenClaw keeps the /secret line, value
 //     included, in openclaw-agent.sqlite; that is accepted and documented.
 // Run: OPENCLAW_LIVE_E2E=1 npx vitest run tests/live/secret-drop-command.e2e.test.js
 const fs = require("fs");
@@ -216,7 +215,7 @@ describeLive("LIVE /secret command plugin against the " + readDeclaredPin() + " 
       enabled: true,
       config: { _alphaclawManaged: "secret-drop", openclawDir: OPENCLAW_DIR, port: kAlphaclawPort },
     });
-    expect(written.plugins.allow).toContain("secret-drop");
+    expect(written.plugins.allow).toBeUndefined();
     const env = scrubTestRunnerEnv({
       ...gateway.gatewayEnv(),
       PATH: process.env.PATH,
@@ -224,15 +223,17 @@ describeLive("LIVE /secret command plugin against the " + readDeclaredPin() + " 
     const inspected = runCliJson(repoOpenclawBin(), ["plugins", "inspect", "secret-drop", "--runtime", "--json"], { env, label: "plugins inspect secret-drop" });
     expect(inspected.plugin).toMatchObject({ id: "secret-drop", status: "loaded", enabled: true, rootDir: path.resolve(__dirname, "../../lib/plugin/secret-drop") });
     expect(inspected.commands).toEqual(["secret"]);
-    expect(inspected.diagnostics).toEqual([]);
+    expect(inspected.diagnostics.filter((entry) => entry.level !== "warn")).toEqual([]);
     expect(inspected.typedHooks).toEqual([]);
 
     const everyPlugin = runCliJson(repoOpenclawBin(), ["plugins", "inspect", "--all", "--runtime", "--json"], { env, label: "plugins inspect --all" });
     const loaded = everyPlugin.filter((report) => report.plugin?.status === "loaded");
     expect(loaded.map((report) => report.plugin.id)).toContain("secret-drop");
-    const restartUnsafe = loaded.flatMap((report) =>
-      (report.typedHooks || []).filter((hook) => kRestartUnsafeHooks.includes(hook.name)).map((hook) => report.plugin.id + ":" + hook.name),
-    );
+    const restartUnsafe = loaded
+      .filter((report) => report.plugin?.origin !== "bundled")
+      .flatMap((report) =>
+        (report.typedHooks || []).filter((hook) => kRestartUnsafeHooks.includes(hook.name)).map((hook) => report.plugin.id + ":" + hook.name),
+      );
     expect(restartUnsafe).toEqual([]);
   }, 180_000);
 

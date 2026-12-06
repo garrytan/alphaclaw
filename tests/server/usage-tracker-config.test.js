@@ -313,9 +313,14 @@ describe("server/usage-tracker-config", () => {
     };
 
     expect(reconcileManagedPluginConfig(cfg)).toBe(true);
-    expect(cfg.plugins.allow).toContain("usage-tracker");
-    expect(cfg.plugins.allow).toContain("telegram");
-    expect(cfg.plugins.allow).toContain("discord");
+    expect(cfg.plugins.allow).toBeUndefined();
+    expect(cfg.plugins.load.paths).toContain(kUsageTrackerPluginPath);
+    expect(cfg.plugins.entries["usage-tracker"]).toEqual({
+      enabled: true,
+      hooks: { allowConversationAccess: true },
+    });
+    expect(cfg.plugins.entries.telegram).toEqual({ enabled: true });
+    expect(cfg.plugins.entries.discord).toEqual({ enabled: true });
     expect(cfg.channels.discord.groupPolicy).toBe(kDefaultDiscordGroupPolicy);
   });
 
@@ -355,7 +360,12 @@ describe("server/usage-tracker-config", () => {
       ).toBe(true);
 
       const next = JSON.parse(fs.readFileSync(configPath, "utf8"));
-      expect(next.plugins.allow).toContain("usage-tracker");
+      expect(next.plugins.allow).toBeUndefined();
+      expect(next.plugins.load.paths).toContain(kUsageTrackerPluginPath);
+      expect(next.plugins.entries["usage-tracker"]).toEqual({
+        enabled: true,
+        hooks: { allowConversationAccess: true },
+      });
     });
 
     it("throws (does NOT wipe) an existing unparseable config", () => {
@@ -396,14 +406,20 @@ describe("server/usage-tracker-config", () => {
     });
 
     it("a fresh config's first allow list carries memory-core, and an operator's own entry is never duplicated", () => {
-      const fresh = {};
-      reconcileManagedPluginConfig(fresh);
-      expect(fresh.plugins.allow).toContain("memory-core");
-      expect(fresh.plugins.allow.filter((id) => id === "memory-core")).toHaveLength(1);
+      const firstAllow = { plugins: { allow: ["telegram"] } };
+      reconcileManagedPluginConfig(firstAllow);
+      expect(firstAllow.plugins.allow).toContain("memory-core");
+      expect(firstAllow.plugins.allow.filter((id) => id === "memory-core")).toHaveLength(1);
 
       const operator = { plugins: { allow: ["memory-core", "usage-tracker"], load: { paths: [kUsageTrackerPluginPath] }, entries: {} } };
       ensureUsageTrackerPluginEntry(operator);
       expect(operator.plugins.allow).toEqual(["memory-core", "usage-tracker"]);
+    });
+
+    it("leaves a fresh config without plugins.allow instead of creating a restrictive allowlist", () => {
+      const fresh = {};
+      reconcileManagedPluginConfig(fresh);
+      expect(fresh.plugins.allow).toBeUndefined();
     });
 
     it("never creates an allow list just to hold memory-core", () => {

@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.373] - 2026-12-06
+
+Enabling AlphaClaw's managed plugins or channel integrations no longer creates a restrictive `plugins.allow` list when none was configured, so OpenClaw's default-on bundled plugins stay active on fresh installs and configs without an explicit allowlist.
+
+### Fixed
+- **Preserve default-on OpenClaw plugins when `plugins.allow` is absent (#525):** Stopped initializing `plugins.allow = []` in `ensurePluginsShell` and updated `ensurePluginAllowed` (deduplicating the copy in `lib/server/agents/shared.js`) to append managed plugin IDs and `memory-core` only when `plugins.allow` is already a non-empty allowlist. Previously, enabling `usage-tracker` or other managed plugins on onboarding or boot converted an absent allowlist into a restrictive allowlist that silently disabled default-on bundled OpenClaw plugins such as `document-extract`, `web-readability`, `browser`, and bundled model providers. Existing non-empty operator allowlists continue to receive append-only updates unchanged. Thanks to @exGeni for reporting.
+
 ## [0.10.372] - 2026-12-06
 
 Interactive API writes (such as `alphaclaw admin PATCH /api/env`, Envars saves, manual Git sync, and manual Repair) no longer hang past the 30-second CLI timeout when another process holds the box lock, and disconnected HTTP clients cancel their lock waits immediately instead of leaving queued writes behind.

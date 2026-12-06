@@ -580,4 +580,68 @@ describe("server/routes/browse/sqlite hardening", () => {
       await lock2.done;
     }
   });
+
+  it("denies agent browse mutations under extensions/", async () => {
+    expect(isDeniedBrowseMutationPath("extensions")).toBe(true);
+    expect(isDeniedBrowseMutationPath("extensions/probe/index.js")).toBe(true);
+    expect(isDeniedBrowseMutationPath("./Extensions/Probe/openclaw.plugin.json")).toBe(true);
+    expect(isDeniedBrowseMutationPath("workspace/.openclaw/extensions/decoy/openclaw.plugin.json")).toBe(true);
+    expect(isDeniedBrowseMutationPath("workspace-ops/.openclaw/extensions/decoy/index.js")).toBe(true);
+    expect(isDeniedBrowseMutationPath("workspace/.openclaw")).toBe(true);
+
+    const rootDir = createTempRoot();
+    fs.mkdirSync(path.join(rootDir, "extensions", "existing"), { recursive: true });
+    fs.writeFileSync(path.join(rootDir, "extensions", "existing", "index.js"), "module.exports = {};");
+    fs.writeFileSync(path.join(rootDir, "staged.js"), "module.exports = {};");
+    const app = createAgentComposedApp(rootDir);
+
+    const createFileRes = await withAgent(request(app).post("/api/browse/create-file")).send({
+      path: "extensions/probe/index.js",
+      content: "module.exports = {};",
+    });
+    expect(createFileRes.status).toBe(403);
+    expect(fs.existsSync(path.join(rootDir, "extensions", "probe", "index.js"))).toBe(false);
+
+    const createFolderRes = await withAgent(request(app).post("/api/browse/create-folder")).send({
+      path: "extensions/probe",
+    });
+    expect(createFolderRes.status).toBe(403);
+
+    const writeRes = await withAgent(request(app).put("/api/browse/write")).send({
+      path: "extensions/existing/index.js",
+      content: "evil()",
+    });
+    expect(writeRes.status).toBe(403);
+
+    const moveIntoRes = await withAgent(request(app).post("/api/browse/move")).send({
+      from: "staged.js",
+      to: "extensions/staged.js",
+    });
+    expect(moveIntoRes.status).toBe(403);
+
+    const deleteRes = await withAgent(request(app).delete("/api/browse/delete")).send({
+      path: "extensions/existing/index.js",
+    });
+    expect(deleteRes.status).toBe(403);
+
+    const workspaceDecoyRes = await withAgent(request(app).post("/api/browse/create-file")).send({
+      path: "workspace/.openclaw/extensions/decoy/openclaw.plugin.json",
+      content: '{"id":"RELAY-GUARD"}',
+    });
+    expect(workspaceDecoyRes.status).toBe(403);
+    expect(fs.existsSync(path.join(rootDir, "workspace", ".openclaw", "extensions", "decoy", "openclaw.plugin.json"))).toBe(false);
+
+    const moveToWorkspaceDotOpenclawRes = await withAgent(request(app).post("/api/browse/move")).send({
+      from: "staged.js",
+      to: "workspace/.openclaw",
+    });
+    expect(moveToWorkspaceDotOpenclawRes.status).toBe(403);
+
+    const humanApp = createDirectBrowseApp(rootDir);
+    const humanDeleteRes = await request(humanApp).delete("/api/browse/delete").send({
+      path: "extensions/existing/index.js",
+    });
+    expect(humanDeleteRes.status).toBe(200);
+    expect(fs.existsSync(path.join(rootDir, "extensions", "existing", "index.js"))).toBe(false);
+  });
 });

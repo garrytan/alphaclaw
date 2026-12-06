@@ -49,6 +49,7 @@
         "tests/live/proxy-a2a.e2e.test.js",
         "tests/live/secret-drop-command.e2e.test.js",
         "tests/live/secret-drop-store.e2e.test.js",
+        "tests/live/plugin-allowlist.e2e.test.js",
         "tests/live/plugin-reload-failure.e2e.test.js",
         "tests/live/google-workspace-owner-gate.e2e.test.js"
       ],

@@ -160,7 +160,7 @@ describe("group guard plugin entry", () => {
   it("adds the plugin with conversation access on a box with Telegram, and is a no-op the second time", () => {
     const cfg = telegramCfg();
     expect(applyGroupGuardEntry(cfg, { rootDir: "/data", log: () => {} }).changed).toBe(true);
-    expect(cfg.plugins.allow).toContain("group-guard");
+    expect(cfg.plugins.allow).toBeUndefined();
     expect(cfg.plugins.load.paths).toContain(kGroupGuardPluginPath);
     expect(cfg.plugins.entries["group-guard"]).toEqual({
       enabled: true,
@@ -168,6 +168,10 @@ describe("group guard plugin entry", () => {
       config: { _alphaclawManaged: "telegram-groups", rootDir: "/data" },
     });
     expect(applyGroupGuardEntry(cfg, { rootDir: "/data", log: () => {} }).changed).toBe(false);
+
+    const allowlisted = { ...telegramCfg(), plugins: { allow: ["telegram"] } };
+    expect(applyGroupGuardEntry(allowlisted, { rootDir: "/data", log: () => {} }).changed).toBe(true);
+    expect(allowlisted.plugins.allow).toEqual(["telegram", "group-guard", "memory-core"]);
   });
 
   it("leaves a box without Telegram and an entry someone else owns alone", () => {

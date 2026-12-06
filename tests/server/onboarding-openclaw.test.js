@@ -147,7 +147,7 @@ describe("server/onboarding/openclaw", () => {
     );
   });
 
-  it("creates plugins.allow when missing before adding usage-tracker", () => {
+  it("leaves plugins.allow absent when missing while enabling usage-tracker", () => {
     const openclawDir = createTempOpenclawDir();
     const configPath = path.join(openclawDir, "openclaw.json");
     fs.writeFileSync(
@@ -170,7 +170,7 @@ describe("server/onboarding/openclaw", () => {
     });
 
     const next = JSON.parse(fs.readFileSync(configPath, "utf8"));
-    expect(next.plugins.allow).toEqual(["usage-tracker", "memory-core"]);
+    expect(next.plugins.allow).toBeUndefined();
     expect(next.plugins.entries["usage-tracker"]).toEqual({
       enabled: true,
       hooks: { allowConversationAccess: true },
@@ -196,7 +196,7 @@ describe("server/onboarding/openclaw", () => {
     expect(next.agents.defaults.subagents.maxSpawnDepth).toBe(1);
   });
 
-  it("keeps the Codex runtime usable when onboarding creates a plugin allowlist", () => {
+  it("keeps the Codex runtime usable during onboarding with or without a plugin allowlist", () => {
     const openclawDir = createTempOpenclawDir();
     const configPath = path.join(openclawDir, "openclaw.json");
     fs.writeFileSync(
@@ -221,8 +221,35 @@ describe("server/onboarding/openclaw", () => {
     writeSanitizedOpenclawConfig({ fs, openclawDir, varMap: {} });
 
     const next = JSON.parse(fs.readFileSync(configPath, "utf8"));
-    expect(next.plugins.allow).toEqual(["usage-tracker", "memory-core", "codex"]);
+    expect(next.plugins.allow).toBeUndefined();
     expect(next.plugins.entries.codex).toEqual({ enabled: true });
+
+    const allowlistedDir = createTempOpenclawDir();
+    const allowlistedConfigPath = path.join(allowlistedDir, "openclaw.json");
+    fs.writeFileSync(
+      allowlistedConfigPath,
+      JSON.stringify(
+        {
+          agents: {
+            defaults: {
+              model: { primary: "openai/gpt-5.6-sol" },
+              models: { "openai/gpt-5.6-sol": {} },
+            },
+          },
+          plugins: { allow: ["telegram"], entries: {} },
+          channels: {},
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    writeSanitizedOpenclawConfig({ fs, openclawDir: allowlistedDir, varMap: {} });
+
+    const allowlistedNext = JSON.parse(fs.readFileSync(allowlistedConfigPath, "utf8"));
+    expect(allowlistedNext.plugins.allow).toEqual(["telegram", "usage-tracker", "memory-core", "codex"]);
+    expect(allowlistedNext.plugins.entries.codex).toEqual({ enabled: true });
   });
 
   it("preserves existing gateway HTTP endpoint settings when API exposure is opted in", () => {
@@ -540,7 +567,7 @@ describe("server/onboarding/openclaw channel configuration", () => {
       groupPolicy: "allowlist",
     });
     expect(next.plugins.entries.slack).toMatchObject({ enabled: true });
-    expect(next.plugins.allow).toContain("slack");
+    expect(next.plugins.allow).toBeUndefined();
   });
 
   it("merges the whatsapp owner into existing allowFrom during managed import", () => {
