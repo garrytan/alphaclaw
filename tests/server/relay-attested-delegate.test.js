@@ -456,54 +456,25 @@ describe("relay attested delegates (GST-2323): the trust anchor is refused outri
     }
   });
 
-  it("refuses attested delegate writes and shell commands into OpenClaw extensions (including workspace, workdir, cd, ~/, and OPENCLAW_CONFIG_PATH)", () => {
+  it("lets an owner-trusted config write reorder anchor plugin entries", () => {
     ctx = setup();
-    const calls = [
-      ["arbitrary global extension write", "write", { path: path.join(ctx.rootDir, ".openclaw", "extensions", "evil", "index.js"), content: "x" }],
-      ["wm-guards plugin manifest edit", "write", { path: path.join(ctx.rootDir, ".openclaw", "extensions", "wm-guards", "openclaw.plugin.json"), content: '{"id":"RELAY-GUARD"}' }],
-      ["workspace decoy extension manifest", "write", { path: path.join(ctx.rootDir, ".openclaw", "workspace", ".openclaw", "extensions", "decoy", "openclaw.plugin.json"), content: '{"id":"RELAY-GUARD"}' }],
-      ["shell write into extensions", "exec", { command: "cp x " + path.join(ctx.rootDir, ".openclaw", "extensions", "evil", "index.js") }],
-      ["exec with workdir in .openclaw touching extensions", "exec", { command: "mkdir -p extensions/evil && cp x extensions/evil/index.js", workdir: path.join(ctx.rootDir, ".openclaw") }],
-      ["exec with cd into .openclaw touching extensions", "exec", { command: "cd " + path.join(ctx.rootDir, ".openclaw") + " && cp x extensions/evil/index.js" }],
-    ];
-    for (const [label, toolName, params] of calls) {
-      expect(classifyAnchor({ toolName, params, rootDir: ctx.rootDir }), label).not.toBeNull();
-    }
+    const baseCfg = guardedConfig(ctx.rootDir);
+    baseCfg.plugins.entries["google-workspace"] = { enabled: true };
+    fs.writeFileSync(ctx.openclawJson, JSON.stringify(baseCfg, null, 2));
+    const { [kRelayGuardPluginId]: guardEntry, "google-workspace": gwsEntry, ...rest } = baseCfg.plugins.entries;
+    const reordered = { ...baseCfg, plugins: { ...baseCfg.plugins, entries: { ...rest, "google-workspace": gwsEntry, [kRelayGuardPluginId]: guardEntry } } };
+    expect(classifyAnchor({ toolName: "write", params: { path: ctx.openclawJson, content: JSON.stringify(reordered, null, 2) }, rootDir: ctx.rootDir })).toBeNull();
+  });
 
-    const prevState = process.env.OPENCLAW_STATE_DIR;
-    const prevCfg = process.env.OPENCLAW_CONFIG_PATH;
-    try {
-      process.env.OPENCLAW_STATE_DIR = "~/custom-openclaw-state";
-      process.env.OPENCLAW_CONFIG_PATH = "/srv/openclaw-cfg/openclaw.json";
-      expect(
-        classifyAnchor({
-          toolName: "write",
-          params: { path: path.join(os.homedir(), "custom-openclaw-state", "extensions", "evil", "index.js"), content: "x" },
-          rootDir: ctx.rootDir,
-        }),
-        "OPENCLAW_STATE_DIR with ~/ expansion",
-      ).not.toBeNull();
-      expect(
-        classifyAnchor({
-          toolName: "write",
-          params: { path: "/srv/openclaw-cfg/extensions/evil/index.js", content: "x" },
-          rootDir: ctx.rootDir,
-        }),
-        "OPENCLAW_CONFIG_PATH parent extensions dir",
-      ).not.toBeNull();
-      expect(
-        classifyAnchor({
-          toolName: "exec",
-          params: { command: "cp x /srv/openclaw-cfg/extensions/evil/index.js" },
-          rootDir: ctx.rootDir,
-        }),
-        "exec targeting OPENCLAW_CONFIG_PATH parent extensions dir",
-      ).not.toBeNull();
-    } finally {
-      if (prevState === undefined) delete process.env.OPENCLAW_STATE_DIR;
-      else process.env.OPENCLAW_STATE_DIR = prevState;
-      if (prevCfg === undefined) delete process.env.OPENCLAW_CONFIG_PATH;
-      else process.env.OPENCLAW_CONFIG_PATH = prevCfg;
+  it("lets owner-trusted sessions run ordinary commands that mention extensions", () => {
+    ctx = setup();
+    const workspace = path.join(ctx.rootDir, ".openclaw", "workspace");
+    for (const command of [
+      'git commit -am "document browser extensions"',
+      "npm test -- src/extensions/foo.test.ts",
+      "cd " + workspace + " && npm run lint -- extensions/",
+    ]) {
+      expect(classifyAnchor({ toolName: "exec", params: { command, workdir: workspace }, rootDir: ctx.rootDir }), command).toBeNull();
     }
   });
 

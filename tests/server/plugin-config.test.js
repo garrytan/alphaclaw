@@ -156,6 +156,10 @@ describe("server/plugin-config", () => {
     expect(removePluginFromAllowlist({ cfg: sole, pluginKey: "relay-guard" })).toBe(true);
     expect(sole.plugins.allow).toBeUndefined();
 
+    const included = { plugins: { allow: [{ $include: "./allow.json5" }, "relay-guard"] } };
+    expect(removePluginFromAllowlist({ cfg: included, pluginKey: "relay-guard" })).toBe(true);
+    expect(included.plugins.allow).toEqual([{ $include: "./allow.json5" }]);
+
     const untouched = { plugins: { allow: ["telegram"] } };
     expect(removePluginFromAllowlist({ cfg: untouched, pluginKey: "secret-drop" })).toBe(false);
     expect(untouched.plugins.allow).toEqual(["telegram"]);
@@ -169,6 +173,10 @@ describe("server/plugin-config", () => {
     const whitespaceCfg = { plugins: { allow: ["  ", ""] } };
     expect(reconcileManagedPluginConfig(whitespaceCfg)).toBe(true);
     expect(whitespaceCfg.plugins.allow).toBeUndefined();
+
+    const includedCfg = { plugins: { allow: [{ $include: "./allow.json5" }] } };
+    reconcileManagedPluginConfig(includedCfg);
+    expect(includedCfg.plugins.allow).toEqual([{ $include: "./allow.json5" }]);
   });
 
   it("managed plugin disable paths never leave an empty plugins.allow array behind", () => {

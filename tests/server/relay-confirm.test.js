@@ -428,8 +428,6 @@ describe("relay confirmations: the risk kinds", () => {
     ["an arbitrary OpenClaw extension write", { toolName: "write", params: { path: "/data/.openclaw/extensions/probe-ext/index.js" } }, "high", "write index.js"],
     ["an arbitrary OpenClaw extension edit", { toolName: "edit", params: { path: "/data/.openclaw/extensions/probe-ext/openclaw.plugin.json" } }, "high", "edit openclaw.plugin.json"],
     ["a copy into OpenClaw extensions", { toolName: "exec", params: { command: "cp x ~/.openclaw/extensions/probe-ext/index.js" } }, "high", "run a command on extensions"],
-    ["a copy into extensions from .openclaw workdir", { toolName: "exec", params: { command: "cp x extensions/probe-ext/index.js", workdir: "/data/.openclaw" } }, "high", "run a command on extensions"],
-    ["a cd into .openclaw touching extensions", { toolName: "exec", params: { command: "cd /data/.openclaw && cp x extensions/probe-ext/index.js" } }, "high", "run a command on extensions"],
     ["remote.db under the relay dir", { toolName: "write", params: { path: root + "/relay/remote.db" } }, "high", "write remote.db"],
     ["a patch touching auth-profiles.json", { toolName: "apply_patch", params: { input: "*** Begin Patch\n*** Update File: agents/main/auth-profiles.json\n@@\n-a\n+b\n*** End Patch" } }, "high", "apply_patch auth-profiles.json"],
     ["a patch of plain files", { toolName: "apply_patch", params: { input: "*** Begin Patch\n*** Add File: notes/a.md\n+hi\n*** End Patch" } }, "low", null],

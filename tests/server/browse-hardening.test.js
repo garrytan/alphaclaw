@@ -636,5 +636,12 @@ describe("server/routes/browse/sqlite hardening", () => {
       to: "workspace/.openclaw",
     });
     expect(moveToWorkspaceDotOpenclawRes.status).toBe(403);
+
+    const humanApp = createDirectBrowseApp(rootDir);
+    const humanDeleteRes = await request(humanApp).delete("/api/browse/delete").send({
+      path: "extensions/existing/index.js",
+    });
+    expect(humanDeleteRes.status).toBe(200);
+    expect(fs.existsSync(path.join(rootDir, "extensions", "existing", "index.js"))).toBe(false);
   });
 });
