@@ -1482,7 +1482,6 @@ describe("server/agents/service", () => {
           },
         },
         plugins: {
-          allow: ["discord", "memory-core"],
           entries: {
             discord: { enabled: true },
           },

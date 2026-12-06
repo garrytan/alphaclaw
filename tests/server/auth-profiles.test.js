@@ -435,7 +435,7 @@ describe("server/auth-profiles", () => {
       "anthropic/claude-opus-4-6": {},
     });
     const config = readJson("openclaw.json");
-    expect(config.plugins.allow).toContain("codex");
+    expect(config.plugins.allow).toBeUndefined();
     expect(config.plugins.entries.codex).toEqual({ enabled: true });
   });
 

@@ -1170,7 +1170,7 @@ describe("server/gateway restart behavior", () => {
             expect(io.gateway.ensureGatewayProxyConfig(undefined)).toBe(true);
             const { plugins } = io.getConfig();
             expect(plugins.entries["secret-drop"]).toEqual({ enabled: true, config: { _alphaclawManaged: "secret-drop", openclawDir: OPENCLAW_DIR, port: PORT } });
-            expect(plugins.allow).toContain("secret-drop");
+            expect(plugins.allow).toBeUndefined();
             expect(plugins.load.paths).toEqual([expect.stringMatching(/lib[\\/]plugin[\\/]secret-drop$/)]);
             expect(io.configWrite).toHaveBeenCalledTimes(1);
             expect(io.gateway.ensureGatewayProxyConfig(undefined)).toBe(false);

@@ -56,6 +56,7 @@ describe("codex-runtime-config", () => {
 
     expect(configUsesCodexRuntime(cfg)).toBe(true);
     expect(ensureCodexRuntimePlugin(cfg)).toBe(true);
-    expect(cfg.plugins.allow).toContain("codex");
+    expect(cfg.plugins.allow).toBeUndefined();
+    expect(cfg.plugins.entries.codex).toEqual({ enabled: true });
   });
 });

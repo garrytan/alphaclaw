@@ -703,13 +703,20 @@ describe("agentrun reporter: settings and plugin entry", () => {
   it("adds its plugin entry when on and removes only its own entry when off", () => {
     const cfg = {};
     expect(applyAgentrunReporterEntry(cfg, { enabled: true, rootDir: "/data", log: () => {} }).changed).toBe(true);
-    expect(cfg.plugins.allow).toContain("agentrun-reporter");
+    expect(cfg.plugins.allow).toBeUndefined();
     expect(cfg.plugins.load.paths).toContain(kAgentrunReporterPluginPath);
     expect(cfg.plugins.entries["agentrun-reporter"]).toMatchObject({ enabled: true, hooks: { allowConversationAccess: true }, config: { rootDir: "/data" } });
     expect(applyAgentrunReporterEntry(cfg, { enabled: true, rootDir: "/data", log: () => {} }).changed).toBe(false);
     expect(applyAgentrunReporterEntry(cfg, { enabled: false, log: () => {} }).changed).toBe(true);
     expect(cfg.plugins.entries["agentrun-reporter"]).toBeUndefined();
-    expect(cfg.plugins.allow).not.toContain("agentrun-reporter");
+    expect(cfg.plugins.allow).toBeUndefined();
+
+    const allowlisted = { plugins: { allow: ["telegram"], load: { paths: [] }, entries: {} } };
+    expect(applyAgentrunReporterEntry(allowlisted, { enabled: true, rootDir: "/data", log: () => {} }).changed).toBe(true);
+    expect(allowlisted.plugins.allow).toEqual(["telegram", "agentrun-reporter", "memory-core"]);
+    expect(applyAgentrunReporterEntry(allowlisted, { enabled: false, log: () => {} }).changed).toBe(true);
+    expect(allowlisted.plugins.allow).toEqual(["telegram", "memory-core"]);
+
     const foreign = { plugins: { entries: { "agentrun-reporter": { enabled: true } } } };
     expect(applyAgentrunReporterEntry(foreign, { enabled: false, log: () => {} }).changed).toBe(false);
     expect(foreign.plugins.entries["agentrun-reporter"]).toEqual({ enabled: true });
