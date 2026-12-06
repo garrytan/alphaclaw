@@ -309,6 +309,26 @@ describe.runIf(hasFlock)("box lock with the real flock binary", () => {
     expect(fn).not.toHaveBeenCalled();
     expect(h.readLog().some((line) => line.includes("alphaclaw"))).toBe(false);
   });
+
+  it("caps a longer configured wait when maxWaitMs is set and rejects a pre-aborted signal even when the lock is free", async () => {
+    const h = setup({ waitSeconds: 120 });
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const fn = vi.fn();
+    await expect(
+      h.boxLock.withBoxLock({ step: "envars-write", by: "api:env", signal: preAborted.signal }, fn),
+    ).rejects.toMatchObject({ code: "box_lock_aborted" });
+    expect(fn).not.toHaveBeenCalled();
+    expect(h.readLog()).toEqual([]);
+
+    await holdAsOperator(h.lockPath, { seconds: 30 });
+    const startedAt = Date.now();
+    await expect(
+      h.boxLock.withBoxLock({ step: "envars-write", by: "api:env", maxWaitMs: 1000 }, fn),
+    ).rejects.toMatchObject({ code: "box_locked", statusCode: 409 });
+    expect(Date.now() - startedAt).toBeLessThan(4000);
+    expect(fn).not.toHaveBeenCalled();
+  });
 });
 
 describe("box lock guard expectations", () => {

@@ -5,6 +5,16 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.372] - 2026-12-06
+
+Interactive API writes (such as `alphaclaw admin PATCH /api/env`, Envars saves, manual Git sync, and manual Repair) no longer hang past the 30-second CLI timeout when another process holds the box lock, and disconnected HTTP clients cancel their lock waits immediately instead of leaving queued writes behind.
+
+### Fixed
+- **Bounded box-lock wait on interactive HTTP routes:** Capped interactive HTTP box-lock waits to 5 seconds (while preserving the 120-second default for background restarts and scheduled git sync), so `PATCH /api/env`, `PUT /api/env`, `POST /api/browse/git-sync`, and manual `POST /api/watchdog/repair` return a structured `409 box_locked` response naming the active holder well before `alphaclaw admin`'s 30-second timeout.
+- **Client-disconnect cancellation on lock waits:** Added unlinkable `AbortSignal` cancellation to `gatewayLifecycleLock.acquire` and wired HTTP client-disconnect signals into `/api/env`, `/api/browse/git-sync`, and manual `POST /api/watchdog/repair` so disconnecting mid-wait terminates the waiting `flock` child, removes queued waiters, releases the lifecycle lock immediately, and prevents timed-out requests from writing `.env`, syncing git, or launching Doctor once the lock frees.
+- **Acquire box lock before reading `.env` on `PUT`/`PATCH /api/env`:** Moved box-lock acquisition ahead of reading `.env` so a queued save always merges against the prior lock holder's latest update instead of overwriting it with stale pre-lock values.
+- **Bounded lifecycle-lock wait on `/api/env` writes:** Bounded `PUT /api/env` and `PATCH /api/env` waits behind another long-running gateway lifecycle operation to 10 seconds, returning `409 operation_in_progress` naming the active operation instead of hanging until the client times out.
+
 ## [0.10.371] - 2026-12-06
 
 AlphaClaw now runs OpenClaw 2026.12.3, supports its shared auth store schema (state 41, agent 43), and retires the temporary 2026.11.12 Doctor plugin-preparation compatibility entry now that upstream OpenClaw ships the fix.

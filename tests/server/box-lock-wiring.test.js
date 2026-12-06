@@ -203,6 +203,65 @@ describe.runIf(hasFlock)("watchdog repair and crash relaunch under an operator's
     h.watchdog.stop();
   });
 
+  it("manual POST /api/watchdog/repair aborts its box-lock wait on client disconnect and never runs Doctor when the lock frees", async () => {
+    const http = require("http");
+    const { registerWatchdogRoutes } = require("../../lib/server/routes/watchdog");
+    const lock = installRealBoxLock({ waitSeconds: 120 });
+    const h = createHarness(lock);
+    const app = express();
+    app.use(express.json());
+    registerWatchdogRoutes({ app, requireAuth: (_req, _res, next) => next(), watchdog: h.watchdog });
+    const operator = await holdAsOperator(lock.lockPath, { seconds: 30 });
+
+    const server = http.createServer(app);
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+    try {
+      const body = JSON.stringify({ force: false });
+      const clientReq = http.request({
+        host: "127.0.0.1",
+        port,
+        method: "POST",
+        path: "/api/watchdog/repair",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(body),
+        },
+      });
+      clientReq.on("error", () => {});
+      clientReq.end(body);
+
+      const waitDeadline = Date.now() + 3000;
+      let waiting = false;
+      while (Date.now() < waitDeadline) {
+        const status = await lock.boxLock.readStatus();
+        if (status.waits.length > 0) {
+          waiting = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      expect(waiting).toBe(true);
+      expect((await lock.boxLock.readStatus()).waits[0].waitSeconds).toBeLessThanOrEqual(5);
+
+      clientReq.destroy();
+      const releaseDeadline = Date.now() + 2000;
+      while (Date.now() < releaseDeadline) {
+        if ((await lock.boxLock.readStatus()).waits.length === 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      expect((await lock.boxLock.readStatus()).waits).toEqual([]);
+
+      operator.child.kill("SIGKILL");
+      await operator.exited;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(h.doctorRuns()).toBe(0);
+    } finally {
+      h.watchdog.stop();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
   it("a crash relaunch never waits for (or is blocked by) the box lock", async () => {
     const lock = installRealBoxLock({ waitSeconds: 60 });
     const operator = await holdAsOperator(lock.lockPath, { seconds: 30 });
@@ -253,6 +312,66 @@ describe.runIf(hasFlock)("routes refuse with 409 box_locked while an operator ho
     expect(synced.status).toBe(500);
     expect(heldDuringSync).toBe(75);
     expect(lock.readLog().slice(-1)[0]).toMatch(/ release alphaclaw git-sync rc=1 by=api:git-sync$/);
+  });
+
+  it("Browse Sync aborts its box-lock wait on client disconnect and never runs git-sync when the lock later frees", async () => {
+    const http = require("http");
+    const { registerBrowseRoutes } = require("../../lib/server/routes/browse");
+    const rootDir = tempDir("alphaclaw-box-browse-abort-");
+    fs.mkdirSync(path.join(rootDir, ".git"));
+    const lock = installRealBoxLock({ waitSeconds: 120 });
+    const runGitSync = vi.fn(async () => ({ outcome: "ok", code: "synced", message: "ok" }));
+    const app = express();
+    app.use(express.json());
+    registerBrowseRoutes({ app, fs, kRootDir: rootDir, runGitSync });
+    const operator = await holdAsOperator(lock.lockPath, { seconds: 30 });
+
+    const server = http.createServer(app);
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+    try {
+      const body = JSON.stringify({ message: "sync" });
+      const req = http.request({
+        host: "127.0.0.1",
+        port,
+        method: "POST",
+        path: "/api/browse/git-sync",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(body),
+        },
+      });
+      req.on("error", () => {});
+      req.end(body);
+
+      const waitDeadline = Date.now() + 3000;
+      let waiting = false;
+      while (Date.now() < waitDeadline) {
+        const status = await lock.boxLock.readStatus();
+        if (status.waits.length > 0) {
+          waiting = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      expect(waiting).toBe(true);
+      expect((await lock.boxLock.readStatus()).waits[0].waitSeconds).toBeLessThanOrEqual(5);
+
+      req.destroy();
+      const releaseDeadline = Date.now() + 2000;
+      while (Date.now() < releaseDeadline) {
+        if ((await lock.boxLock.readStatus()).waits.length === 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      expect((await lock.boxLock.readStatus()).waits).toEqual([]);
+
+      operator.child.kill("SIGKILL");
+      await operator.exited;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(runGitSync).not.toHaveBeenCalled();
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 
   it("the Repair route answers the box lock refusal as 409 with the holder, and GET /api/watchdog/box-lock reports held/free", async () => {
