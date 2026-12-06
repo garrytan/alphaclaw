@@ -313,7 +313,7 @@ describe("server/usage-tracker-config", () => {
     };
 
     expect(reconcileManagedPluginConfig(cfg)).toBe(true);
-    expect(cfg.plugins.allow).toEqual([]);
+    expect(cfg.plugins.allow).toBeUndefined();
     expect(cfg.plugins.load.paths).toContain(kUsageTrackerPluginPath);
     expect(cfg.plugins.entries["usage-tracker"]).toEqual({
       enabled: true,

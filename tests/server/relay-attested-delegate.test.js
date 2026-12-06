@@ -409,6 +409,45 @@ describe("relay attested delegates (GST-2323): the trust anchor is refused outri
     ];
     for (const [toolName, params] of open) expect(classifyAnchor({ toolName, params, rootDir: ctx.rootDir }), toolName + " " + JSON.stringify(params).slice(0, 80)).toBeNull();
   });
+
+  it("refuses openclaw.json allowlist bypasses from empty, whitespace, or mixed-case allowlists and mixed-case deny entries", () => {
+    ctx = setup();
+    const cases = [
+      ["empty allow array -> restrictive allowlist", { allow: [] }, { allow: ["usage-tracker"] }],
+      ["whitespace allow array -> restrictive allowlist", { allow: ["   "] }, { allow: ["usage-tracker"] }],
+      ["absent allow -> restrictive allowlist", {}, { allow: ["usage-tracker"] }],
+      ["absent allow -> empty allow array trap", {}, { allow: [] }],
+      ["mixed-case Relay-Guard allow -> restrictive allowlist", { allow: [" Relay-Guard "] }, { allow: ["usage-tracker"] }],
+      ["adding mixed-case Relay-Guard to deny", { deny: [] }, { deny: [" Relay-Guard "] }],
+    ];
+    for (const [label, beforeAllow, afterAllow] of cases) {
+      const baseCfg = guardedConfig(ctx.rootDir);
+      delete baseCfg.plugins.allow;
+      delete baseCfg.plugins.deny;
+      const before = { ...baseCfg, plugins: { ...baseCfg.plugins, ...beforeAllow } };
+      const after = { ...baseCfg, plugins: { ...baseCfg.plugins, ...afterAllow } };
+      fs.writeFileSync(ctx.openclawJson, JSON.stringify(before, null, 2));
+      const result = classifyAnchor({
+        toolName: "write",
+        params: { path: ctx.openclawJson, content: JSON.stringify(after, null, 2) },
+        rootDir: ctx.rootDir,
+      });
+      expect(result, label).not.toBeNull();
+    }
+  });
+
+  it("holds writes to OpenClaw extensions/ for unattested delegates", async () => {
+    ctx = setup();
+    const { agent } = ctx.oauthDelegate();
+    const run = await ctx.deliver(agent);
+    expectHeld(
+      ctx.call(run, "write", {
+        path: path.join(ctx.rootDir, ".openclaw", "extensions", "probe-ext", "index.js"),
+        content: "module.exports = {};",
+      }),
+      "unattested delegate write into extensions/",
+    );
+  });
 });
 
 describe("relay attested delegates (GST-2323): nothing the sender sends grants the bypass", () => {

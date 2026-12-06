@@ -111,7 +111,7 @@ describeLive("live: pinned auth connect, runtime read, gateway activation and re
     require("../../lib/server/routes/models").registerModelRoutes({ app, authProfiles: ap, readEnvFile: () => [], modelCatalogCache: { markStale() {} } });
     const start = await request(app).post("/auth/codex/start").set("Host", "box.test").set("Origin", "http://box.test").send({});
     const oauthState = new URL(start.body.url).searchParams.get("state");
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce({ ok: true, json: async () => ({ access_token: "synthetic-access", refresh_token: "synthetic-refresh", expires_in: 3600 }) });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce({ ok: true, json: async () => ({ access_token: "synthetic-access", refresh_token: "synthetic-refresh", expires_in: 7 * 24 * 3600 }) });
     try {
       const exchange = await request(app).post("/api/codex/exchange").send({ input: `http://localhost/callback?code=synthetic-code&state=${oauthState}` });
       expect(exchange.status).toBe(200);
@@ -121,7 +121,7 @@ describeLive("live: pinned auth connect, runtime read, gateway activation and re
     expect(fs.existsSync(path.join(stateDir, "agents/main/agent/auth-profiles.json"))).toBe(false);
     expect(Object.values(runtime.loadAuthProfileStoreForRuntime(undefined, { readOnly: true }).profiles).some((profile) => profile.access === "synthetic-access")).toBe(true);
     const scope = runtime.createAuthProfileStoreReadScope(undefined, JSON.parse(fs.readFileSync(configPath, "utf8")));
-    ap.upsertCodexProfile({ access: "synthetic-edited", refresh: "synthetic-refresh", expires: Date.now() + 3600_000 });
+    ap.upsertCodexProfile({ access: "synthetic-edited", refresh: "synthetic-refresh", expires: Date.now() + 7 * 24 * 3600_000 });
     expect(Object.values(scope.read().profiles).some((profile) => profile.access === "synthetic-edited")).toBe(true);
     ap.upsertProfile("auth-probe:default", { type: "api_key", provider: "auth-probe", key: "synthetic-key-one" });
     expect(Object.keys(JSON.parse(fs.readFileSync(configPath, "utf8")).agents.entries)).toContain("authprobe");

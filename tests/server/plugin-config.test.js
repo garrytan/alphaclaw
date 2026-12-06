@@ -3,7 +3,12 @@ const {
   ensurePluginsShell,
   ensureMemoryCoreAllowed,
   ensurePluginAllowed,
+  removePluginFromAllowlist,
 } = require("../../lib/server/plugin-config");
+const { applySecretDropCommandEntry } = require("../../lib/server/secret-drop/command-entry");
+const { applyAgentrunReporterEntry } = require("../../lib/server/agentrun-reporter/config");
+const { applyGoogleWorkspaceEntry } = require("../../lib/server/google-workspace-entry");
+const { applyRelayGuardEntry } = require("../../lib/server/relay/guard-entry");
 const {
   reconcileManagedPluginConfig,
   reconcileEnabledChannelPlugins,
@@ -138,5 +143,75 @@ describe("server/plugin-config", () => {
       allow: ["discord", "telegram", kMemoryCorePluginId],
       entries: { telegram: { enabled: true } },
     });
+  });
+
+  it("removePluginFromAllowlist removes entries case-insensitively and deletes empty allowlists", () => {
+    expect(removePluginFromAllowlist({ cfg: {}, pluginKey: "secret-drop" })).toBe(false);
+
+    const mixed = { plugins: { allow: [" Secret-Drop ", "usage-tracker"] } };
+    expect(removePluginFromAllowlist({ cfg: mixed, pluginKey: "secret-drop" })).toBe(true);
+    expect(mixed.plugins.allow).toEqual(["usage-tracker"]);
+
+    const sole = { plugins: { allow: ["Relay-Guard", "   "] } };
+    expect(removePluginFromAllowlist({ cfg: sole, pluginKey: "relay-guard" })).toBe(true);
+    expect(sole.plugins.allow).toBeUndefined();
+
+    const untouched = { plugins: { allow: ["telegram"] } };
+    expect(removePluginFromAllowlist({ cfg: untouched, pluginKey: "secret-drop" })).toBe(false);
+    expect(untouched.plugins.allow).toEqual(["telegram"]);
+  });
+
+  it("reconcileManagedPluginConfig deletes empty or whitespace-only plugins.allow arrays", () => {
+    const emptyCfg = { plugins: { allow: [] } };
+    expect(reconcileManagedPluginConfig(emptyCfg)).toBe(true);
+    expect(emptyCfg.plugins.allow).toBeUndefined();
+
+    const whitespaceCfg = { plugins: { allow: ["  ", ""] } };
+    expect(reconcileManagedPluginConfig(whitespaceCfg)).toBe(true);
+    expect(whitespaceCfg.plugins.allow).toBeUndefined();
+  });
+
+  it("managed plugin disable paths never leave an empty plugins.allow array behind", () => {
+    const quiet = { log: () => {} };
+
+    const secretCfg = {
+      plugins: {
+        allow: ["Secret-Drop"],
+        load: { paths: ["/pkg/plugin/secret-drop"] },
+        entries: { "secret-drop": { enabled: true, config: { _alphaclawManaged: "secret-drop" } } },
+      },
+    };
+    expect(applySecretDropCommandEntry(secretCfg, null, quiet)).toEqual({ changed: true, conflict: false });
+    expect(secretCfg.plugins.allow).toBeUndefined();
+
+    const agentrunCfg = {
+      plugins: {
+        allow: ["AGENTRUN-REPORTER"],
+        load: { paths: ["/pkg/plugin/agentrun-reporter"] },
+        entries: { "agentrun-reporter": { enabled: true, config: { _alphaclawManaged: "agentrun-reporter" } } },
+      },
+    };
+    expect(applyAgentrunReporterEntry(agentrunCfg, { enabled: false, rootDir: "/data" }, quiet)).toEqual({ changed: true, conflict: false });
+    expect(agentrunCfg.plugins.allow).toBeUndefined();
+
+    const gwsCfg = {
+      plugins: {
+        allow: [" Google-Workspace "],
+        load: { paths: ["/pkg/plugin/google-workspace"] },
+        entries: { "google-workspace": { enabled: true, config: { _alphaclawManaged: "google-workspace" } } },
+      },
+    };
+    expect(applyGoogleWorkspaceEntry(gwsCfg, null, quiet)).toEqual({ changed: true, conflict: false });
+    expect(gwsCfg.plugins.allow).toBeUndefined();
+
+    const relayCfg = {
+      plugins: {
+        allow: ["Relay-Guard"],
+        load: { paths: ["/pkg/plugin/relay-guard"] },
+        entries: { "relay-guard": { enabled: true, config: { _alphaclawManaged: "relay" } } },
+      },
+    };
+    expect(applyRelayGuardEntry(relayCfg, null, quiet)).toEqual({ changed: true, conflict: false });
+    expect(relayCfg.plugins.allow).toBeUndefined();
   });
 });
