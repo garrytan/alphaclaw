@@ -14,6 +14,9 @@ AlphaClaw now runs OpenClaw 2026.12.3, supports its shared auth store schema (st
 - **Shared auth store schema range:** Raised AlphaClaw's supported shared OpenClaw auth store schema range from `12–40` to `12–41` so credential reads and writes continue working after 2026.12.3 migrates `state/openclaw.sqlite` to schema 41.
 - **Doctor plugin-preparation shim retired for 2026.12.3:** Removed the `2026.11.12` entry from `lib/server/openclaw-doctor-compat.js` now that upstream OpenClaw #211459 fixes #203442 natively in `2026.12.3`, keeping the hook loader dormant until needed for a future stock OpenClaw regression.
 
+### Fixed
+- **Gateway memory telemetry on Linux with OpenClaw 2026.12.3:** OpenClaw 2026.12.3 preserves Linux gateway argv instead of overwriting `process.title` to `openclaw-gateway`, which stopped the telemetry preload from recognizing the serving gateway process. The preload now also recognizes the serving gateway via OpenClaw's published `openclaw.gatewayResourceProfile` singleton, stripping its bootstrap option before tool children spawn and restoring live heap telemetry on Linux.
+
 ## [0.10.370] - 2026-12-03
 
 Control UI images and API requests behind platform load balancers no longer fail intermittently with 502 responses after idle gaps, and unauthenticated requests for OpenClaw 2026.11 Control UI assets consistently return 401 instead of a login redirect.

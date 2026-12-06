@@ -99,9 +99,10 @@ describeLive("live: OpenClaw's workspace-alias stop and the confirmed move", () 
       .sort();
     // doctor-prompter / doctor-repair-mode define the flag; doctor-workspace-alias
     // (the move) and doctor-ui (stale Control UI rebuild, needs <package>/ui
-    // sources) consume it. doctor-gateway-services (a note only under --yes;
-    // AlphaClaw installs no gateway service) stopped reading it in 2026.11.5.
-    expect(consumers).toEqual(["doctor-prompter", "doctor-repair-mode", "doctor-ui", "doctor-workspace-alias"]);
+    // sources) consume it; doctor-sandbox (2026.12.3 offerUbuntuBwrapProfile)
+    // checks repairMode.shouldForce only to skip an interactive AppArmor prompt.
+    // doctor-gateway-services stopped reading it in 2026.11.5.
+    expect(consumers).toEqual(["doctor-prompter", "doctor-repair-mode", "doctor-sandbox", "doctor-ui", "doctor-workspace-alias"]);
     expect(fs.existsSync(path.join(kPackageDir, "ui", "package.json"))).toBe(false);
   });
 });
