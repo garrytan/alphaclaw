@@ -22,6 +22,13 @@ const {
   kDoctorHooksPath,
   resolveDoctorCompatEnv,
 } = require("../../lib/server/openclaw-doctor-compat");
+const {
+  kSyntheticVersion,
+  kSyntheticCompatEntry,
+  kSyntheticCompatEntries,
+  kSyntheticRepairSource,
+  kSyntheticHelperSource,
+} = require("./helpers/doctor-compat-fixture");
 
 const kSilentLogger = { log() {}, warn() {}, error() {} };
 const kGatewayEnv = { OPENCLAW_HOME: "/data/.openclaw" };
@@ -846,6 +853,40 @@ describe("server/doctor-fix-runner disk refusal (ALPH-23)", () => {
 describe("server/doctor-fix-runner — OpenClaw Doctor compat hook scoping", () => {
   it("preserves existing NODE_OPTIONS when arming the Doctor compat hook without mutating gatewayEnv", async () => {
     const openclawDir = mkOpenclawDir();
+    const stockPkgDir = mkOpenclawDir();
+    fs.mkdirSync(path.join(stockPkgDir, "dist"), { recursive: true });
+    fs.writeFileSync(path.join(stockPkgDir, kSyntheticCompatEntry.relativeModulePath), kSyntheticRepairSource);
+    fs.writeFileSync(path.join(stockPkgDir, kSyntheticCompatEntry.relativeHelperPath), kSyntheticHelperSource);
+    const runStream = { runStreamed: vi.fn(async () => ({ ok: true, tail: "Doctor complete\n" })) };
+    const gwEnv = {
+      OPENCLAW_HOME: openclawDir,
+      NODE_OPTIONS: "--max-old-space-size=2048",
+    };
+    const run = createDoctorFixRunner({
+      openclawDir,
+      doctorGuard: passthroughGuard(),
+      runStream,
+      gatewayEnv: () => gwEnv,
+      notifier: { notify: vi.fn() },
+      resolveOpenclawPackage: () => ({ packageDir: stockPkgDir, version: kSyntheticVersion }),
+      resolveCompatEnv: (opts) => resolveDoctorCompatEnv({ ...opts, entries: kSyntheticCompatEntries }),
+      logger: kSilentLogger,
+    });
+
+    await expect(run()).resolves.toMatchObject({ ok: true });
+    const passedEnv = runStream.runStreamed.mock.calls[0][0].env;
+    expect(passedEnv.NODE_OPTIONS).toContain("--max-old-space-size=2048");
+    expect(passedEnv.NODE_OPTIONS).toContain(`--import=file://`);
+    expect(passedEnv.NODE_OPTIONS).toContain(path.basename(kDoctorHooksPath));
+    expect(passedEnv[kDoctorCompatVersionEnvKey]).toBe(kSyntheticVersion);
+    expect(gwEnv).toEqual({
+      OPENCLAW_HOME: openclawDir,
+      NODE_OPTIONS: "--max-old-space-size=2048",
+    });
+  });
+
+  it("leaves pinned OpenClaw 2026.12.3 unarmed under the default production compat table", async () => {
+    const openclawDir = mkOpenclawDir();
     const runStream = { runStreamed: vi.fn(async () => ({ ok: true, tail: "Doctor complete\n" })) };
     const gwEnv = {
       OPENCLAW_HOME: openclawDir,
@@ -862,14 +903,9 @@ describe("server/doctor-fix-runner — OpenClaw Doctor compat hook scoping", () 
 
     await expect(run()).resolves.toMatchObject({ ok: true });
     const passedEnv = runStream.runStreamed.mock.calls[0][0].env;
-    expect(passedEnv.NODE_OPTIONS).toContain("--max-old-space-size=2048");
-    expect(passedEnv.NODE_OPTIONS).toContain(`--import=file://`);
-    expect(passedEnv.NODE_OPTIONS).toContain(path.basename(kDoctorHooksPath));
-    expect(passedEnv[kDoctorCompatVersionEnvKey]).toBe("2026.11.12");
-    expect(gwEnv).toEqual({
-      OPENCLAW_HOME: openclawDir,
-      NODE_OPTIONS: "--max-old-space-size=2048",
-    });
+    expect(passedEnv.NODE_OPTIONS).toBe("--max-old-space-size=2048");
+    expect(passedEnv).not.toHaveProperty(kDoctorCompatRootEnvKey);
+    expect(passedEnv).not.toHaveProperty(kDoctorCompatVersionEnvKey);
   });
 
   it("passes through cleanly with a log note when the active OpenClaw package has a mismatched chunk hash", async () => {
@@ -877,11 +913,11 @@ describe("server/doctor-fix-runner — OpenClaw Doctor compat hook scoping", () 
     const customPkgDir = mkOpenclawDir();
     fs.mkdirSync(path.join(customPkgDir, "dist"), { recursive: true });
     fs.writeFileSync(
-      path.join(customPkgDir, "dist", "automatic-config-repair-O6pE635A.mjs"),
+      path.join(customPkgDir, kSyntheticCompatEntry.relativeModulePath),
       "// custom rebuilt openclaw bundle\n",
     );
     fs.writeFileSync(
-      path.join(customPkgDir, "dist", "plugin-setup-module-ClPG_aI5.mjs"),
+      path.join(customPkgDir, kSyntheticCompatEntry.relativeHelperPath),
       "export const a = () => {}; export class t extends Error {}\n",
     );
     const runStream = { runStreamed: vi.fn(async () => ({ ok: true, tail: "Doctor complete\n" })) };
@@ -892,7 +928,8 @@ describe("server/doctor-fix-runner — OpenClaw Doctor compat hook scoping", () 
       runStream,
       gatewayEnv: () => ({ OPENCLAW_HOME: openclawDir }),
       notifier: { notify: vi.fn() },
-      resolveOpenclawPackage: () => ({ packageDir: customPkgDir, version: "2026.11.12" }),
+      resolveOpenclawPackage: () => ({ packageDir: customPkgDir, version: kSyntheticVersion }),
+      resolveCompatEnv: (opts) => resolveDoctorCompatEnv({ ...opts, entries: kSyntheticCompatEntries }),
       logger,
     });
 

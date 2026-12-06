@@ -231,9 +231,10 @@ If the volume still fills, lower the two settings or delete archives yourself.
 Restoring is OpenClaw's own procedure. `openclaw backup verify <archive>`
 checks an archive, and `openclaw backup restore <archive> --target <dir>`
 extracts it into a fresh staging directory (see `openclaw backup --help` and
-<https://docs.openclaw.ai/cli/backup>). Stop the gateway before moving restored
-files into place, and keep the current state directory until the restored
-gateway is verified healthy.
+<https://docs.openclaw.ai/cli/backup>). Stop the AlphaClaw deployment/container before moving restored files into place
+(stopping only the gateway lets AlphaClaw's watchdog relaunch OpenClaw
+mid-restore), and keep the current state directory until the restored gateway
+is verified healthy.
 
 ## Why a restart waits before stopping OpenClaw (restart classes)
 

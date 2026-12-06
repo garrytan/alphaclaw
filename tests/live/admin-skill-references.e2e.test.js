@@ -34,11 +34,27 @@ const describeLive = kLiveEnabled ? describe : describe.skip;
 const kCaseTimeoutMs = 6 * 60 * 1000;
 const kQuestion = "Admin question: which command lists our webhooks?";
 const kWebhooksCommand = "`alphaclaw admin GET /api/webhooks`";
-const kSkillLocationPattern = /<name>alphaclaw-admin<\/name>[\s\S]*?<location>([^<]+)<\/location>/;
+const kSkillCatalogPattern = /<available_skills>[\s\S]*?-\s+"alphaclaw-admin":/;
+const kSkillLocationHeaderPattern = /^Skill location:\s+(.+)$/m;
 const kWebhooksLinkPattern = /\]\((references\/webhooks\.md)\)/;
 
 const textOf = (content) =>
   typeof content === "string" ? content : Array.isArray(content) ? content.map((part) => part?.text || "").join(" ") : "";
+
+const unwrapDispatchText = (raw) => {
+  const text = String(raw || "");
+  try {
+    const parsed = JSON.parse(text);
+    if (typeof parsed === "string") return parsed;
+    if (typeof parsed?.result === "string") return parsed.result;
+    if (Array.isArray(parsed?.result?.content)) return textOf(parsed.result.content);
+    if (typeof parsed?.output === "string") return parsed.output;
+    if (typeof parsed?.text === "string") return parsed.text;
+    if (typeof parsed?.content === "string") return parsed.content;
+    if (Array.isArray(parsed?.content)) return textOf(parsed.content);
+  } catch {}
+  return text;
+};
 
 describeLive(`LIVE alphaclaw-admin skill index and domain files against the ${kCandidateBinDir ? "candidate" : readDeclaredPin()} pin`, () => {
   let gateway;
@@ -69,27 +85,30 @@ describeLive(`LIVE alphaclaw-admin skill index and domain files against the ${kC
         const last = messages[messages.length - 1] || {};
         const prompt = messages.filter((m) => m.role === "system" || m.role === "developer").map((m) => textOf(m.content)).join("\n");
         const toolNames = (payload.tools || []).map((tool) => tool.function?.name || tool.name).filter(Boolean);
-        const location = prompt.match(kSkillLocationPattern)?.[1]?.trim() || null;
+        const listed = kSkillCatalogPattern.test(prompt);
         const asked = messages.some((m) => m.role === "user" && textOf(m.content).includes(kQuestion));
-        requests.push({ asked, location, toolNames });
+        requests.push({ asked, listed, toolNames });
         let toolCall = null;
         let reply = "pong";
         if (asked && last.role === "tool") {
           const answered = messages.flatMap((m) => m.tool_calls || []).find((c) => c.id === last.tool_call_id);
           const args = JSON.parse(answered?.function?.arguments || "{}");
-          const text = textOf(last.content);
+          const text = unwrapDispatchText(textOf(last.content));
           reads.push({ tool: answered?.function?.name, args, text });
           const link = text.match(kWebhooksLinkPattern)?.[1];
-          if (link && location) {
-            toolCall = { name: "read", arguments: { path: path.posix.join(path.posix.dirname(location), link) } };
+          if (link) {
+            toolCall = { name: "dispatch_action", arguments: { id: "skills_read", args: { name: "alphaclaw-admin", relativePath: link } } };
           } else if (text.includes(kWebhooksCommand)) {
             reply = `Answer from the domain file: ${kWebhooksCommand}`;
           } else {
             reply = "the read did not lead to the webhooks operations";
           }
         } else if (asked) {
-          if (location && toolNames.includes("read")) toolCall = { name: "read", arguments: { path: location } };
-          else reply = `no admin skill to read (listed: ${Boolean(location)}, tools: ${toolNames.join(",")})`;
+          if (listed && toolNames.includes("dispatch_action")) {
+            toolCall = { name: "dispatch_action", arguments: { id: "skills_read", args: { name: "alphaclaw-admin" } } };
+          } else {
+            reply = `no admin skill to read (listed: ${listed}, tools: ${toolNames.join(",")})`;
+          }
         }
         const chunk = (delta, finish = null) =>
           `data: ${JSON.stringify({ id: "admin-skill-live", object: "chat.completion.chunk", created: 1, model: "fixture", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
@@ -164,6 +183,8 @@ describeLive(`LIVE alphaclaw-admin skill index and domain files against the ${kC
   });
 
   it("lists the skill, serves the index whole, and the agent answers an admin question from a domain file", async () => {
+    requests.length = 0;
+    reads.length = 0;
     const sessionKey = `agent:main:admin-skill-${Math.random().toString(36).slice(2, 8)}`;
     const sent = await call("chat.send", { sessionKey, message: kQuestion, idempotencyKey: `${sessionKey}-send`, deliver: false });
     expect(sent.body?.status, sent.stderr).toBe("started");
@@ -176,19 +197,22 @@ describeLive(`LIVE alphaclaw-admin skill index and domain files against the ${kC
     }, 180_000, "the admin turn finished");
     const finalText = textOf([...history].reverse().find((m) => m.role === "assistant")?.content);
 
-    // Listed: OpenClaw's catalog names the skill at its managed location, and
-    // the read tool is offered.
+    // Listed: OpenClaw's catalog names the skill in <available_skills> and
+    // offers dispatch_action so the agent can load it via skills_read.
     const first = requests.find((r) => r.asked);
-    expect(first?.location, "alphaclaw-admin is in <available_skills>").toMatch(/skills\/alphaclaw-admin\/SKILL\.md$/);
-    expect(first.toolNames).toContain("read");
+    expect(first?.listed, "alphaclaw-admin is in <available_skills>").toBe(true);
+    expect(first.toolNames).toContain("dispatch_action");
 
-    // Loadable: the index arrives whole and names the domain file but not its
-    // operations; the domain file, opened relative to the index, has them.
-    expect(reads.map((r) => r.args.path)).toEqual([
-      first.location,
-      path.posix.join(path.posix.dirname(first.location), "references/webhooks.md"),
+    // Loadable: the index arrives whole via skills_read and names the domain
+    // file (but not its operations); reading the relativePath companion yields
+    // the domain file with its operations.
+    expect(reads.map((r) => r.args)).toEqual([
+      { id: "skills_read", args: { name: "alphaclaw-admin" } },
+      { id: "skills_read", args: { name: "alphaclaw-admin", relativePath: "references/webhooks.md" } },
     ]);
     const [index, domainFile] = reads;
+    const indexLocation = index.text.match(kSkillLocationHeaderPattern)?.[1]?.trim() || "";
+    expect(indexLocation).toMatch(/skills\/alphaclaw-admin\/SKILL\.md$/);
     expect(index.text).toContain("## Domains");
     expect(index.text).toContain("[references/webhooks.md](references/webhooks.md)");
     expect(index.text).not.toContain(kWebhooksCommand);

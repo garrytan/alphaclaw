@@ -826,3 +826,54 @@ describe("pidAlive (probe-death evidence)", () => {
     expect(pidAlive("4242", { kill: () => undefined })).toBe(true);
   });
 });
+
+describe("isServingGatewayArgv (OpenClaw 2026.12.3+ preserved Linux argv)", () => {
+  const { isServingGatewayArgv } = require("../../lib/server/openclaw-lock-contention");
+
+  it("matches bare foreground gateway invocations, gateway run, gateway --port, and openclaw-gateway binary", () => {
+    expect(isServingGatewayArgv(["openclaw-gateway"])).toBe(true);
+    expect(isServingGatewayArgv(["/opt/x/openclaw-gateway"])).toBe(true);
+    expect(isServingGatewayArgv(["openclaw", "gateway", "run"])).toBe(true);
+    expect(isServingGatewayArgv(["openclaw", "gateway", "--force"])).toBe(true);
+    expect(isServingGatewayArgv(["openclaw", "gateway"])).toBe(true);
+    expect(isServingGatewayArgv(["openclaw", "gateway", "--port", "18789"])).toBe(true);
+    expect(
+      isServingGatewayArgv([
+        "node",
+        "/app/node_modules/openclaw/dist/entry.js",
+        "--profile",
+        "prod",
+        "gateway",
+        "--port",
+        "18789",
+        "--bind",
+        "loopback",
+      ]),
+    ).toBe(true);
+    expect(
+      isServingGatewayArgv(["node", "/app/node_modules/.bin/openclaw", "gateway", "--port", "18789"], {
+        requireProgram: true,
+      }),
+    ).toBe(true);
+  });
+
+  it("rejects one-shot gateway CLI verbs, help/version flags, and non-OpenClaw helpers naming openclaw-gateway", () => {
+    expect(isServingGatewayArgv(["openclaw", "gateway", "status"])).toBe(false);
+    expect(isServingGatewayArgv(["openclaw", "gateway", "stop"])).toBe(false);
+    expect(isServingGatewayArgv(["openclaw", "gateway", "call", "agents.list"])).toBe(false);
+    expect(isServingGatewayArgv(["openclaw", "gateway", "--help"])).toBe(false);
+    expect(isServingGatewayArgv(["openclaw", "gateway", "run", "--help"])).toBe(false);
+    expect(isServingGatewayArgv(["openclaw", "doctor", "--fix"])).toBe(false);
+    expect(isServingGatewayArgv(["tail", "-f", "/var/log/openclaw-gateway.log"])).toBe(false);
+    expect(
+      isServingGatewayArgv(["node", "/data/plugin-helper.js", "--log", "openclaw-gateway.log"], {
+        requireProgram: true,
+      }),
+    ).toBe(false);
+    expect(
+      isServingGatewayArgv(["node", "/data/plugin-helper.js", "gateway", "run"], {
+        requireProgram: true,
+      }),
+    ).toBe(false);
+  });
+});

@@ -12,6 +12,9 @@
     "lib/server/openclaw-package-reapply-child.js": [
       "tests/server/openclaw-package-override.test.js"
     ],
+    "tests/server/helpers/doctor-compat-test-hooks.mjs": [
+      "tests/server/openclaw-doctor-compat.test.js"
+    ],
     "tests/live/**": [],
     "tests/container/**": []
   },

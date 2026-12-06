@@ -2365,12 +2365,15 @@ describe("server/gateway restart behavior", () => {
           : originalReaddirSync(target, ...rest),
       );
       fs.readFileSync = vi.fn((target, ...rest) => {
-        const match = /^\/proc\/(\d+)\/(stat|status)$/.exec(String(target));
+        const match = /^\/proc\/(\d+)\/(stat|status|cmdline)$/.exec(String(target));
         if (!match) return originalReadFileSync(target, ...rest);
         const proc = byPid.get(Number(match[1]));
         if (!proc) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
         if (match[2] === "status") {
           return `Name:\t${proc.comm}\nState:\tS (sleeping)\nPPid:\t${proc.ppid}\n`;
+        }
+        if (match[2] === "cmdline") {
+          return `${proc.argv.join("\0")}\0`;
         }
         return `${proc.pid} (${proc.comm}) S ${proc.ppid} 1 1 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 ${proc.startTicks} 1 1 0\n`;
       });
@@ -2517,6 +2520,52 @@ describe("server/gateway restart behavior", () => {
       // Nothing gateway-ish at all.
       installFakeProc([]);
       expect(gateway.resolveServingIdentity()).toBeNull();
+
+      // OpenClaw 2026.12.3+ preserves Linux argv so the gateway worker's
+      // kernel comm remains `node`: cmdline fallback resolves the serving
+      // worker while still rejecting non-gateway plugin helper children.
+      installFakeProc([
+        { pid: 700, ppid: 1, argv: ["openclaw", "gateway", "--force"], comm: "openclaw", startTicks: 123456 },
+        { pid: 703, ppid: 700, argv: ["node", "/data/plugin-helper.js"], comm: "node", startTicks: 123458 },
+        { pid: 701, ppid: 700, argv: ["node", kEntry, "gateway", "run"], comm: "node", startTicks: 123460 },
+      ]);
+      expect(gateway.resolveServingIdentity()).toEqual({
+        rootPid: 700,
+        workerPid: 701,
+        workerVerified: false,
+        startTicks: 123456,
+        pids: [700, 701],
+      });
+
+      // Bare foreground invocation without `run` (`openclaw gateway --port 18789`)
+      // is also recognized on OpenClaw 2026.12.3+ where Linux argv is preserved.
+      installFakeProc([
+        { pid: 700, ppid: 1, argv: ["node", kEntry, "gateway", "--port", "18789"], comm: "node", startTicks: 123456 },
+      ]);
+      expect(gateway.resolveServingIdentity()).toEqual({
+        rootPid: 700,
+        workerPid: null,
+        workerVerified: false,
+        startTicks: 123456,
+        pids: [700],
+      });
+
+      // No-launcher shape where the serving process has non-OpenClaw helper
+      // children — even ones whose arguments mention `openclaw-gateway.log` or
+      // `gateway run` — workerPid stays null so helpers are never mistaken for
+      // the gateway.
+      installFakeProc([
+        { pid: 700, ppid: 1, argv: ["node", kEntry, "gateway", "run"], comm: "node", startTicks: 123456 },
+        { pid: 703, ppid: 700, argv: ["node", "/data/plugin-helper.js", "--log", "openclaw-gateway.log"], comm: "node", startTicks: 123458 },
+        { pid: 704, ppid: 700, argv: ["tail", "-f", "/var/log/openclaw-gateway.log"], comm: "tail", startTicks: 123459 },
+      ]);
+      expect(gateway.resolveServingIdentity()).toEqual({
+        rootPid: 700,
+        workerPid: null,
+        workerVerified: false,
+        startTicks: 123456,
+        pids: [700],
+      });
     });
 
     it("launch_requested stamps increasing generations; a live child is child_retained; the exit payload carries the generation", async () => {

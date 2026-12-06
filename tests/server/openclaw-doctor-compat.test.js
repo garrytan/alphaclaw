@@ -20,8 +20,14 @@ const {
   resolveDoctorCompatEnv,
 } = require("../../lib/server/openclaw-doctor-compat");
 const { resolveSelfDependency } = require("../../lib/server/self-dependency");
+const {
+  kSyntheticCompatEntry: kEntry20261112,
+  kSyntheticCompatEntries,
+  kSyntheticRepairSource,
+  kSyntheticHelperSource,
+  kTestHooksPath,
+} = require("./helpers/doctor-compat-fixture");
 
-const kEntry20261112 = kDoctorCompatEntries["2026.11.12"];
 const kExpectedHooksFile = path.resolve(__dirname, "../../lib/server/openclaw-doctor-hooks.mjs");
 const kPinnedPackageDir = path.resolve(__dirname, "../../node_modules/openclaw");
 const kSilentLogger = { log: vi.fn(), warn: vi.fn(), error: vi.fn() };
@@ -33,25 +39,13 @@ const mkTempDir = (prefix) => {
   return dir;
 };
 
-const readStockRepairSource = () => {
-  const pkgPath = path.join(kPinnedPackageDir, "package.json");
-  if (!fs.existsSync(pkgPath)) return null;
-  const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-  if (pkg?.version !== "2026.11.12") return null;
-  const modulePath = path.join(kPinnedPackageDir, kEntry20261112.relativeModulePath);
-  if (!fs.existsSync(modulePath)) return null;
-  const source = fs.readFileSync(modulePath, "utf8");
-  const digest = createHash("sha256").update(source).digest("hex");
-  return digest === kEntry20261112.sourceSha256 ? source : null;
-};
-
-const readStockHelperBytes = () => {
-  const helperPath = path.join(kPinnedPackageDir, kEntry20261112.relativeHelperPath);
-  if (!fs.existsSync(helperPath)) return null;
-  const bytes = fs.readFileSync(helperPath);
-  const digest = createHash("sha256").update(bytes).digest("hex");
-  return digest === kEntry20261112.helperSha256 ? bytes : null;
-};
+const readStockRepairSource = () => kSyntheticRepairSource;
+const readStockHelperBytes = () => Buffer.from(kSyntheticHelperSource, "utf8");
+const resolveFixtureCompatEnv = (opts = {}) =>
+  resolveDoctorCompatEnv({
+    entries: kSyntheticCompatEntries,
+    ...opts,
+  });
 
 const writeFakeOpenclawPackage = (
   rootDir,
@@ -105,11 +99,12 @@ afterEach(() => {
 });
 
 describe("server/openclaw-doctor-compat", () => {
-  it("transforms the pinned stock OpenClaw 2026.11.12 repair module and rejects drifted bytes", () => {
+  it("transforms a pinned stock repair module and rejects drifted bytes", () => {
     const stockSource = readStockRepairSource();
     expect(stockSource).not.toBeNull();
+    const opts = { version: "2026.11.12", entries: kSyntheticCompatEntries };
 
-    const patched = patchDoctorConfigRepair(stockSource, { version: "2026.11.12" });
+    const patched = patchDoctorConfigRepair(stockSource, opts);
     expect(patched.startsWith(kEntry20261112.importPrefix)).toBe(true);
     expect(patched).toContain(kEntry20261112.patchedStatement);
     expect(patched).not.toContain(kEntry20261112.originalStatement);
@@ -124,32 +119,32 @@ describe("server/openclaw-doctor-compat", () => {
     const stockDataView = new DataView(paddedRepair.buffer, 5, stockBuf.byteLength);
     const stockInt8View = new Int8Array(paddedRepair.buffer, 5, stockBuf.byteLength);
 
-    expect(patchDoctorConfigRepair(stockBuf)).toBe(patched);
-    expect(patchDoctorConfigRepair(new TextEncoder().encode(stockSource))).toBe(patched);
-    expect(patchDoctorConfigRepair(stockArrayBuffer)).toBe(patched);
-    expect(patchDoctorConfigRepair(stockDataView)).toBe(patched);
-    expect(patchDoctorConfigRepair(stockInt8View)).toBe(patched);
+    expect(patchDoctorConfigRepair(stockBuf, opts)).toBe(patched);
+    expect(patchDoctorConfigRepair(new TextEncoder().encode(stockSource), opts)).toBe(patched);
+    expect(patchDoctorConfigRepair(stockArrayBuffer, opts)).toBe(patched);
+    expect(patchDoctorConfigRepair(stockDataView, opts)).toBe(patched);
+    expect(patchDoctorConfigRepair(stockInt8View, opts)).toBe(patched);
 
     // Fails closed on modified bytes, non-matching TypedArrays, unsupported types, or versions.
-    expect(() => patchDoctorConfigRepair(`${stockSource}\n`, { version: "2026.11.12" })).toThrow(
+    expect(() => patchDoctorConfigRepair(`${stockSource}\n`, opts)).toThrow(
       /refusing compatibility shim/,
     );
-    expect(() => patchDoctorConfigRepair(new Uint16Array([0x6162, 0x6364]), { version: "2026.11.12" })).toThrow(
+    expect(() => patchDoctorConfigRepair(new Uint16Array([0x6162, 0x6364]), opts)).toThrow(
       /refusing compatibility shim/,
     );
-    expect(() => patchDoctorConfigRepair(null, { version: "2026.11.12" })).toThrow(
+    expect(() => patchDoctorConfigRepair(null, opts)).toThrow(
       /refusing compatibility shim/,
     );
-    expect(() => patchDoctorConfigRepair(undefined, { version: "2026.11.12" })).toThrow(
+    expect(() => patchDoctorConfigRepair(undefined, opts)).toThrow(
       /refusing compatibility shim/,
     );
-    expect(() => patchDoctorConfigRepair({}, { version: "2026.11.12" })).toThrow(
+    expect(() => patchDoctorConfigRepair({}, opts)).toThrow(
       /refusing compatibility shim/,
     );
-    expect(() => patchDoctorConfigRepair(stockSource, { version: "2026.12.2" })).toThrow(
+    expect(() => patchDoctorConfigRepair(stockSource, { version: "2026.12.3", entries: kSyntheticCompatEntries })).toThrow(
       /refusing compatibility shim/,
     );
-    expect(getDoctorCompatEntry("2026.12.2")).toBeNull();
+    expect(getDoctorCompatEntry("2026.12.3", { entries: kSyntheticCompatEntries })).toBeNull();
 
     // Helper chunk SHA-256 verification accepts all binary/string views and rejects drift or invalid types.
     const stockHelper = readStockHelperBytes();
@@ -164,22 +159,22 @@ describe("server/openclaw-doctor-compat", () => {
     const helperDataView = new DataView(paddedHelper.buffer, 7, stockHelper.byteLength);
     const helperInt8View = new Int8Array(paddedHelper.buffer, 7, stockHelper.byteLength);
 
-    expect(() => verifyDoctorCompatHelper(stockHelper, { version: "2026.11.12" })).not.toThrow();
-    expect(() => verifyDoctorCompatHelper(stockHelper.toString("utf8"), { version: "2026.11.12" })).not.toThrow();
-    expect(() => verifyDoctorCompatHelper(new Uint8Array(stockHelper), { version: "2026.11.12" })).not.toThrow();
-    expect(() => verifyDoctorCompatHelper(helperArrayBuffer, { version: "2026.11.12" })).not.toThrow();
-    expect(() => verifyDoctorCompatHelper(helperDataView, { version: "2026.11.12" })).not.toThrow();
-    expect(() => verifyDoctorCompatHelper(helperInt8View, { version: "2026.11.12" })).not.toThrow();
-    expect(() => verifyDoctorCompatHelper(`${stockHelper.toString("utf8")}\n`, { version: "2026.11.12" })).toThrow(
+    expect(() => verifyDoctorCompatHelper(stockHelper, opts)).not.toThrow();
+    expect(() => verifyDoctorCompatHelper(stockHelper.toString("utf8"), opts)).not.toThrow();
+    expect(() => verifyDoctorCompatHelper(new Uint8Array(stockHelper), opts)).not.toThrow();
+    expect(() => verifyDoctorCompatHelper(helperArrayBuffer, opts)).not.toThrow();
+    expect(() => verifyDoctorCompatHelper(helperDataView, opts)).not.toThrow();
+    expect(() => verifyDoctorCompatHelper(helperInt8View, opts)).not.toThrow();
+    expect(() => verifyDoctorCompatHelper(`${stockHelper.toString("utf8")}\n`, opts)).toThrow(
       /Doctor helper module; refusing compatibility shim/,
     );
-    expect(() => verifyDoctorCompatHelper(new Uint16Array([0x6162, 0x6364]), { version: "2026.11.12" })).toThrow(
+    expect(() => verifyDoctorCompatHelper(new Uint16Array([0x6162, 0x6364]), opts)).toThrow(
       /Doctor helper module; refusing compatibility shim/,
     );
-    expect(() => verifyDoctorCompatHelper(undefined, { version: "2026.11.12" })).toThrow(
+    expect(() => verifyDoctorCompatHelper(undefined, opts)).toThrow(
       /Doctor helper module; refusing compatibility shim/,
     );
-    expect(() => verifyDoctorCompatHelper(stockHelper, { version: "2026.12.2" })).toThrow(
+    expect(() => verifyDoctorCompatHelper(stockHelper, { version: "2026.12.3", entries: kSyntheticCompatEntries })).toThrow(
       /Doctor helper module; refusing compatibility shim/,
     );
   });
@@ -435,7 +430,7 @@ describe("server/openclaw-doctor-compat", () => {
       NODE_OPTIONS: "--max-old-space-size=2048",
     };
     const armLogger = { log: vi.fn(), warn: vi.fn(), error: vi.fn() };
-    const armed = resolveDoctorCompatEnv({
+    const armed = resolveFixtureCompatEnv({
       env: inputEnv,
       openclawPackage: { packageDir: pkgDir, version: "2026.11.12" },
       logger: armLogger,
@@ -453,7 +448,7 @@ describe("server/openclaw-doctor-compat", () => {
     });
 
     // Idempotent when NODE_OPTIONS already contains our --import flag.
-    const rearmed = resolveDoctorCompatEnv({
+    const rearmed = resolveFixtureCompatEnv({
       env: armed.env,
       openclawPackage: { packageDir: pkgDir, version: "2026.11.12" },
       logger: kSilentLogger,
@@ -468,7 +463,7 @@ describe("server/openclaw-doctor-compat", () => {
       includeHelper: true,
     });
     const skipLogger = { log: vi.fn(), warn: vi.fn(), error: vi.fn() };
-    const skipped = resolveDoctorCompatEnv({
+    const skipped = resolveFixtureCompatEnv({
       env: {
         OPENCLAW_HOME: "/data/.openclaw",
         [kDoctorCompatRootEnvKey]: "/stale/root",
@@ -490,7 +485,7 @@ describe("server/openclaw-doctor-compat", () => {
       includeHelper: false,
     });
     const missingLogger = { log: vi.fn(), warn: vi.fn(), error: vi.fn() };
-    const missing = resolveDoctorCompatEnv({
+    const missing = resolveFixtureCompatEnv({
       env: { OPENCLAW_HOME: "/data/.openclaw" },
       openclawPackage: { packageDir: missingPkg.pkgDir, version: "2026.11.12" },
       logger: missingLogger,
@@ -509,7 +504,7 @@ describe("server/openclaw-doctor-compat", () => {
       customMarker: { sha256: "a".repeat(64), file: "openclaw-custom.tgz" },
     });
     const markerLogger = { log: vi.fn(), warn: vi.fn(), error: vi.fn() };
-    const markerSkipped = resolveDoctorCompatEnv({
+    const markerSkipped = resolveFixtureCompatEnv({
       env: { OPENCLAW_HOME: "/data/.openclaw" },
       openclawPackage: { packageDir: markerPkg.pkgDir, version: "2026.11.12" },
       logger: markerLogger,
@@ -528,7 +523,7 @@ describe("server/openclaw-doctor-compat", () => {
       helperSource: "export const a = () => {}; export class t extends Error {}\n",
     });
     const badHelperLogger = { log: vi.fn(), warn: vi.fn(), error: vi.fn() };
-    const badHelper = resolveDoctorCompatEnv({
+    const badHelper = resolveFixtureCompatEnv({
       env: { OPENCLAW_HOME: "/data/.openclaw" },
       openclawPackage: { packageDir: badHelperPkg.pkgDir, version: "2026.11.12" },
       logger: badHelperLogger,
@@ -545,7 +540,7 @@ describe("server/openclaw-doctor-compat", () => {
       moduleSource: "x".repeat(kEntry20261112.sourceBytes + 128),
       includeHelper: true,
     });
-    const oversized = resolveDoctorCompatEnv({
+    const oversized = resolveFixtureCompatEnv({
       env: { OPENCLAW_HOME: "/data/.openclaw" },
       openclawPackage: { packageDir: oversizedPkg.pkgDir, version: "2026.11.12" },
       logger: kSilentLogger,
@@ -562,7 +557,7 @@ describe("server/openclaw-doctor-compat", () => {
     const externalFile = path.join(symlinkChunkTmp, "external.mjs");
     fs.writeFileSync(externalFile, stockSource, "utf8");
     fs.symlinkSync(externalFile, path.join(symlinkChunkPkg.pkgDir, kEntry20261112.relativeModulePath));
-    const symlinkChunk = resolveDoctorCompatEnv({
+    const symlinkChunk = resolveFixtureCompatEnv({
       env: { OPENCLAW_HOME: "/data/.openclaw" },
       openclawPackage: { packageDir: symlinkChunkPkg.pkgDir, version: "2026.11.12" },
       logger: kSilentLogger,
@@ -572,9 +567,9 @@ describe("server/openclaw-doctor-compat", () => {
 
     // 7. Non-targeted version passes through silently.
     const silentLogger = { log: vi.fn(), warn: vi.fn(), error: vi.fn() };
-    const nontarget = resolveDoctorCompatEnv({
+    const nontarget = resolveFixtureCompatEnv({
       env: { OPENCLAW_HOME: "/data/.openclaw" },
-      openclawPackage: { packageDir: pkgDir, version: "2026.12.2" },
+      openclawPackage: { packageDir: pkgDir, version: "2026.12.3" },
       logger: silentLogger,
     });
     expect(nontarget.armed).toBe(false);
@@ -595,9 +590,10 @@ describe("server/openclaw-doctor-compat", () => {
     const symlinkDir = path.join(tmp, "pkg-link");
     fs.symlinkSync(pkgDir, symlinkDir);
 
-    const { env: armedEnv, armed } = resolveDoctorCompatEnv({
+    const { env: armedEnv, armed } = resolveFixtureCompatEnv({
       env: { PATH: process.env.PATH || "" },
       openclawPackage: { packageDir: symlinkDir, version: "2026.11.12" },
+      hookPath: kTestHooksPath,
       logger: kSilentLogger,
     });
     expect(armed).toBe(true);
@@ -627,13 +623,21 @@ describe("server/openclaw-doctor-compat", () => {
     expect(checkWorker.status, checkWorker.stderr).toBe(0);
     expect(JSON.parse(checkWorker.stdout.trim())).toEqual({ worker: "worker-ok" });
 
-    // Subprocess 2: verify the hook transforms the real pinned OpenClaw module in memory
+    // Subprocess 2: verify the hook transforms the target repair module in memory
     // through a symlinked package path without modifying files on disk.
+    const pinnedFixtureRoot = path.join(tmp, "pinned-fixture-1");
+    fs.mkdirSync(pinnedFixtureRoot, { recursive: true });
+    const { pkgDir: pinnedFixturePkgDir } = writeFakeOpenclawPackage(pinnedFixtureRoot, {
+      version: "2026.11.12",
+      moduleSource: stockSource,
+      includeHelper: true,
+    });
     const pinnedSymlink = path.join(tmp, "pinned-openclaw-link");
-    fs.symlinkSync(kPinnedPackageDir, pinnedSymlink);
-    const { env: pinnedArmedEnv } = resolveDoctorCompatEnv({
+    fs.symlinkSync(pinnedFixturePkgDir, pinnedSymlink);
+    const { env: pinnedArmedEnv } = resolveFixtureCompatEnv({
       env: { PATH: process.env.PATH || "" },
       openclawPackage: { packageDir: pinnedSymlink, version: "2026.11.12" },
+      hookPath: kTestHooksPath,
       logger: kSilentLogger,
     });
     const pinnedTargetUrl = pathToFileURL(
@@ -697,9 +701,10 @@ describe("server/openclaw-doctor-compat", () => {
       moduleSource: stockSource,
       includeHelper: true,
     });
-    const { env: swapArmedEnv, armed: swapArmed } = resolveDoctorCompatEnv({
+    const { env: swapArmedEnv, armed: swapArmed } = resolveFixtureCompatEnv({
       env: { PATH: process.env.PATH || "" },
       openclawPackage: { packageDir: swapPkgDir, version: "2026.11.12" },
+      hookPath: kTestHooksPath,
       logger: kSilentLogger,
     });
     expect(swapArmed).toBe(true);
@@ -721,8 +726,15 @@ describe("server/openclaw-doctor-compat", () => {
 
     // 2. Chained custom resolve() redirecting the injected helper import to a data: URL
     // or another file: URL fails closed.
+    const pinnedFixtureRoot = path.join(tmp, "pinned-fixture-2");
+    fs.mkdirSync(pinnedFixtureRoot, { recursive: true });
+    const { pkgDir: pinnedFixturePkgDir } = writeFakeOpenclawPackage(pinnedFixtureRoot, {
+      version: "2026.11.12",
+      moduleSource: stockSource,
+      includeHelper: true,
+    });
     const pinnedSymlink = path.join(tmp, "pinned-openclaw-link");
-    fs.symlinkSync(kPinnedPackageDir, pinnedSymlink);
+    fs.symlinkSync(pinnedFixturePkgDir, pinnedSymlink);
     const pinnedTargetUrl = pathToFileURL(
       path.join(pinnedSymlink, kEntry20261112.relativeModulePath),
     ).href;
@@ -743,12 +755,13 @@ describe("server/openclaw-doctor-compat", () => {
         "",
       ].join("\n"),
     );
-    const { env: dataRedirectEnv } = resolveDoctorCompatEnv({
+    const { env: dataRedirectEnv } = resolveFixtureCompatEnv({
       env: {
         PATH: process.env.PATH || "",
         NODE_OPTIONS: `--import=${pathToFileURL(redirectDataLoader).href}`,
       },
       openclawPackage: { packageDir: pinnedSymlink, version: "2026.11.12" },
+      hookPath: kTestHooksPath,
       logger: kSilentLogger,
     });
     const checkDataRedirect = spawnSync(
@@ -775,12 +788,13 @@ describe("server/openclaw-doctor-compat", () => {
         "",
       ].join("\n"),
     );
-    const { env: fileRedirectEnv } = resolveDoctorCompatEnv({
+    const { env: fileRedirectEnv } = resolveFixtureCompatEnv({
       env: {
         PATH: process.env.PATH || "",
         NODE_OPTIONS: `--import=${pathToFileURL(redirectFileLoader).href}`,
       },
       openclawPackage: { packageDir: pinnedSymlink, version: "2026.11.12" },
+      hookPath: kTestHooksPath,
       logger: kSilentLogger,
     });
     const checkFileRedirect = spawnSync(
@@ -820,12 +834,13 @@ describe("server/openclaw-doctor-compat", () => {
         "",
       ].join("\n"),
     );
-    const { env: viewEnv } = resolveDoctorCompatEnv({
+    const { env: viewEnv } = resolveFixtureCompatEnv({
       env: {
         PATH: process.env.PATH || "",
         NODE_OPTIONS: `--import=${pathToFileURL(viewLoader).href}`,
       },
       openclawPackage: { packageDir: pinnedSymlink, version: "2026.11.12" },
+      hookPath: kTestHooksPath,
       logger: kSilentLogger,
     });
     const checkViews = spawnSync(
@@ -901,9 +916,10 @@ describe("server/openclaw-doctor-compat", () => {
       moduleSource: stockSource,
       includeHelper: true,
     });
-    const { env: swapArmedEnv, armed: swapArmed } = resolveDoctorCompatEnv({
+    const { env: swapArmedEnv, armed: swapArmed } = resolveFixtureCompatEnv({
       env: { PATH: process.env.PATH || "" },
       openclawPackage: { packageDir: swapPkgDir, version: "2026.11.12" },
+      hookPath: kTestHooksPath,
       logger: kSilentLogger,
     });
     expect(swapArmed).toBe(true);
@@ -949,9 +965,10 @@ describe("server/openclaw-doctor-compat", () => {
       moduleSource: stockSource,
       includeHelper: true,
     });
-    const { env: distSwapEnv, armed: distSwapArmed } = resolveDoctorCompatEnv({
+    const { env: distSwapEnv, armed: distSwapArmed } = resolveFixtureCompatEnv({
       env: { PATH: process.env.PATH || "" },
       openclawPackage: { packageDir: distSwapPkgDir, version: "2026.11.12" },
+      hookPath: kTestHooksPath,
       logger: kSilentLogger,
     });
     expect(distSwapArmed).toBe(true);
@@ -976,8 +993,15 @@ describe("server/openclaw-doctor-compat", () => {
     expect(fs.existsSync(markerFile)).toBe(false);
 
     // 3. Chained custom resolve() redirecting the armed repair chunk to a data: URL fails closed.
+    const pinnedFixtureRoot = path.join(tmp, "pinned-fixture-3");
+    fs.mkdirSync(pinnedFixtureRoot, { recursive: true });
+    const { pkgDir: pinnedFixturePkgDir } = writeFakeOpenclawPackage(pinnedFixtureRoot, {
+      version: "2026.11.12",
+      moduleSource: stockSource,
+      includeHelper: true,
+    });
     const pinnedSymlink = path.join(tmp, "pinned-openclaw-link");
-    fs.symlinkSync(kPinnedPackageDir, pinnedSymlink);
+    fs.symlinkSync(pinnedFixturePkgDir, pinnedSymlink);
     const pinnedTargetUrl = pathToFileURL(
       path.join(pinnedSymlink, kEntry20261112.relativeModulePath),
     ).href;
@@ -997,12 +1021,13 @@ describe("server/openclaw-doctor-compat", () => {
         "",
       ].join("\n"),
     );
-    const { env: targetRedirectEnv } = resolveDoctorCompatEnv({
+    const { env: targetRedirectEnv } = resolveFixtureCompatEnv({
       env: {
         PATH: process.env.PATH || "",
         NODE_OPTIONS: `--import=${pathToFileURL(redirectTargetLoader).href}`,
       },
       openclawPackage: { packageDir: pinnedSymlink, version: "2026.11.12" },
+      hookPath: kTestHooksPath,
       logger: kSilentLogger,
     });
     const checkTargetDataRedirect = spawnSync(
@@ -1014,6 +1039,55 @@ describe("server/openclaw-doctor-compat", () => {
     expect(checkTargetDataRedirect.stderr).toContain(
       "Unexpected OpenClaw 2026.11.12 Doctor module URL",
     );
+  });
+
+  it("retires the 2026.11.12 entry from production kDoctorCompatEntries and leaves 2026.12.3 unarmed", () => {
+    expect(Object.keys(kDoctorCompatEntries)).toEqual([]);
+    expect(getDoctorCompatEntry("2026.11.12")).toBeNull();
+    expect(getDoctorCompatEntry("2026.12.3")).toBeNull();
+
+    const silentLogger = { log: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const result = resolveDoctorCompatEnv({
+      env: { OPENCLAW_HOME: "/data/.openclaw" },
+      openclawPackage: { packageDir: kPinnedPackageDir, version: "2026.12.3" },
+      logger: silentLogger,
+    });
+    expect(result).toEqual({
+      env: { OPENCLAW_HOME: "/data/.openclaw" },
+      armed: false,
+      reason: "version_not_targeted",
+    });
+    expect(silentLogger.log).not.toHaveBeenCalled();
+
+    // Production openclaw-doctor-hooks.mjs never activates from env vars alone
+    // when kDoctorCompatEntries has no entry for the requested version.
+    const tmp = mkTempDir("alphaclaw-doctor-prod-noop-");
+    const { pkgDir } = writeFakeOpenclawPackage(tmp, {
+      version: "2026.11.12",
+      moduleSource: "export const untouched = true;\n",
+      includeHelper: true,
+    });
+    const targetUrl = pathToFileURL(path.join(pkgDir, kEntry20261112.relativeModulePath)).href;
+    const prodCheck = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `const mod = await import(${JSON.stringify(targetUrl)}); console.log(JSON.stringify({ untouched: mod.untouched }));`,
+      ],
+      {
+        env: {
+          PATH: process.env.PATH || "",
+          [kDoctorCompatRootEnvKey]: pkgDir,
+          [kDoctorCompatVersionEnvKey]: "2026.11.12",
+          NODE_OPTIONS: `--import=${pathToFileURL(kExpectedHooksFile).href}`,
+        },
+        encoding: "utf8",
+        timeout: 30_000,
+      },
+    );
+    expect(prodCheck.status, prodCheck.stderr).toBe(0);
+    expect(JSON.parse(prodCheck.stdout.trim())).toEqual({ untouched: true });
   });
 
   it("points kDoctorHooksPath at lib/server/openclaw-doctor-hooks.mjs on disk", () => {
