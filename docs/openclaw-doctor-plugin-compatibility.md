@@ -11,11 +11,10 @@ Upstream OpenClaw #211459 fixed this in OpenClaw `2026.12.3`, so AlphaClaw
 intentionally retired the `2026.11.12` entry from `kDoctorCompatEntries` when it
 moved the pin to `2026.12.3`. The hook mechanism remains in place (inactive by
 default) so future stock OpenClaw regressions can be mitigated without editing
-`node_modules`. Deployments using `overrides.openclaw: "2026.11.12"` that
-already migrated on `2026.11.12` do not re-run boot Doctor on subsequent
-restarts; deployments still performing a fresh `doctor --fix` migration onto a
-held stock `2026.11.12` build should complete that migration on AlphaClaw
-`v0.10.370` first or drop the hold and upgrade to `2026.12.3`.
+`node_modules`. Deployments using `overrides.openclaw: "2026.11.12"` with Doctor-contract npm
+plugins should stay on AlphaClaw `v0.10.370` (or drop the hold and upgrade to
+`2026.12.3`) if they may invoke `doctor --fix` against retired config keys —
+whether during a fresh boot migration or a later watchdog/startup-medic repair.
 
 When an entry is active in `lib/server/openclaw-doctor-compat.js`, AlphaClaw's
 `doctor --fix` runner (`lib/server/doctor-fix-runner.js`) attaches a Node ESM

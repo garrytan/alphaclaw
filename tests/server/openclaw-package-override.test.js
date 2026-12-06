@@ -937,6 +937,22 @@ describe("owner notices and a gateway OpenClaw renamed with process.title", () =
     try {
       expect(running(install.stock)).toBe(false);
       expect(running(other)).toBe(true);
+      // Bare foreground invocation without `run` (OpenClaw 2026.12.3+ preserves
+      // Linux argv for `openclaw gateway --port 18789`), while one-shot CLI verbs
+      // such as `gateway status` stay excluded.
+      const barePort = await start(["-e", script, "plain", path.join(install.stock, "openclaw.mjs"), "gateway", "--port", "18789"]);
+      const statusVerb = await start(["-e", script, "plain", path.join(install.stock, "openclaw.mjs"), "gateway", "status"]);
+      ours.push(statusVerb.pid);
+      try {
+        expect(running(install.stock)).toBe(false);
+        ours.push(barePort.pid);
+        expect(running(install.stock)).toBe(true);
+      } finally {
+        barePort.kill("SIGKILL");
+        statusVerb.kill("SIGKILL");
+        ours.splice(ours.indexOf(barePort.pid), 1);
+        ours.splice(ours.indexOf(statusVerb.pid), 1);
+      }
       const titled = await start(["-e", script, "title", path.join(install.stock, "openclaw.mjs"), "gateway", "run"]);
       ours.push(titled.pid);
       try {

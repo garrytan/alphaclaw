@@ -2537,11 +2537,27 @@ describe("server/gateway restart behavior", () => {
         pids: [700, 701],
       });
 
-      // No-launcher shape where the serving process has only a plugin helper
-      // child: workerPid stays null so the helper is never mistaken for the gateway.
+      // Bare foreground invocation without `run` (`openclaw gateway --port 18789`)
+      // is also recognized on OpenClaw 2026.12.3+ where Linux argv is preserved.
+      installFakeProc([
+        { pid: 700, ppid: 1, argv: ["node", kEntry, "gateway", "--port", "18789"], comm: "node", startTicks: 123456 },
+      ]);
+      expect(gateway.resolveServingIdentity()).toEqual({
+        rootPid: 700,
+        workerPid: null,
+        workerVerified: false,
+        startTicks: 123456,
+        pids: [700],
+      });
+
+      // No-launcher shape where the serving process has non-OpenClaw helper
+      // children — even ones whose arguments mention `openclaw-gateway.log` or
+      // `gateway run` — workerPid stays null so helpers are never mistaken for
+      // the gateway.
       installFakeProc([
         { pid: 700, ppid: 1, argv: ["node", kEntry, "gateway", "run"], comm: "node", startTicks: 123456 },
-        { pid: 703, ppid: 700, argv: ["node", "/data/plugin-helper.js"], comm: "node", startTicks: 123458 },
+        { pid: 703, ppid: 700, argv: ["node", "/data/plugin-helper.js", "--log", "openclaw-gateway.log"], comm: "node", startTicks: 123458 },
+        { pid: 704, ppid: 700, argv: ["tail", "-f", "/var/log/openclaw-gateway.log"], comm: "tail", startTicks: 123459 },
       ]);
       expect(gateway.resolveServingIdentity()).toEqual({
         rootPid: 700,
