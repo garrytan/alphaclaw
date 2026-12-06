@@ -751,4 +751,52 @@ describe("PATCH /api/env and the operator box lock", () => {
       await new Promise((resolve) => server.close(resolve));
     }
   });
+
+  it("setEnvKey acquires boxLock before reading .env and writes the updated key cleanly with an HTTP req object", async () => {
+    let releaseBoxLock;
+    let markWaiting;
+    const waitingPromise = new Promise((resolve) => { markWaiting = resolve; });
+    const holdRelease = vi.fn();
+    const fakeBoxLock = {
+      enabled: true,
+      config: { waitMs: 120_000 },
+      acquire: vi.fn(async () => {
+        markWaiting();
+        await new Promise((resolve) => { releaseBoxLock = resolve; });
+        return { release: holdRelease, run: (fn) => fn() };
+      }),
+    };
+    setBoxLockForTests(fakeBoxLock);
+
+    const store = [{ key: "KEY_A", value: "old_a" }];
+    const deps = createDeps(store);
+    deps.readEnvFile = vi.fn(() => store.map((entry) => ({ ...entry })));
+    deps.writeEnvFile = vi.fn((vars) => {
+      store.splice(0, store.length, ...vars.map((entry) => ({ ...entry })));
+    });
+    const app = express();
+    app.use(express.json());
+    const envRoutes = registerEnvRoutes({ app, ...deps });
+
+    const req = { query: {} };
+    const savePromise = envRoutes.setEnvKey(req, "DROPPED_SECRET_KEY", "secret-val");
+
+    await waitingPromise;
+    expect(deps.readEnvFile).not.toHaveBeenCalled();
+    store[0].value = "updated_by_prior_holder";
+    releaseBoxLock();
+
+    const result = await savePromise;
+    expect(result).toMatchObject({ ok: true, changed: true });
+    expect(fakeBoxLock.acquire).toHaveBeenCalledWith(
+      expect.objectContaining({ step: "envars-write", by: "api:env", maxWaitMs: 5_000 }),
+    );
+    expect(holdRelease).toHaveBeenCalledWith(0);
+    expect(store).toEqual(
+      expect.arrayContaining([
+        { key: "KEY_A", value: "updated_by_prior_holder" },
+        { key: "DROPPED_SECRET_KEY", value: "secret-val" },
+      ]),
+    );
+  });
 });
