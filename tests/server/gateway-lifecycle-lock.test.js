@@ -369,4 +369,77 @@ describe("server/gateway-lifecycle-lock", () => {
       }
     });
   });
+
+  describe("acquire({ signal }) cancellation", () => {
+    it("rejects immediately on a pre-aborted signal without firing onQueued or blocking tryAcquire", async () => {
+      const lock = createGatewayLifecycleLock({ leaseMs: 10_000 });
+      const controller = new AbortController();
+      controller.abort();
+      const onQueued = vi.fn();
+
+      await expect(
+        lock.acquire("env_sync", { onQueued, signal: controller.signal }),
+      ).rejects.toMatchObject({ code: "lifecycle_lock_aborted" });
+      expect(onQueued).not.toHaveBeenCalled();
+      expect(lock.getActiveOperation()).toBeNull();
+      const release = lock.tryAcquire("crash_restart");
+      expect(typeof release).toBe("function");
+      release();
+    });
+
+    it("evicts an aborted queued waiter immediately, never grants it the lock, and lets the next waiter proceed", async () => {
+      const lock = createGatewayLifecycleLock({ leaseMs: 10_000 });
+      const releaseFirst = await lock.acquire("restart");
+      const acSecond = new AbortController();
+      const order = [];
+
+      const second = lock
+        .acquire("env_sync", { signal: acSecond.signal })
+        .then((release) => {
+          order.push("second");
+          return release;
+        });
+      const third = lock.acquire("env_sync").then((release) => {
+        order.push("third");
+        return release;
+      });
+
+      acSecond.abort();
+      await expect(second).rejects.toMatchObject({ code: "lifecycle_lock_aborted" });
+      expect(lock.getActiveOperation()).toMatchObject({ kind: "restart" });
+
+      releaseFirst();
+      const releaseThird = await third;
+      expect(order).toEqual(["third"]);
+      expect(lock.getActiveOperation()).toMatchObject({ kind: "env_sync" });
+      releaseThird();
+      expect(lock.getActiveOperation()).toBeNull();
+    });
+
+    it("decrements pendingTurns on abort so tryAcquire is not blocked after the holder releases", async () => {
+      const lock = createGatewayLifecycleLock({ leaseMs: 10_000 });
+      const releaseFirst = await lock.acquire("restart");
+      const controller = new AbortController();
+      const queued = lock.acquire("env_sync", { signal: controller.signal });
+
+      controller.abort();
+      await expect(queued).rejects.toMatchObject({ code: "lifecycle_lock_aborted" });
+
+      releaseFirst();
+      const releaseTry = lock.tryAcquire("crash_restart");
+      expect(typeof releaseTry).toBe("function");
+      releaseTry();
+    });
+
+    it("ignores a late abort after the lock has already been acquired", async () => {
+      const lock = createGatewayLifecycleLock({ leaseMs: 10_000 });
+      const controller = new AbortController();
+      const release = await lock.acquire("env_sync", { signal: controller.signal });
+      controller.abort();
+      expect(release.isValid()).toBe(true);
+      expect(lock.getActiveOperation()).toMatchObject({ kind: "env_sync" });
+      release();
+      expect(lock.getActiveOperation()).toBeNull();
+    });
+  });
 });

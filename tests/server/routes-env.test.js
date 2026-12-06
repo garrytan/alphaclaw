@@ -353,4 +353,278 @@ describe("PATCH /api/env and the operator box lock", () => {
       expect.stringMatching(/ release alphaclaw envars-write rc=0 by=api:env$/),
     ]);
   });
+
+  it.runIf(hasFlock)(
+    "bounds default 120s box-lock wait well below alphaclaw admin's 30s timeout and returns structured box_locked over the CLI path",
+    async () => {
+      const http = require("http");
+      const { createGatewayLifecycleLock } = require("../../lib/server/gateway-lifecycle-lock");
+      const { registerAuthRoutes } = require("../../lib/server/routes/auth");
+      const { createAgentAdminEnforcement } = require("../../lib/server/agent-admin/enforcement");
+      const { runAdminCommand } = require("../../lib/cli/admin");
+
+      const tmpDir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), "alphaclaw-env-admin-box-"));
+      const lockPath = nodePath.join(tmpDir, "box.lock");
+      const token = "b".repeat(64);
+      const tokenDir = nodePath.join(tmpDir, ".openclaw", ".alphaclaw");
+      nodeFs.mkdirSync(tokenDir, { recursive: true });
+      nodeFs.writeFileSync(nodePath.join(tokenDir, "agent-admin-token"), token, { mode: 0o600 });
+
+      const prevSetupPassword = process.env.SETUP_PASSWORD;
+      const prevPort = process.env.PORT;
+      process.env.SETUP_PASSWORD = "test-setup-password";
+
+      const boxLock = createBoxLock({
+        config: resolveBoxLockConfig({ ALPHACLAW_BOX_LOCK_PATH: lockPath, ALPHACLAW_BOX_LOCK_WAIT_SECONDS: "120" }),
+        recordEvent: () => {},
+        logger: { log() {}, warn() {}, error() {} },
+      });
+      setBoxLockForTests(boxLock);
+
+      const holder = spawn("bash", [kScript, "run", "OPS-7", "db-migrate", "--", "sleep", "30"], {
+        env: { ...process.env, BOX_LOCK: lockPath },
+        stdio: "ignore",
+      });
+      children.push(holder);
+      const ownerPath = lockPath.replace(/\.lock$/, ".owner");
+      for (let i = 0; i < 250 && !nodeFs.existsSync(ownerPath); i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+
+      const deps = createDeps([{ key: "EXISTING_KEY", value: "1" }]);
+      deps.gatewayLifecycleLock = createGatewayLifecycleLock({ leaseMs: 60_000 });
+      const app = express();
+      app.use(express.json());
+      const throttle = {
+        getClientKey: () => "127.0.0.1",
+        getOrCreateLoginAttemptState: () => ({ attempts: 0 }),
+        evaluateLoginThrottle: () => ({ blocked: false, retryAfterSec: 0 }),
+        recordLoginFailure: () => ({ lockMs: 0, locked: false }),
+        recordLoginSuccess: () => {},
+        cleanupLoginAttemptStates: () => {},
+      };
+      const { resolveRequestActor } = registerAuthRoutes({
+        app,
+        loginThrottle: throttle,
+        agentAdmin: { isEnabled: () => true, readToken: () => token, throttle, onAuthEvent: () => {} },
+      });
+      app.use("/api", createAgentAdminEnforcement({ resolveRequestActor }));
+      registerEnvRoutes({ app, ...deps });
+
+      const server = http.createServer(app);
+      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const port = server.address().port;
+      const writes = [];
+      const stdoutSpy = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+        writes.push(String(chunk));
+        return true;
+      });
+      const realReadFileSync = nodeFs.readFileSync.bind(nodeFs);
+      const stdinPayload = JSON.stringify({ key: "EXAMPLE_API_TOKEN", value: "tok-value" });
+      const readSpy = vi.spyOn(nodeFs, "readFileSync").mockImplementation((target, ...rest) => {
+        if (target === 0) return stdinPayload;
+        return realReadFileSync(target, ...rest);
+      });
+
+      try {
+        const startedAt = Date.now();
+        const exitCode = await runAdminCommand({
+          argv: [
+            "PATCH",
+            "/api/env",
+            "--port",
+            String(port),
+            "--data-stdin",
+            "--context",
+            "agent:main:telegram:group:-100123:topic:42",
+            "--json",
+          ],
+          rootDir: tmpDir,
+        });
+        const elapsedMs = Date.now() - startedAt;
+        const parsed = JSON.parse(writes.join("").trim());
+        expect(exitCode).toBe(1);
+        expect(elapsedMs).toBeLessThan(12_000);
+        expect(parsed).toMatchObject({
+          ok: false,
+          code: "box_locked",
+          boxLock: {
+            step: "envars-write",
+            holder: { owner: "OPS-7", step: "db-migrate" },
+          },
+        });
+        expect(deps.writeEnvFile).not.toHaveBeenCalled();
+        expect(deps.gatewayLifecycleLock.getActiveOperation()).toBeNull();
+      } finally {
+        stdoutSpy.mockRestore();
+        readSpy.mockRestore();
+        await new Promise((resolve) => server.close(resolve));
+        if (prevSetupPassword === undefined) delete process.env.SETUP_PASSWORD;
+        else process.env.SETUP_PASSWORD = prevSetupPassword;
+        if (prevPort === undefined) delete process.env.PORT;
+        else process.env.PORT = prevPort;
+        nodeFs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
+
+  it.runIf(hasFlock)(
+    "aborts flock, releases gatewayLifecycleLock, and never ghost-writes .env when a PATCH /api/env client disconnects mid-wait",
+    async () => {
+      const http = require("http");
+      const { createGatewayLifecycleLock } = require("../../lib/server/gateway-lifecycle-lock");
+
+      const tmpDir = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), "alphaclaw-env-disconnect-"));
+      const lockPath = nodePath.join(tmpDir, "box.lock");
+      const boxLock = createBoxLock({
+        config: resolveBoxLockConfig({ ALPHACLAW_BOX_LOCK_PATH: lockPath, ALPHACLAW_BOX_LOCK_WAIT_SECONDS: "120" }),
+        recordEvent: () => {},
+        logger: { log() {}, warn() {}, error() {} },
+      });
+      setBoxLockForTests(boxLock);
+
+      const holder = spawn("bash", [kScript, "run", "OPS-7", "db-migrate", "--", "sleep", "30"], {
+        env: { ...process.env, BOX_LOCK: lockPath },
+        stdio: "ignore",
+      });
+      children.push(holder);
+      const ownerPath = lockPath.replace(/\.lock$/, ".owner");
+      for (let i = 0; i < 250 && !nodeFs.existsSync(ownerPath); i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+
+      const deps = createDeps([{ key: "EXISTING_KEY", value: "1" }]);
+      deps.gatewayLifecycleLock = createGatewayLifecycleLock({ leaseMs: 60_000 });
+      const app = createApp(deps);
+      const server = http.createServer(app);
+      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const port = server.address().port;
+
+      try {
+        const body = JSON.stringify({ key: "EXAMPLE_API_TOKEN", value: "ghost-value" });
+        const clientReq = http.request({
+          host: "127.0.0.1",
+          port,
+          method: "PATCH",
+          path: "/api/env",
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(body),
+          },
+        });
+        clientReq.on("error", () => {});
+        clientReq.end(body);
+
+        // Wait until the server is actively waiting on flock for this request.
+        const waitDeadline = Date.now() + 3000;
+        let waiting = false;
+        while (Date.now() < waitDeadline) {
+          const status = await boxLock.readStatus();
+          if (status.waits.length > 0) {
+            waiting = true;
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        expect(waiting).toBe(true);
+        expect(deps.gatewayLifecycleLock.getActiveOperation()).toMatchObject({ kind: "env_sync" });
+
+        // Disconnect the client mid-wait.
+        clientReq.destroy();
+
+        // Server must cancel flock and release gatewayLifecycleLock promptly.
+        const releaseDeadline = Date.now() + 2000;
+        while (Date.now() < releaseDeadline) {
+          const status = await boxLock.readStatus();
+          if (status.waits.length === 0 && deps.gatewayLifecycleLock.getActiveOperation() === null) {
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        expect((await boxLock.readStatus()).waits).toEqual([]);
+        expect(deps.gatewayLifecycleLock.getActiveOperation()).toBeNull();
+
+        // Release the external holder — the cancelled request must never wake up and ghost-write.
+        holder.kill("SIGKILL");
+        await new Promise((resolve) => holder.once("exit", resolve));
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        expect(deps.writeEnvFile).not.toHaveBeenCalled();
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+        nodeFs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("evicts a disconnected queued PATCH /api/env waiter behind gatewayLifecycleLock and never ghost-writes when the lock frees", async () => {
+    const http = require("http");
+    const { createGatewayLifecycleLock } = require("../../lib/server/gateway-lifecycle-lock");
+
+    const deps = createDeps([{ key: "EXISTING_KEY", value: "1" }]);
+    deps.gatewayLifecycleLock = createGatewayLifecycleLock({ leaseMs: 60_000 });
+    const app = createApp(deps);
+    const server = http.createServer(app);
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+
+    const releaseHolder = await deps.gatewayLifecycleLock.acquire("restart");
+    try {
+      const body = JSON.stringify({ key: "QUEUED_API_TOKEN", value: "ghost-queued" });
+      const clientReq = http.request({
+        host: "127.0.0.1",
+        port,
+        method: "PATCH",
+        path: "/api/env",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(body),
+        },
+      });
+      clientReq.on("error", () => {});
+      clientReq.end(body);
+
+      // Give the request time to reach gatewayLifecycleLock.acquire and queue.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      clientReq.destroy();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      releaseHolder();
+      await new Promise((resolve) => setTimeout(resolve, 150));
+
+      expect(deps.writeEnvFile).not.toHaveBeenCalled();
+      expect(deps.gatewayLifecycleLock.getActiveOperation()).toBeNull();
+
+      // A subsequent live request succeeds cleanly right away.
+      const live = await request(app).patch("/api/env").send({ key: "LIVE_API_TOKEN", value: "live-ok" });
+      expect(live.status).toBe(200);
+      expect(deps.writeEnvFile).toHaveBeenCalledTimes(1);
+    } finally {
+      releaseHolder();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it("returns 409 operation_in_progress when gatewayLifecycleLock stays held past the interactive wait budget", async () => {
+    const { createGatewayLifecycleLock } = require("../../lib/server/gateway-lifecycle-lock");
+
+    const deps = createDeps([{ key: "EXISTING_KEY", value: "1" }]);
+    deps.gatewayLifecycleLock = createGatewayLifecycleLock({ leaseMs: 60_000 });
+    deps.lifecycleLockWaitMs = 100;
+    const app = createApp(deps);
+
+    const releaseHolder = await deps.gatewayLifecycleLock.acquire("repair");
+    try {
+      const res = await request(app).patch("/api/env").send({ key: "EXAMPLE_API_TOKEN", value: "val" });
+      expect(res.status).toBe(409);
+      expect(res.body).toMatchObject({
+        ok: false,
+        code: "operation_in_progress",
+        activeOperation: { kind: "repair" },
+      });
+      expect(deps.writeEnvFile).not.toHaveBeenCalled();
+    } finally {
+      releaseHolder();
+    }
+  });
 });
