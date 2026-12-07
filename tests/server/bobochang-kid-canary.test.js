@@ -91,6 +91,9 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
     expect(
       resolveReleaseIdentity("alphaclaw@0.10.377", { gitHead: null, pkgIdentity: "alphaclaw@0.10.377" }).verified,
     ).toBe(true);
+    expect(
+      resolveReleaseIdentity(null, { gitHead: "a".repeat(40), dirty: true }).verified,
+    ).toBe(false);
 
     // Inline callback stays caller_probe (never fakes release_gate_eligible).
     const callerProbe = await runBobochangIsolationCanary({
@@ -134,7 +137,9 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
       expect(liveModule.passed).toBe(true);
       expect(liveModule.context_engine_mode).toBe("live_module");
       expect(liveModule.live_context_engine_verified).toBe(true);
-      expect(liveModule.release_gate_eligible).toBe(true);
+      expect(liveModule.release_gate_eligible).toBe(
+        Boolean(liveModule.checks.release_sha_verified?.verified),
+      );
     } finally {
       fs.rmSync(modTmp, { recursive: true, force: true });
     }

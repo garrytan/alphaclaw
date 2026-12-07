@@ -302,8 +302,10 @@ describe("bobochang-kid non-owner profile & provisioning", () => {
       fs,
       workspaceDir: ownerWs,
       openclawDir,
+      configOpenclawDir: openclawDir,
       rootDir,
       baseUrl: "http://127.0.0.1:3000",
+      skipHostIntegrations: true,
     });
 
     expect(fs.existsSync(path.join(ownerWs, "hooks", "bootstrap", "AGENTS.md"))).toBe(true);
