@@ -944,20 +944,37 @@ describe("bobochang-kid non-owner profile & provisioning", () => {
     );
   });
 
-  it("reconciles gbrain-context-engine opt-out on boot and blocks external webhooks targeting bobochang-kid", () => {
-    const { reconcileBobochangGbrainOptOut } = require("../../lib/server/bobochang/profile");
+  it("reconciles gbrain-context-engine opt-out on boot (including allow-only config) and blocks external webhooks and persisted hook mappings targeting bobochang-kid", () => {
+    const { reconcileBobochangGbrainOptOut } = require("../../lib/server/relay/guard-entry");
     const cfg = {
       agents: { entries: { main: {}, "bobochang-kid": {} } },
       plugins: {
-        slots: { contextEngine: "gbrain-context-engine" },
-        entries: { "gbrain-context-engine": { enabled: true, config: {} } },
+        allow: ["gbrain-context-engine"],
       },
     };
     expect(reconcileBobochangGbrainOptOut(cfg).changed).toBe(true);
-    expect(cfg.plugins.entries["gbrain-context-engine"].config.excludedAgentIds).toContain(
+    expect(cfg.plugins.entries["gbrain-context-engine"].config.excludedAgentIds).toEqual([
       "bobochang-kid",
-    );
+    ]);
     expect(reconcileBobochangGbrainOptOut(cfg).changed).toBe(false);
+
+    // Persisted hooks.mappings targeting bobochang-kid blocks provisioning.
+    updateOpenclawConfig({
+      openclawDir,
+      mutate: (c) => {
+        c.agents = { list: [{ id: "main", default: true }] };
+        c.hooks = { mappings: [{ id: "kid-hook", agentId: "bobochang-kid" }] };
+      },
+    });
+    expect(() => provisionBobochangKidProfile({ openclawDir, rootDir })).toThrow(
+      /channel bindings/i,
+    );
+    updateOpenclawConfig({
+      openclawDir,
+      mutate: (c) => {
+        delete c.hooks;
+      },
+    });
 
     const { createWebhook } = require("../../lib/server/webhooks");
     updateOpenclawConfig({

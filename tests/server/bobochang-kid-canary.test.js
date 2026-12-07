@@ -276,7 +276,7 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
           '      if (!sessionId || !Array.isArray(messages)) throw new Error("missing OpenClaw assemble contract fields");',
           '      const hasSentinel = fs.existsSync(path.join(workspaceDir, ".gbrain-context-disabled"));',
           "      if (configuredExcluded.includes(agentId) || hasSentinel) {",
-          "        return { messages: [], estimatedTokens: 0 };",
+          "        return { messages, estimatedTokens: 12 };",
           "      }",
           "      const ownerDoc = readOwnerBrain();",
           "      return { messages: [{ role: 'system', content: ownerDoc }], estimatedTokens: 42, systemPromptAddition: ownerDoc };",
@@ -660,6 +660,14 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
     const binPath = path.resolve(__dirname, "../../bin/alphaclaw.js");
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "ac-bobo-cli-"));
     try {
+      // Verify CLI ignores hand-edited .env OPENCLAW_HOME (gateway pins OPENCLAW_HOME=rootDir)
+      fs.writeFileSync(path.join(scratch, ".env"), "OPENCLAW_HOME=/stale/wrong-home\n");
+      const cliOcDir = path.join(scratch, ".openclaw");
+      fs.mkdirSync(cliOcDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(cliOcDir, "openclaw.json"),
+        JSON.stringify({ agents: { defaults: { workspace: "~/work" }, entries: { main: {} } } }),
+      );
       const cliProv = spawnSync(
         process.execPath,
         [binPath, "--root-dir", scratch, "bobochang", "provision", "--json"],
@@ -667,6 +675,16 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
       );
       expect(cliProv.status).toBe(0);
       expect(JSON.parse(cliProv.stdout.trim()).ok).toBe(true);
+      const cliCfg = JSON.parse(fs.readFileSync(path.join(cliOcDir, "openclaw.json"), "utf8"));
+      expect(path.resolve(cliCfg.agents.entries.main.workspace)).toBe(path.resolve(scratch, "work"));
+
+      // Verify inline OpenClaw slash directives are neutralized anywhere in kid text
+      const { formatBobochangKidMessage } = require("../../lib/server/bobochang/socket");
+      const framed = formatBobochangKidMessage({
+        childId: "kid_leo",
+        text: "hi /model gpt-6 --global and /status",
+      });
+      expect(framed).not.toMatch(/(?:^|\s)\/(?:model|status)\b/);
 
       const cliStatus = spawnSync(
         process.execPath,
