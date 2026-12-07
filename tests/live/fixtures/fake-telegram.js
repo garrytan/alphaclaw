@@ -92,7 +92,7 @@ const createFakeTelegram = ({ bot = { id: 7000000001, username: "wintermute_live
       const m = { message_id: method.startsWith("edit") ? Number(p.message_id) : nextMsgId(chat), date: Math.floor(Date.now() / 1000), chat: chatObj(chat), from: botUser };
       if (p.message_thread_id) m.message_thread_id = Number(p.message_thread_id);
       if (p.text !== undefined) m.text = String(p.text);
-      delivered.push({ at: Date.now(), method, chat: String(chat ?? ""), text: String(p.text ?? p.caption ?? "") });
+      delivered.push({ at: Date.now(), method, chat: String(chat ?? ""), threadId: p.message_thread_id != null ? String(p.message_thread_id) : "", text: String(p.text ?? p.caption ?? "") });
       return method === "sendMediaGroup" ? [m] : m;
     }
     return true;
