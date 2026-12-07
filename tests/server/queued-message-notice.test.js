@@ -1,9 +1,11 @@
 const {
   createQueuedMessageNotice,
+  parseDiagnosticFields,
   parseTelegramChat,
   resolveTelegramTarget,
   kNoticeText,
   kTopicNoticeText,
+  kAuthorityMismatchMinRunAgeMs,
 } = require("../../lib/server/queued-message-notice");
 const { ownerInboundKey } = require("../../lib/plugin/group-guard");
 
@@ -301,5 +303,138 @@ describe("server/queued-message-notice", () => {
     expect(resolveTelegramTarget({ lastChannel: "telegram", lastTo: "-100555", lastThreadId: "9", lastAccountId: "ops" })).toEqual({ chatId: "-100555", threadId: "9", accountId: "ops" });
     expect(resolveTelegramTarget({ key: "agent:main:telegram:group:-100555:topic:12" })).toEqual({ chatId: "-100555", threadId: "12", accountId: "" });
     expect(resolveTelegramTarget({ key: "agent:main:discord:channel:1" })).toBeNull();
+  });
+
+  const queuedLine2026123 = ({
+    sessionKey = kTopicKey,
+    channel = "telegram",
+    disposition = "followup-policy",
+    reason = "tool_authority_mismatch",
+    error = "Current caller policy does not match the active execution",
+    runId = "inbound-run-1",
+    activeRunId = "announce:requester-settle:main:" + kTopicKey + ":72a117a4:yield-1",
+  } = {}) =>
+    "\u001b[90m2026-12-07T18:57:38.120+00:00\u001b[39m \u001b[33m[diagnostic]\u001b[39m \u001b[33msteering rejected; applying follow-up policy reason=" +
+    reason +
+    (error ? " error=" + JSON.stringify(error) : "") +
+    " disposition=" + disposition +
+    " channel=" + channel +
+    (sessionKey ? " sessionKey=" + sessionKey : "") +
+    " runId=" + runId +
+    (activeRunId ? " activeRunId=" + activeRunId : "") +
+    "\u001b[39m\n";
+
+  it("handles OpenClaw 2026.12.3 sessionKey + activeRunId + quoted error lines on Telegram forum topics", async () => {
+    const activeRunId = "announce:requester-settle:main:" + kTopicKey + ":72a117a4:yield-1";
+    rows = [topicRow({ sessionId: "different-or-absent", activeRunIds: [activeRunId] })];
+    notice.observeGatewayOutput(ownerLine(kTopicKey) + queuedLine2026123({ activeRunId }));
+    await notice.settled();
+    expect(sendTelegram).toHaveBeenCalledTimes(1);
+    expect(sendTelegram).toHaveBeenCalledWith({ accountId: "default", chatId: kGroup, threadId: kTopic, text: kTopicNoticeText });
+    expect(insertEvent).toHaveBeenCalledWith({
+      eventType: "queued_message_notice",
+      source: "queued_notice",
+      status: "sent",
+      details: { channel: "telegram", chat: "topic", runAgeS: 128, reason: "tool_authority_mismatch" },
+    });
+    const logged = logger.log.mock.calls.map((call) => call[0]).join("\n");
+    expect(logged).not.toContain(kGroup);
+    expect(logged).not.toContain(kTopic);
+    expect(logged).not.toContain(kTopicKey);
+  });
+
+  it("handles OpenClaw 2026.12.3 followup-queued lines with sessionKey and no activeRunId, and JSON console format", async () => {
+    notice.observeGatewayOutput(ownerLine(kTopicKey) + queuedLine2026123({ disposition: "followup-queued", reason: "runtime_rejected", activeRunId: "" }));
+    await notice.settled();
+    expect(sendTelegram).toHaveBeenCalledTimes(1);
+
+    rows = [topicRow({ activeRunIds: ["announce:run-2"] })];
+    const json =
+      JSON.stringify({
+        0: '{"subsystem":"diagnostic"}',
+        1: {
+          reason: "tool_authority_mismatch",
+          error: "Current caller policy does not match the active execution",
+          disposition: "followup-policy",
+          channel: "telegram",
+          sessionKey: kTopicKey,
+          runId: "inbound-json-1",
+          activeRunId: "announce:run-2",
+        },
+        2: "steering rejected; applying follow-up policy",
+      }) + "\n";
+    notice.observeGatewayOutput(ownerLine(kTopicKey) + json);
+    await notice.settled();
+    expect(sendTelegram).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses the prompt 15 s threshold on tool_authority_mismatch without spamming fast turns", async () => {
+    expect(kAuthorityMismatchMinRunAgeMs).toBe(15_000);
+    rows = [topicRow({ startedAt: clock - 20_000 })];
+    notice.observeGatewayOutput(ownerLine(kTopicKey) + queuedLine2026123({ reason: "tool_authority_mismatch" }));
+    await notice.settled();
+    expect(sendTelegram).toHaveBeenCalledTimes(1);
+    expect(timers).toHaveLength(0);
+
+    rows = [topicRow({ activeRunIds: ["announce:young"], startedAt: clock - 5_000 })];
+    notice.observeGatewayOutput(ownerLine(kTopicKey) + queuedLine2026123({ reason: "tool_authority_mismatch", activeRunId: "announce:young" }));
+    await notice.settled();
+    expect(sendTelegram).toHaveBeenCalledTimes(1);
+    expect(timers).toHaveLength(1);
+    expect(timers[0].ms).toBe(10_000);
+    clock += 10_000;
+    timers[0].fn();
+    await notice.settled();
+    expect(sendTelegram).toHaveBeenCalledTimes(2);
+
+    rows = [topicRow({ activeRunIds: ["run-req-mismatch"], startedAt: clock - 20_000 })];
+    notice.observeGatewayOutput(ownerLine(kTopicKey) + queuedLine2026123({ reason: "requester-mismatch", activeRunId: "run-req-mismatch" }));
+    await notice.settled();
+    expect(sendTelegram).toHaveBeenCalledTimes(3);
+
+    rows = [topicRow({ activeRunIds: ["run-collab-disabled"], startedAt: clock - 20_000 })];
+    notice.observeGatewayOutput(ownerLine(kTopicKey) + queuedLine2026123({ reason: "collaborative_steering_disabled", activeRunId: "run-collab-disabled" }));
+    await notice.settled();
+    expect(sendTelegram).toHaveBeenCalledTimes(4);
+  });
+
+  it("falls back to activeRunId for runKey deduplication when activeRunIds is empty and skips when activeRunId equals runId", async () => {
+    const activeRunId = "announce:requester-settle:yield-1";
+    rows = [topicRow({ activeRunIds: [] })];
+    notice.observeGatewayOutput(ownerLine(kTopicKey) + queuedLine2026123({ runId: activeRunId, activeRunId }));
+    await notice.settled();
+    expect(sendTelegram).not.toHaveBeenCalled();
+
+    notice.observeGatewayOutput(ownerLine(kTopicKey) + queuedLine2026123({ runId: "inbound-1", activeRunId }));
+    notice.observeGatewayOutput(ownerLine(kTopicKey) + queuedLine2026123({ runId: "inbound-2", activeRunId }));
+    await notice.settled();
+    expect(sendTelegram).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores decoy key=value tokens inside quoted error messages and logs redacted skip reasons without IDs", async () => {
+    const fields = parseDiagnosticFields(
+      'steering rejected; applying follow-up policy reason=tool_authority_mismatch error="bad channel=discord sessionKey=fake" disposition=followup-policy channel=telegram sessionKey=' +
+        kTopicKey +
+        " runId=r1 activeRunId=a1",
+    );
+    expect(fields).toMatchObject({
+      reason: "tool_authority_mismatch",
+      disposition: "followup-policy",
+      channel: "telegram",
+      sessionKey: kTopicKey,
+      runId: "r1",
+      activeRunId: "a1",
+    });
+
+    notice.observeGatewayOutput("[diagnostic] steering rejected; applying follow-up policy reason=tool_authority_mismatch disposition=followup-policy channel=telegram\n");
+    notice.observeGatewayOutput(ownerLine("agent:main:telegram:group:-100999:topic:5") + queuedLine2026123());
+    await notice.settled();
+    expect(listSessions).not.toHaveBeenCalled();
+    const logged = logger.log.mock.calls.map((call) => call[0]).join("\n");
+    expect(logged).toContain("skipped status=missing_session_ref reason=tool_authority_mismatch");
+    expect(logged).toContain("skipped status=not_owner reason=tool_authority_mismatch");
+    expect(logged).not.toContain(kGroup);
+    expect(logged).not.toContain(kTopic);
+    expect(logged).not.toContain(kTopicKey);
   });
 });
