@@ -908,6 +908,33 @@ describe("server/doctor-fix-runner — OpenClaw Doctor compat hook scoping", () 
     expect(passedEnv).not.toHaveProperty(kDoctorCompatVersionEnvKey);
   });
 
+  it("leaves pinned OpenClaw 2026.12.4 unarmed under the default production compat table", async () => {
+    const openclawDir = mkOpenclawDir();
+    const runStream = { runStreamed: vi.fn(async () => ({ ok: true, tail: "Doctor complete\n" })) };
+    const gwEnv = {
+      OPENCLAW_HOME: openclawDir,
+      NODE_OPTIONS: "--max-old-space-size=2048",
+    };
+    const run = createDoctorFixRunner({
+      openclawDir,
+      doctorGuard: passthroughGuard(),
+      runStream,
+      gatewayEnv: () => gwEnv,
+      notifier: { notify: vi.fn() },
+      resolveOpenclawPackage: () => ({
+        packageDir: path.resolve(__dirname, "../../node_modules/openclaw"),
+        version: "2026.12.4",
+      }),
+      logger: kSilentLogger,
+    });
+
+    await expect(run()).resolves.toMatchObject({ ok: true });
+    const passedEnv = runStream.runStreamed.mock.calls[0][0].env;
+    expect(passedEnv.NODE_OPTIONS).toBe("--max-old-space-size=2048");
+    expect(passedEnv).not.toHaveProperty(kDoctorCompatRootEnvKey);
+    expect(passedEnv).not.toHaveProperty(kDoctorCompatVersionEnvKey);
+  });
+
   it("passes through cleanly with a log note when the active OpenClaw package has a mismatched chunk hash", async () => {
     const openclawDir = mkOpenclawDir();
     const customPkgDir = mkOpenclawDir();
