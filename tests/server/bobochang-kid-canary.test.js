@@ -81,12 +81,15 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
     expect(reqLive.passed).toBe(false);
     expect(reqLive.checks.live_context_engine_required.ok).toBe(false);
 
-    // Without git, an arbitrary explicit release SHA is NOT verified.
+    // Without git, neither an arbitrary explicit SHA nor the package_version fallback is verified.
     expect(
-      resolveReleaseIdentity("deadbeef1234", { gitHead: null, pkgIdentity: "alphaclaw@0.10.376" }).verified,
+      resolveReleaseIdentity("deadbeef1234", { gitHead: null, pkgIdentity: "alphaclaw@0.10.377" }).verified,
     ).toBe(false);
     expect(
-      resolveReleaseIdentity("alphaclaw@0.10.376", { gitHead: null, pkgIdentity: "alphaclaw@0.10.376" }).verified,
+      resolveReleaseIdentity(null, { gitHead: null, pkgIdentity: "alphaclaw@0.10.377" }).verified,
+    ).toBe(false);
+    expect(
+      resolveReleaseIdentity("alphaclaw@0.10.377", { gitHead: null, pkgIdentity: "alphaclaw@0.10.377" }).verified,
     ).toBe(true);
 
     // Inline callback stays caller_probe (never fakes release_gate_eligible).
@@ -250,7 +253,7 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
         intent: kBobochangAskDadNoteIntent,
         payload: {
           note_id: "note_leo_space_001",
-          text: "Can I watch\n\tNASA\u202E\u200B\u2028 launch\uFEFF video?\x07",
+          text: "Can I watch\n\tNASA\u202E\u200B\u2028launch\uFEFF 👨‍👩‍👧 video?\x07",
         },
         spoolDir,
       });
@@ -261,7 +264,7 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
       expect(held.untrusted_external).toBe(true);
       expect(held.queue_id.startsWith(kBobochangQueuePrefix)).toBe(true);
       expect(held.queue_id).not.toContain("note_leo_space_001");
-      expect(held.triage_card.text).toBe("Can I watch NASA launch video?");
+      expect(held.triage_card.text).toBe("Can I watch NASA launch 👨‍👩‍👧 video?");
       expect(held.triage_card.child_id).toBe(kSyntheticChildLeo.childId);
       expect(fs.existsSync(held.persisted_path)).toBe(true);
       expect(readHeldAskDadNotes({ spoolDir })).toHaveLength(1);
@@ -332,9 +335,22 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
       const k4 = bobochangKidSessionKey({ childId: "kid-maya" });
       expect(new Set([k1, k2, k3, k4]).size).toBe(4);
 
+      // Mixed peerClient + separate requestPeerGateway must be refused.
+      expect(() =>
+        createBobochangKidDispatcher({
+          peerClient: { requestGateway: async () => ({ ok: true }), scopes: kGatewayPeerScopes },
+          requestPeerGateway: async () => ({ ok: true }),
+          checkGuard: async () => true,
+          openclawDir,
+        }),
+      ).toThrow(/Do not mix peerClient/i);
+
+      // Bound peerClient exposing AlphaClaw's requestGateway + non-admin scopes works cleanly.
       const dispatcher = createBobochangKidDispatcher({
-        requestPeerGateway: async () => ({ ok: true }),
-        socketScopes: kGatewayPeerScopes,
+        peerClient: {
+          requestGateway: async () => ({ ok: true }),
+          scopes: kGatewayPeerScopes,
+        },
         checkGuard: async () => true,
         openclawDir,
       });

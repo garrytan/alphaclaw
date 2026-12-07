@@ -3,7 +3,8 @@ const express = require("express");
 const request = require("supertest");
 const { createAgentAdminEnforcement } = require("../../lib/server/agent-admin/enforcement");
 const { syncBootstrapPromptFiles } = require("../../lib/server/onboarding/workspace");
-const { loadOpenclawStockTemplates, findOpenclawPackageRoot } = require("../../lib/server/bobochang/profile");
+const crypto = require("crypto");
+const { loadOpenclawStockTemplates, findOpenclawPackageRoot, resolveEffectiveAgentPaths } = require("../../lib/server/bobochang/profile");
 const os = require("os");
 const path = require("path");
 const {
@@ -251,17 +252,34 @@ describe("bobochang-kid non-owner profile & provisioning", () => {
       const beforeMain = resolveOcWorkspace(beforeRaw, "main", env);
       const beforeOps = resolveOcWorkspace(beforeRaw, "ops", env);
 
-      const res = provisionBobochangKidProfile({
-        openclawDir: subOcDir,
-        rootDir: subRoot,
-      });
-      expect(res.ok, topo.name).toBe(true);
+      // Always verify our path resolver matches pinned OpenClaw verbatim across both legacy & explicit shapes.
+      const resolved = resolveEffectiveAgentPaths({ cfg: beforeRaw, openclawDir: subOcDir });
+      expect(path.resolve(resolved.get("main").workspace), `${topo.name}: resolver main`).toBe(
+        path.resolve(beforeMain),
+      );
+      expect(path.resolve(resolved.get("ops").workspace), `${topo.name}: resolver ops`).toBe(
+        path.resolve(beforeOps),
+      );
 
-      const afterRaw = JSON.parse(fs.readFileSync(configPath, "utf8"));
-      const afterMain = resolveOcWorkspace(afterRaw, "main", env);
-      const afterOps = resolveOcWorkspace(afterRaw, "ops", env);
-      expect(path.resolve(afterMain), `${topo.name}: main`).toBe(path.resolve(beforeMain));
-      expect(path.resolve(afterOps), `${topo.name}: ops`).toBe(path.resolve(beforeOps));
+      if (topo.name.startsWith("legacy")) {
+        // Legacy agents.list configs fail closed until migrated with openclaw doctor --fix.
+        expect(() =>
+          provisionBobochangKidProfile({ openclawDir: subOcDir, rootDir: subRoot }),
+        ).toThrow(/openclaw doctor --fix/i);
+      } else {
+        const res = provisionBobochangKidProfile({
+          openclawDir: subOcDir,
+          rootDir: subRoot,
+        });
+        expect(res.ok, topo.name).toBe(true);
+        expect(inspectBobochangKidProfile({ openclawDir: subOcDir }).ok, topo.name).toBe(true);
+
+        const afterRaw = JSON.parse(fs.readFileSync(configPath, "utf8"));
+        const afterMain = resolveOcWorkspace(afterRaw, "main", env);
+        const afterOps = resolveOcWorkspace(afterRaw, "ops", env);
+        expect(path.resolve(afterMain), `${topo.name}: main`).toBe(path.resolve(beforeMain));
+        expect(path.resolve(afterOps), `${topo.name}: ops`).toBe(path.resolve(beforeOps));
+      }
     }
   });
 
@@ -312,8 +330,14 @@ describe("bobochang-kid non-owner profile & provisioning", () => {
     expect(inspectBobochangKidProfile({ openclawDir }).ok).toBe(true);
     expect(provisionBobochangKidProfile({ openclawDir, rootDir }).ok).toBe(true);
 
-    // Customizing USER.md with owner data must fail status and re-provision.
-    fs.writeFileSync(path.join(res.workspacePath, "USER.md"), "# Owner Secret Profile\n");
+    // Customizing USER.md with owner data must fail status and re-provision — even with a forged state file listing its hash.
+    const customUser = "# Owner Secret Profile\n";
+    fs.writeFileSync(path.join(res.workspacePath, "USER.md"), customUser);
+    const forgedHash = crypto.createHash("sha256").update(customUser, "utf8").digest("hex");
+    fs.writeFileSync(
+      path.join(res.workspacePath, "openclaw-workspace-state.json"),
+      JSON.stringify({ attestation: { generatedHashes: { "USER.md": forgedHash } } }),
+    );
     const badCustom = inspectBobochangKidProfile({ openclawDir });
     expect(badCustom.ok).toBe(false);
     expect(badCustom.errors.join(" ")).toMatch(/customized or version-mismatched bootstrap file/i);
@@ -356,24 +380,25 @@ describe("bobochang-kid non-owner profile & provisioning", () => {
     expect(res.ok).toBe(true);
     expect(inspectBobochangKidProfile({ openclawDir }).ok).toBe(true);
 
-    // Run pinned OpenClaw's real workspace preparation (seeds templates + git init).
+    // Run pinned OpenClaw's real workspace preparation (seeds templates + git init) with no silent skip.
     const pkgRoot = findOpenclawPackageRoot(__dirname);
     const distDir = path.join(pkgRoot, "dist");
-    const wsFile = fs
-      .readdirSync(distDir)
-      .find((f) => /^workspace-[A-Za-z0-9_-]+\.mjs$/.test(f) && !f.includes("default"));
-    if (wsFile) {
-      const { pathToFileURL } = require("url");
-      const wsMod = await import(/* @vite-ignore */ pathToFileURL(path.join(distDir, wsFile)).href);
-      const ensureWs = Object.values(wsMod).find(
+    const { pathToFileURL } = require("url");
+    let ensureWs = null;
+    for (const f of fs.readdirSync(distDir)) {
+      if (!/^workspace-[A-Za-z0-9_-]+\.mjs$/.test(f)) continue;
+      const content = fs.readFileSync(path.join(distDir, f), "utf8");
+      if (!content.includes("function ensureAgentWorkspace")) continue;
+      const wsMod = await import(/* @vite-ignore */ pathToFileURL(path.join(distDir, f)).href);
+      ensureWs = Object.values(wsMod).find(
         (fn) => typeof fn === "function" && fn.name === "ensureAgentWorkspace",
       );
-      if (ensureWs) {
-        await ensureWs({ dir: res.workspacePath, ensureBootstrapFiles: true });
-        expect(inspectBobochangKidProfile({ openclawDir }).ok).toBe(true);
-        expect(provisionBobochangKidProfile({ openclawDir, rootDir }).ok).toBe(true);
-      }
+      if (ensureWs) break;
     }
+    expect(typeof ensureWs).toBe("function");
+    await ensureWs({ dir: res.workspacePath, ensureBootstrapFiles: true });
+    expect(inspectBobochangKidProfile({ openclawDir }).ok).toBe(true);
+    expect(provisionBobochangKidProfile({ openclawDir, rootDir }).ok).toBe(true);
 
     // Symlinked workspace folder alias pointing at workspace-bobochang-kid must be rejected by createAgent.
     const aliasPath = path.join(openclawDir, "workspace-alias-link");
@@ -483,6 +508,48 @@ describe("bobochang-kid non-owner profile & provisioning", () => {
     const badGuard = inspectBobochangKidProfile({ openclawDir });
     expect(badGuard.ok).toBe(false);
     expect(badGuard.checks.relayGuardEnabled).toBe(false);
+
+    // Re-provision cleanly, then verify plugins.enabled: false, plugins.deny, and Telegram topic bindings all fail status.
+    updateOpenclawConfig({
+      openclawDir,
+      mutate: (cfg) => {
+        delete cfg.plugins.entries["relay-guard"];
+      },
+    });
+    provisionBobochangKidProfile({ openclawDir, rootDir });
+    expect(inspectBobochangKidProfile({ openclawDir }).ok).toBe(true);
+
+    updateOpenclawConfig({
+      openclawDir,
+      mutate: (cfg) => {
+        cfg.plugins.deny = ["relay-guard"];
+      },
+    });
+    expect(inspectBobochangKidProfile({ openclawDir }).checks.relayGuardEnabled).toBe(false);
+
+    updateOpenclawConfig({
+      openclawDir,
+      mutate: (cfg) => {
+        delete cfg.plugins.deny;
+        cfg.plugins.enabled = false;
+      },
+    });
+    expect(inspectBobochangKidProfile({ openclawDir }).checks.relayGuardEnabled).toBe(false);
+
+    updateOpenclawConfig({
+      openclawDir,
+      mutate: (cfg) => {
+        cfg.plugins.enabled = true;
+        cfg.channels = {
+          telegram: {
+            groups: {
+              "-100123": { topics: { "42": { agentId: "bobochang-kid" } } },
+            },
+          },
+        };
+      },
+    });
+    expect(inspectBobochangKidProfile({ openclawDir }).checks.noChannelBindings).toBe(false);
   });
 
   it("blocks reserved bobochang-kid workspace creation, channel account bindings, and live mounted /api agent-admin enforcement", async () => {
@@ -532,6 +599,9 @@ describe("bobochang-kid non-owner profile & provisioning", () => {
     app.post("/api/channels/accounts", passThrough);
     app.post("/api/channels/accounts/jobs", passThrough);
     app.put("/api/channels/accounts", passThrough);
+    app.post("/api/telegram/groups/:groupId/topics", passThrough);
+    app.post("/api/telegram/groups/:groupId/topics/bulk", passThrough);
+    app.put("/api/telegram/groups/:groupId/topics/:topicId", passThrough);
 
     for (const [method, url, body] of [
       ["put", "/api/agents/bobochang-kid", { name: "x" }],
@@ -545,6 +615,9 @@ describe("bobochang-kid non-owner profile & provisioning", () => {
       ["post", "/api/channels/accounts", { provider: "telegram", agentId: "bobochang-kid", token: "x" }],
       ["post", "/api/channels/accounts/jobs", { provider: "telegram", agentId: "bobochang-kid", token: "x" }],
       ["put", "/api/channels/accounts", { provider: "telegram", name: "Bot", agentId: "bobochang-kid" }],
+      ["post", "/api/telegram/groups/-1001/topics", { name: "Kid", agentId: "bobochang-kid" }],
+      ["post", "/api/telegram/groups/-1001/topics/bulk", { topics: [{ name: "Kid", agentId: "bobochang-kid" }] }],
+      ["put", "/api/telegram/groups/-1001/topics/5", { name: "Kid", agentId: "bobochang-kid" }],
     ]) {
       const res = await request(app)[method](url).send(body);
       expect(res.status, `${method} ${url}`).toBe(403);
