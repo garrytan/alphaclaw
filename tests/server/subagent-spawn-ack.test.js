@@ -109,18 +109,22 @@ describe("subagent-ack plugin", () => {
     expect(lines[0]).not.toContain(kOwner);
   });
 
-  it("ignores nested subagent, cron, hook, doctor, relay-lane, and non-Telegram spawns", () => {
+  it("ignores nested subagent, cron, hook, doctor, heartbeat, synthetic, relay-lane, and non-Telegram spawns", () => {
     const { handlers, lines } = registerPlugin();
     lines.length = 0;
     const cases = [
-      [{ runId: "r1", requester: { channel: "telegram" } }, { requesterSessionKey: "agent:main:subagent:parent-1" }],
-      [{ runId: "r2", requester: { channel: "telegram" } }, { requesterSessionKey: "agent:main:cron:daily" }],
-      [{ runId: "r3", requester: { channel: "telegram" } }, { requesterSessionKey: "agent:main:hook:github" }],
-      [{ runId: "r4", requester: { channel: "telegram" } }, { requesterSessionKey: "agent:main:doctor:check" }],
-      [{ runId: "r5", requester: { channel: "telegram" } }, { requesterSessionKey: "agent:main:relay-capy:lane-1" }],
+      [{ runId: "r1", requester: { channel: "telegram", to: "telegram:" + kOwner } }, { requesterSessionKey: "agent:main:subagent:parent-1" }],
+      [{ runId: "r2", requester: { channel: "telegram", to: "telegram:" + kOwner } }, { requesterSessionKey: "agent:main:cron:daily" }],
+      [{ runId: "r3", requester: { channel: "telegram", to: "telegram:" + kOwner } }, { requesterSessionKey: "agent:main:hook:github" }],
+      [{ runId: "r4", requester: { channel: "telegram", to: "telegram:" + kOwner } }, { requesterSessionKey: "agent:main:doctor:check" }],
+      [{ runId: "r5", requester: { channel: "telegram", to: "telegram:" + kOwner } }, { requesterSessionKey: "agent:main:relay-capy:lane-1" }],
+      [{ runId: "r5b", requester: { channel: "telegram", to: "telegram:" + kOwner } }, { requesterSessionKey: "agent:main:main:heartbeat" }],
+      [{ runId: "r5c", requester: { channel: "telegram", to: "telegram:" + kOwner } }, { requesterSessionKey: "hook:gmail:abc" }],
+      [{ runId: "r5d", requester: { channel: "telegram", to: "telegram:" + kOwner } }, { requesterSessionKey: "node:worker:1" }],
+      [{ runId: "r5e", requester: { channel: "telegram", to: "telegram:" + kOwner } }, { requesterSessionKey: "acp-bridge:1" }],
       [{ runId: "r6", requester: { channel: "discord" } }, { requesterSessionKey: "agent:main:discord:channel:123" }],
       [{ runId: "r7", requester: { channel: "slack" } }, { requesterSessionKey: kTopicKey }],
-      [{ runId: "r8" }, { requesterSessionKey: "agent:main:main" }],
+      [{ runId: "r8", requester: { channel: "telegram" } }, { requesterSessionKey: "agent:main:main" }],
     ];
     for (const [event, ctx] of cases) handlers.subagent_spawned(event, ctx);
     expect(lines).toEqual([]);
@@ -364,14 +368,22 @@ describe("server/subagent-spawn-ack", () => {
     await ack.settled();
     expect(sendTelegram).toHaveBeenLastCalledWith({ accountId: "default", chatId: kGroup, threadId: "", text: kSingleSubagentAckText });
 
-    ack.observeGatewayOutput(spawnMarkerLine(kDmKey, "r-dm"));
+    ack.observeGatewayOutput(spawnMarkerLine(kDmKey, "r-dm", { chatId: kOwner, threadId: "", accountId: "default" }));
     fireNextTimer();
     await ack.settled();
     expect(sendTelegram).toHaveBeenLastCalledWith({ accountId: "default", chatId: kOwner, threadId: "", text: kSingleSubagentAckText });
 
-    rows = [{ key: kDmKey, deliveryContext: { channel: "telegram", to: "telegram:" + kStranger, accountId: "default" } }];
+    // A dst-less marker on a shared main session fails closed instead of
+    // reading mutable deliveryContext.
     clock += 20_000;
-    ack.observeGatewayOutput(spawnMarkerLine(kDmKey, "r-stranger"));
+    ack.observeGatewayOutput(spawnMarkerLine(kDmKey, "r-dm-no-dst"));
+    fireNextTimer();
+    await ack.settled();
+    expect(sendTelegram).toHaveBeenCalledTimes(2);
+
+    rows = [makeRow(kDmKey, { deliveryContext: { channel: "telegram", to: "telegram:" + kStranger, accountId: "default" } })];
+    clock += 20_000;
+    ack.observeGatewayOutput(spawnMarkerLine(kDmKey, "r-stranger", { chatId: kStranger, threadId: "", accountId: "default" }));
     fireNextTimer();
     await ack.settled();
     expect(sendTelegram).toHaveBeenCalledTimes(2);
