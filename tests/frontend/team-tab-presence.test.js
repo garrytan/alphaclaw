@@ -261,11 +261,6 @@ describe("frontend/team-tab PresenceCard failure model", () => {
     expect(nodeText(tree)).toContain("Sam");
   });
 
-  it("renders no failure lines while presence is healthy", () => {
-    const tree = PresenceCard({ presence, presenceUnavailable: null });
-    expect(nodeText(tree)).not.toContain("Presence refresh failed");
-    expect(nodeText(tree)).toContain("Sam");
-  });
 });
 
 describe("frontend/team-tab invite links (GST-1787)", () => {

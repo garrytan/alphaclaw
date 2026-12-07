@@ -30,10 +30,6 @@ describe("frontend/store-availability recheck timer", () => {
     vi.useRealTimers();
   });
 
-  it("is a ~30 s bound: short enough to clear a transient failure on its own, long enough never to look like polling", () => {
-    expect(kStoreUnavailableRecheckMs).toBe(30000);
-  });
-
   it("arms exactly ONE timer per site: a second arm while one is pending is a no-op", () => {
     const ref = { current: null };
     const recheck = vi.fn();

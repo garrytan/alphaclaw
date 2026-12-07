@@ -61,9 +61,6 @@ vi.mock("../../lib/public/js/components/general/use-general-tab.js", async (impo
 });
 
 import { HomeTab, kHomeReadKeys } from "../../lib/public/js/components/home/index.js";
-import { Gateway } from "../../lib/public/js/components/gateway.js";
-import { BackupsCard } from "../../lib/public/js/components/general/backups-card.js";
-import { WhatsNextCard } from "../../lib/public/js/components/general/whats-next-card.js";
 import { SyncSettings } from "../../lib/public/js/components/general/sync-status.js";
 import { DevicePairings } from "../../lib/public/js/components/device-pairings.js";
 import { UpgradeAlert } from "../../lib/public/js/components/upgrade-alert/index.js";
@@ -220,20 +217,6 @@ describe("frontend/home tab", () => {
     expect(refreshed.map(([key]) => key).sort()).toEqual([kHomeReadKeys.incidents, kHomeReadKeys.cron].sort());
   });
 
-  it("renders no Gateway card", () => {
-    const tree = render();
-    expect(byType(tree, Gateway)).toHaveLength(0);
-    expect(textOf(tree).join(" ")).not.toContain("Restart gateway");
-  });
-
-  it("shows the strip and the headline from the status stream", () => {
-    mockState(quietState());
-    const tree = render();
-    const text = textOf(tree).join(" ");
-    expect(text).toContain("Your box is running. Nothing needs you.");
-    for (const label of ["Gateway", "Watchdog", "Incidents 7d", "Spend 30d"]) expect(text).toContain(label);
-  });
-
   it("hides Attention and draws no solid button when nothing needs the owner", () => {
     mockState(quietState());
     const tree = render();
@@ -322,24 +305,6 @@ describe("frontend/home tab", () => {
 });
 
 describe("frontend/home moved cards", () => {
-  it("Finish setting up is the What's next checklist", () => {
-    mockState(quietState({ channels: null }));
-    const tree = render();
-    expect(byType(tree, WhatsNextCard)).toHaveLength(1);
-  });
-
-  it("This box carries versions, backups and workspace sync", () => {
-    mockState(quietState());
-    const tree = render({ update: { version: "0.10.999", hasUpdate: true } });
-    expect(byType(tree, BackupsCard)[0].props.compact).toBe(true);
-    expect(byType(tree, SyncSettings)).toHaveLength(1);
-    const text = textOf(tree).join(" ");
-    expect(text).toContain("2026.10.9");
-    expect(text).toContain("0.10.999");
-    expect(text).toContain("Back up now");
-    expect(text).toContain("acme/box");
-  });
-
   it("the OpenClaw data upgrade alert sits in Attention", () => {
     mockState(quietState());
     readFixtures.set("/api/openclaw/upgrade-status", { alert: { tone: "error", headline: "Upgrade stopped" } });

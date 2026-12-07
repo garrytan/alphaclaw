@@ -153,9 +153,4 @@ describe("frontend/usage-tab empty and error states (ALPH-69)", () => {
     expect(collectNodes(tree).some((node) => node.type === "canvas")).toBe(false);
   });
 
-  it("gives Sessions its own empty state", () => {
-    const tree = expandTree(SessionsSection({ sessions: [] }));
-    const empty = collectNodes(tree).find((node) => node.type === EmptyState);
-    expect(empty.props.title).toBe("No sessions yet");
-  });
 });

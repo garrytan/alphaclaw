@@ -787,7 +787,7 @@ describe("server/routes/proxy gateway passthrough body handling", () => {
   });
 
   describe("enforceProxiedBodyLimit (unit)", () => {
-    const { enforceProxiedBodyLimit, kProxiedBodyMaxBytes } = __testing;
+    const { enforceProxiedBodyLimit } = __testing;
 
     const createFakeReq = (headers = {}) => {
       const req = new EventEmitter();
@@ -803,10 +803,6 @@ describe("server/routes/proxy gateway passthrough body handling", () => {
       res.json = vi.fn(() => res);
       return res;
     };
-
-    it("exports the 50MB cap", () => {
-      expect(kProxiedBodyMaxBytes).toBe(50 * 1024 * 1024);
-    });
 
     it("413s immediately when the declared Content-Length exceeds the cap", () => {
       const req = createFakeReq({ "content-length": "11" });

@@ -58,22 +58,6 @@ const surfaces = (vars) => {
 const kTones = ["ok", "warn", "bad", "accent", "neutral"];
 
 describe("frontend/design tokens", () => {
-  it("defines every tone, type, spacing, radius and layout token in the dark theme", () => {
-    for (const tone of kTones) {
-      for (const suffix of ["", "-bg", "-border"]) expect(kDark[`--tone-${tone}${suffix}`]).toBeTruthy();
-    }
-    for (const name of ["caption", "small", "copy", "heading", "stat", "title"]) {
-      expect(kDark[`--font-size-${name}`]).toMatch(/^\d+px$/);
-    }
-    expect(["1", "2", "3", "4", "6", "8"].map((n) => kDark[`--space-${n}`])).toEqual([
-      "4px", "8px", "12px", "16px", "24px", "32px",
-    ]);
-    expect([kDark["--radius-control"], kDark["--radius-card"]]).toEqual(["6px", "10px"]);
-    expect(kDark["--layout-sidebar"]).toBe("248px");
-    expect(kDark["--layout-content-max"]).toBe("1120px");
-    expect(kDark["--layout-gutter"]).toBe("40px");
-  });
-
   it("defines a focus ring at 3:1 or better on every surface in both themes", () => {
     for (const vars of [kDark, kLight]) {
       const ring = color(vars, "--focus-ring");
@@ -89,12 +73,6 @@ describe("frontend/design tokens", () => {
     expect(rule).toBeTruthy();
     for (const selector of ["a[href]", "button", '[role="tab"]', "input", "select", "textarea"]) {
       expect(rule[1]).toContain(selector);
-    }
-  });
-
-  it("gives the light theme its own tone colours", () => {
-    for (const tone of ["ok", "warn", "bad", "accent"]) {
-      expect(readBlocks('[data-theme="light"]')[`--tone-${tone}`]).toBeTruthy();
     }
   });
 
@@ -145,9 +123,4 @@ describe("frontend/design tokens", () => {
     }
   });
 
-  it("styles every ActionButton tone class in theme.css", () => {
-    for (const cls of ["ac-btn-cyan", "ac-btn-secondary", "ac-btn-green", "ac-btn-danger", "ac-btn-ghost", "ac-btn-neutral", "ac-btn-warning"]) {
-      expect(css).toMatch(new RegExp(`^\\.${cls} \\{`, "m"));
-    }
-  });
 });

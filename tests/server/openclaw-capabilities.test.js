@@ -5,30 +5,6 @@ const {
 } = require("../../lib/server/openclaw-capabilities");
 
 describe("server/openclaw-capabilities pinned answers", () => {
-  it("getAll answers the pinned constants for every key", async () => {
-    const caps = createOpenclawCapabilities();
-    expect(await caps.getAll()).toEqual({
-      restartHandoff: { supported: true, protocolVersion: 1, consume: true },
-      databasePreflight: true,
-      backupSqlite: true,
-      secretsStore: true,
-      updateRepair: true,
-      execApprovalsCli: true,
-      execApprovalsSqlite: "sqlite",
-      buzzChannel: true,
-      clickclackGuidedSetup: true,
-      trustedProxyTeam: true,
-    });
-    expect([...kCapabilityKeys].sort()).toEqual(Object.keys(kPinnedCapabilities).sort());
-  });
-
-  it("get answers each key from the same constants", async () => {
-    const caps = createOpenclawCapabilities();
-    for (const key of kCapabilityKeys) {
-      expect(await caps.get(key)).toEqual(kPinnedCapabilities[key]);
-    }
-  });
-
   it("getAll hands out a copy, so a caller cannot change the constants", async () => {
     const caps = createOpenclawCapabilities();
     const first = await caps.getAll();

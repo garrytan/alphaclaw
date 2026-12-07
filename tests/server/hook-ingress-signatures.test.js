@@ -75,13 +75,6 @@ const agentphoneHeaders = ({ secret = kAgentphoneSecret, ts = String(kNowSec), b
 const verify = (overrides) =>
   verifySignedDelivery({ rawBody: kBody, nowMs: kNowMs, toleranceMs: kToleranceMs, ...overrides });
 
-describe("kSignedPresets", () => {
-  it("lists the five presets and is frozen", () => {
-    expect(kSignedPresets).toEqual(["standard_webhooks", "circleback", "quo", "verkada", "agentphone"]);
-    expect(Object.isFrozen(kSignedPresets)).toBe(true);
-  });
-});
-
 describe("standard_webhooks", () => {
   const kSpecKeyText = "MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
   const kSpecMsgId = "msg_p5jXN8AQM9LWM0D4loKWxJek";

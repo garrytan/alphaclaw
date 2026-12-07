@@ -103,13 +103,6 @@ describe("boot-report: writer construction", () => {
     expect(() => createBootReportWriter({ managedDir: mkTemp(), bootId: "" })).toThrow(/bootId/);
   });
 
-  it("exposes the paths under the managed dir with the kName constants", () => {
-    const managedDir = path.join(mkTemp(), ".alphaclaw");
-    const writer = createBootReportWriter({ managedDir, bootId: kBootId, logger: { warn: vi.fn() } });
-    expect(writer.reportPath).toBe(path.join(managedDir, kBootReportFileName));
-    expect(writer.incidentPath).toBe(path.join(managedDir, kBootReportIncidentFileName));
-    expect(writer.bootId).toBe(kBootId);
-  });
 });
 
 describe("boot-report: writeBinPhase + ring rotation", () => {

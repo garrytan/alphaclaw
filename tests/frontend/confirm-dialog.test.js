@@ -40,16 +40,6 @@ describe("frontend/confirm dialog on ModalShell", () => {
     expect(ConfirmDialog({})).toBe(null);
   });
 
-  it("keeps the defaults of the old API", () => {
-    const tree = ConfirmDialog({ visible: true });
-    const text = collect(tree).flatMap((node) => [].concat(node.props?.children ?? []))
-      .filter((child) => typeof child === "string").join(" ");
-    expect(text).toContain("Confirm action");
-    expect(text).toContain("Are you sure you want to continue?");
-    expect(buttons(tree).map((button) => button.props.idleLabel)).toEqual(["Cancel", "Confirm"]);
-    expect(buttons(tree)[1].props.loadingLabel).toBe("Working…");
-  });
-
   it("wires message, details, labels, loading and disabled state", () => {
     const onConfirm = vi.fn();
     const onCancel = vi.fn();
@@ -90,9 +80,4 @@ describe("frontend/confirm dialog on ModalShell", () => {
     expect(toneOf(undefined)).toBe("primary");
   });
 
-  it("stays centred and scrolls inside a short viewport", () => {
-    const tree = ConfirmDialog({ visible: true });
-    expect(tree.props.panelClassName).toContain("my-auto");
-    expect(tree.props.panelClassName).toContain("max-h-[calc(100dvh-2rem)] overflow-y-auto");
-  });
 });
