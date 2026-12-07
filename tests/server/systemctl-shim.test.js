@@ -179,6 +179,7 @@ describe("lib/scripts/systemctl unit scoping", () => {
       ["--user", "list-units", "--all", "--type=service", "--plain", "--no-legend"],
       ["--user", "list-unit-files", "--type=service"],
       ["--user", "show-environment"],
+      ["--user", "show", "openclaw-gateway.service", "--no-page", "--property", "LoadState"],
     ]) {
       const roRes = run(roArgs);
       expect(roRes.result.status, `args=${roArgs.join(" ")}`).toBe(0);

@@ -27,7 +27,7 @@ const createHarness = ({
   classifyGatewayCrash = null,
   discoverServingIdentity = null,
   readLaunchGeneration = null,
-  probeGatewayHealth = null,
+  resolveGatewayHealthUrl = null,
   readMemorySample = null,
 } = {}) => {
   process.env.WATCHDOG_AUTO_REPAIR = "false";
@@ -50,7 +50,7 @@ const createHarness = ({
     classifyGatewayCrash,
     ...(discoverServingIdentity ? { discoverServingIdentity } : {}),
     ...(readLaunchGeneration ? { readLaunchGeneration } : {}),
-    ...(probeGatewayHealth ? { probeGatewayHealth } : {}),
+    ...(resolveGatewayHealthUrl ? { resolveGatewayHealthUrl } : {}),
     ...(readMemorySample ? { readMemorySample } : {}),
   });
   return { watchdog, insertWatchdogEvent, notifier };
@@ -520,21 +520,29 @@ describe("server/watchdog autotune OOM classification", () => {
     // and readable (5) when the first /health probe observes the pending launcher
     // BEFORE stdout logs "http server listening" (onGatewayLaunch).
     let oomCount = null;
+    const discoverServingIdentity = vi.fn(() => ({
+      rootPid: 4242,
+      workerPid: 4243,
+      workerVerified: true,
+      startTicks: 100,
+    }));
+    vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ ok: true, status: "live", readinessStatus: "starting" }),
+    });
     const { watchdog, insertWatchdogEvent, notifier } = createHarness({
       readOomKillCount: () => oomCount,
       classifyGatewayCrash,
       readLaunchGeneration: () => 1,
-      discoverServingIdentity: () => ({ rootPid: 4242, workerPid: 4243, workerVerified: true, startTicks: 100 }),
-      probeGatewayHealth: async () => ({
-        ok: true,
-        status: 200,
-        body: JSON.stringify({ ok: true, status: "live", readinessStatus: "starting" }),
-      }),
+      resolveGatewayHealthUrl: () => "http://127.0.0.1:18789/health",
+      discoverServingIdentity,
     });
     watchdog.start({ child: { pid: 4242 } });
     try {
       oomCount = 5;
       await watchdog.runHealthCheck({ source: "health_poll" });
+      expect(discoverServingIdentity).toHaveBeenCalled();
       // Later stdout "listening on" hits onGatewayLaunch's idempotent branch:
       watchdog.onGatewayLaunch({ pid: 4242, workerPid: 4243, workerVerified: true, generation: 1 });
 
@@ -652,5 +660,56 @@ describe("server/watchdog autotune OOM classification", () => {
     const message = notifier.notify.mock.calls.map(([m]) => m).find((m) => m.includes("force-killed"));
     expect(message).toContain("commonly the kernel OOM killer");
     expect(message).not.toContain("more likely an external SIGKILL");
+  });
+
+  it("clears a prior generation's oomKillAtLaunch when /health observes a new gateway identity while the counter is unreadable", async () => {
+    const { classifyGatewayCrash } = require("../../lib/server/gateway-crash-cause");
+    let oomCount = 3;
+    const discoverServingIdentity = vi.fn(() => ({
+      rootPid: 5151,
+      workerPid: 5152,
+      workerVerified: true,
+      startTicks: 200,
+    }));
+    vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ ok: true, status: "live", readinessStatus: "starting" }),
+    });
+    const { watchdog, insertWatchdogEvent } = createHarness({
+      readOomKillCount: () => oomCount,
+      classifyGatewayCrash,
+      readLaunchGeneration: () => 2,
+      resolveGatewayHealthUrl: () => "http://127.0.0.1:18789/health",
+      discoverServingIdentity,
+    });
+    // Generation 1 had baseline 3; then start() arms generation 2 while counter is transiently unreadable.
+    watchdog.onGatewayLaunch({ pid: 4242, generation: 1 });
+    oomCount = null;
+    watchdog.start({ child: { pid: 5151 } });
+    try {
+      await watchdog.runHealthCheck({ source: "health_poll" });
+      expect(discoverServingIdentity).toHaveBeenCalled();
+      // Counter later reads 4 (a pre-gen-2 OOM) when gen 2 is externally SIGKILLed:
+      // baseline must have been cleared to null on gen 2 identity change (so kernelOomKill is null, not true).
+      oomCount = 4;
+      watchdog.onGatewayExit({
+        code: null,
+        signal: "SIGKILL",
+        expectedExit: false,
+        stderrTail: [],
+        pid: 5151,
+        generation: 2,
+      });
+      await flush();
+
+      expect(autotuneEvents(insertWatchdogEvent)).toEqual([
+        expect.objectContaining({
+          details: expect.objectContaining({ kind: "container_oom", kernelOomKill: null }),
+        }),
+      ]);
+    } finally {
+      watchdog.stop();
+    }
   });
 });

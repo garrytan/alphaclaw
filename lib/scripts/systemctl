@@ -62,7 +62,7 @@ for arg in "$@"; do
         QUIET=1
         continue
         ;;
-      --user|--system|--no-pager|--no-block|--now|--runtime|--full|-l|--force|-f|--all|-a|--plain|--no-legend|--value)
+      --user|--system|--no-pager|--no-page|--no-block|--now|--runtime|--full|-l|--force|-f|--all|-a|--plain|--no-legend|--value)
         continue
         ;;
       -p|--property|-t|--type|-n|--lines|-o|--output|--state)

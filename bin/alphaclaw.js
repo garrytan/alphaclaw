@@ -1668,20 +1668,51 @@ if (fs.existsSync(path.join(openclawDir, ".git"))) {
 }
 
 // ---------------------------------------------------------------------------
-// 12. Install systemctl shim if in Docker (no real systemd)
+// 12. Install or refresh systemctl shim if in Docker (no real systemd)
 // ---------------------------------------------------------------------------
 
-try {
-  execSync("command -v systemctl", { stdio: "ignore" });
-} catch {
+{
+  const kSystemctlShimMarker = "# systemctl shim for Docker";
   const shimSrc = path.join(__dirname, "..", "lib", "scripts", "systemctl");
   const shimDest = path.join(hostBinDir, "systemctl");
+  let existingSystemctl = null;
   try {
-    fs.copyFileSync(shimSrc, shimDest);
-    fs.chmodSync(shimDest, 0o755);
-    console.log("[alphaclaw] systemctl shim installed");
-  } catch (e) {
-    console.log(`[alphaclaw] systemctl shim skipped: ${e.message}`);
+    const resolved = String(
+      execSync("command -v systemctl", { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }) || "",
+    ).trim();
+    existingSystemctl = resolved || null;
+  } catch {
+    existingSystemctl = null;
+  }
+  if (!existingSystemctl) {
+    try {
+      fs.copyFileSync(shimSrc, shimDest);
+      fs.chmodSync(shimDest, 0o755);
+      console.log("[alphaclaw] systemctl shim installed");
+    } catch (e) {
+      console.log(`[alphaclaw] systemctl shim skipped: ${e.message}`);
+    }
+  } else {
+    // Refresh an existing AlphaClaw-owned shim in place on upgrade without
+    // ever overwriting a native systemd binary, symlink, or operator script.
+    try {
+      const stat = fs.lstatSync(existingSystemctl);
+      if (stat.isFile() && stat.size < 65536) {
+        const current = fs.readFileSync(existingSystemctl, "utf8");
+        const desired = fs.readFileSync(shimSrc, "utf8");
+        if (
+          current.startsWith("#!/bin/bash\n") &&
+          current.includes(kSystemctlShimMarker) &&
+          current !== desired
+        ) {
+          fs.copyFileSync(shimSrc, existingSystemctl);
+          fs.chmodSync(existingSystemctl, 0o755);
+          console.log("[alphaclaw] systemctl shim updated");
+        }
+      }
+    } catch (e) {
+      console.log(`[alphaclaw] systemctl shim update skipped: ${e.message}`);
+    }
   }
 }
 

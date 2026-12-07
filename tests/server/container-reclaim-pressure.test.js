@@ -213,6 +213,15 @@ describe("container pressure ignores reclaimable page cache and needs reclaim ev
     expect(readCgroupOomKillCount()).toBe(0);
   });
 
+  it("readCgroupOomKillCount returns null instead of falling back to an ancestor when leaf memory.events is unreadable", () => {
+    mockCgroup({
+      "/proc/self/cgroup": "0::/system.slice/app.service/work\n",
+      "/proc/self/mountinfo": "30 23 0:25 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n",
+      "/sys/fs/cgroup/system.slice/app.service/memory.events": "low 0\nhigh 0\nmax 1\noom 2\noom_kill 5\n",
+    });
+    expect(readCgroupOomKillCount()).toBeNull();
+  });
+
   it("applies the tighter of leaf cpuset and ancestor cpu.max quota", () => {
     const { getAllocatedCpuInfo } = require("../../lib/server/system-resources");
     mockCgroup({
