@@ -1668,20 +1668,72 @@ if (fs.existsSync(path.join(openclawDir, ".git"))) {
 }
 
 // ---------------------------------------------------------------------------
-// 12. Install systemctl shim if in Docker (no real systemd)
+// 12. Install or refresh systemctl shim if in Docker (no real systemd)
 // ---------------------------------------------------------------------------
 
-try {
-  execSync("command -v systemctl", { stdio: "ignore" });
-} catch {
+{
+  const kSystemctlShimMarker = "# systemctl shim for Docker";
   const shimSrc = path.join(__dirname, "..", "lib", "scripts", "systemctl");
   const shimDest = path.join(hostBinDir, "systemctl");
+  let existingSystemctl = null;
   try {
-    fs.copyFileSync(shimSrc, shimDest);
-    fs.chmodSync(shimDest, 0o755);
-    console.log("[alphaclaw] systemctl shim installed");
-  } catch (e) {
-    console.log(`[alphaclaw] systemctl shim skipped: ${e.message}`);
+    const resolved = String(
+      execSync("command -v systemctl", { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }) || "",
+    ).trim();
+    existingSystemctl = resolved || null;
+  } catch {
+    existingSystemctl = null;
+  }
+  if (!existingSystemctl) {
+    try {
+      fs.copyFileSync(shimSrc, shimDest);
+      fs.chmodSync(shimDest, 0o755);
+      console.log("[alphaclaw] systemctl shim installed");
+    } catch (e) {
+      console.log(`[alphaclaw] systemctl shim skipped: ${e.message}`);
+    }
+  } else {
+    // Refresh an existing AlphaClaw-owned shim in place on upgrade without
+    // ever overwriting a native systemd binary, symlink, or operator script.
+    // Open with O_NOFOLLOW and validate, read, write, and chmod on the single
+    // file descriptor so a concurrent rename/symlink swap cannot redirect it.
+    try {
+      const nofollow = fs.constants.O_NOFOLLOW || 0;
+      const fd = fs.openSync(existingSystemctl, fs.constants.O_RDWR | nofollow);
+      try {
+        const stat = fs.fstatSync(fd);
+        if (stat.isFile() && stat.size < 65536) {
+          const buf = Buffer.alloc(stat.size);
+          let bytesRead = 0;
+          while (bytesRead < stat.size) {
+            const n = fs.readSync(fd, buf, bytesRead, stat.size - bytesRead, bytesRead);
+            if (n <= 0) break;
+            bytesRead += n;
+          }
+          const current = buf.subarray(0, bytesRead).toString("utf8");
+          const desired = fs.readFileSync(shimSrc, "utf8");
+          if (
+            current.startsWith("#!/bin/bash\n") &&
+            current.includes(kSystemctlShimMarker) &&
+            current !== desired
+          ) {
+            const desiredBuf = Buffer.from(desired, "utf8");
+            fs.ftruncateSync(fd, 0);
+            for (let off = 0; off < desiredBuf.length; ) {
+              const n = fs.writeSync(fd, desiredBuf, off, desiredBuf.length - off, off);
+              if (n <= 0) throw new Error("short write refreshing systemctl shim");
+              off += n;
+            }
+            fs.fchmodSync(fd, 0o755);
+            console.log("[alphaclaw] systemctl shim updated");
+          }
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch (e) {
+      console.log(`[alphaclaw] systemctl shim update skipped: ${e.message}`);
+    }
   }
 }
 

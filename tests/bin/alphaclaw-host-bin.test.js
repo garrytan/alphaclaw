@@ -52,7 +52,13 @@ for (const op of ["writeFileSync", "copyFileSync", "chmodSync", "unlinkSync", "r
 }
 childProcess.execSync = (command) => {
   const cmd = String(command || "");
-  if (cmd === "command -v systemctl" || cmd === "command -v gog") throw new Error("not installed");
+  if (cmd === "command -v systemctl") {
+    if (process.env.ALPHACLAW_TEST_EXISTING_SYSTEMCTL) {
+      return process.env.ALPHACLAW_TEST_EXISTING_SYSTEMCTL;
+    }
+    throw new Error("not installed");
+  }
+  if (cmd === "command -v gog") throw new Error("not installed");
   return "";
 };
 const realExecFileSync = childProcess.execFileSync;
@@ -82,7 +88,7 @@ Module._load = function patchedLoad(request, parent) {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  const boot = ({ uid, gitShimPath } = {}) => {
+  const boot = ({ uid, gitShimPath, existingSystemctl } = {}) => {
     const env = {
       ...process.env,
       SETUP_PASSWORD: "test-password",
@@ -101,6 +107,7 @@ Module._load = function patchedLoad(request, parent) {
     delete env.GITHUB_WORKSPACE_REPO;
     if (uid !== undefined) env.ALPHACLAW_TEST_UID = String(uid);
     if (gitShimPath) env.ALPHACLAW_GIT_SHIM_PATH = gitShimPath;
+    if (existingSystemctl) env.ALPHACLAW_TEST_EXISTING_SYSTEMCTL = existingSystemctl;
     const output = execSync(`node "${binPath}" start`, { stdio: "pipe", encoding: "utf8", env });
     return { output, captured: JSON.parse(fs.readFileSync(capturePath, "utf8")) };
   };
@@ -192,5 +199,41 @@ Module._load = function patchedLoad(request, parent) {
       "copyFileSync /usr/local/bin/gog",
     ]));
     expect(fs.existsSync(path.join(rootDir, "bin"))).toBe(false);
+  });
+
+  it("refreshes an older AlphaClaw-owned systemctl shim in place on upgrade without overwriting non-AlphaClaw binaries", () => {
+    if (typeof process.getuid === "function" && process.getuid() === 0) return;
+    const managedBin = path.join(rootDir, "bin");
+    fs.mkdirSync(managedBin, { recursive: true });
+    const shimPath = path.join(managedBin, "systemctl");
+    fs.writeFileSync(
+      shimPath,
+      "#!/bin/bash\n# systemctl shim for Docker (old unit-blind copy)\necho old\n",
+      { mode: 0o755 },
+    );
+
+    const { output } = boot({ existingSystemctl: shimPath });
+    expect(output).toContain("[alphaclaw] systemctl shim updated");
+    const refreshed = fs.readFileSync(shimPath, "utf8");
+    expect(refreshed).toContain("is_gateway_unit()");
+    expect(refreshed).not.toContain("old unit-blind copy");
+
+    // An operator-authored or native systemctl without AlphaClaw's marker is untouched.
+    const operatorScript = path.join(tmpDir, "operator-systemctl");
+    const operatorBody = "#!/bin/bash\n# custom operator wrapper\nexit 0\n";
+    fs.writeFileSync(operatorScript, operatorBody, { mode: 0o755 });
+    const { output: opOutput } = boot({ existingSystemctl: operatorScript });
+    expect(opOutput).not.toContain("[alphaclaw] systemctl shim updated");
+    expect(fs.readFileSync(operatorScript, "utf8")).toBe(operatorBody);
+
+    // A symlink pointing to an old-looking file is rejected via O_NOFOLLOW (never overwrites target).
+    const symlinkTarget = path.join(tmpDir, "symlink-target");
+    const targetBody = "#!/bin/bash\n# systemctl shim for Docker (symlink target)\n";
+    fs.writeFileSync(symlinkTarget, targetBody, { mode: 0o755 });
+    const symlinkPath = path.join(tmpDir, "symlink-systemctl");
+    fs.symlinkSync(symlinkTarget, symlinkPath);
+    const { output: symOutput } = boot({ existingSystemctl: symlinkPath });
+    expect(symOutput).not.toContain("[alphaclaw] systemctl shim updated");
+    expect(fs.readFileSync(symlinkTarget, "utf8")).toBe(targetBody);
   });
 });

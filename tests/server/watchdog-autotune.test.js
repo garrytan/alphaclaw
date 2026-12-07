@@ -21,7 +21,15 @@ const {
 
 const kMb = 1024 * 1024;
 
-const createHarness = ({ gatewayLifecycleLock = null, readOomKillCount = null, classifyGatewayCrash = null } = {}) => {
+const createHarness = ({
+  gatewayLifecycleLock = null,
+  readOomKillCount = null,
+  classifyGatewayCrash = null,
+  discoverServingIdentity = null,
+  readLaunchGeneration = null,
+  resolveGatewayHealthUrl = null,
+  readMemorySample = null,
+} = {}) => {
   process.env.WATCHDOG_AUTO_REPAIR = "false";
   process.env.WATCHDOG_NOTIFICATIONS_DISABLED = "false";
   const insertWatchdogEvent = vi.fn();
@@ -40,6 +48,10 @@ const createHarness = ({ gatewayLifecycleLock = null, readOomKillCount = null, c
     sleepImpl: () => Promise.resolve(),
     readOomKillCount,
     classifyGatewayCrash,
+    ...(discoverServingIdentity ? { discoverServingIdentity } : {}),
+    ...(readLaunchGeneration ? { readLaunchGeneration } : {}),
+    ...(resolveGatewayHealthUrl ? { resolveGatewayHealthUrl } : {}),
+    ...(readMemorySample ? { readMemorySample } : {}),
   });
   return { watchdog, insertWatchdogEvent, notifier };
 };
@@ -421,5 +433,283 @@ describe("server/watchdog autotune OOM classification", () => {
     });
     await flush();
     expect(autotuneEvents(insertWatchdogEvent)).toHaveLength(0);
+  });
+
+  it("treats cgroup oom_kill=0 at exit as outside_signal even when no prior onGatewayLaunch recorded a baseline", async () => {
+    const { classifyGatewayCrash } = require("../../lib/server/gateway-crash-cause");
+    const { watchdog, insertWatchdogEvent, notifier } = createHarness({
+      readOomKillCount: () => 0,
+      classifyGatewayCrash,
+    });
+    watchdog.onGatewayExit({
+      code: null,
+      signal: "SIGKILL",
+      expectedExit: false,
+      stderrTail: [],
+      pid: 4242,
+      generation: 1,
+    });
+    await flush();
+
+    expect(autotuneEvents(insertWatchdogEvent).map((event) => event.details.kind)).toEqual(["outside_signal"]);
+    const messages = notifier.notify.mock.calls.map(([m]) => m).join("\n");
+    expect(messages).not.toMatch(/OOM killer|raising the gateway heap/);
+    const causes = insertWatchdogEvent.mock.calls.map(([event]) => event.details?.cause).filter(Boolean);
+    expect(causes).toContain("killed_by_signal");
+    expect(causes).not.toContain("oom");
+  });
+
+  it("seeds the cgroup oom_kill baseline on watchdog.start() so a SIGKILL before onGatewayLaunch with unchanged non-zero oom_kill stays outside_signal", async () => {
+    const { classifyGatewayCrash } = require("../../lib/server/gateway-crash-cause");
+    const { watchdog, insertWatchdogEvent, notifier } = createHarness({
+      readOomKillCount: () => 7,
+      classifyGatewayCrash,
+    });
+    watchdog.start();
+    try {
+      watchdog.onGatewayExit({
+        code: null,
+        signal: "SIGKILL",
+        expectedExit: false,
+        stderrTail: [],
+        pid: 4242,
+        generation: 1,
+      });
+      await flush();
+
+      expect(autotuneEvents(insertWatchdogEvent).map((event) => event.details.kind)).toEqual(["outside_signal"]);
+      const messages = notifier.notify.mock.calls.map(([m]) => m).join("\n");
+      expect(messages).not.toMatch(/OOM killer|raising the gateway heap/);
+      const causes = insertWatchdogEvent.mock.calls.map(([event]) => event.details?.cause).filter(Boolean);
+      expect(causes).toContain("killed_by_signal");
+      expect(causes).not.toContain("oom");
+    } finally {
+      watchdog.stop();
+    }
+  });
+
+  it("clears oomKillAtLaunch on an unreadable exit so a pre-launch OOM rise is never attributed to the next generation", async () => {
+    const { classifyGatewayCrash } = require("../../lib/server/gateway-crash-cause");
+    let reading = 3;
+    const { watchdog, insertWatchdogEvent } = createHarness({
+      readOomKillCount: () => reading,
+      classifyGatewayCrash,
+    });
+    watchdog.onGatewayLaunch({ pid: 4242, generation: 1 });
+    reading = null;
+    watchdog.onGatewayExit({ code: 0, expectedExit: true, stderrTail: [], pid: 4242, generation: 1 });
+    await flush();
+    insertWatchdogEvent.mockClear();
+
+    // Counter rose before gen 2 served, then gen 2 was externally killed before onGatewayLaunch:
+    // must NOT falsely assert kernelOomKill === true by comparing against gen 1's stale baseline.
+    reading = 4;
+    watchdog.onGatewayExit({ code: null, signal: "SIGKILL", expectedExit: false, stderrTail: [], pid: 4343, generation: 2 });
+    await flush();
+
+    expect(autotuneEvents(insertWatchdogEvent)).toEqual([
+      expect.objectContaining({
+        details: expect.objectContaining({ kind: "container_oom", kernelOomKill: null }),
+      }),
+    ]);
+  });
+
+  it("captures oomKillAtLaunch when /health observes serving identity before onGatewayLaunch (boot race)", async () => {
+    const { classifyGatewayCrash } = require("../../lib/server/gateway-crash-cause");
+    // Simulate startup where the cgroup counter is temporarily null during start()
+    // and readable (5) when the first /health probe observes the pending launcher
+    // BEFORE stdout logs "http server listening" (onGatewayLaunch).
+    let oomCount = null;
+    const discoverServingIdentity = vi.fn(() => ({
+      rootPid: 4242,
+      workerPid: 4243,
+      workerVerified: true,
+      startTicks: 100,
+    }));
+    vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ ok: true, status: "live", readinessStatus: "starting" }),
+    });
+    const { watchdog, insertWatchdogEvent, notifier } = createHarness({
+      readOomKillCount: () => oomCount,
+      classifyGatewayCrash,
+      readLaunchGeneration: () => 1,
+      resolveGatewayHealthUrl: () => "http://127.0.0.1:18789/health",
+      discoverServingIdentity,
+    });
+    watchdog.start({ child: { pid: 4242 } });
+    try {
+      oomCount = 5;
+      await watchdog.runHealthCheck({ source: "health_poll" });
+      expect(discoverServingIdentity).toHaveBeenCalled();
+      // Later stdout "listening on" hits onGatewayLaunch's idempotent branch:
+      watchdog.onGatewayLaunch({ pid: 4242, workerPid: 4243, workerVerified: true, generation: 1 });
+
+      // External SIGKILL with oom_kill unchanged at 5 -> must classify as outside_signal, NOT container_oom.
+      watchdog.onGatewayExit({
+        code: null,
+        signal: "SIGKILL",
+        expectedExit: false,
+        stderrTail: [],
+        pid: 4242,
+        generation: 1,
+      });
+      await flush();
+
+      expect(autotuneEvents(insertWatchdogEvent).map((event) => event.details.kind)).toEqual(["outside_signal"]);
+      const messages = notifier.notify.mock.calls.map(([m]) => m).join("\n");
+      expect(messages).not.toMatch(/OOM killer|raising the gateway heap/);
+      const causes = insertWatchdogEvent.mock.calls.map(([event]) => event.details?.cause).filter(Boolean);
+      expect(causes).toContain("killed_by_signal");
+      expect(causes).not.toContain("oom");
+    } finally {
+      watchdog.stop();
+    }
+  });
+
+  it("when oom_kill is unreadable on SIGKILL but fresh non-reclaimable container RAM is low, points to external SIGKILL instead of blaming OOM", async () => {
+    const kGiB = 1024 * 1024 * 1024;
+    const { watchdog, insertWatchdogEvent, notifier } = createHarness({
+      readOomKillCount: () => null,
+      readMemorySample: () => ({
+        atMs: Date.now(),
+        cgroupAtMs: Date.now(),
+        cgroupUsedBytes: Math.round(2.5 * kGiB),
+        containerLimitBytes: 32 * kGiB,
+        rssBytes: 600 * kMb,
+        sampleStatus: "fresh",
+      }),
+    });
+    watchdog.onGatewayLaunch({ pid: 4242, generation: 1 });
+    watchdog.checkMemoryTrend();
+
+    watchdog.onGatewayExit({
+      code: null,
+      signal: "SIGKILL",
+      expectedExit: false,
+      stderrTail: [],
+      pid: 4242,
+      generation: 1,
+    });
+    await flush();
+
+    const events = autotuneEvents(insertWatchdogEvent);
+    expect(events).toHaveLength(1);
+    expect(events[0].details).toMatchObject({ kind: "container_oom", kernelOomKill: null });
+    expect(events[0].details.containerPressureFraction).toBeLessThan(0.2);
+    const message = notifier.notify.mock.calls
+      .map(([m]) => m)
+      .find((m) => m.includes("force-killed"));
+    expect(message).toContain("oom_kill counter could not be compared");
+    expect(message).toContain("non-reclaimable container memory was low");
+    expect(message).toContain("more likely an external SIGKILL");
+    expect(message).not.toContain("commonly the kernel OOM killer");
+  });
+
+  it("does not apply the oom_kill=0 shortcut without a baseline when supervisionMode is adopted", async () => {
+    let reading = null;
+    const { watchdog, insertWatchdogEvent, notifier } = createHarness({
+      readOomKillCount: () => reading,
+    });
+    watchdog.onGatewayLaunch({ pid: 4242, supervision: "adopted" });
+    reading = 0;
+    watchdog.onGatewayExit({
+      code: 137,
+      signal: "SIGKILL",
+      expectedExit: false,
+      stderrTail: [],
+      pid: 4242,
+    });
+    await flush();
+
+    const events = autotuneEvents(insertWatchdogEvent);
+    expect(events).toHaveLength(1);
+    expect(events[0].details).toMatchObject({ kind: "container_oom", kernelOomKill: null });
+    const message = notifier.notify.mock.calls.map(([m]) => m).find((m) => m.includes("force-killed"));
+    expect(message).toContain("commonly the kernel OOM killer");
+  });
+
+  it("ignores stale cached container memory snapshots when classifying an unreadable-counter SIGKILL", async () => {
+    const kGiB = 1024 * 1024 * 1024;
+    const staleAt = Date.now() - 10 * 60_000;
+    const { watchdog, notifier } = createHarness({
+      readOomKillCount: () => null,
+      readMemorySample: () => ({
+        atMs: staleAt,
+        cgroupAtMs: staleAt,
+        cgroupUsedBytes: Math.round(2 * kGiB),
+        containerLimitBytes: 32 * kGiB,
+        rssBytes: 500 * kMb,
+        sampleStatus: "fresh",
+      }),
+    });
+    watchdog.onGatewayLaunch({ pid: 4242, generation: 1 });
+    watchdog.checkMemoryTrend();
+
+    watchdog.onGatewayExit({
+      code: null,
+      signal: "SIGKILL",
+      expectedExit: false,
+      stderrTail: [],
+      pid: 4242,
+      generation: 1,
+    });
+    await flush();
+
+    const message = notifier.notify.mock.calls.map(([m]) => m).find((m) => m.includes("force-killed"));
+    expect(message).toContain("commonly the kernel OOM killer");
+    expect(message).not.toContain("more likely an external SIGKILL");
+  });
+
+  it("clears a prior generation's oomKillAtLaunch when /health observes a new gateway identity while the counter is unreadable", async () => {
+    const { classifyGatewayCrash } = require("../../lib/server/gateway-crash-cause");
+    let oomCount = 3;
+    const discoverServingIdentity = vi.fn(() => ({
+      rootPid: 5151,
+      workerPid: 5152,
+      workerVerified: true,
+      startTicks: 200,
+    }));
+    vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ ok: true, status: "live", readinessStatus: "starting" }),
+    });
+    const { watchdog, insertWatchdogEvent } = createHarness({
+      readOomKillCount: () => oomCount,
+      classifyGatewayCrash,
+      readLaunchGeneration: () => 2,
+      resolveGatewayHealthUrl: () => "http://127.0.0.1:18789/health",
+      discoverServingIdentity,
+    });
+    // Generation 1 had baseline 3; then start() arms generation 2 while counter is transiently unreadable.
+    watchdog.onGatewayLaunch({ pid: 4242, generation: 1 });
+    oomCount = null;
+    watchdog.start({ child: { pid: 5151 } });
+    try {
+      await watchdog.runHealthCheck({ source: "health_poll" });
+      expect(discoverServingIdentity).toHaveBeenCalled();
+      // Counter later reads 4 (a pre-gen-2 OOM) when gen 2 is externally SIGKILLed:
+      // baseline must have been cleared to null on gen 2 identity change (so kernelOomKill is null, not true).
+      oomCount = 4;
+      watchdog.onGatewayExit({
+        code: null,
+        signal: "SIGKILL",
+        expectedExit: false,
+        stderrTail: [],
+        pid: 5151,
+        generation: 2,
+      });
+      await flush();
+
+      expect(autotuneEvents(insertWatchdogEvent)).toEqual([
+        expect.objectContaining({
+          details: expect.objectContaining({ kind: "container_oom", kernelOomKill: null }),
+        }),
+      ]);
+    } finally {
+      watchdog.stop();
+    }
   });
 });

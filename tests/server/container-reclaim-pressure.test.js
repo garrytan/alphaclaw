@@ -141,4 +141,104 @@ describe("container pressure ignores reclaimable page cache and needs reclaim ev
     expect(parseCgroupPressure()).toEqual({ psi: null,
       events: { source: "memory.failcnt", high: null, max: 42, oom: null, oomKill: 3 } });
   });
+
+  it("resolves host-namespace cgroup v2 paths via /proc/self/cgroup for oom_kill, memory, and ancestor limits", () => {
+    const leaf = "/sys/fs/cgroup/system.slice/app.service/work";
+    mockCgroup({
+      "/proc/self/cgroup": "0::/system.slice/app.service/work\n",
+      "/proc/self/mountinfo": "30 23 0:25 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n",
+      // Host root stat is present on Linux but must not override leaf memory.stat.
+      "/sys/fs/cgroup/memory.stat": `anon ${gb(90)}\nfile ${gb(1)}\nshmem 0\ninactive_file ${gb(1)}\n`,
+      [`${leaf}/memory.current`]: `${gb(20)}\n`,
+      [`${leaf}/memory.max`]: "max\n",
+      "/sys/fs/cgroup/system.slice/app.service/memory.max": `${gb(64)}\n`,
+      [`${leaf}/memory.stat`]: `anon ${gb(4)}\nfile ${gb(14)}\nshmem 0\ninactive_file ${gb(12)}\n`,
+      [`${leaf}/memory.events`]: "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n",
+    });
+    expect(readCgroupOomKillCount()).toBe(0);
+    expect(parseCgroupPressure().events).toEqual({
+      source: "memory.events",
+      high: 0,
+      max: 0,
+      oom: 0,
+      oomKill: 0,
+    });
+    const memory = getSystemResources({}).memory;
+    expect(memory).toMatchObject({
+      usedBytes: gb(6),
+      totalBytes: gb(64),
+      basis: "non_reclaimable",
+      rawUsedBytes: gb(20),
+      workingSetBytes: gb(8),
+    });
+  });
+
+  it("measures memory.current and memory.stat at the ancestor cgroup that enforces memory.max when present", () => {
+    mockCgroup({
+      "/proc/self/cgroup": "0::/system.slice/app.service/work\n",
+      "/proc/self/mountinfo": "30 23 0:25 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n",
+      "/sys/fs/cgroup/system.slice/app.service/work/memory.current": `${gb(2)}\n`,
+      "/sys/fs/cgroup/system.slice/app.service/work/memory.max": "max\n",
+      "/sys/fs/cgroup/system.slice/app.service/work/memory.stat": `anon ${gb(2)}\nfile 0\nshmem 0\ninactive_file 0\n`,
+      "/sys/fs/cgroup/system.slice/app.service/memory.current": `${gb(7)}\n`,
+      "/sys/fs/cgroup/system.slice/app.service/memory.max": `${gb(8)}\n`,
+      "/sys/fs/cgroup/system.slice/app.service/memory.stat": `anon ${gb(6)}\nfile ${gb(1)}\nshmem 0\ninactive_file ${gb(1)}\n`,
+    });
+    const memory = getSystemResources({}).memory;
+    expect(memory).toMatchObject({
+      usedBytes: gb(6),
+      totalBytes: gb(8),
+      basis: "non_reclaimable",
+      rawUsedBytes: gb(7),
+      workingSetBytes: gb(6),
+    });
+  });
+
+  it("reads container pressure events from the limiting ancestor while keeping readCgroupOomKillCount on the leaf", () => {
+    mockCgroup({
+      "/proc/self/cgroup": "0::/system.slice/app.service/work\n",
+      "/proc/self/mountinfo": "30 23 0:25 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n",
+      "/sys/fs/cgroup/system.slice/app.service/work/memory.max": "max\n",
+      "/sys/fs/cgroup/system.slice/app.service/work/memory.events": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n",
+      "/sys/fs/cgroup/system.slice/app.service/memory.max": `${gb(8)}\n`,
+      "/sys/fs/cgroup/system.slice/app.service/memory.events": "low 0\nhigh 3\nmax 9\noom 1\noom_kill 1\n",
+    });
+    expect(parseCgroupPressure().events).toEqual({
+      source: "memory.events",
+      high: 3,
+      max: 9,
+      oom: 1,
+      oomKill: 1,
+    });
+    expect(readCgroupOomKillCount()).toBe(0);
+  });
+
+  it("readCgroupOomKillCount returns null instead of falling back to an ancestor when leaf memory.events is unreadable", () => {
+    mockCgroup({
+      "/proc/self/cgroup": "0::/system.slice/app.service/work\n",
+      "/proc/self/mountinfo": "30 23 0:25 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n",
+      "/sys/fs/cgroup/system.slice/app.service/memory.events": "low 0\nhigh 0\nmax 1\noom 2\noom_kill 5\n",
+    });
+    expect(readCgroupOomKillCount()).toBeNull();
+  });
+
+  it("applies the tighter of leaf cpuset and ancestor cpu.max quota", () => {
+    const { getAllocatedCpuInfo } = require("../../lib/server/system-resources");
+    mockCgroup({
+      "/proc/self/cgroup": "0::/system.slice/app.service/work\n",
+      "/proc/self/mountinfo": "30 23 0:25 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n",
+      "/sys/fs/cgroup/system.slice/app.service/work/cpuset.cpus.effective": "0\n",
+      "/sys/fs/cgroup/system.slice/app.service/cpu.max": "800000 100000\n",
+    });
+    expect(getAllocatedCpuInfo()).toEqual({ cores: 1, source: "cpuset" });
+  });
+
+  it("resolves delegated cgroup v2 mountinfo roots so nested container subpaths locate memory.events", () => {
+    mockCgroup({
+      "/proc/self/cgroup": "0::/kubepods/burstable/pod-1/app\n",
+      "/proc/self/mountinfo": "42 23 0:25 /kubepods/burstable/pod-1 /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n",
+      "/sys/fs/cgroup/app/memory.events": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 5\n",
+    });
+    expect(readCgroupOomKillCount()).toBe(5);
+  });
 });
