@@ -254,8 +254,10 @@ openclaw-package check options:
 
 bobochang options:
   --release-sha <sha> Tag the canary receipt with a specific release SHA
+  --context-engine-module <path>  Load an installed gbrain-context-engine probe module during canary
+  --require-live-context-engine   Fail canary unless a live context-engine module was verified
   --configure-gbrain-context-engine  Always add gbrain-context-engine excludedAgentIds entry during provision
-  --skip-openclaw-validate  Skip spawning the local openclaw CLI during canary validation
+  --skip-openclaw-validate  Skip spawning the local openclaw CLI during canary validation (marks canary incomplete)
   --json              One JSON line with the provision, status, or canary result
 
 guest-notes options:

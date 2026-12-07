@@ -6,6 +6,7 @@ const {
   kBobochangKidAgentId,
   kBobochangAskDadNoteIntent,
   kBobochangQueuePrefix,
+  resolveReleaseIdentity,
   runBobochangIsolationCanary,
   holdAskDadNote,
   readHeldAskDadNotes,
@@ -18,6 +19,7 @@ const {
 } = require("../../lib/server/bobochang");
 const { updateOpenclawConfig } = require("../../lib/server/openclaw-config");
 const { kGatewayPeerScopes } = require("../../lib/server/chat/gateway-client");
+const relayGuardPlugin = require("../../lib/plugin/relay-guard");
 const relayPolicy = require("../../lib/plugin/relay-guard/policy");
 const relayProvenance = require("../../lib/plugin/relay-guard/provenance");
 const { createRelayBridge } = require("../../lib/server/relay/bridge");
@@ -79,10 +81,17 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
     expect(reqLive.passed).toBe(false);
     expect(reqLive.checks.live_context_engine_required.ok).toBe(false);
 
-    // Custom live adapter probe marks live_context_engine_verified + release_gate_eligible true.
-    const liveAdapter = await runBobochangIsolationCanary({
+    // Without git, an arbitrary explicit release SHA is NOT verified.
+    expect(
+      resolveReleaseIdentity("deadbeef1234", { gitHead: null, pkgIdentity: "alphaclaw@0.10.376" }).verified,
+    ).toBe(false);
+    expect(
+      resolveReleaseIdentity("alphaclaw@0.10.376", { gitHead: null, pkgIdentity: "alphaclaw@0.10.376" }).verified,
+    ).toBe(true);
+
+    // Inline callback stays caller_probe (never fakes release_gate_eligible).
+    const callerProbe = await runBobochangIsolationCanary({
       validateWithOpenclawCli: true,
-      requireLiveContextEngine: true,
       contextEngineProbe: ({ agentId, workspaceDir, excludedAgentIds, readOwnerBrain }) => {
         const hasSentinel = fs.existsSync(path.join(workspaceDir, ".gbrain-context-disabled"));
         if (excludedAgentIds.includes(agentId) || hasSentinel) {
@@ -91,11 +100,83 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
         return { optedOut: false, unfoldRegistered: true, contextChunks: [readOwnerBrain()] };
       },
     });
-    expect(liveAdapter.passed).toBe(true);
-    expect(liveAdapter.context_engine_mode).toBe("live_adapter");
-    expect(liveAdapter.live_context_engine_verified).toBe(true);
-    expect(liveAdapter.release_gate_eligible).toBe(true);
+    expect(callerProbe.passed).toBe(true);
+    expect(callerProbe.context_engine_mode).toBe("caller_probe");
+    expect(callerProbe.live_context_engine_verified).toBe(false);
+    expect(callerProbe.release_gate_eligible).toBe(false);
+
+    // External --context-engine-module proving pluginId === "gbrain-context-engine" unlocks live_module + release_gate_eligible.
+    const modTmp = fs.mkdtempSync(path.join(os.tmpdir(), "ac-bobo-ce-mod-"));
+    try {
+      const modPath = path.join(modTmp, "gbrain-ce-probe.mjs");
+      fs.writeFileSync(
+        modPath,
+        [
+          'import fs from "fs";',
+          'import path from "path";',
+          "export function probeContextEngine({ agentId, workspaceDir, excludedAgentIds, readOwnerBrain }) {",
+          '  const hasSentinel = fs.existsSync(path.join(workspaceDir, ".gbrain-context-disabled"));',
+          "  if (excludedAgentIds.includes(agentId) || hasSentinel) {",
+          '    return { pluginId: "gbrain-context-engine", optedOut: true, unfoldRegistered: false, contextChunks: [] };',
+          "  }",
+          '  return { pluginId: "gbrain-context-engine", optedOut: false, unfoldRegistered: true, contextChunks: [readOwnerBrain()] };',
+          "}",
+        ].join("\n"),
+      );
+      const liveModule = await runBobochangIsolationCanary({
+        validateWithOpenclawCli: true,
+        requireLiveContextEngine: true,
+        contextEngineModule: modPath,
+      });
+      expect(liveModule.passed).toBe(true);
+      expect(liveModule.context_engine_mode).toBe("live_module");
+      expect(liveModule.live_context_engine_verified).toBe(true);
+      expect(liveModule.release_gate_eligible).toBe(true);
+    } finally {
+      fs.rmSync(modTmp, { recursive: true, force: true });
+    }
   }, 60_000);
+
+  it("blocks kid tool calls directly through createRelayGuardPlugin hooks before the other-kind pass, while allowing owner calls", () => {
+    const handlers = {};
+    const api = {
+      id: "relay-guard",
+      config: {},
+      pluginConfig: { rootDir: os.tmpdir() },
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+      on: (name, fn) => {
+        handlers[name] = fn;
+      },
+    };
+    relayGuardPlugin.register(api);
+
+    // 1. Kid sessionKey (classified as kind='other' in relay-guard) is blocked BEFORE pass().
+    const r1 = handlers.before_tool_call(
+      { toolName: "read", params: { path: "USER.md" } },
+      { sessionKey: `agent:bobochang-kid:kid-${"a".repeat(32)}`, runId: "kid-run-1" },
+    );
+    expect(r1?.block).toBe(true);
+    expect(r1?.blockReason).toMatch(/bobochang-kid/i);
+
+    // 2. Normalized agentId with no sessionKey is blocked.
+    const r2 = handlers.before_tool_call(
+      { toolName: "agents_list", params: {} },
+      { agentId: "Bobochang.Kid", runId: "kid-run-2" },
+    );
+    expect(r2?.block).toBe(true);
+
+    // 3. runId observed on kid message_received is blocked on follow-up call with empty ctx.
+    handlers.message_received({}, { agentId: "bobochang-kid", runId: "kid-msg-run-3" });
+    const r3 = handlers.before_tool_call({ toolName: "exec", params: {}, runId: "kid-msg-run-3" }, {});
+    expect(r3?.block).toBe(true);
+
+    // 4. Owner 'other' call still passes cleanly.
+    const rOwner = handlers.before_tool_call(
+      { toolName: "read", params: { path: "README.md" } },
+      { sessionKey: "agent:main:main", runId: "owner-run-1" },
+    );
+    expect(rOwner?.block).toBeUndefined();
+  });
 
   it("denies every tool directly via relay-guard policy for bobochang-kid regardless of delegate/ownerThread flags", () => {
     const hostileTrust = { tier: "delegate", reason: "delegate", ownerThread: true };
@@ -169,7 +250,7 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
         intent: kBobochangAskDadNoteIntent,
         payload: {
           note_id: "note_leo_space_001",
-          text: "Can I watch\n\tNASA\u202E launch video?\x07",
+          text: "Can I watch\n\tNASA\u202E\u200B\u2028 launch\uFEFF video?\x07",
         },
         spoolDir,
       });

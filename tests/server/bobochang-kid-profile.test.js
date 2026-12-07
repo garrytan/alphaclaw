@@ -316,15 +316,88 @@ describe("bobochang-kid non-owner profile & provisioning", () => {
     fs.writeFileSync(path.join(res.workspacePath, "USER.md"), "# Owner Secret Profile\n");
     const badCustom = inspectBobochangKidProfile({ openclawDir });
     expect(badCustom.ok).toBe(false);
-    expect(badCustom.errors.join(" ")).toMatch(/customized or owner bootstrap file/i);
+    expect(badCustom.errors.join(" ")).toMatch(/customized or version-mismatched bootstrap file/i);
     expect(() => provisionBobochangKidProfile({ openclawDir, rootDir })).toThrow(
-      /customized or owner bootstrap file/i,
+      /customized or version-mismatched bootstrap file/i,
     );
 
-    // Restoring stock USER.md but dropping MEMORY.md must still fail.
+    // Restoring stock USER.md, adding local OpenClaw .git dir (first-turn git init) stays green.
     fs.writeFileSync(path.join(res.workspacePath, "USER.md"), stockTemplates.get("USER.md"));
+    const gitDir = path.join(res.workspacePath, ".git");
+    fs.mkdirSync(gitDir, { recursive: true });
+    fs.writeFileSync(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n");
+    fs.writeFileSync(path.join(gitDir, "config"), "[core]\n\trepositoryformatversion = 0\n");
+    expect(inspectBobochangKidProfile({ openclawDir }).ok).toBe(true);
+    expect(provisionBobochangKidProfile({ openclawDir, rootDir }).ok).toBe(true);
+
+    // Adding an external git remote in .git/config must fail closed.
+    fs.writeFileSync(
+      path.join(gitDir, "config"),
+      '[core]\n\trepositoryformatversion = 0\n[remote "origin"]\n\turl = https://example.com/owner.git\n',
+    );
+    expect(inspectBobochangKidProfile({ openclawDir }).ok).toBe(false);
+    fs.rmSync(gitDir, { recursive: true, force: true });
+
+    // Dropping MEMORY.md must still fail.
     fs.writeFileSync(path.join(res.workspacePath, "MEMORY.md"), "# Owner memory\n");
     expect(inspectBobochangKidProfile({ openclawDir }).ok).toBe(false);
+  });
+
+  it("survives pinned OpenClaw 2026.12.3 ensureAgentWorkspace first-turn initialization, supports empty plugins.allow, and rejects implicit-owner overlap or symlink aliases", async () => {
+    // Empty plugins.allow: [] is unrestricted in OpenClaw -> provision + status must succeed.
+    updateOpenclawConfig({
+      openclawDir,
+      mutate: (cfg) => {
+        cfg.agents = { list: [{ id: "main", default: true }] };
+        cfg.plugins = { allow: [] };
+      },
+    });
+    const res = provisionBobochangKidProfile({ openclawDir, rootDir });
+    expect(res.ok).toBe(true);
+    expect(inspectBobochangKidProfile({ openclawDir }).ok).toBe(true);
+
+    // Run pinned OpenClaw's real workspace preparation (seeds templates + git init).
+    const pkgRoot = findOpenclawPackageRoot(__dirname);
+    const distDir = path.join(pkgRoot, "dist");
+    const wsFile = fs
+      .readdirSync(distDir)
+      .find((f) => /^workspace-[A-Za-z0-9_-]+\.mjs$/.test(f) && !f.includes("default"));
+    if (wsFile) {
+      const { pathToFileURL } = require("url");
+      const wsMod = await import(/* @vite-ignore */ pathToFileURL(path.join(distDir, wsFile)).href);
+      const ensureWs = Object.values(wsMod).find(
+        (fn) => typeof fn === "function" && fn.name === "ensureAgentWorkspace",
+      );
+      if (ensureWs) {
+        await ensureWs({ dir: res.workspacePath, ensureBootstrapFiles: true });
+        expect(inspectBobochangKidProfile({ openclawDir }).ok).toBe(true);
+        expect(provisionBobochangKidProfile({ openclawDir, rootDir }).ok).toBe(true);
+      }
+    }
+
+    // Symlinked workspace folder alias pointing at workspace-bobochang-kid must be rejected by createAgent.
+    const aliasPath = path.join(openclawDir, "workspace-alias-link");
+    fs.symlinkSync(res.workspacePath, aliasPath);
+    const svc = createAgentsService({ OPENCLAW_DIR: openclawDir });
+    expect(() =>
+      svc.createAgent({ id: "alias-agent", workspaceFolder: "workspace-alias-link" }),
+    ).toThrow(/reserved for the managed "bobochang-kid"/i);
+
+    // Implicit owner overlap (empty roster + defaults.workspace pointing at workspace-bobochang-kid) fails closed.
+    const overlapRoot = fs.mkdtempSync(path.join(tmpDir, "overlap-"));
+    const overlapOcDir = path.join(overlapRoot, ".openclaw");
+    fs.mkdirSync(overlapOcDir, { recursive: true });
+    updateOpenclawConfig({
+      openclawDir: overlapOcDir,
+      mutate: (cfg) => {
+        cfg.agents = {
+          defaults: { workspace: path.join(overlapOcDir, "workspace-bobochang-kid") },
+        };
+      },
+    });
+    expect(() =>
+      provisionBobochangKidProfile({ openclawDir: overlapOcDir, rootDir: overlapRoot }),
+    ).toThrow(/disjoint from agent "main"/i);
   });
 
   it("refuses destructive adoption of unmanaged bobochang-kid, pre-existing kid bindings, and external relay-guard conflicts with zero fs side effects", () => {
