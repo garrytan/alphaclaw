@@ -16,6 +16,7 @@ const {
   kSingleSubagentAckText,
 } = require("../../lib/server/subagent-spawn-ack");
 const { kDeploymentOnlyEnvKeys } = require("../../lib/server/deployment-only-env");
+const { resolveStrictAccountTelegramApi } = require("../../lib/server/routes/telegram");
 
 const kOwner = "100000001";
 const kSecondOwner = "100000002";
@@ -588,5 +589,38 @@ describe("server/subagent-spawn-ack", () => {
       accountId: "ops",
     });
     expect(resolveSubagentTelegramTarget({ key: "agent:main:discord:channel:123" })).toBeNull();
+  });
+
+  it("resolves named Telegram account tokens strictly without substituting the default bot", () => {
+    const defaultClient = { id: "default-bot" };
+    const createStub = (getVal) => ({ resolved: getVal() });
+    expect(resolveStrictAccountTelegramApi("default", defaultClient, { env: {}, createApi: createStub })).toBe(defaultClient);
+    expect(
+      resolveStrictAccountTelegramApi("ops", defaultClient, {
+        env: { TELEGRAM_BOT_TOKEN_OPS: "12345:ops-env" },
+        createApi: createStub,
+      }),
+    ).toEqual({ resolved: "12345:ops-env" });
+    expect(
+      resolveStrictAccountTelegramApi("ops", defaultClient, {
+        env: {},
+        readConfig: () => ({ channels: { telegram: { accounts: { ops: { botToken: "12345:ops-cfg" } } } } }),
+        createApi: createStub,
+      }),
+    ).toEqual({ resolved: "12345:ops-cfg" });
+    expect(
+      resolveStrictAccountTelegramApi("ops", defaultClient, {
+        env: { CUSTOM_OPS_VAL: "12345:ops-ref" },
+        readConfig: () => ({ channels: { telegram: { accounts: { ops: { botToken: "${CUSTOM_OPS_VAL}" } } } } }),
+        createApi: createStub,
+      }),
+    ).toEqual({ resolved: "12345:ops-ref" });
+    expect(
+      resolveStrictAccountTelegramApi("ops", defaultClient, {
+        env: {},
+        readConfig: () => ({ channels: { telegram: { accounts: {} } } }),
+        createApi: createStub,
+      }),
+    ).toBeNull();
   });
 });
