@@ -874,6 +874,42 @@ describe("bobochang-kid non-owner profile & provisioning", () => {
       /\$include/i,
     );
 
+    // Root-level $include and agents.entries.$include on raw disk are also refused!
+    fs.writeFileSync(
+      path.join(openclawDir, "openclaw.json"),
+      JSON.stringify({ $include: "./root-agents.json" }),
+    );
+    expect(() => provisionBobochangKidProfile({ openclawDir, rootDir })).toThrow(
+      /\$include/i,
+    );
+    fs.writeFileSync(
+      path.join(openclawDir, "openclaw.json"),
+      JSON.stringify({ agents: { entries: { $include: "./roster.json" } } }),
+    );
+    expect(() => provisionBobochangKidProfile({ openclawDir, rootDir })).toThrow(
+      /\$include/i,
+    );
+
+    // Unresolved OpenClaw env substitution ${FOO} and relative OPENCLAW_WORKSPACE_DIR are refused!
+    fs.writeFileSync(
+      path.join(openclawDir, "openclaw.json"),
+      JSON.stringify({ agents: { defaults: { workspace: "${OWNER_WS}" }, entries: { main: {} } } }),
+    );
+    expect(() => provisionBobochangKidProfile({ openclawDir, rootDir })).toThrow(
+      /environment substitution/i,
+    );
+    fs.writeFileSync(
+      path.join(openclawDir, "openclaw.json"),
+      JSON.stringify({ agents: { entries: { main: {} } } }),
+    );
+    expect(() =>
+      provisionBobochangKidProfile({
+        openclawDir,
+        rootDir,
+        env: { OPENCLAW_WORKSPACE_DIR: "relative/owner" },
+      }),
+    ).toThrow(/must be an absolute path/i);
+
     // Clear $include, seed stale prior sessions directory under agents/bobochang-kid/sessions
     updateOpenclawConfig({
       openclawDir,

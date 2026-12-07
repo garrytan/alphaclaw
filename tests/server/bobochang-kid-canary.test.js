@@ -261,24 +261,52 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
         }),
       );
       const pluginEntryPath = path.join(pkgDir, "index.mjs");
+      // Conforming OpenClaw context engine: captures excludedAgentIds at register(api) time,
+      // takes OpenClaw assemble({ sessionId, messages, agentId, workspaceDir }) inputs,
+      // and returns native { messages, estimatedTokens, systemPromptAddition } (no probe-only fields!).
       fs.writeFileSync(
         pluginEntryPath,
         [
           'import fs from "fs";',
           'import path from "path";',
           "export function register(api) {",
+          "  const configuredExcluded = Array.isArray(api.pluginConfig?.excludedAgentIds) ? api.pluginConfig.excludedAgentIds : [];",
           '  api.registerContextEngine("gbrain-context-engine", () => ({',
-          "    assemble({ agentId, workspaceDir, excludedAgentIds, readOwnerBrain }) {",
+          "    assemble({ sessionId, messages, agentId, workspaceDir, readOwnerBrain }) {",
+          '      if (!sessionId || !Array.isArray(messages)) throw new Error("missing OpenClaw assemble contract fields");',
           '      const hasSentinel = fs.existsSync(path.join(workspaceDir, ".gbrain-context-disabled"));',
-          "      if (excludedAgentIds.includes(agentId) || hasSentinel) {",
-          "        return { optedOut: true, unfoldRegistered: false, contextChunks: [] };",
+          "      if (configuredExcluded.includes(agentId) || hasSentinel) {",
+          "        return { messages: [], estimatedTokens: 0 };",
           "      }",
-          "      return { optedOut: false, unfoldRegistered: true, contextChunks: [readOwnerBrain()] };",
+          "      const ownerDoc = readOwnerBrain();",
+          "      return { messages: [{ role: 'system', content: ownerDoc }], estimatedTokens: 42, systemPromptAddition: ownerDoc };",
           "    },",
           "  }));",
           "}",
         ].join("\n"),
       );
+
+      // Package with openclaw.extensions pointing elsewhere rejects package.main as live.
+      const extDir = path.join(modTmp, "gbrain-context-engine-ext-mismatch");
+      fs.mkdirSync(path.join(extDir, "dist"), { recursive: true });
+      fs.writeFileSync(
+        path.join(extDir, "openclaw.plugin.json"),
+        JSON.stringify({ id: "gbrain-context-engine", configSchema: { type: "object" } }),
+      );
+      fs.writeFileSync(
+        path.join(extDir, "package.json"),
+        JSON.stringify({ name: "gbrain-ce-ext", main: "./main.mjs", openclaw: { extensions: ["./dist/ext.mjs"] } }),
+      );
+      fs.writeFileSync(path.join(extDir, "dist", "ext.mjs"), "export function register() {}\n");
+      const mainWrapper = path.join(extDir, "main.mjs");
+      fs.writeFileSync(mainWrapper, "export function probeContextEngine() { return { pluginId: 'gbrain-context-engine', optedOut: true, unfoldRegistered: false, contextChunks: [] }; }\n");
+      const extMismatch = await runBobochangIsolationCanary({
+        validateWithOpenclawCli: true,
+        requireLiveContextEngine: true,
+        contextEngineModule: mainWrapper,
+      });
+      expect(extMismatch.passed).toBe(false);
+      expect(extMismatch.context_engine_mode).toBe("adapter_probe");
       const liveModule = await runBobochangIsolationCanary({
         validateWithOpenclawCli: true,
         requireLiveContextEngine: true,
