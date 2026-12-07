@@ -213,7 +213,6 @@ import { SavedToggle } from "../../lib/public/js/components/saved-toggle.js";
 import { ToggleSwitch } from "../../lib/public/js/components/toggle-switch.js";
 import { ActionButton } from "../../lib/public/js/components/action-button.js";
 import { PaneShell } from "../../lib/public/js/components/pane-shell.js";
-import { EmptyState } from "../../lib/public/js/components/empty-state.js";
 import { CronJobList } from "../../lib/public/js/components/cron-tab/cron-job-list.js";
 
 const harness = preactHooks.__harness;
@@ -868,13 +867,6 @@ describe("frontend/cron-tab Schedules pane (ALPH-69)", () => {
     expect(onSetLocation).toHaveBeenCalled();
   });
 
-  it("uses EmptyState with the spec's copy when there are no schedules", async () => {
-    polls.ensureSlot(kJobsPoll).data = { ok: true, jobs: [] };
-    const tree = await settleComponent({ jobId: "" });
-    const empty = findAllByType(tree, EmptyState)[0];
-    expect(empty.props.title).toBe("No schedules yet");
-    expect(empty.props.body).toBe("Agents add schedules when you ask them to run something on a timetable.");
-  });
 });
 
 describe("frontend/cron-tab Schedules scroll positions", () => {

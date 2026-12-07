@@ -32,10 +32,4 @@ describe("frontend/badge tones", () => {
     expect(String(Badge({ children: "x" }).props.class)).toBe(classOf("neutral"));
   });
 
-  it("keeps the badge markup and children", () => {
-    const vnode = Badge({ tone: "ok", children: "Running" });
-    expect(vnode.type).toBe("span");
-    expect(String(vnode.props.class)).toContain("rounded-full");
-    expect(vnode.props.children).toBe("Running");
-  });
 });

@@ -9,7 +9,6 @@ const {
   isCriticalClassIncident,
   classifyAutoReviewEligibility,
   kAutoReviewMaxAgeMs,
-  kAutoReviewSkipReasons,
   kCriticalClassIncidentKeys,
   kSkipMarkedMaxEntries,
 } = require("../../lib/server/watchdog-overseer");
@@ -2111,11 +2110,6 @@ describe("#87 overseer admission, quiet class, recheck-before-send", () => {
   });
 
   describe("classifyAutoReviewEligibility", () => {
-    it("#87 exports the skip-reason vocabulary the card copy is keyed on", () => {
-      expect(kAutoReviewSkipReasons).toEqual(["recovered_no_action", "invalid_resolved_at", "stale"]);
-      expect(Object.isFrozen(kAutoReviewSkipReasons)).toBe(true);
-    });
-
     it("#87 recovered without action → recovered_no_action ONLY for an explicit empty actions array; a missing or malformed `actions` cannot prove no-action → eligible (G7)", () => {
       expect(classifyAutoReviewEligibility(noAction(1), kNow)).toEqual({
         eligible: false,

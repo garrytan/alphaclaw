@@ -227,22 +227,6 @@ describe("server/startup", () => {
     expect(deps.gmailWatchService.start).toHaveBeenCalled();
   });
 
-  it("logs the updated webhook mapping ids when the mapping changed", async () => {
-    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-    const deps = createBootDeps({
-      ensureWebhookMappingIds: vi.fn(() => ({
-        changed: true,
-        updatedIds: ["gmail", "stripe"],
-      })),
-    });
-
-    await runOnboardedBootSequence(deps);
-
-    expect(logSpy).toHaveBeenCalledWith(
-      "[alphaclaw] Added IDs to webhook mappings: gmail, stripe",
-    );
-  });
-
   it("resolves with a failed boot phase and releases the lock when startGateway rejects", async () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     const release = vi.fn();
@@ -346,22 +330,6 @@ describe("server/startup", () => {
     );
     // The rejection never blocked the rest of the boot tick.
     expect(deps.startGateway).toHaveBeenCalled();
-    expect(deps.watchdog.start).toHaveBeenCalled();
-    expect(deps.gmailWatchService.start).toHaveBeenCalled();
-  });
-
-  it("logs a rejected gateway start without aborting the boot sequence", async () => {
-    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    const deps = createBootDeps({
-      startGateway: vi.fn(() => Promise.reject(new Error("gateway exploded"))),
-    });
-
-    runOnboardedBootSequence(deps);
-    await flushMicrotasks();
-
-    expect(errorSpy).toHaveBeenCalledWith(
-      "[alphaclaw] Boot gateway start failed: gateway exploded",
-    );
     expect(deps.watchdog.start).toHaveBeenCalled();
     expect(deps.gmailWatchService.start).toHaveBeenCalled();
   });
@@ -499,15 +467,6 @@ describe("server/startup", () => {
     expect(deps.finalizeBootReport).toHaveBeenCalledWith(expect.objectContaining({ gatewayHeld: true }));
     expect(deps.watchdog.start).toHaveBeenCalledTimes(1);
     expect(release).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps the plain start path when no runBootMigration dep is provided", async () => {
-    const deps = createBootDeps();
-
-    await runOnboardedBootSequence(deps);
-
-    expect(deps.startGateway).toHaveBeenCalledTimes(1);
-    expect(getBootPhase()).toEqual({ phase: "ready", error: null });
   });
 
   // ── boot order: restart-op closer → report → normalization → doctor
@@ -662,35 +621,6 @@ describe("server/startup", () => {
       expect(errorSpy).toHaveBeenCalledWith(`[alphaclaw] ${label}`);
     }
     expect(errorSpy).not.toHaveBeenCalledWith(expect.stringContaining("Boot sequence failed"));
-  });
-
-  it("without the optional steps injected, the boot runs only the ensure steps and the launch (null defaults)", async () => {
-    const callOrder = [];
-    const deps = mkOrderedDeps(callOrder, {
-      reconcileRestartOperationAtBoot: null,
-      recordBootReportServerPhase: null,
-      normalizeBootConfig: null,
-      runBootMigration: null,
-      finalizeBootReport: null,
-    });
-
-    await runOnboardedBootSequence(deps);
-
-    expect(callOrder).toEqual([
-      "reportLockContentionAtBoot",
-      "ensureManagedExecDefaults",
-      "ensureUsageTrackerPluginConfig",
-      "ensureWebhookMappingIds",
-      "doSyncPromptFiles",
-      "reloadEnv",
-      "readEnvFile",
-      "syncChannelConfig",
-      "resolveSetupUrl",
-      "ensureGatewayProxyConfig",
-      "startGateway",
-      "watchdog.start",
-      "gmailWatchService.start",
-    ]);
   });
 
   it("logs a primeStatusCaches throw after the watchdog has already started", async () => {

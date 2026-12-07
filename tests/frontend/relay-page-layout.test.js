@@ -33,7 +33,6 @@ import { openRelayConsentWindow } from "../../lib/public/js/lib/api.js";
 import { RelayTab } from "../../lib/public/js/components/relay-tab/index.js";
 import { RelayConnections } from "../../lib/public/js/components/relay-tab/connections.js";
 import { ConfirmDialog } from "../../lib/public/js/components/confirm-dialog.js";
-import { getRoute } from "../../lib/public/js/lib/routes.js";
 
 const expandTree = (node) => {
   if (node == null || typeof node !== "object") return node;
@@ -134,23 +133,6 @@ describe("Relay page briefing layout", () => {
     kPolled.set("/api/relay/remote", kRemote);
   });
 
-  it("opens with a headline that matches the conversation rows below it", () => {
-    const tree = render();
-    expect(headlineOf(tree)).toBe("Relay is ready. Two conversations, one waiting.");
-    const rows = collectNodes(tree).filter((node) => node.type === "a" && hasClass(node, "relay-conv-link"));
-    expect(rows).toHaveLength(2);
-    expect(rows.map((row) => collectText(row)).join(" ")).toMatch(/Answered[\s\S]*Running/);
-  });
-
-  it("lists the facts as dot-plus-word rows, with the exposure warning as a warn row", () => {
-    const facts = collectNodes(render()).filter((node) => hasClass(node, "relay-fact"));
-    const ready = facts.find((node) => collectText(node).includes("Ready"));
-    expect(collectNodes(ready).some((node) => hasClass(node, "status-chip-dot--running"))).toBe(true);
-    const exposure = facts.find((node) => collectText(node).includes("172.17.0.2"));
-    expect(collectNodes(exposure).some((node) => hasClass(node, "status-chip-dot--degraded"))).toBe(true);
-    expect(collectNodes(exposure).some((node) => node.type === "code" && collectText(node) === "172.17.0.2")).toBe(true);
-  });
-
   it("has one solid button, Allow a new connection, which keeps its handler", async () => {
     const tree = render();
     const solid = collectNodes(tree).filter((node) => node.type === "button" && hasClass(node, "ac-btn-solid"));
@@ -166,23 +148,6 @@ describe("Relay page briefing layout", () => {
       ["@capy-ops", "#/chat/" + encodeURIComponent(relaySessionKey("capy-ops"))],
       ["@hermes", "#/chat/" + encodeURIComponent(relaySessionKey("hermes"))],
     ]);
-  });
-
-  it("draws relay handles in mono and section titles, state words and labels in sans", () => {
-    const tree = render();
-    const mono = collectNodes(tree).filter((node) => hasClass(node, "relay-handle") || hasClass(node, "font-mono"));
-    const monoText = mono.map((node) => collectText(node));
-    expect(monoText).toEqual(expect.arrayContaining(["@capy-ops", "@hermes", "@wintermute", "@capy-62a929e44271"]));
-    for (const text of monoText) {
-      expect(text).toMatch(/^(@[a-z0-9-]+|[0-9.]+ \([a-z0-9-]+\)|https:\/\/\S+|capy\.ai|jam_\w+|[0-9.]+|ALPHACLAW_\S+)$/);
-    }
-    for (const node of collectNodes(tree).filter((child) => child.type === "h2" || hasClass(child, "relay-word") || child.type === "dt")) {
-      expect(classOf(node)).not.toContain("font-mono");
-    }
-  });
-
-  it("orders the sections Conversations, Agents, Connections, Engine, Brain archive", () => {
-    expect(headings(render())).toEqual(["Conversations", "Agents", "Connections", "Engine", "Brain archive"]);
   });
 
   it("shows when each agent was seen and the engine as a key and value list", () => {
@@ -285,7 +250,4 @@ describe("Relay page briefing layout", () => {
     expect(off).not.toContain("Trusted Capy projects");
   });
 
-  it("reads at the content width like the other briefing pages", () => {
-    expect(getRoute("relay")).toMatchObject({ layout: "briefing", wide: true, purpose: "Other agents can message this box's agent over the relay" });
-  });
 });

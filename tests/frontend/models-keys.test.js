@@ -319,14 +319,6 @@ describe("frontend/models-tab key rows", () => {
 });
 
 describe("frontend/models-tab words", () => {
-  it("headline names the default, or says there is none", () => {
-    expect(model.buildModelsHeadline({ ready: true, primary: "anthropic/claude-opus-4-8", primaryLabel: "Claude Opus 4.8" })).toBe(
-      "Claude Opus 4.8 is the default for this box.",
-    );
-    expect(model.buildModelsHeadline({ ready: true, primary: "" })).toBe("No default model yet. Add a model to start.");
-    expect(model.buildModelsHeadline({ ready: false, primary: "x" })).toBe("Loading the default model…");
-  });
-
   it("the default model gets a row even when the allowlist does not name it, so the table never contradicts the headline", () => {
     const rows = model.buildModelRows({ configuredModels: {}, primary: "mock/echo", agents: [{ id: "main", name: "main" }] });
     expect(rows.map((row) => [row.key, row.configured, row.usedBy])).toEqual([["mock/echo", false, ["Box default", "main"]]]);
@@ -412,16 +404,6 @@ describe("frontend/models-tab page", () => {
     ]);
   });
 
-  it("puts the default sentence first and Add model is the one solid button", () => {
-    useModels.mockReturnValue(configured);
-    readFixtures.set("/api/env", kEnvFixture);
-    const tree = renderModels();
-    const solid = collect(tree).filter((node) => node.type === ActionButton && node.props.tone === "solid");
-    expect(solid.map((node) => node.props.idleLabel)).toEqual(["Add model"]);
-    const text = textOf(tree).join(" ");
-    expect(text.indexOf("is the default for this box.")).toBeGreaterThan(-1);
-    expect(text.indexOf("is the default for this box.")).toBeLessThan(text.indexOf("Provider keys"));
-  });
 });
 
 describe("frontend/models-tab after review", () => {

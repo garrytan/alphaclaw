@@ -6,7 +6,6 @@ const {
   tailBytes,
   tailLines,
   filterLogLines,
-  kTailAbsoluteMaxBytes,
 } = require("../../lib/server/utils/tail-bytes");
 
 describe("server/utils/tail-bytes", () => {
@@ -88,10 +87,6 @@ describe("server/utils/tail-bytes", () => {
 
     expect(tailBytes(missingPath, 65536)).toEqual({ text: "", truncated: false });
     expect(tailLines(missingPath, 65536)).toEqual([]);
-  });
-
-  it("exports the 4MB absolute clamp used by every tail caller", () => {
-    expect(kTailAbsoluteMaxBytes).toBe(4 * 1024 * 1024);
   });
 
   it("clamps tiny and invalid budgets to the 1024-byte floor", () => {

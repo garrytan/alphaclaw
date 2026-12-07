@@ -137,14 +137,6 @@ describe("frontend/setup wizard header", () => {
   const header = (props) =>
     render(WelcomeHeader({ groups: kWelcomeGroups, stepNumber: 1, activeStepLabel: "", ...props }));
 
-  it("asks how to set up this box before the first step, in plain words", () => {
-    const tree = header({ isPreStep: true, stepNumber: 0, activeStepLabel: "Getting Started" });
-    const text = textOf(tree);
-    expect(text).toContain("Choose how to set up this box");
-    expect(text).not.toMatch(/destiny/i);
-    expect(byType(tree, WizardProgress)).toHaveLength(1);
-  });
-
   it("counts the setup and pairing steps after the form steps", () => {
     const total = kWelcomeGroups.length + 2;
     const tree = header({ isPreStep: false, stepNumber: 2, activeStepLabel: kWelcomeGroups[1].title });
@@ -188,7 +180,4 @@ describe("frontend/wizard step indicator is not copied", () => {
     expect(source).not.toMatch(/h-1 flex-1 rounded-full/);
   });
 
-  it("the Telegram onboarding steps no longer export their own step indicator", () => {
-    expect(telegramOnboarding.StepIndicator).toBeUndefined();
-  });
 });

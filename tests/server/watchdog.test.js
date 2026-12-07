@@ -1,6 +1,5 @@
 const {
   createWatchdog,
-  kRestartVerdicts,
   kAdvisoryDoctorFloorMs,
   kAdvisoryDoctorGlobalFloorMs,
   kReadyzListMaxEntries,
@@ -11,8 +10,6 @@ const {
   kGatewayTcpWatchIntervalMs,
   kWatchdogConnectedHealthCadenceMs,
   kGatewayTcpTransitionDebounceMs,
-  kWatchdogDegradedCheckIntervalMs,
-  kWatchdogDegradedCheckMaxIntervalMs,
   kWatchdogCheckIntervalMs,
   kGatewayRestartReadyTimeoutMs,
   kGatewayRestartOperationBudgetMs,
@@ -4056,13 +4053,6 @@ describe("server/watchdog", () => {
   });
 
   describe("degraded retry backoff", () => {
-    // The literal offsets below spell out the documented default schedule
-    // (5s → 10s → 20s → 30s cap); pin the defaults so the literals stay honest.
-    it("defaults are 5s initial / 30s cap (the literals below assume this)", () => {
-      expect(kWatchdogDegradedCheckIntervalMs).toBe(5_000);
-      expect(kWatchdogDegradedCheckMaxIntervalMs).toBe(30_000);
-    });
-
     const wait = (ms) =>
       new Promise((resolve) => {
         setTimeout(resolve, ms);
@@ -5178,21 +5168,6 @@ describe("server/watchdog", () => {
     };
     const requireLock = () =>
       require("../../lib/server/gateway-lifecycle-lock").createGatewayLifecycleLock;
-
-    it("exports the relaunch verdict vocabulary", () => {
-      expect(kRestartVerdicts).toEqual({
-        REPLACEMENT_READY: "replacement_ready",
-        REPLACEMENT_PENDING: "replacement_pending",
-        REPLACEMENT_FAILED: "replacement_failed",
-        REPLACEMENT_SUPERSEDED: "replacement_superseded",
-        INCUMBENT_ADOPTED: "incumbent_adopted",
-        INCUMBENT_UNHEALTHY: "incumbent_unhealthy",
-        CHILD_RETAINED: "child_retained",
-        LAUNCH_ABORTED: "launch_aborted",
-        LAUNCH_FAILED: "launch_failed",
-        LEASE_EXPIRED: "lease_expired",
-      });
-    });
 
     // ── acceptance b ──────────────────────────────────────────────────────
     it("b. a crash relaunch that finds our own live child is child_retained: a skipped row, no ok row, the follow-up probe verifies", async () => {

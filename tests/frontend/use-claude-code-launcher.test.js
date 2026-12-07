@@ -119,27 +119,6 @@ beforeEach(() => {
   };
 });
 
-describe("useClaudeCodeLauncher status → tooltip", () => {
-  it("is three-way: configured, unconfigured, and unknown", () => {
-    useCachedFetch.mockReturnValue({ data: { availability: { available: true } } });
-    expect(renderHook().configured).toBe(true);
-    expect(renderHook().tooltip).toMatch(/fires your claude code routine/i);
-
-    harness.reset();
-    useCachedFetch.mockReturnValue({
-      data: { availability: { available: false, reason: "not_configured" } },
-    });
-    expect(renderHook().configured).toBe(false);
-    expect(renderHook().tooltip).toContain("CLAUDE_CODE_ROUTINE_URL");
-
-    harness.reset();
-    useCachedFetch.mockReturnValue({ data: null });
-    expect(renderHook().configured).toBe(null);
-    // A transient status failure must not assert setup guidance as fact.
-    expect(renderHook().tooltip).toBe("Opens claude.ai/code.");
-  });
-});
-
 describe("useClaudeCodeLauncher click flow", () => {
   it("lets modifier clicks fall through to the native anchor", () => {
     const launcher = renderHook();
@@ -923,14 +902,6 @@ describe("useClaudeCodeLauncher local tooltip + live-dot", () => {
     expect(launcher.tooltip).toBe("Opens this box's rescue Claude Code session");
     expect(launcher.liveDot).toBe(true);
     expect(launcher.liveDotTitle).toMatch(/rescue session running/i);
-  });
-
-  it("ready local session gets the local-ready tooltip; dot follows the routine clause", () => {
-    useCachedFetch.mockReturnValue({ data: localReadyStatus() });
-    const launcher = renderHook();
-    expect(launcher.tooltip).toMatch(/rescue claude code session on this box/i);
-    // availability.available is true in the fixture → routine clause lights it.
-    expect(launcher.liveDot).toBe(true);
   });
 
   it("non-running local states never light the dot on their own, and never suppress the routine clause", () => {

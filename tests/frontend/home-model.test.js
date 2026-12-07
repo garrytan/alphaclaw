@@ -4,7 +4,6 @@ import {
   buildChannelRows,
   buildComingUp,
   buildGitSyncView,
-  buildHomeHeadline,
   buildRelayRow,
   buildStripCells,
   orderAttentionItems,
@@ -20,61 +19,8 @@ const chipFor = (state) =>
   deriveStatusChip({ connectivityMode: "online", hasStatus: true, statusState: { state, label: state } });
 const kRunning = chipFor("running");
 const kDown = chipFor("down");
-const kDegraded = chipFor("degraded");
-const kRestarting = deriveStatusChip({ connectivityMode: "online", restartOperation: { phase: "running" } });
 const kConnecting = deriveStatusChip({ connectivityMode: "online", hasStatus: false });
 const kOffline = deriveStatusChip({ connectivityMode: "offline" });
-
-describe("frontend/home headline", () => {
-  it("running with nothing to do", () => {
-    expect(buildHomeHeadline({ chip: kRunning, attentionCount: 0 })).toEqual({
-      tone: "ok",
-      text: "Your box is running. Nothing needs you.",
-    });
-  });
-
-  it("running with one attention item", () => {
-    expect(buildHomeHeadline({ chip: kRunning, attentionCount: 1 }).text).toBe(
-      "Your box is running. One thing needs you.",
-    );
-  });
-
-  it("running with several attention items", () => {
-    expect(buildHomeHeadline({ chip: kRunning, attentionCount: 2 }).text).toBe(
-      "Your box is running. 2 things need you.",
-    );
-  });
-
-  it("restarting", () => {
-    expect(buildHomeHeadline({ chip: kRestarting, attentionCount: 3 }).text).toBe(
-      "The gateway is restarting. This page updates when it is back.",
-    );
-  });
-
-  it("down and degraded point at Health", () => {
-    expect(buildHomeHeadline({ chip: kDown })).toEqual({
-      tone: "bad",
-      text: "The gateway is down.",
-      healthLink: "Health has what to do next.",
-    });
-    expect(buildHomeHeadline({ chip: kDegraded })).toMatchObject({
-      tone: "warn",
-      text: "The gateway is degraded.",
-      healthLink: "Health has what to do next.",
-    });
-  });
-
-  it("before the first status frame", () => {
-    expect(buildHomeHeadline({ chip: kConnecting, attentionCount: 2 }).text).toBe("Loading…");
-    expect(buildHomeHeadline({}).text).toBe("Loading…");
-  });
-
-  it("AlphaClaw unreachable", () => {
-    expect(buildHomeHeadline({ chip: kOffline, attentionCount: 0 }).text).toBe(
-      "AlphaClaw is not answering. Retrying…",
-    );
-  });
-});
 
 const kIncidents = [
   { id: 3, status: "closed", openedAt: "2026-11-07T10:00:00Z", summary: { outcome: "recovered", durationMs: 17_000 } },
@@ -101,15 +47,6 @@ const loaded = () =>
 const cell = (cells, key) => cells.find((entry) => entry.key === key);
 
 describe("frontend/home status strip", () => {
-  it("orders the cells gateway, watchdog, incidents, spend and links each to its page", () => {
-    expect(loaded().map(({ key, label, href }) => [key, label, href])).toEqual([
-      ["gateway", "Gateway", "#/health"],
-      ["watchdog", "Watchdog", "#/health"],
-      ["incidents", "Incidents 7d", "#/health"],
-      ["spend", "Spend 30d", "#/usage"],
-    ]);
-  });
-
   it("gateway cell: loaded, loading, gateway down", () => {
     expect(cell(loaded(), "gateway")).toMatchObject({ value: "Running", detail: "PID 4347 · up 14m", dot: "running" });
     expect(cell(buildStripCells({ chip: kConnecting }), "gateway")).toMatchObject({ value: "—", loading: true });

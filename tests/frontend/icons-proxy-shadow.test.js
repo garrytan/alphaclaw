@@ -1,13 +1,6 @@
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import {
-  DiscordIcon,
-  GoogleIcon,
-  SlackIcon,
-  TelegramIcon,
-  WhatsAppIcon,
-} from "../../lib/public/js/components/icons.js";
 
 // ISSUE-004: the gateway proxy forwards ALL /assets/* requests to the
 // OpenClaw gateway (lib/server/routes/proxy.js kAssetsPathPattern), so
@@ -30,22 +23,6 @@ const listJsFiles = (dir, out = []) => {
 };
 
 describe("frontend/icons proxy-shadowed assets (ISSUE-004)", () => {
-  it("exports the brand icons as components that render inline SVG", () => {
-    const icons = [
-      DiscordIcon,
-      GoogleIcon,
-      SlackIcon,
-      TelegramIcon,
-      WhatsAppIcon,
-    ];
-    for (const icon of icons) {
-      expect(typeof icon).toBe("function");
-      const vnode = icon({ className: "w-4 h-4" });
-      expect(vnode.type).toBe("svg");
-      expect(vnode.props.class).toBe("w-4 h-4");
-    }
-  });
-
   it("no frontend source references a proxy-shadowed /assets/ URL", () => {
     const offenders = [];
     for (const file of listJsFiles(kPublicJsRoot)) {

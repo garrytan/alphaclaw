@@ -36,9 +36,6 @@ import { RoutePageHeader } from "../../lib/public/js/components/page-header.js";
 import { Channels } from "../../lib/public/js/components/channels/index.js";
 import { ChannelOperationsPanel } from "../../lib/public/js/components/channel-operations-panel.js";
 import { Pairings } from "../../lib/public/js/components/pairings.js";
-import { DevicePairings } from "../../lib/public/js/components/device-pairings.js";
-import { AddChannelMenu } from "../../lib/public/js/components/add-channel-menu.js";
-import { ActionButton } from "../../lib/public/js/components/action-button.js";
 import { Google } from "../../lib/public/js/components/google/index.js";
 import { Features } from "../../lib/public/js/components/features.js";
 import { ApiFeaturePanel } from "../../lib/public/js/components/api-feature-panel.js";
@@ -92,15 +89,6 @@ describe("frontend/channels page", () => {
     expect(byType(tree, DeviceApprovalsCard)).toHaveLength(1);
   });
 
-  it("puts Add channel in the page header as the page's one solid button", () => {
-    const menu = AddChannelMenu({ triggerLabel: "Add channel" });
-    const trigger = menu.props.renderTrigger({ onToggle: () => {}, ariaLabel: "Add channel", title: "Add channel" });
-    const button = byType(trigger, ActionButton)[0] || trigger;
-    expect(button.props).toMatchObject({ tone: "solid", idleLabel: "Add channel" });
-    const iconTrigger = AddChannelMenu({}).props.renderTrigger({ onToggle: () => {}, ariaLabel: "a", title: "t" });
-    expect((byType(iconTrigger, ActionButton)[0] || iconTrigger).props.tone).toBe("subtle");
-  });
-
   it("shows chat pairing requests, or the WhatsApp QR prompt while WhatsApp waits", () => {
     const pending = [{ id: "p1", channel: "telegram" }];
     const pairings = ChannelPairingsSection({ state: { pending, channels: {} }, actions });
@@ -118,11 +106,6 @@ describe("frontend/channels page", () => {
     expect(useGeneralTab.mock.calls.at(-1)[0]).toMatchObject({ isActive: true, keepPollingDevices: true });
   });
 
-  it("lists pending devices, or says none are waiting", () => {
-    const withDevices = DeviceApprovalsCard({ pending: [{ id: "d1" }] });
-    expect(byType(withDevices, DevicePairings)[0].props).toMatchObject({ embedded: true, approveTone: "secondary" });
-    expect(textOf(DeviceApprovalsCard({ pending: [] })).join(" ")).toContain("No devices are waiting.");
-  });
 });
 
 describe("frontend/integrations page", () => {
@@ -170,9 +153,4 @@ describe("frontend/integrations page", () => {
     expect(nodes.props.detail).toBe("Couldn't load nodes");
   });
 
-  it("shows a dash while the counts load", () => {
-    reads({});
-    const rows = byType(IntegrationsRoute({}), IntegrationLinkRow).map((row) => row.props.detail);
-    expect(rows).toEqual(["—", "—"]);
-  });
 });

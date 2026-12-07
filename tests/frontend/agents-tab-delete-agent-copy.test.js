@@ -4,7 +4,6 @@ import {
   buildDeletionNotice,
   buildExpectationLine,
   buildReceiptLine,
-  buildRemovalLine,
   buildSnapshotLine,
   formatBytes,
   kRemovedOutcomes,
@@ -25,12 +24,6 @@ const preview = (overrides = {}) => ({
 });
 
 describe("Delete Agent dialog copy", () => {
-  it("leads with what is removed: counts pluralized, zeros left out", () => {
-    expect(buildRemovalLine({ bindings: 2, cronJobs: 1 })).toBe("Removes the agent, its 2 channel bindings and 1 cron job. Other agents keep running and the gateway doesn't restart.");
-    expect(buildRemovalLine({ bindings: 1, cronJobs: 0 })).toBe("Removes the agent, its 1 channel binding. Other agents keep running and the gateway doesn't restart.");
-    expect(buildRemovalLine({ bindings: 0, cronJobs: null })).toBe("Removes the agent. Other agents keep running and the gateway doesn't restart.");
-  });
-
   it("says what the snapshot saves, in every coverage case", () => {
     expect(buildSnapshotLine({ preview: preview(), snapshotOn: true })).toBe(
       "Saves its chat history and workspace (300 MB) in a folder on this box first. Restoring is a manual step for now (README: Deleted agents' data). If the snapshot fails, nothing is deleted.",

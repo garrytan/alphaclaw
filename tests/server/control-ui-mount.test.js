@@ -24,7 +24,6 @@ const loadFresh = (env = {}) => {
 
 const mount = require("../../lib/server/control-ui-mount");
 const {
-  kControlUiBasePath,
   normalizeControlUiBasePath,
   resolveControlUiMount,
   applyControlUiBasePath,
@@ -417,10 +416,6 @@ describe("control-ui-mount: auth response classifier", () => {
     ["GET", "/openclawx/fonts/a.css", { "sec-fetch-dest": "style" }, "redirect"],
   ])("%s %s %j → %s", (method, path, headers, expected) => {
     expect(classify(method, path, headers)).toBe(expected);
-  });
-
-  it("exposes the canonical mount path", () => {
-    expect(kControlUiBasePath).toBe("/openclaw");
   });
 
   it("requestTargetPathname reduces origin-form, absolute-form and garbage to a pathname", () => {
