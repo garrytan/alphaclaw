@@ -5,6 +5,13 @@ const {
 } = require("../../lib/server/openclaw-capabilities");
 
 describe("server/openclaw-capabilities pinned answers", () => {
+  it("get answers each key from the same constants", async () => {
+    const caps = createOpenclawCapabilities();
+    for (const key of kCapabilityKeys) {
+      expect(await caps.get(key)).toEqual(kPinnedCapabilities[key]);
+    }
+  });
+
   it("getAll hands out a copy, so a caller cannot change the constants", async () => {
     const caps = createOpenclawCapabilities();
     const first = await caps.getAll();

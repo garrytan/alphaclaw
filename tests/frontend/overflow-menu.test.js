@@ -86,6 +86,12 @@ describe("frontend/overflow-menu dismissal", () => {
     expect(event.defaultPrevented).toBe(true);
   });
 
+  it("listens for Escape in the capture phase so a menu inside a dialog goes first", () => {
+    const spy = vi.spyOn(target, "addEventListener");
+    openMenu();
+    expect(spy).toHaveBeenCalledWith("keydown", expect.any(Function), true);
+  });
+
   it("leaves Escape to a dialog that holds focus over the menu", () => {
     const body = {};
     vi.stubGlobal("document", { body, activeElement: { id: "dialog-field" } });

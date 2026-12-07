@@ -622,6 +622,20 @@ describe("useClaudeCodeLauncher local 202 poll", () => {
     expect(createClaudeCodeSession).not.toHaveBeenCalled();
   });
 
+  it("switches the interstitial to the URL-wait text after ~15s", async () => {
+    useCachedFetch.mockReturnValue({ data: localReadyStatus() });
+    createClaudeCodeLocalSession.mockResolvedValue({ ok: true, status: "starting" });
+    fetchClaudeCodeStatusDirect.mockResolvedValue(localReadyStatus({ state: "starting" }));
+    renderHook().openClaudeCode(plainClick());
+    await vi.advanceTimersByTimeAsync(0);
+    const win = global.window.open.mock.results[0].value;
+
+    await vi.advanceTimersByTimeAsync(16_000);
+    expect(win.document.write).toHaveBeenCalledWith(
+      expect.stringContaining("Waiting for the Remote Control URL"),
+    );
+  });
+
   it("closes the popup and toasts on a poll-reported error — NO routine fallback", async () => {
     useCachedFetch.mockReturnValue({ data: localReadyStatus() });
     createClaudeCodeLocalSession.mockResolvedValue({ ok: true, status: "starting" });
@@ -877,6 +891,19 @@ describe("useClaudeCodeLauncher local → routine fallback matrix", () => {
 });
 
 describe("useClaudeCodeLauncher local tooltip + live-dot", () => {
+  it("running local session drives tooltip and live-dot", () => {
+    useCachedFetch.mockReturnValue({
+      data: {
+        availability: { available: false },
+        local: { enabled: true, state: "running", permissionMode: "acceptEdits" },
+      },
+    });
+    const launcher = renderHook();
+    expect(launcher.tooltip).toBe("Opens this box's rescue Claude Code session");
+    expect(launcher.liveDot).toBe(true);
+    expect(launcher.liveDotTitle).toMatch(/rescue session running/i);
+  });
+
   it("non-running local states never light the dot on their own, and never suppress the routine clause", () => {
     useCachedFetch.mockReturnValue({
       data: {

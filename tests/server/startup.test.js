@@ -512,6 +512,35 @@ describe("server/startup", () => {
     });
   };
 
+  it("runs the boot steps in the fixed order: restart-op closer → report → normalization → doctor migration → ensure steps → finalizeBootReport → startGateway", async () => {
+    const callOrder = [];
+    const deps = mkOrderedDeps(callOrder);
+
+    await runOnboardedBootSequence(deps);
+
+    expect(callOrder).toEqual([
+      "reportLockContentionAtBoot",
+      "reconcileRestartOperationAtBoot",
+      "recordBootReportServerPhase",
+      "normalizeBootConfig",
+      "runBootMigration",
+      "ensureManagedExecDefaults",
+      "ensureUsageTrackerPluginConfig",
+      "ensureWebhookMappingIds",
+      "doSyncPromptFiles",
+      "reloadEnv",
+      "readEnvFile",
+      "syncChannelConfig",
+      "resolveSetupUrl",
+      "ensureGatewayProxyConfig",
+      "finalizeBootReport",
+      "startGateway",
+      "watchdog.start",
+      "gmailWatchService.start",
+    ]);
+    expect(getBootPhase()).toEqual({ phase: "ready", error: null });
+  });
+
   it("runs normalization and the doctor migration under the boot lease, before startGateway", async () => {
     const callOrder = [];
     const release = Object.assign(vi.fn(() => callOrder.push("release")), { isValid: () => true });

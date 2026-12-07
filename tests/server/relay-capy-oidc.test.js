@@ -1,5 +1,5 @@
 const crypto = require("crypto");
-const { createCapyOidcVerifier, CapyOidcError, kCapyIssuerBase } = require("../../lib/server/relay/capy-oidc");
+const { createCapyOidcVerifier, CapyOidcError, kCapyJwksUrl, kCapyIssuerBase } = require("../../lib/server/relay/capy-oidc");
 const { createCapyIssuer } = require("./helpers/capy-oidc-fixture");
 
 // Key generation is slow: the stranger key (same kid, different key) and the
@@ -43,6 +43,11 @@ beforeEach(() => {
 });
 
 describe("relay/capy-oidc", () => {
+  it("exports Capy's JWKS URL and issuer base", () => {
+    expect(kCapyJwksUrl).toBe("https://api.capy.ai/oidc/jwks.json");
+    expect(kCapyIssuerBase).toBe("https://api.capy.ai/oidc/orgs/");
+  });
+
   it("accepts a good token and returns its claims, machine included", async () => {
     const issuer = makeIssuer();
     const verifier = issuer.verifier();
