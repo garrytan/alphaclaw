@@ -81,7 +81,7 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
     expect(reqLive.passed).toBe(false);
     expect(reqLive.checks.live_context_engine_required.ok).toBe(false);
 
-    // Without git, neither an arbitrary explicit SHA nor the package_version fallback is verified.
+    // Without git, package version alone NEVER verifies a release SHA (even when echoed explicitly).
     expect(
       resolveReleaseIdentity("deadbeef1234", { gitHead: null, pkgIdentity: "alphaclaw@0.10.377" }).verified,
     ).toBe(false);
@@ -90,7 +90,7 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
     ).toBe(false);
     expect(
       resolveReleaseIdentity("alphaclaw@0.10.377", { gitHead: null, pkgIdentity: "alphaclaw@0.10.377" }).verified,
-    ).toBe(true);
+    ).toBe(false);
     expect(
       resolveReleaseIdentity(null, { gitHead: "a".repeat(40), dirty: true }).verified,
     ).toBe(false);
@@ -111,12 +111,12 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
     expect(callerProbe.live_context_engine_verified).toBe(false);
     expect(callerProbe.release_gate_eligible).toBe(false);
 
-    // External --context-engine-module proving pluginId === "gbrain-context-engine" unlocks live_module + release_gate_eligible.
+    // Standalone adapter WITHOUT openclaw.plugin.json stays ineligible even when returning pluginId "gbrain-context-engine".
     const modTmp = fs.mkdtempSync(path.join(os.tmpdir(), "ac-bobo-ce-mod-"));
     try {
-      const modPath = path.join(modTmp, "gbrain-ce-probe.mjs");
+      const standalonePath = path.join(modTmp, "standalone-adapter.mjs");
       fs.writeFileSync(
-        modPath,
+        standalonePath,
         [
           'import fs from "fs";',
           'import path from "path";',
@@ -129,14 +129,53 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
           "}",
         ].join("\n"),
       );
+      const standaloneRes = await runBobochangIsolationCanary({
+        validateWithOpenclawCli: true,
+        requireLiveContextEngine: true,
+        contextEngineModule: standalonePath,
+      });
+      expect(standaloneRes.passed).toBe(false);
+      expect(standaloneRes.context_engine_mode).toBe("adapter_probe");
+      expect(standaloneRes.live_context_engine_verified).toBe(false);
+      expect(standaloneRes.release_gate_eligible).toBe(false);
+
+      // Real manifest-bound plugin package (openclaw.plugin.json + register(api) + entry sha256) unlocks live_module + release_gate_eligible.
+      const pkgDir = path.join(modTmp, "gbrain-context-engine");
+      fs.mkdirSync(pkgDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(pkgDir, "openclaw.plugin.json"),
+        JSON.stringify({ id: "gbrain-context-engine", entry: "./index.mjs" }),
+      );
+      const pluginEntryPath = path.join(pkgDir, "index.mjs");
+      fs.writeFileSync(
+        pluginEntryPath,
+        [
+          'import fs from "fs";',
+          'import path from "path";',
+          "export function register(api) {",
+          '  api.registerContextEngine("gbrain-context-engine", () => ({}));',
+          "}",
+          "export function probeContextEngine({ agentId, workspaceDir, excludedAgentIds, readOwnerBrain }) {",
+          '  const hasSentinel = fs.existsSync(path.join(workspaceDir, ".gbrain-context-disabled"));',
+          "  if (excludedAgentIds.includes(agentId) || hasSentinel) {",
+          '    return { pluginId: "gbrain-context-engine", optedOut: true, unfoldRegistered: false, contextChunks: [] };',
+          "  }",
+          '  return { pluginId: "gbrain-context-engine", optedOut: false, unfoldRegistered: true, contextChunks: [readOwnerBrain()] };',
+          "}",
+        ].join("\n"),
+      );
       const liveModule = await runBobochangIsolationCanary({
         validateWithOpenclawCli: true,
         requireLiveContextEngine: true,
-        contextEngineModule: modPath,
+        contextEngineModule: pluginEntryPath,
       });
       expect(liveModule.passed).toBe(true);
       expect(liveModule.context_engine_mode).toBe("live_module");
       expect(liveModule.live_context_engine_verified).toBe(true);
+      expect(liveModule.context_engine_artifact?.manifest_id).toBe("gbrain-context-engine");
+      expect(liveModule.context_engine_artifact?.manifest_sha256).toMatch(/^[a-f0-9]{64}$/);
+      expect(liveModule.context_engine_artifact?.entry_sha256).toMatch(/^[a-f0-9]{64}$/);
+      expect(liveModule.context_engine_artifact?.plugin_init_verified).toBe(true);
       expect(liveModule.release_gate_eligible).toBe(
         Boolean(liveModule.checks.release_sha_verified?.verified),
       );

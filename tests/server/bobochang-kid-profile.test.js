@@ -679,4 +679,141 @@ describe("bobochang-kid non-owner profile & provisioning", () => {
     ).toBe(true);
     expect(isDeniedBrowseMutationPath("any-dir/.gbrain-context-disabled")).toBe(true);
   });
+
+  it("preserves OPENCLAW_WORKSPACE_DIR for both sole-owner and implicit-main topologies", () => {
+    const customWs = path.join(rootDir, "custom-owner-workspace");
+    fs.mkdirSync(customWs, { recursive: true });
+    const envWithWs = { ...process.env, HOME: rootDir, OPENCLAW_HOME: rootDir, OPENCLAW_WORKSPACE_DIR: customWs };
+
+    // Case A: sole existing owner without explicit workspace or defaults.workspace
+    updateOpenclawConfig({
+      openclawDir,
+      mutate: (cfg) => {
+        cfg.agents = { list: [{ id: "main", default: true }] };
+      },
+    });
+    const res1 = provisionBobochangKidProfile({ openclawDir, rootDir, env: envWithWs });
+    expect(res1.ok).toBe(true);
+    const cfg1 = readOpenclawConfigForWrite({ openclawDir });
+    const main1 = cfg1.agents.list.find((e) => e.id === "main");
+    expect(path.resolve(main1.workspace)).toBe(path.resolve(customWs));
+
+    // Case B: empty/implicit-main config
+    const root2 = fs.mkdtempSync(path.join(os.tmpdir(), "alphaclaw-bobo-wsenv-"));
+    try {
+      const ocDir2 = path.join(root2, ".openclaw");
+      const customWs2 = path.join(root2, "env-ws-2");
+      fs.mkdirSync(ocDir2, { recursive: true });
+      fs.mkdirSync(customWs2, { recursive: true });
+      fs.writeFileSync(path.join(ocDir2, "openclaw.json"), JSON.stringify({}));
+      const res2 = provisionBobochangKidProfile({
+        openclawDir: ocDir2,
+        rootDir: root2,
+        env: { ...process.env, HOME: root2, OPENCLAW_HOME: root2, OPENCLAW_WORKSPACE_DIR: customWs2 },
+      });
+      expect(res2.ok).toBe(true);
+      const cfg2 = readOpenclawConfigForWrite({ openclawDir: ocDir2 });
+      const main2 = cfg2.agents.list.find((e) => e.id === "main");
+      expect(path.resolve(main2.workspace)).toBe(path.resolve(customWs2));
+    } finally {
+      fs.rmSync(root2, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects an existing owner workspace whose tilde expansion collides with workspace-bobochang-kid", () => {
+    updateOpenclawConfig({
+      openclawDir,
+      mutate: (cfg) => {
+        cfg.agents = {
+          list: [
+            {
+              id: "main",
+              default: true,
+              workspace: "~/.openclaw/workspace-bobochang-kid",
+            },
+          ],
+        };
+      },
+    });
+    expect(() =>
+      provisionBobochangKidProfile({
+        openclawDir,
+        rootDir,
+        env: { ...process.env, HOME: rootDir, OPENCLAW_HOME: rootDir },
+      }),
+    ).toThrow(/disjoint/i);
+  });
+
+  it("refuses provisioning without mutating config or workspace when plugins.enabled is false or relay-guard is denied, and rejects stale relay-guard load paths", () => {
+    const kidWs = path.join(openclawDir, "workspace-bobochang-kid");
+
+    updateOpenclawConfig({
+      openclawDir,
+      mutate: (cfg) => {
+        cfg.agents = { list: [{ id: "main", default: true }] };
+        cfg.plugins = { enabled: false };
+      },
+    });
+    expect(() => provisionBobochangKidProfile({ openclawDir, rootDir })).toThrow(
+      /relay-guard cannot activate/i,
+    );
+    expect(fs.existsSync(kidWs)).toBe(false);
+    expect(
+      readOpenclawConfigForWrite({ openclawDir }).agents.list.some((e) => e.id === kBobochangKidAgentId),
+    ).toBe(false);
+
+    updateOpenclawConfig({
+      openclawDir,
+      mutate: (cfg) => {
+        cfg.plugins = { enabled: true, deny: [kRelayGuardPluginId] };
+      },
+    });
+    expect(() => provisionBobochangKidProfile({ openclawDir, rootDir })).toThrow(
+      /relay-guard cannot activate/i,
+    );
+    expect(fs.existsSync(kidWs)).toBe(false);
+
+    // Clear deny, provision cleanly, then verify stale /old/.../plugin/relay-guard path fails isManagedRelayGuardEntry & inspect.
+    updateOpenclawConfig({
+      openclawDir,
+      mutate: (cfg) => {
+        cfg.plugins = {};
+      },
+    });
+    const res = provisionBobochangKidProfile({ openclawDir, rootDir });
+    expect(res.ok).toBe(true);
+    expect(res.restartRequired).toBe(true);
+
+    updateOpenclawConfig({
+      openclawDir,
+      mutate: (cfg) => {
+        cfg.plugins.load.paths = ["/stale/old-install/lib/plugin/relay-guard"];
+      },
+    });
+    const staleStatus = inspectBobochangKidProfile({ openclawDir, rootDir });
+    expect(staleStatus.ok).toBe(false);
+    expect(staleStatus.checks.relayGuardEnabled).toBe(false);
+  });
+
+  it("refuses re-provisioning bobochang-kid when OpenClaw agent_deletion_journal has a tombstone record", () => {
+    const { DatabaseSync } = require("node:sqlite");
+    const stateDir = path.join(openclawDir, "state");
+    fs.mkdirSync(stateDir, { recursive: true });
+    const db = new DatabaseSync(path.join(stateDir, "openclaw.sqlite"));
+    try {
+      db.exec(
+        "CREATE TABLE agent_deletion_journal (agent_id TEXT, operation_id TEXT, cleanup_completed INTEGER, created_at TEXT);",
+      );
+      db.prepare(
+        "INSERT INTO agent_deletion_journal (agent_id, operation_id, cleanup_completed, created_at) VALUES (?, ?, ?, ?)",
+      ).run(kBobochangKidAgentId, "del-op-123", 1, "2026-12-07T00:00:00Z");
+    } finally {
+      db.close();
+    }
+
+    expect(() => provisionBobochangKidProfile({ openclawDir, rootDir })).toThrow(
+      /deletion journal/i,
+    );
+    expect(fs.existsSync(path.join(openclawDir, "workspace-bobochang-kid"))).toBe(false);
+  });
 });

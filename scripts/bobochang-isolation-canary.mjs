@@ -7,15 +7,34 @@ const { runBobochangIsolationCanary } = require("../lib/server/bobochang/canary"
 const args = process.argv.slice(2);
 const flagValue = (flag) => {
   const idx = args.indexOf(flag);
-  if (idx === -1 || idx + 1 >= args.length) return null;
-  return args[idx + 1];
+  if (idx === -1) return { missing: false, value: null };
+  if (idx + 1 >= args.length || String(args[idx + 1] || "").startsWith("--")) {
+    return { missing: true, value: null };
+  }
+  return { missing: false, value: args[idx + 1] };
 };
 
 const asJson = args.includes("--json");
 const skipValidate = args.includes("--skip-openclaw-validate");
 const requireLiveContextEngine = args.includes("--require-live-context-engine");
-const releaseSha = flagValue("--release-sha");
-const contextEngineModule = flagValue("--context-engine-module");
+const releaseShaFlag = flagValue("--release-sha");
+const contextEngineModuleFlag = flagValue("--context-engine-module");
+for (const [flagName, parsed] of [
+  ["--release-sha", releaseShaFlag],
+  ["--context-engine-module", contextEngineModuleFlag],
+]) {
+  if (parsed.missing) {
+    const msg = `Flag ${flagName} requires a value`;
+    if (asJson) {
+      process.stdout.write(JSON.stringify({ ok: false, code: "usage", error: msg }) + "\n");
+    } else {
+      process.stderr.write(`Error: ${msg}\n`);
+    }
+    process.exit(2);
+  }
+}
+const releaseSha = releaseShaFlag.value;
+const contextEngineModule = contextEngineModuleFlag.value;
 
 const receipt = await runBobochangIsolationCanary({
   releaseSha,

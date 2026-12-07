@@ -420,9 +420,14 @@ if (command === "bobochang") {
     })
     .then((code) => process.exit(code))
     .catch((error) => {
-      process.stdout.write(
-        JSON.stringify({ ok: false, code: "cli_error", message: String(error?.message || error) }) + "\n",
-      );
+      const msg = String(error?.message || error);
+      if (kJsonOutput) {
+        process.stdout.write(
+          JSON.stringify({ ok: false, code: "cli_error", message: msg }) + "\n",
+        );
+      } else {
+        process.stderr.write(`Error: ${msg}\n`);
+      }
       process.exit(1);
     });
   return;
