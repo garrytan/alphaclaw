@@ -439,4 +439,53 @@ describe("server/queued-message-notice", () => {
     expect(logged).not.toContain(kTopic);
     expect(logged).not.toContain(kTopicKey);
   });
+
+  it("replaces a later 60s recheck timer when a 15s policy-mismatch rejection arrives for the same run, and strips trailing JSON quotes in flat fallback lines", async () => {
+    const flatFields = parseDiagnosticFields(
+      '{"0":"[diagnostic] steering rejected; applying follow-up policy reason=tool_authority_mismatch disposition=followup-policy channel=telegram sessionKey=' +
+        kTopicKey +
+        '"}',
+    );
+    expect(flatFields.sessionKey).toBe(kTopicKey);
+
+    const cleared = [];
+    const customTimers = [];
+    const customNotice = createQueuedMessageNotice({
+      listSessions,
+      sendTelegram,
+      readOwnerIds: () => [kOwner],
+      insertEvent,
+      now: () => clock,
+      setTimer: (fn, ms) => {
+        const entry = { fn, ms, dueAt: clock + ms, cancelled: false };
+        customTimers.push(entry);
+        return entry;
+      },
+      clearTimer: (entry) => {
+        if (entry) {
+          entry.cancelled = true;
+          cleared.push(entry);
+        }
+      },
+      logger,
+    });
+
+    rows = [topicRow({ activeRunIds: ["run-shorten"], startedAt: clock - 5_000 })];
+    customNotice.observeGatewayOutput(ownerLine(kTopicKey) + queuedLine2026123({ reason: "busy", activeRunId: "run-shorten" }));
+    await customNotice.settled();
+    expect(customTimers).toHaveLength(1);
+    expect(customTimers[0].ms).toBe(55_000);
+
+    clock += 2_000;
+    customNotice.observeGatewayOutput(ownerLine(kTopicKey) + queuedLine2026123({ reason: "tool_authority_mismatch", activeRunId: "run-shorten" }));
+    await customNotice.settled();
+    expect(cleared).toHaveLength(1);
+    expect(customTimers).toHaveLength(2);
+    expect(customTimers[1].ms).toBe(8_000);
+
+    clock += 8_000;
+    customTimers[1].fn();
+    await customNotice.settled();
+    expect(sendTelegram).toHaveBeenCalledTimes(1);
+  });
 });

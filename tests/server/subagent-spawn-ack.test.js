@@ -504,7 +504,68 @@ describe("server/subagent-spawn-ack", () => {
     expect(logged).not.toContain(kStranger);
   });
 
-  it("resolves authoritative Telegram group/topic and direct targets from session keys", () => {
+  it("does not misclassify foreground agent or Telegram account names like doctor or hook as background", () => {
+    expect(subagentAckPlugin.isBackgroundRequesterSession("agent:doctor:telegram:direct:" + kOwner)).toBe(false);
+    expect(subagentAckPlugin.isBackgroundRequesterSession("agent:main:telegram:doctor:direct:" + kOwner)).toBe(false);
+    expect(subagentAckPlugin.isBackgroundRequesterSession("agent:hook:telegram:group:" + kGroup + ":topic:" + kTopic)).toBe(false);
+    expect(subagentAckPlugin.isBackgroundRequesterSession("agent:main:doctor:check")).toBe(true);
+    expect(subagentAckPlugin.isBackgroundRequesterSession("agent:main:main:heartbeat")).toBe(true);
+    expect(subagentAckPlugin.isBackgroundRequesterSession("hook:gmail:1")).toBe(true);
+    expect(subagentAckPlugin.isBackgroundRequesterSession("node:worker:1")).toBe(true);
+    expect(subagentAckPlugin.isBackgroundRequesterSession("acp-bridge:1")).toBe(true);
+  });
+
+  it("coalesces mixed dst-less and dst-bearing markers for one scoped topic, fails closed on isBlockedGroup errors, and drops stale batches", async () => {
+    ack.observeGatewayOutput(
+      spawnMarkerLine(kTopicKey, "r-mix-1") +
+        spawnMarkerLine(kTopicKey, "r-mix-2", { chatId: kGroup, threadId: kTopic, accountId: "default" }),
+    );
+    fireNextTimer();
+    await ack.settled();
+    expect(sendTelegram).toHaveBeenCalledTimes(1);
+    expect(sendTelegram).toHaveBeenLastCalledWith({
+      accountId: "default",
+      chatId: kGroup,
+      threadId: kTopic,
+      text: formatSubagentAckText(2),
+    });
+
+    // Throwing isBlockedGroup fails closed instead of posting.
+    const failClosedAck = createSubagentSpawnAck({
+      listSessions,
+      sendTelegram,
+      readOwnerIds: () => owners,
+      isBlockedGroup: () => {
+        throw new Error("rules unreadable");
+      },
+      now: () => clock,
+      setTimer: (fn, ms) => {
+        const entry = { id: nextTimerId++, fn, ms, dueAt: clock + ms, cancelled: false };
+        timers.push(entry);
+        return entry;
+      },
+      clearTimer: (entry) => {
+        if (entry) entry.cancelled = true;
+      },
+      logger,
+    });
+    clock += 20_000;
+    failClosedAck.observeGatewayOutput(spawnMarkerLine(kTopicKey, "r-err-block", { chatId: kGroup, threadId: kTopic, accountId: "default" }));
+    fireNextTimer();
+    await failClosedAck.settled();
+    expect(sendTelegram).toHaveBeenCalledTimes(1);
+
+    // A batch that waited past kMaxBatchAgeMs behind a stalled send is dropped as stale.
+    clock += 20_000;
+    ack.observeGatewayOutput(spawnMarkerLine(kOtherTopicKey, "r-stale", { chatId: kGroup, threadId: kOtherTopic, accountId: "default" }));
+    clock += 65_000;
+    fireNextTimer();
+    await ack.settled();
+    expect(sendTelegram).toHaveBeenCalledTimes(1);
+    expect(logger.log.mock.calls.map((c) => c[0]).join("\n")).toContain("skipped status=stale_batch count=1");
+  });
+
+  it("resolves authoritative Telegram group/topic and direct targets (including private topics) from session keys", () => {
     expect(resolveSubagentTelegramTarget({ key: kTopicKey, deliveryContext: { accountId: "ops", to: "telegram:-100999:topic:1" } })).toEqual({
       chatId: kGroup,
       threadId: kTopic,
@@ -513,6 +574,17 @@ describe("server/subagent-spawn-ack", () => {
     expect(resolveSubagentTelegramTarget({ key: "agent:main:telegram:ops:direct:" + kOwner })).toEqual({
       chatId: kOwner,
       threadId: "",
+      accountId: "ops",
+    });
+    expect(
+      resolveSubagentTelegramTarget(
+        makeRow("agent:main:telegram:ops:direct:" + kOwner, {
+          deliveryContext: { threadId: "77" },
+        }),
+      ),
+    ).toEqual({
+      chatId: kOwner,
+      threadId: "77",
       accountId: "ops",
     });
     expect(resolveSubagentTelegramTarget({ key: "agent:main:discord:channel:123" })).toBeNull();

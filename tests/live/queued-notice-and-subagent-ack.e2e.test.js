@@ -18,7 +18,19 @@
 //   OPENCLAW_LIVE_E2E=1 npx vitest run tests/live/queued-notice-and-subagent-ack.e2e.test.js
 const fs = require("fs");
 const http = require("http");
+const net = require("net");
 const path = require("path");
+
+const allocateFreePort = () =>
+  new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const assigned = srv.address().port;
+      srv.close(() => resolve(assigned));
+    });
+  });
 
 const liveHelpers = require("./live-helpers");
 const kRootDir = liveHelpers.mkTemp("alphaclaw-live-queued-subagent-root-");
@@ -53,6 +65,7 @@ const textOf = (content) =>
 
 describeLive("LIVE queued-message-notice and subagent-spawn-ack against the " + readDeclaredPin() + " pin", () => {
   let gateway;
+  let gatewayStarted = false;
   let model;
   let telegram;
   let port;
@@ -205,7 +218,7 @@ describeLive("LIVE queued-message-notice and subagent-spawn-ack against the " + 
     const telegramRoot = "http://127.0.0.1:" + telegramPort;
 
     const { OPENCLAW_DIR, kOnboardingMarkerPath } = require("../../lib/server/constants");
-    port = 19600 + Math.floor(Math.random() * 90);
+    port = await allocateFreePort();
     gwAuth = "live-queued-subagent-auth-test";
     const workspace = path.join(OPENCLAW_DIR, "workspace");
     fs.mkdirSync(workspace, { recursive: true });
@@ -316,6 +329,7 @@ describeLive("LIVE queued-message-notice and subagent-spawn-ack against the " + 
       }
     });
 
+    gatewayStarted = true;
     await gateway.startGateway();
     await waitFor(readyzOk, 180_000, "gateway /readyz 200");
     await waitFor(async () => telegram.polls() > 1, 120_000, "telegram polling fake Bot API");
@@ -328,12 +342,9 @@ describeLive("LIVE queued-message-notice and subagent-spawn-ack against the " + 
     try {
       subagentAck?.stop?.();
     } catch {}
-    try {
-      await gateway?.stopGatewayForShutdown?.({ budgetMs: 8000 });
-    } catch {}
-    for (const pid of require("../../lib/server/gateway-identity").findPortListenerPids?.(port) || []) {
+    if (gatewayStarted) {
       try {
-        process.kill(pid, "SIGKILL");
+        await gateway?.stopGatewayForShutdown?.({ budgetMs: 8000 });
       } catch {}
     }
     model?.close();
