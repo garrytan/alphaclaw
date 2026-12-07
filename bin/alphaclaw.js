@@ -1704,7 +1704,12 @@ if (fs.existsSync(path.join(openclawDir, ".git"))) {
         const stat = fs.fstatSync(fd);
         if (stat.isFile() && stat.size < 65536) {
           const buf = Buffer.alloc(stat.size);
-          const bytesRead = stat.size > 0 ? fs.readSync(fd, buf, 0, stat.size, 0) : 0;
+          let bytesRead = 0;
+          while (bytesRead < stat.size) {
+            const n = fs.readSync(fd, buf, bytesRead, stat.size - bytesRead, bytesRead);
+            if (n <= 0) break;
+            bytesRead += n;
+          }
           const current = buf.subarray(0, bytesRead).toString("utf8");
           const desired = fs.readFileSync(shimSrc, "utf8");
           if (
@@ -1714,7 +1719,11 @@ if (fs.existsSync(path.join(openclawDir, ".git"))) {
           ) {
             const desiredBuf = Buffer.from(desired, "utf8");
             fs.ftruncateSync(fd, 0);
-            fs.writeSync(fd, desiredBuf, 0, desiredBuf.length, 0);
+            for (let off = 0; off < desiredBuf.length; ) {
+              const n = fs.writeSync(fd, desiredBuf, off, desiredBuf.length - off, off);
+              if (n <= 0) throw new Error("short write refreshing systemctl shim");
+              off += n;
+            }
             fs.fchmodSync(fd, 0o755);
             console.log("[alphaclaw] systemctl shim updated");
           }
