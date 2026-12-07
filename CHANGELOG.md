@@ -5,6 +5,15 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.376] - 2026-12-07
+
+Added a locked-down non-owner `bobochang-kid` agent profile with zero tools, an inert plain-text hold for kid notes to parents, and an automated release-SHA isolation canary so kids' devices can integrate with OpenClaw without ever reading the owner's brain or workspace.
+
+### Added
+- **Locked-down `bobochang-kid` profile and CLI (`alphaclaw bobochang provision|status|canary`):** Added reproducible provisioning under canonical `agents.entries["bobochang-kid"]` with `tools.allow: []`, `tools.deny: ["*"]`, `skills: []`, `subagents.allowAgents: []`, `contextInjection: "never"`, a dedicated non-symlink `workspace-bobochang-kid` seeded with `.gbrain-context-disabled`, automatic `gbrain-context-engine` `excludedAgentIds` opt-out when configured, and multi-agent workspace-pinning so existing agents never shift workspaces.
+- **Fail-closed tool, socket, and admin boundaries:** Enforced zero-tool blocking for `bobochang-kid` sessions (including `agents_list`, `session_status`, QuickJS Code Mode, unattributed follow-up runs, and normalized agent-id variants) in `relay-guard` before delegate or owner-thread elevation, kept `relay-guard` active when `bobochang-kid` is configured even if `ALPHACLAW_RELAY=off`, blocked `bobochang-kid` from the generic relay bridge, added server-derived injective per-child session keys on the non-admin WebSocket socket, and protected `bobochang-kid` and its workspace from `/api/agents` and `/api/browse` mutations.
+- **Inert plain-text note hold and release-SHA isolation canary:** Added schema-validated plain-text note holding for `bobochang.ask_dad.note.v1` (`untrusted_external: true`, server-generated `bobochang:<op_id>` queue ids, zero cloud LLM calls by default) and a runnable canary suite (`scripts/bobochang-isolation-canary.mjs` and `alphaclaw bobochang canary --json`) verifying zero owner-brain reads, zero leaked sentinel bytes, zero cloud LLM invocations, and OpenClaw schema validation.
+
 ## [0.10.375] - 2026-12-07
 
 Scoped the Docker `systemctl` shim to OpenClaw/AlphaClaw gateway units so unrelated service restarts never kill the gateway, fixed the startup race behind false container-OOM alerts on external `SIGKILL`, and hardened watchdog overseer JSON parsing against secret-redaction corruption and malformed model output.
