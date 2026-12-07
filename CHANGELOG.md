@@ -5,15 +5,22 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.376] - 2026-12-07
+## [0.10.377] - 2026-12-07
 
 Fixed queued-message notices staying silent on OpenClaw 2026.12.3+ and added automatic Telegram acknowledgments when background subagents spin up in a chat or forum topic.
 
 ### Fixed
-- **Restore queued-message notices on OpenClaw 2026.12.3+:** Updated `lib/server/queued-message-notice.js` to parse `sessionKey=`, legacy `sessionId=`, and `activeRunId=` across plain and JSON gateway logs (ignoring quoted `error="..."` payloads), match active `sessions.list` rows by session key or session ID, fall back to `activeRunId` for per-run deduplication, use a 15-second run-age threshold on steering policy-mismatch rejections (`tool_authority_mismatch`, `requester-mismatch`, `collaborative_steering_disabled`), and log redacted skip reasons without leaking chat IDs or content.
+- **Restore queued-message notices on OpenClaw 2026.12.3+:** Updated `lib/server/queued-message-notice.js` to parse `sessionKey=`, legacy `sessionId=`, and `activeRunId=` across plain and JSON gateway logs (ignoring quoted `error="..."` payloads), match active `sessions.list` rows by session key or session ID, fall back to `activeRunId` for per-run deduplication, use a 15-second run-age threshold on steering policy-mismatch rejections (`tool_authority_mismatch`, `requester-mismatch`, `collaborative_steering_disabled`, replacing slower timers when an earlier deadline arrives), and log redacted skip reasons without leaking chat IDs or content.
 
 ### Added
-- **Deterministic Telegram subagent-spawn acknowledgments:** Added the managed `subagent-ack` OpenClaw plugin (`lib/plugin/subagent-ack/`, configured via `lib/server/subagent-ack-entry.js`, opt-out via deployment-only `ALPHACLAW_SUBAGENT_ACK=off`) and server observer (`lib/server/subagent-spawn-ack.js`) to coalesce parallel background task launches per Telegram chat or forum topic over a short window (1.5 s debounce, 3.5 s cap, 15 s cooldown) and post one short confirmation through the Telegram Bot API without logging chat IDs, user IDs, or task descriptions.
+- **Deterministic Telegram subagent-spawn acknowledgments:** Added the managed `subagent-ack` OpenClaw plugin (`lib/plugin/subagent-ack/`, configured via `lib/server/subagent-ack-entry.js`, opt-out via deployment-only `ALPHACLAW_SUBAGENT_ACK=off`) and server observer (`lib/server/subagent-spawn-ack.js`) to coalesce parallel background task launches per Telegram chat, forum topic, or private DM topic over a short window (1.5 s debounce, 3.5 s cap, 15 s per-destination cooldown) and post one short confirmation through the Telegram Bot API without logging chat IDs, user IDs, or task descriptions.
+
+## [0.10.376] - 2026-12-07
+
+Updated the pinned OpenClaw runtime from `2026.12.3` to `2026.12.4`, bringing OpenClaw's bundled `tar 8.0.5` archive-processing hardening (openclaw/openclaw#211800) and restart-recovery fixes while keeping the same SQLite database schema (state 41, agent 43) with no database migration from `2026.12.3`.
+
+### Changed
+- **Update pinned OpenClaw to `2026.12.4`:** Bumped `dependencies.openclaw` from `2026.12.3` to `2026.12.4` while preserving root `express@4.22.3` (OpenClaw's `express@5.3.0` stays nested) and unchanged bundled plugins (79). Added `2026.12.4` schema fixture coverage (`state: 41, agent: 43`), sibling `2026.12.4` Doctor compatibility tests confirming the retired shim stays unarmed, updated upgrade/rollback documentation in `README.md`, and added a hermetic guard test ensuring `package.json`, `tests/live/database-fixture.js`, and `README.md` stay in sync on future pin bumps.
 
 ## [0.10.375] - 2026-12-07
 

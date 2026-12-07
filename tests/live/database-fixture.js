@@ -7,6 +7,10 @@ const { runCliJson, scrubTestRunnerEnv } = require("./live-helpers");
 // Independent observations of immutable releases, not production's schema
 // oracle. Schema ordering is deliberately non-monotonic across these lines.
 const kObservedSchemas = Object.freeze({
+  // 2026.12.4: declared by its package.json `openclaw.schemaVersions`,
+  // unchanged from 2026.12.3 (state 41, agent 43; no DB migration from
+  // 2026.12.3; one-way migration from 2026.11.x).
+  "2026.12.4": Object.freeze({ state: 41, agent: 43 }),
   // 2026.12.3 (ALPH-228): declared by its package.json
   // `openclaw.schemaVersions`. One-way migration from 2026.11.x (state 40 -> 41,
   // agent 42 -> 43): older pins refuse the migrated databases.
