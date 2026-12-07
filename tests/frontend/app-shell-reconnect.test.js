@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createConnectivityMonitor,
   createReachabilityPoller,
-  kOnboardRetryDelaysMs,
   kReconnectBudgetMs,
   startOnboardStatusLoad,
 } from "../../lib/public/js/lib/shell-connectivity.js";
@@ -289,8 +288,4 @@ describe("frontend/onboard status retry with backoff (M3.4)", () => {
     expect(fetchFn).toHaveBeenCalledTimes(1);
   });
 
-  it("exports sensible default backoff delays", () => {
-    expect(kOnboardRetryDelaysMs[0]).toBeGreaterThan(0);
-    expect(kOnboardRetryDelaysMs.length).toBeGreaterThan(1);
-  });
 });

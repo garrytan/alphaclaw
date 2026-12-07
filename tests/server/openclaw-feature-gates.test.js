@@ -26,7 +26,4 @@ describe("server/openclaw-feature-gates", () => {
     });
   });
 
-  it("no longer exposes a version-gated supportsFeature", () => {
-    expect(gatesFor("2026.10.4").supportsFeature).toBeUndefined();
-  });
 });

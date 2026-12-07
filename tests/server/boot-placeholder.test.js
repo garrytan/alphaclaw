@@ -1,7 +1,5 @@
 const {
   createBootPlaceholderHandler,
-  kMaxUpdatingWindowMs,
-  kPlaceholderAbsoluteMaxMs,
 } = require("../../lib/boot-placeholder");
 
 // The placeholder handler is plain (req, res) — no Express, no sockets — so
@@ -20,10 +18,6 @@ const createFakeRes = () => {
 const parseJsonBody = (res) => JSON.parse(String(res.end.mock.calls[0][0]));
 
 describe("boot-placeholder", () => {
-  it("exports a 15 minute stuck-window default", () => {
-    expect(kMaxUpdatingWindowMs).toBe(15 * 60 * 1000);
-  });
-
   it("answers /health 200 {status:updating} inside the updating window", () => {
     const handler = createBootPlaceholderHandler({
       startedAtMs: 1_000,
@@ -143,10 +137,6 @@ describe("boot-placeholder", () => {
 });
 
 describe("boot-placeholder absolute cap", () => {
-  it("exports a 60 minute absolute cap default", () => {
-    expect(kPlaceholderAbsoluteMaxMs).toBe(60 * 60 * 1000);
-  });
-
   const healthStatus = (handler) => {
     const res = createFakeRes();
     handler(createFakeReq({ url: "/health" }), res);

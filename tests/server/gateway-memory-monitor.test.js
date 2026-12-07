@@ -1,7 +1,5 @@
 const {
   createGatewayMemoryMonitor,
-  buildIdleMemoryTrendSnapshot,
-  kMemoryTrendStates,
   fitSlope,
   bucketMinima,
   computeEffectiveCap,
@@ -116,11 +114,6 @@ describe("pure helpers", () => {
     ).toBe(42);
   });
 
-  it("exports the closed state enum and idle snapshot builder", () => {
-    expect(kMemoryTrendStates).toContain("critical");
-    expect(buildIdleMemoryTrendSnapshot("disabled").state).toBe("disabled");
-    expect(buildIdleMemoryTrendSnapshot("no_gateway").state).toBe("no_gateway");
-  });
 });
 
 describe("trend detection (default constants, synthetic hours)", () => {

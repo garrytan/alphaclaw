@@ -54,9 +54,4 @@ describe("frontend/general hardening badge", () => {
     );
   });
 
-  it("renders a vnode when a model exists", () => {
-    expect(
-      GeneralHardeningBadge({ doctorStatus: statusWithHardening("injected") }),
-    ).not.toBe(null);
-  });
 });

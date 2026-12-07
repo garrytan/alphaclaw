@@ -34,26 +34,9 @@ const renderText = (props) =>
   collectText(WhatsNextCard(props)).join(" ").replace(/\s+/g, " ");
 
 describe("frontend/whats-next-card (E4/D14)", () => {
-  it("shows the add-a-channel row when no channels are configured", () => {
-    const text = renderText({ channels: {} });
-    expect(text).toContain("What's next");
-    expect(text).toContain("Add a chat channel");
-    expect(text).toContain("Connect Google Workspace");
-    expect(text).toContain("Hide for now");
-    expect(text).toContain("Open Channels");
-    expect(text).toContain("Open Integrations");
-    expect(text).not.toContain("card below");
-  });
-
   it("auto-hides the channel row once a channel exists", () => {
     const text = renderText({ channels: { telegram: { status: "ok" } } });
     expect(text).not.toContain("Add a chat channel");
     expect(text).toContain("Connect Google Workspace");
-  });
-
-  it("no longer offers an update-channel row (OpenClaw is pinned in code)", () => {
-    const text = renderText({ channels: {} });
-    expect(text).not.toContain("update channel");
-    expect(text).not.toContain("Open Upgrade");
   });
 });

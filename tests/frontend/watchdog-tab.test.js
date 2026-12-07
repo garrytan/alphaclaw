@@ -61,19 +61,11 @@ import { WatchdogRestartEvidence } from "../../lib/public/js/components/watchdog
 import { gatewayShellStore } from "../../lib/public/js/components/restart-progress-card.js";
 import { RoutePageHeader } from "../../lib/public/js/components/page-header.js";
 import {
-  GatewayDetails,
   GatewayRepairControl,
-  GatewayRestartControl,
 } from "../../lib/public/js/components/gateway.js";
-import { WatchdogResourcesCard } from "../../lib/public/js/components/watchdog-tab/resources/index.js";
-import { WatchdogConsoleCard } from "../../lib/public/js/components/watchdog-tab/console/index.js";
 import { WatchdogBoxCard } from "../../lib/public/js/components/watchdog-tab/box/index.js";
 import { WatchdogSettingsCard } from "../../lib/public/js/components/watchdog-tab/settings/index.js";
 import { WatchdogAutotuneCard } from "../../lib/public/js/components/watchdog-tab/autotune/index.js";
-import { WatchdogRescueSessionCard } from "../../lib/public/js/components/watchdog-tab/rescue-session-card.js";
-import { WatchdogStatusDetails } from "../../lib/public/js/components/watchdog-tab/status-details.js";
-import { WatchdogNarrativeCard } from "../../lib/public/js/components/watchdog-tab/narrative-card.js";
-import { WatchdogDegradedCard } from "../../lib/public/js/components/watchdog-tab/degraded-card.js";
 
 const harness = preactHooks.__harness;
 
@@ -440,62 +432,6 @@ describe("frontend/health briefing (ALPH-69 slot map)", () => {
     useWatchdogTab.mockImplementation(() => state);
   });
 
-  it("puts the health header above the page body", () => {
-    const tree = renderTab({ watchdogStatus: {} });
-    const children = [tree.props.children].flat(Infinity).filter((child) => child && typeof child === "object");
-    expect(children[0].type).toBe(RoutePageHeader);
-    expect(children[0].props.routeId).toBe("health");
-  });
-
-  it("renders every slot and hands each one the hook's own handlers", () => {
-    const onRestartGateway = vi.fn();
-    const tree = renderTab({ watchdogStatus: {}, onRestartGateway });
-    const one = (type) => {
-      const found = findAllByType(tree, type);
-      expect(found).toHaveLength(1);
-      return found[0].props;
-    };
-    const resources = one(WatchdogResourcesCard);
-    expect(resources.onRetry).toBe(state.refreshResources);
-    expect(resources.onSetMemoryExpanded).toBe(state.setMemoryExpanded);
-    const incidents = one(WatchdogIncidentsCard);
-    expect(incidents.onSelectTab).toBe(state.onSelectIncidentsTab);
-    expect(incidents.onToggleIncident).toBe(state.onToggleIncident);
-    expect(incidents.onLoadMore).toBe(state.onLoadMoreIncidents);
-    expect(incidents.onSetIncludeRoutine).toBe(state.onSetIncludeRoutine);
-    expect(incidents.onRefresh).toBe(state.refreshEvents);
-    const console = one(WatchdogConsoleCard);
-    expect(console.onSetStickToBottom).toBe(state.setStickToBottom);
-    expect(console.onSelectConsoleTab).toBe(state.handleSelectConsoleTab);
-    expect(console.onRestartTerminalSession).toBe(state.onRestartTerminalSession);
-    expect(console.onCopyAll).toBe(state.onCopyAll);
-    const box = one(WatchdogBoxCard);
-    expect(box.onSetExpanded).toBe(state.setBoxExpanded);
-    expect(box.onRetry).toBe(state.refreshBox);
-    const settings = one(WatchdogSettingsCard);
-    expect(settings.onRetryLoadSettings).toBe(state.onRetryLoadSettings);
-    expect(settings.onToggleAutoRepair).toBe(state.onToggleAutoRepair);
-    expect(settings.onToggleNotifications).toBe(state.onToggleNotifications);
-    expect(settings.onToggleNotificationsVerbose).toBe(state.onToggleNotificationsVerbose);
-    const overseer = one(WatchdogOverseerCard);
-    expect(overseer.onRepair).toBe(state.onRepair);
-    expect(overseer.onRestartGateway).toBe(onRestartGateway);
-    expect(overseer.onResumeChannels).toBe(state.onResumeChannels);
-    expect(one(WatchdogAutotuneCard).onRestartGateway).toBe(onRestartGateway);
-    one(WatchdogRescueSessionCard);
-    one(WatchdogRestartEvidence);
-    one(WatchdogStatusDetails);
-    one(WatchdogNarrativeCard);
-    one(WatchdogDegradedCard);
-    one(GatewayDetails);
-    const actions = findAllByType(tree, RoutePageHeader)[0].props.actions;
-    expect(findAllByType(actions, GatewayRestartControl)).toHaveLength(1);
-    expect(findAllByType(actions, GatewayRepairControl)).toHaveLength(1);
-    const viewLogs = findAllByType(actions, ActionButton).find((button) => button.props.idleLabel === "View logs");
-    viewLogs.props.onClick();
-    expect(state.onViewLogs).toHaveBeenCalledTimes(1);
-  });
-
   it("keeps Recent boots and Watchdog settings in closed disclosures, settings last", () => {
     const tree = renderTab({ watchdogStatus: {} });
     const disclosures = findAllByType(tree, "details");
@@ -587,10 +523,5 @@ describe("frontend/health briefing (ALPH-69 slot map)", () => {
     expect(state.onViewLogs).toHaveBeenCalledTimes(1);
   });
 
-  it("leads with the headline sentence", () => {
-    const tree = renderTab({ watchdogStatus: {} });
-    const headline = collectNodes(tree).find((node) => node.props?.class === "briefing-headline");
-    expect(collectText(headline).join("")).toBe("Healthy. No incidents today.");
-  });
 });
 

@@ -11,8 +11,6 @@ import {
 import {
   filterNavSectionsForRole,
   getSelectedNavId,
-  kClaudeCodeNavItem,
-  kDashboardsNavItem,
   kDefaultUiTab,
   kMemberNavIds,
   kNavSections,
@@ -81,43 +79,6 @@ describe("route table shape", () => {
       }
     }
     expect(kRouteGroups).toEqual(["home", "chat", "agents", "operate", "connect", "settings"]);
-  });
-
-  it("shows the new names in the sidebar", () => {
-    const labels = Object.fromEntries(kRoutes.map((route) => [route.id, route.navLabel]));
-    expect(labels).toMatchObject({
-      home: "Home",
-      health: "Health",
-      schedules: "Schedules",
-      environment: "Environment",
-      models: "Models & keys",
-      channels: "Channels",
-      integrations: "Integrations",
-    });
-    expect(getRoute("home").title).toBe("Home");
-    expect(getRoute("health").purpose).toBe("Gateway, watchdog and incidents");
-    const shownLabels = kNavSections.flatMap((section) => section.items.map((item) => item.label));
-    for (const label of ["Home", "Health", "Schedules", "Environment", "Models & keys"]) {
-      expect(shownLabels).toContain(label);
-    }
-    for (const label of ["General", "Watchdog", "Cron", "Envars", "Models"]) {
-      expect(shownLabels).not.toContain(label);
-    }
-    for (const label of ["Config", "Monitoring", "Setup"]) {
-      expect(kNavSections.map((section) => section.label)).not.toContain(label);
-    }
-  });
-
-  it("puts each route in its IA group", () => {
-    const groupOf = (id) => getRoute(id).group;
-    expect(groupOf("home")).toBe("home");
-    expect(groupOf("chat")).toBe("chat");
-    expect(groupOf("agents")).toBe("agents");
-    expect(["health", "doctor", "schedules", "usage"].map(groupOf)).toEqual(Array(4).fill("operate"));
-    expect(["channels", "groups", "integrations", "relay", "webhooks", "nodes", "telegram"].map(groupOf)).toEqual(
-      Array(7).fill("connect"),
-    );
-    expect(["models", "environment", "team"].map(groupOf)).toEqual(Array(3).fill("settings"));
   });
 
   it("serves the renamed hashes and the Channels and Integrations pages", () => {
@@ -269,54 +230,6 @@ describe("route resolution", () => {
 });
 
 describe("sidebar lists and highlight from the route table", () => {
-  it("builds exactly today's sidebar sections", () => {
-    expect(kNavSections).toEqual([
-      {
-        id: "start",
-        label: "",
-        items: [
-          { id: "home", label: "Home", path: "/home" },
-          { id: "chat", label: "Chat", path: "/chat" },
-        ],
-      },
-      {
-        id: "operate",
-        label: "Operate",
-        items: [
-          { id: "health", label: "Health", path: "/health" },
-          { id: "doctor", label: "Doctor", path: "/doctor" },
-          { id: "schedules", label: "Schedules", path: "/schedules" },
-          { id: "usage", label: "Usage", path: "/usage" },
-          kClaudeCodeNavItem,
-          kDashboardsNavItem,
-        ],
-      },
-      {
-        id: "connect",
-        label: "Connect",
-        items: [
-          { id: "channels", label: "Channels", path: "/channels" },
-          { id: "groups", label: "Groups", path: "/groups" },
-          { id: "integrations", label: "Integrations", path: "/integrations" },
-          { id: "relay", label: "Relay", path: "/relay" },
-        ],
-      },
-      {
-        id: "settings",
-        label: "Settings",
-        items: [
-          { id: "models", label: "Models & keys", path: "/models" },
-          { id: "environment", label: "Environment", path: "/environment" },
-          { id: "team", label: "Team", path: "/team" },
-        ],
-      },
-    ]);
-    for (const item of kNavSections.flatMap((section) => section.items)) {
-      if (item.href) continue;
-      expect(item.path).toBe(getRoutePath(item.id));
-    }
-  });
-
   it("gives members exactly Usage, Schedules and Team", () => {
     expect([...kMemberNavIds].sort()).toEqual(["schedules", "team", "usage"]);
     const memberSections = filterNavSectionsForRole(kNavSections, "member");

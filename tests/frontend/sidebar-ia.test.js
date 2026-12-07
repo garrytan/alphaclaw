@@ -58,7 +58,6 @@ vi.mock("../../lib/public/js/components/theme-toggle.js", () => ({
 
 import * as preactHooks from "preact/hooks";
 import { AppSidebar } from "../../lib/public/js/components/sidebar.js";
-import { StatusChip } from "../../lib/public/js/components/status-chip.js";
 import { Badge } from "../../lib/public/js/components/badge.js";
 import {
   filterNavSectionsForRole,
@@ -122,21 +121,6 @@ describe("frontend/sidebar IA", () => {
     vi.clearAllMocks();
   });
 
-  it("draws the admin tree in order with always-open, sentence-case groups", () => {
-    expect(groupsOf(renderSidebar())).toEqual([
-      { label: "", rows: ["Home", "Chat"] },
-      { label: "Agents", rows: ["main Default", "Scout", "Ledger", "Add agent"] },
-      {
-        label: "Operate",
-        rows: ["Health", "Doctor", "Schedules", "Usage", "Open Claude Code", "Dashboards"],
-      },
-      { label: "Connect", rows: ["Channels", "Groups", "Integrations", "Relay"] },
-      { label: "Settings", rows: ["Models & keys", "Environment", "Team"] },
-    ]);
-    const tree = renderSidebar();
-    expect(collectNodes(mainNav(tree)).some((vnode) => vnode.props?.["aria-expanded"] !== undefined)).toBe(false);
-  });
-
   it("marks the default agent with a Default badge and the selected one as current", () => {
     const tree = renderSidebar({ selectedAgentId: "scout" });
     const rows = collectNodes(mainNav(tree)).filter((vnode) => vnode.props?.class?.startsWith?.("sidebar-agent-item"));
@@ -165,34 +149,4 @@ describe("frontend/sidebar IA", () => {
     ]);
   });
 
-  it("puts the status chip under the wordmark", () => {
-    const nodes = collectNodes(renderSidebar());
-    const brandIndex = nodes.findIndex((vnode) => vnode.props?.class === "sidebar-brand");
-    const chipIndex = nodes.findIndex((vnode) => vnode.type === StatusChip);
-    expect(brandIndex).toBeGreaterThanOrEqual(0);
-    expect(chipIndex).toBeGreaterThan(brandIndex);
-    expect(nodes[chipIndex - 1].props.class).toBe("sidebar-status");
-  });
-
-  it("ends with the version line and an overflow holding the links, theme and Log out", () => {
-    const tree = renderSidebar({
-      versionLine: "OpenClaw 2026.10.9 / AlphaClaw 0.10.186",
-      authEnabled: true,
-      menuOpen: true,
-    });
-    const foot = collectNodes(tree).find((vnode) => vnode.props?.class === "sidebar-foot");
-    const version = collectNodes(foot).find((vnode) => vnode.props?.class === "sidebar-version");
-    expect(version.props.title).toBe("OpenClaw 2026.10.9 / AlphaClaw 0.10.186");
-    const lines = collectNodes(version).filter((vnode) => vnode.props?.class === "sidebar-version-line");
-    expect(lines.map((line) => textOf(line))).toEqual(["AlphaClaw 0.10.186", "OpenClaw 2026.10.9"]);
-    const menu = collectNodes(foot).find((vnode) => vnode.type?.name === "OverflowMenu");
-    const links = collectNodes(menu.props.children).filter((vnode) => vnode.type === "a");
-    expect(links.map((link) => link.props.href)).toEqual([
-      "https://docs.openclaw.ai",
-      "https://discord.com/invite/clawd",
-      "https://github.com/openclaw/openclaw",
-    ]);
-    expect(textOf(menu.props.children)).toContain("Log out");
-    expect(collectNodes(tree).some((vnode) => vnode.props?.class === "app-statusbar")).toBe(false);
-  });
 });

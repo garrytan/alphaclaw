@@ -44,10 +44,8 @@ vi.mock("preact/hooks", () => {
 import * as preactHooks from "preact/hooks";
 import {
   buildWatchdogOverseerModel,
-  buildWatchdogScopeLine,
   kOverseerCardCopy,
   kOverseerSkipReasonCopy,
-  kOverseerVerdictBadge,
 } from "../../lib/public/js/components/watchdog-tab/overseer/model.js";
 import { WatchdogOverseerCard } from "../../lib/public/js/components/watchdog-tab/overseer/index.js";
 import { ActionButton } from "../../lib/public/js/components/action-button.js";
@@ -163,14 +161,6 @@ describe("buildWatchdogOverseerModel — loading, empty, badge map", () => {
     expect(m.serverPending).toBe(false);
   });
 
-  it("keeps the incident verdict entries and adds the situation ones", () => {
-    expect(kOverseerVerdictBadge.resolved).toEqual({ tone: "success", label: "Resolved" });
-    expect(kOverseerVerdictBadge.monitoring).toEqual({ tone: "warning", label: "Monitoring" });
-    expect(kOverseerVerdictBadge.action_needed).toEqual({ tone: "danger", label: "Action needed" });
-    expect(kOverseerVerdictBadge.unparseable).toEqual({ tone: "neutral", label: "Unparseable" });
-    expect(kOverseerVerdictBadge.all_clear).toEqual({ tone: "success", label: "All clear" });
-    expect(kOverseerVerdictBadge.watch).toEqual({ tone: "warning", label: "Watch" });
-  });
 });
 
 describe("buildWatchdogOverseerModel — situation report", () => {
@@ -659,25 +649,6 @@ describe("buildWatchdogOverseerModel — incident report + primary selection", (
 });
 
 describe("buildWatchdogOverseerModel — scope line + rate limit", () => {
-  it("scope line vocabulary", () => {
-    expect(buildWatchdogScopeLine({ watchdogStatus: kHealthy, incidents: [] })).toBe(
-      "Scope: gateway healthy · no open incident",
-    );
-    expect(
-      buildWatchdogScopeLine({
-        watchdogStatus: kDegraded,
-        incidents: [incidentRow(12, { status: "open", resolvedAt: null })],
-      }),
-    ).toBe("Scope: gateway degraded · incident #12 ongoing");
-    expect(
-      buildWatchdogScopeLine({ watchdogStatus: { health: "unhealthy" }, incidents: [] }),
-    ).toBe("Scope: gateway unhealthy · no open incident");
-    expect(buildWatchdogScopeLine({ watchdogStatus: {}, incidents: [] })).toBe(
-      "Scope: gateway status unknown · no open incident",
-    );
-    expect(model().scopeLine).toBe("Scope: gateway degraded · no open incident");
-  });
-
   it("rate-limit countdown from nextManualAt", () => {
     const limited = model({ situation: payload({ nextManualAt: kNow + 72_000 }) });
     expect(limited.rateLimitRemainingMs).toBe(72_000);

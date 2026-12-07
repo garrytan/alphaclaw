@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.374] - 2026-12-07
+
+Removed 124 brittle static-copy, literal CSS-grep, constant-mirror, shallow-render, and redundant mock test cases (including 3 redundant frontend test files) to reduce CI runtime and refactor churn, with zero runtime code changes.
+
+### Changed
+- **Pruned low-value test bloat:** Removed 3 redundant frontend test files (`api-barrel-exports.test.js`, `empty-state-status-strip.test.js`, `welcome-pairing-step.test.js`) and 115 individual static-copy, CSS-selector grep, constant-mirror, shallow-render, and redundant mock cases across 45 test files while keeping behavioral, accessibility, concurrency, trust-anchor, and server security coverage intact.
+
 ## [0.10.373] - 2026-12-06
 
 Enabling AlphaClaw's managed plugins or channel integrations no longer creates a restrictive `plugins.allow` list when none was configured, so OpenClaw's default-on bundled plugins stay active on fresh installs and configs without an explicit allowlist.

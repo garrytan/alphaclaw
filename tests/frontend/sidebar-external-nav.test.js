@@ -116,24 +116,6 @@ describe("frontend/sidebar external nav items", () => {
     expect(onSelectNavItem).not.toHaveBeenCalled();
   });
 
-  it("renders the Dashboards launcher item with its tooltip and icon", () => {
-    const tree = renderSidebar({});
-    const anchor = findAnchorByHref(tree, kDashboardsNavItem.href);
-    expect(anchor).toBeTruthy();
-    expect(kDashboardsNavItem.href).toBe("/gateway/launch?to=dashboards");
-    expect(anchor.props.title).toBe(
-      "Opens OpenClaw session dashboards in a new tab (signed in automatically)",
-    );
-    // Accessible name stays visible-label-first (screen readers announce
-    // "Dashboards", not the tooltip sentence); the title carries the detail.
-    expect(anchor.props["aria-label"]).toBe(`${kDashboardsNavItem.label} (opens in a new tab)`);
-    // Distinct icon: Dashboards no longer borrows Usage's bar chart.
-    const iconNode = collectNodes(anchor.props.children).find(
-      (vnode) => typeof vnode.type === "function",
-    );
-    expect(iconNode.type.name).toBe("DashboardLineIcon");
-  });
-
   it("keeps internal items on the SPA route path (no external notify)", () => {
     const onExternalNavClick = vi.fn();
     const onSelectNavItem = vi.fn();

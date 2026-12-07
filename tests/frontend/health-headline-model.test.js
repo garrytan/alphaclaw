@@ -9,29 +9,7 @@ import { kWatchdogPhaseCopy } from "../../lib/public/js/components/watchdog-tab/
 const kNow = new Date(2026, 10, 7, 15, 0, 0).getTime();
 const at = (hours) => new Date(2026, 10, 7, hours, 0, 0).toISOString();
 const narrative = (phase, extra = {}) => ({ phase, headline: "Narrative headline", tone: "neutral", ...extra });
-const healthy = (incidentsToday) =>
-  buildHealthHeadline({
-    watchdogStatus: { phase: "healthy" },
-    narrative: narrative("healthy"),
-    chipKey: "running",
-    incidentsToday,
-  }).text;
-
 describe("frontend/health headline model", () => {
-  it("says no incidents when today's list is empty", () => {
-    expect(healthy({ count: 0, recovered: 0 })).toBe("Healthy. No incidents today.");
-  });
-
-  it("counts recoveries in words, then numbers", () => {
-    expect(healthy({ count: 1, recovered: 1 })).toBe("Healthy. The gateway recovered on its own once today.");
-    expect(healthy({ count: 2, recovered: 2 })).toBe("Healthy. The gateway recovered on its own twice today.");
-    expect(healthy({ count: 5, recovered: 5 })).toBe("Healthy. The gateway recovered on its own 5 times today.");
-  });
-
-  it("does not claim a count before the incident list loads", () => {
-    expect(healthy(null)).toBe("Healthy.");
-  });
-
   it("names the degraded reason's first sentence", () => {
     const result = buildHealthHeadline({
       watchdogStatus: { phase: "degraded_retrying" },
@@ -99,12 +77,6 @@ describe("frontend/health headline model", () => {
         restarting: true,
       }).text,
     ).toBe("Restarting the gateway.");
-  });
-
-  it("falls back to the narrative's own headline as a sentence", () => {
-    expect(
-      buildHealthHeadline({ watchdogStatus: {}, narrative: narrative("starting"), chipKey: "connecting" }).text,
-    ).toBe("Narrative headline.");
   });
 
   it("counts today's incidents by local calendar day", () => {

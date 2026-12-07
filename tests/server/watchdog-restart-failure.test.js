@@ -335,11 +335,6 @@ describe("watchdog failed-restart handoff (bug #137)", () => {
   });
 
   describe("noteRestartFailure — the recheck ladder", () => {
-    it("exports the ladder and TTL constants", () => {
-      expect([...kRestartFailureRecheckDelaysMs]).toEqual([0, 5_000, 15_000, 30_000, 60_000]);
-      expect(kRestartFailureNoteTtlMs).toBe(15 * 60 * 1000);
-    });
-
     it("a stop_failed note on a dead port reaches Doctor on the first rung — lifecycle stopped, one failure, no 120s timer", async () => {
       vi.useFakeTimers();
       const h = createHarness();
