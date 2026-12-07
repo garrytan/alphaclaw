@@ -173,6 +173,27 @@ describe("container pressure ignores reclaimable page cache and needs reclaim ev
     });
   });
 
+  it("measures memory.current and memory.stat at the ancestor cgroup that enforces memory.max when present", () => {
+    mockCgroup({
+      "/proc/self/cgroup": "0::/system.slice/app.service/work\n",
+      "/proc/self/mountinfo": "30 23 0:25 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n",
+      "/sys/fs/cgroup/system.slice/app.service/work/memory.current": `${gb(2)}\n`,
+      "/sys/fs/cgroup/system.slice/app.service/work/memory.max": "max\n",
+      "/sys/fs/cgroup/system.slice/app.service/work/memory.stat": `anon ${gb(2)}\nfile 0\nshmem 0\ninactive_file 0\n`,
+      "/sys/fs/cgroup/system.slice/app.service/memory.current": `${gb(7)}\n`,
+      "/sys/fs/cgroup/system.slice/app.service/memory.max": `${gb(8)}\n`,
+      "/sys/fs/cgroup/system.slice/app.service/memory.stat": `anon ${gb(6)}\nfile ${gb(1)}\nshmem 0\ninactive_file ${gb(1)}\n`,
+    });
+    const memory = getSystemResources({}).memory;
+    expect(memory).toMatchObject({
+      usedBytes: gb(6),
+      totalBytes: gb(8),
+      basis: "non_reclaimable",
+      rawUsedBytes: gb(7),
+      workingSetBytes: gb(6),
+    });
+  });
+
   it("resolves delegated cgroup v2 mountinfo roots so nested container subpaths locate memory.events", () => {
     mockCgroup({
       "/proc/self/cgroup": "0::/kubepods/burstable/pod-1/app\n",

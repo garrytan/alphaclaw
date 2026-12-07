@@ -592,4 +592,27 @@ describe("server/watchdog autotune OOM classification", () => {
     expect(message).toContain("more likely an external SIGKILL");
     expect(message).not.toContain("commonly the kernel OOM killer");
   });
+
+  it("does not apply the oom_kill=0 shortcut without a baseline when supervisionMode is adopted", async () => {
+    let reading = null;
+    const { watchdog, insertWatchdogEvent, notifier } = createHarness({
+      readOomKillCount: () => reading,
+    });
+    watchdog.onGatewayLaunch({ pid: 4242, supervision: "adopted" });
+    reading = 0;
+    watchdog.onGatewayExit({
+      code: 137,
+      signal: "SIGKILL",
+      expectedExit: false,
+      stderrTail: [],
+      pid: 4242,
+    });
+    await flush();
+
+    const events = autotuneEvents(insertWatchdogEvent);
+    expect(events).toHaveLength(1);
+    expect(events[0].details).toMatchObject({ kind: "container_oom", kernelOomKill: null });
+    const message = notifier.notify.mock.calls.map(([m]) => m).find((m) => m.includes("force-killed"));
+    expect(message).toContain("commonly the kernel OOM killer");
+  });
 });
