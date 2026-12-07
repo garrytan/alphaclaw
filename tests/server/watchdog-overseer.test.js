@@ -389,6 +389,150 @@ describe("parseVerdict", () => {
     // And the incident set (default) rejects the situation vocabulary.
     expect(parseVerdict(JSON.stringify({ verdict: "all_clear", action: "none" }))).toBe(null);
   });
+
+  it("extracts the final verdict JSON even when prose quotes earlier JSON objects or stray braces", () => {
+    const wrapped = JSON.stringify({
+      type: "result",
+      subtype: "success",
+      result: [
+        'Observed event {"code":137,"signal":"SIGKILL"} with stray {unclosed token.',
+        "",
+        "```json",
+        JSON.stringify({
+          verdict: "resolved",
+          action: "none",
+          headline: "Outside signal recovery confirmed",
+          summary: "Gateway recovered cleanly after external signal.",
+          recommendation: "No manual action needed.",
+        }),
+        "```",
+      ].join("\n"),
+    });
+    const parsed = parseVerdict(wrapped);
+    expect(parsed).toMatchObject({
+      verdict: "resolved",
+      action: "none",
+      headline: "Outside signal recovery confirmed",
+    });
+  });
+
+  it("parses claude --output-format json event arrays, structured_output, and assistant content blocks", () => {
+    const arrayPayload = JSON.stringify([
+      { type: "system", subtype: "init" },
+      {
+        type: "assistant",
+        message: {
+          content: [{ type: "text", text: "Checking incident timeline..." }],
+        },
+      },
+      {
+        type: "result",
+        subtype: "success",
+        result: JSON.stringify({
+          verdict: "monitoring",
+          action: "none",
+          headline: "Single unexpected exit",
+          summary: "Recovered cleanly; watch for recurrence.",
+          recommendation: "Monitor next health checks.",
+        }),
+      },
+    ]);
+    expect(parseVerdict(arrayPayload)).toMatchObject({
+      verdict: "monitoring",
+      headline: "Single unexpected exit",
+    });
+
+    const structuredPayload = JSON.stringify({
+      type: "result",
+      subtype: "success",
+      result: "",
+      structured_output: {
+        verdict: "action_needed",
+        action: "restart",
+        headline: "Stuck degraded probe",
+        summary: "Readiness probe remains failing.",
+        recommendation: "Restart gateway.",
+      },
+    });
+    expect(parseVerdict(structuredPayload)).toMatchObject({
+      verdict: "action_needed",
+      action: "restart",
+    });
+  });
+
+  it("recovers a valid verdict object when the model emits a premature extra closing brace before recommendation", () => {
+    const truncatedAtExtraBrace =
+      '{"verdict":"monitoring","action":"none","headline":"Gateway exited on SIGKILL","summary":"Process exited with SIGKILL and recovered cleanly."},"recommendation":"Keep monitoring for recurrence."}';
+    const bare = parseVerdict(truncatedAtExtraBrace);
+    expect(bare).toMatchObject({
+      verdict: "monitoring",
+      action: "none",
+      headline: "Gateway exited on SIGKILL",
+      summary: "Process exited with SIGKILL and recovered cleanly.",
+    });
+
+    const wrapped = JSON.stringify({
+      type: "result",
+      subtype: "success",
+      result: `\`\`\`json\n${truncatedAtExtraBrace}\n\`\`\``,
+    });
+    expect(parseVerdict(wrapped)).toMatchObject({
+      verdict: "monitoring",
+      headline: "Gateway exited on SIGKILL",
+    });
+  });
+
+  it("picks the complete retry verdict object when the model emits an incomplete fenced draft followed by prose and a complete second object", () => {
+    const abortedDraftThenComplete = JSON.stringify({
+      type: "result",
+      subtype: "success",
+      result: [
+        "```json",
+        '{"verdict":"monitoring","action":"none","headline":"Incomplete draft"',
+        "```",
+        "Wait — the object above is incomplete. Here is the complete JSON object:",
+        JSON.stringify({
+          verdict: "monitoring",
+          action: "none",
+          headline: "Gateway restarted cleanly after signal",
+          summary: "The gateway recovered within seconds and passed health checks.",
+          recommendation: "Watch for another unexpected SIGKILL.",
+        }),
+      ].join("\n"),
+    });
+    expect(parseVerdict(abortedDraftThenComplete)).toMatchObject({
+      verdict: "monitoring",
+      headline: "Gateway restarted cleanly after signal",
+      summary: "The gateway recovered within seconds and passed health checks.",
+      recommendation: "Watch for another unexpected SIGKILL.",
+    });
+
+    // Even when the earlier fenced block is valid-but-partial JSON and the
+    // corrected retry is unfenced, the complete later verdict must win.
+    const validPartialFencedThenUnfencedComplete = JSON.stringify({
+      type: "result",
+      subtype: "success",
+      result: [
+        "```json",
+        '{"verdict":"monitoring"}',
+        "```",
+        "Wait — the object above is missing required fields. Complete verdict:",
+        JSON.stringify({
+          verdict: "resolved",
+          action: "none",
+          headline: "Recovered cleanly",
+          summary: "All health checks are green after restart.",
+          recommendation: "No action needed.",
+        }),
+      ].join("\n"),
+    });
+    expect(parseVerdict(validPartialFencedThenUnfencedComplete)).toMatchObject({
+      verdict: "resolved",
+      headline: "Recovered cleanly",
+      summary: "All health checks are green after restart.",
+      recommendation: "No action needed.",
+    });
+  });
 });
 
 // --- factory ------------------------------------------------------------------
@@ -430,6 +574,50 @@ describe("createWatchdogOverseer", () => {
     });
     expect(opts.expiresAt - opts.createdAt).toBe(60 * 60_000);
     expect(record.current).toMatchObject({ notifyCreatedAt: opts.createdAt, notifyExpiresAt: opts.expiresAt });
+  });
+
+  it("parses claude -p JSON before scrubbing so numeric .env values do not corrupt unquoted floats like total_cost_usd, while still scrubbing verdict fields and transcriptTail", async () => {
+    const numericEnvValue = "529100";
+    const secretInSummary = "tok_secret_echoed_by_model_999";
+    const rawEnvelope = JSON.stringify({
+      type: "result",
+      subtype: "success",
+      total_cost_usd: 0.32763529100000006,
+      result: JSON.stringify({
+        verdict: "monitoring",
+        action: "none",
+        headline: "Recovered after external signal",
+        summary: `Gateway restarted cleanly; observed ${secretInSummary} and ${"x".repeat(960)}${secretInSummary}`,
+        recommendation: `Check supervisor logs (${numericEnvValue}).`,
+      }),
+    });
+    const runner = createFakeRunner();
+    runner.runStreamed = async (options) => {
+      if (options.args?.[0] === "--version") return { ok: true, tail: "claude" };
+      if (options.args?.[0] === "--help") return { ok: true, tail: "--disallowedTools" };
+      return { ok: true, tail: rawEnvelope, stdoutTail: rawEnvelope };
+    };
+    const { overseer, db } = createHarness({
+      runner,
+      overrides: {
+        readEnvFile: () => [
+          { key: "NUMERIC_ID", value: numericEnvValue },
+          { key: "API_TOKEN", value: secretInSummary },
+        ],
+      },
+    });
+    const res = await overseer.maybeReviewNext();
+    expect(res).toMatchObject({ ran: true, incidentId: 1 });
+    const current = db.getIncidentById(1).overseer.current;
+    expect(current.state).toBe("done");
+    expect(current.verdict).toBe("monitoring");
+    expect(current.headline).toBe("Recovered after external signal");
+    expect(current.summary).not.toContain(secretInSummary);
+    expect(current.summary).toContain("***");
+    expect(current.recommendation).not.toContain(numericEnvValue);
+    expect(current.recommendation).toContain("***");
+    expect(current.transcriptTail).not.toContain(secretInSummary);
+    expect(current.transcriptTail).not.toContain(numericEnvValue);
   });
 
   it("redacts secrets from the assembled prompt before the spawn", async () => {
@@ -595,6 +783,63 @@ describe("createWatchdogOverseer", () => {
     const current = db.getIncidentById(1).overseer.current;
     expect(current.verdict).toBe("unparseable");
     expect(current.state).toBe("done");
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("parses clean stdoutTail when stderr noise with braces pollutes combined tail, and requests raised tailBytes", async () => {
+    let seenTailBytes = null;
+    const verdict = {
+      verdict: "resolved",
+      action: "none",
+      headline: "Clean stdout recovery",
+      summary: "Parsed despite stderr noise.",
+      recommendation: "None.",
+    };
+    const stdoutJson = JSON.stringify({ type: "result", subtype: "success", result: JSON.stringify(verdict) });
+    const runner = createFakeRunner();
+    runner.runStreamed = async (options) => {
+      if (options.args?.[0] === "--version") return { ok: true, tail: "claude" };
+      if (options.args?.[0] === "--help") return { ok: true, tail: "--output-format --disallowedTools" };
+      seenTailBytes = options.tailBytes;
+      return {
+        ok: true,
+        stdoutTail: stdoutJson,
+        stdoutTruncated: false,
+        tail: `stderr {unclosed noise\n${stdoutJson}\ntrailing } stderr`,
+        truncated: false,
+      };
+    };
+    const { overseer, db } = createHarness({ runner });
+    await overseer.maybeReviewNext();
+    expect(seenTailBytes).toBeGreaterThanOrEqual(512 * 1024);
+    expect(db.getIncidentById(1).overseer.current).toMatchObject({
+      state: "done",
+      verdict: "resolved",
+      headline: "Clean stdout recovery",
+    });
+  });
+
+  it("records a failed review instead of unparseable when claude exits 0 with a JSON is_error envelope", async () => {
+    const runner = createFakeRunner();
+    runner.runStreamed = async (options) => {
+      if (options.args?.[0] === "--version") return { ok: true, tail: "claude" };
+      if (options.args?.[0] === "--help") return { ok: true, tail: "--output-format --disallowedTools" };
+      const errEnvelope = JSON.stringify({
+        type: "result",
+        subtype: "error_max_turns",
+        is_error: true,
+        result: "",
+        errors: [`Exceeded max turns while reading ${kSecret}`],
+      });
+      return { ok: true, stdoutTail: errEnvelope, tail: errEnvelope };
+    };
+    const { overseer, db, notify } = createHarness({ runner });
+    const res = await overseer.maybeReviewNext();
+    expect(res.failed).toBe(true);
+    const current = db.getIncidentById(1).overseer.current;
+    expect(current.state).toBe("failed");
+    expect(current.summary).toContain("error_max_turns");
+    expect(current.summary).not.toContain(kSecret);
     expect(notify).not.toHaveBeenCalled();
   });
 

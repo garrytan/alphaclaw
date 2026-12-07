@@ -280,4 +280,18 @@ describe("server/openclaw-run-stream inactivity policy", () => {
     expect(result.signal).toBe("SIGKILL");
     expect(Date.now() - started).toBeLessThan(5_000);
   });
+
+  it("keeps stdoutTail isolated from stderr warnings while preserving combined tail", async () => {
+    const script = [
+      'process.stderr.write("warning: {unmatched brace on stderr\\n");',
+      'process.stdout.write(JSON.stringify({ ok: true, verdict: "resolved" }) + "\\n");',
+      'process.stderr.write("trailing stderr } noise\\n");',
+    ].join("");
+    const result = await runNodeScript(script);
+    expect(result.ok).toBe(true);
+    expect(result.tail).toContain("warning: {unmatched brace on stderr");
+    expect(result.tail).toContain("trailing stderr } noise");
+    expect(result.stdoutTruncated).toBe(false);
+    expect(JSON.parse(result.stdoutTail.trim())).toEqual({ ok: true, verdict: "resolved" });
+  });
 });

@@ -1,30 +1,109 @@
 #!/bin/bash
 # systemctl shim for Docker (no real systemd available)
-# Translates restart/stop/status into process signals so the Express wrapper handles lifecycle.
-# The pattern must match BOTH launch shapes:
+# Translates restart/stop/status for OpenClaw/AlphaClaw gateway units into
+# process signals so the Express wrapper handles lifecycle. Non-gateway units
+# (e.g. tailscaled.service, cron.service) are rejected cleanly so external
+# tools never kill OpenClaw or delete its lock/pid files.
+#
+# The process pattern must match BOTH launch shapes:
 #   /app/node_modules/.bin/openclaw gateway run        (pinned npm install)
 #   node /data/openclaw/<bin>.js gateway run           (release-channel dev checkout via shim)
 # hence "openclaw[^ ]* gateway" rather than the literal "openclaw gateway".
 
-ACTION=""
-UNIT=""
-for arg in "$@"; do
-  case "$arg" in
-    --user|--system|--no-pager|--quiet) ;;
-    restart|stop|start|status|enable|disable|is-active|is-enabled|daemon-reload|show) ACTION="$arg" ;;
-    *) [ -n "$ACTION" ] && [ -z "$UNIT" ] && UNIT="$arg" ;;
+is_gateway_unit() {
+  local unit="$1"
+  case "$unit" in
+    openclaw|openclaw.service|\
+    openclaw-gateway|openclaw-gateway.service|\
+    alphaclaw|alphaclaw.service)
+      return 0
+      ;;
+    openclaw-gateway-*)
+      local base="${unit%.service}"
+      local suffix="${base#openclaw-gateway-}"
+      case "$suffix" in
+        ""|*[^a-zA-Z0-9_-]*|-*|_*|.* ) return 1 ;;
+        *) return 0 ;;
+      esac
+      ;;
+    *)
+      return 1
+      ;;
   esac
+}
+
+ACTION=""
+UNITS=()
+QUIET=0
+END_OF_OPTS=0
+SKIP_NEXT=0
+
+for arg in "$@"; do
+  if [ "$SKIP_NEXT" -eq 1 ]; then
+    SKIP_NEXT=0
+    continue
+  fi
+  if [ "$END_OF_OPTS" -eq 0 ]; then
+    case "$arg" in
+      --)
+        END_OF_OPTS=1
+        continue
+        ;;
+      -q|--quiet)
+        QUIET=1
+        continue
+        ;;
+      -p|--property|-H|--host|-M|--machine|-t|--type|--state|-n|--lines|-o|--output|-s|--signal|--kill-who|--root|--wait-for)
+        SKIP_NEXT=1
+        continue
+        ;;
+      -*)
+        continue
+        ;;
+    esac
+  fi
+  if [ -z "$ACTION" ]; then
+    ACTION="$arg"
+  else
+    UNITS+=("$arg")
+  fi
 done
+
+require_gateway_units() {
+  if [ "${#UNITS[@]}" -eq 0 ]; then
+    echo "systemctl shim: missing unit for '${ACTION}'" >&2
+    exit 1
+  fi
+  local u
+  for u in "${UNITS[@]}"; do
+    if ! is_gateway_unit "$u"; then
+      echo "systemctl shim: unsupported unit '${u}'" >&2
+      exit 1
+    fi
+  done
+}
+
+reject_unsupported_units() {
+  local u
+  for u in "${UNITS[@]}"; do
+    if ! is_gateway_unit "$u"; then
+      echo "systemctl shim: unsupported unit '${u}'" >&2
+      exit 1
+    fi
+  done
+}
+
+UNIT="${UNITS[0]:-}"
 
 case "$ACTION" in
   status)
-    if [ -z "$UNIT" ]; then
+    if [ "${#UNITS[@]}" -eq 0 ]; then
       # Bare "systemctl --user status" — systemd availability check
       echo "● user-session"
       echo "   Active: active (running)"
       exit 0
     fi
-    # Status check for a specific unit
+    reject_unsupported_units
     if pgrep -f "openclaw[^ ]* gateway" >/dev/null 2>&1; then
       echo "● ${UNIT}"
       echo "   Active: active (running)"
@@ -36,25 +115,38 @@ case "$ACTION" in
     fi
     ;;
   is-active)
+    require_gateway_units
     if pgrep -f "openclaw[^ ]* gateway" >/dev/null 2>&1; then
-      echo "active"
+      [ "$QUIET" -eq 0 ] && echo "active"
       exit 0
     else
-      echo "inactive"
+      [ "$QUIET" -eq 0 ] && echo "inactive"
       exit 3
     fi
     ;;
-  restart|stop)
+  restart|stop|reload|try-restart|reload-or-restart|condrestart)
+    require_gateway_units
     pkill -TERM -f "openclaw[^ ]* gateway" 2>/dev/null || true
     sleep 1
     pkill -9 -f "openclaw[^ ]* gateway" 2>/dev/null || true
     rm -f /data/.openclaw/gateway.lock /data/.openclaw/gateway.pid 2>/dev/null
     exit 0
     ;;
-  start|enable|is-enabled|disable|daemon-reload|show)
+  start)
+    require_gateway_units
+    exit 0
+    ;;
+  enable|disable|is-enabled|show|reset-failed)
+    reject_unsupported_units
+    exit 0
+    ;;
+  daemon-reload)
+    reject_unsupported_units
     exit 0
     ;;
   *)
-    exit 0
+    reject_unsupported_units
+    echo "systemctl shim: unsupported action '${ACTION:-none}'" >&2
+    exit 1
     ;;
 esac

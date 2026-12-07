@@ -58,7 +58,7 @@ describe("lib/scripts/systemctl gateway-process pattern", () => {
     );
     fs.chmodSync(fakePgrep, 0o755);
 
-    const result = spawnSync("bash", [kShimPath, "status", "my-unit"], {
+    const result = spawnSync("bash", [kShimPath, "status", "openclaw-gateway.service"], {
       env: {
         ...process.env,
         PATH: `${fakeBinDir}:${process.env.PATH}`,
@@ -68,7 +68,7 @@ describe("lib/scripts/systemctl gateway-process pattern", () => {
     });
 
     expect(result.status).toBe(0);
-    expect(result.stdout).toContain("● my-unit");
+    expect(result.stdout).toContain("● openclaw-gateway.service");
     expect(result.stdout).toContain("Active: active");
     const recordedArgs = fs
       .readFileSync(argsFile, "utf8")
@@ -83,13 +83,129 @@ describe("lib/scripts/systemctl gateway-process pattern", () => {
     fs.writeFileSync(fakePgrep, "#!/bin/sh\nexit 1\n");
     fs.chmodSync(fakePgrep, 0o755);
 
-    const result = spawnSync("bash", [kShimPath, "status", "my-unit"], {
+    const result = spawnSync("bash", [kShimPath, "status", "openclaw-gateway.service"], {
       env: { ...process.env, PATH: `${fakeBinDir}:${process.env.PATH}` },
       encoding: "utf8",
     });
 
     expect(result.status).toBe(3);
-    expect(result.stdout).toContain("● my-unit");
+    expect(result.stdout).toContain("● openclaw-gateway.service");
     expect(result.stdout).toContain("Active: inactive (dead)");
+  });
+});
+
+describe("lib/scripts/systemctl unit scoping", () => {
+  const makeInstrumentedShimEnv = ({ pgrepExit = 0 } = {}) => {
+    const fakeBinDir = fs.mkdtempSync(path.join(os.tmpdir(), "systemctl-shim-iso-"));
+    const logFile = path.join(fakeBinDir, "calls.log");
+    const writeStub = (name, exitCode = 0) => {
+      const binPath = path.join(fakeBinDir, name);
+      fs.writeFileSync(
+        binPath,
+        `#!/bin/sh\nprintf '%s' "${name}" >> "${logFile}"\nfor a in "$@"; do printf ' |%s|' "$a" >> "${logFile}"; done\nprintf '\\n' >> "${logFile}"\nexit ${exitCode}\n`,
+      );
+      fs.chmodSync(binPath, 0o755);
+    };
+    writeStub("pkill", 0);
+    writeStub("pgrep", pgrepExit);
+    writeStub("sleep", 0);
+    writeStub("rm", 0);
+    const run = (args) => {
+      const result = spawnSync("bash", [kShimPath, ...args], {
+        env: { ...process.env, PATH: `${fakeBinDir}:${process.env.PATH}` },
+        encoding: "utf8",
+      });
+      const calls = fs.existsSync(logFile)
+        ? fs.readFileSync(logFile, "utf8").split("\n").filter(Boolean)
+        : [];
+      return { result, calls };
+    };
+    return { run, fakeBinDir };
+  };
+
+  it("rejects non-gateway units (tailscaled, cron, docker, unknown) without killing OpenClaw or removing lock/pid files", () => {
+    const cases = [
+      ["restart", "tailscaled.service"],
+      ["--no-block", "restart", "tailscaled.service"],
+      ["restart", "--no-block", "tailscaled.service"],
+      ["--system", "stop", "cron.service"],
+      ["reload", "docker.service"],
+      ["try-restart", "tailscaled.service"],
+      ["start", "tailscaled.service"],
+      ["status", "tailscaled.service"],
+      ["is-active", "tailscaled.service"],
+      ["--user", "-q", "is-active", "my-unit"],
+      ["enable", "--runtime", "tailscaled.service"],
+      ["reset-failed", "tailscaled.service"],
+      ["restart", "openclaw-gateway-foo.timer"],
+      ["restart", "openclaw-gateway-.service"],
+      ["restart", "openclaw-gateway.service", "tailscaled.service"],
+    ];
+
+    for (const args of cases) {
+      const { run } = makeInstrumentedShimEnv();
+      const { result, calls } = run(args);
+      expect(result.status, `args=${args.join(" ")}`).toBe(1);
+      expect(result.stderr, `args=${args.join(" ")}`).toMatch(/systemctl shim: unsupported unit '/);
+      expect(calls, `args=${args.join(" ")} must not invoke pkill/pgrep/sleep/rm`).toEqual([]);
+    }
+  });
+
+  it("rejects missing unit on restart/stop/start/is-active without killing OpenClaw", () => {
+    for (const args of [["restart"], ["--user", "stop"], ["start"], ["is-active"], ["--no-block", "restart"]]) {
+      const { run } = makeInstrumentedShimEnv();
+      const { result, calls } = run(args);
+      expect(result.status, `args=${args.join(" ")}`).toBe(1);
+      expect(result.stderr, `args=${args.join(" ")}`).toMatch(/systemctl shim: missing unit/);
+      expect(calls).toEqual([]);
+    }
+  });
+
+  it("allows bare systemctl --user status and daemon-reload for OpenClaw availability checks", () => {
+    const { run } = makeInstrumentedShimEnv();
+    const statusRes = run(["--user", "status"]);
+    expect(statusRes.result.status).toBe(0);
+    expect(statusRes.result.stdout).toContain("user-session");
+    expect(statusRes.calls).toEqual([]);
+
+    const reloadRes = run(["--user", "daemon-reload"]);
+    expect(reloadRes.result.status).toBe(0);
+    expect(reloadRes.calls).toEqual([]);
+  });
+
+  it("allows valid OpenClaw and AlphaClaw gateway units with flags before or after the verb", () => {
+    const validUnits = [
+      "openclaw",
+      "openclaw.service",
+      "openclaw-gateway",
+      "openclaw-gateway.service",
+      "openclaw-gateway-dev",
+      "openclaw-gateway-dev.service",
+      "alphaclaw",
+      "alphaclaw.service",
+    ];
+
+    for (const unit of validUnits) {
+      const { run } = makeInstrumentedShimEnv();
+      const { result, calls } = run(["--user", "restart", "--no-block", unit]);
+      expect(result.status, `unit=${unit}`).toBe(0);
+      expect(calls).toEqual([
+        `pkill |-TERM| |-f| |${kGatewayPattern}|`,
+        "sleep |1|",
+        `pkill |-9| |-f| |${kGatewayPattern}|`,
+        "rm |-f| |/data/.openclaw/gateway.lock| |/data/.openclaw/gateway.pid|",
+      ]);
+    }
+
+    const { run: runQuiet } = makeInstrumentedShimEnv({ pgrepExit: 0 });
+    const quietRes = runQuiet(["--user", "-q", "is-active", "openclaw-gateway.service"]);
+    expect(quietRes.result.status).toBe(0);
+    expect(quietRes.result.stdout).toBe("");
+    expect(quietRes.calls).toEqual([`pgrep |-f| |${kGatewayPattern}|`]);
+
+    const { run: runEnable } = makeInstrumentedShimEnv();
+    const enableRes = runEnable(["--user", "enable", "--runtime", "openclaw-gateway.service"]);
+    expect(enableRes.result.status).toBe(0);
+    expect(enableRes.calls).toEqual([]);
   });
 });

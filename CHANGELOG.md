@@ -5,6 +5,15 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.375] - 2026-12-07
+
+Scoped the Docker `systemctl` shim to OpenClaw/AlphaClaw gateway units so unrelated service restarts never kill the gateway, fixed the startup race behind false container-OOM alerts on external `SIGKILL`, and hardened watchdog overseer JSON parsing against secret-redaction corruption and malformed model output.
+
+### Fixed
+- **Scope Docker `systemctl` shim to gateway units:** Updated `lib/scripts/systemctl` so `restart`, `stop`, `reload`, `start`, `status`, `is-active`, and unit management actions only act on OpenClaw/AlphaClaw gateway units (`openclaw`, `openclaw-gateway`, profile-suffixed `openclaw-gateway-<profile>`, and `alphaclaw`, with or without `.service`), handling flags both before and after the verb. Commands targeting any other unit (such as `tailscaled.service`, `cron.service`, or `docker.service`) or missing a unit now exit `1` cleanly without signaling OpenClaw or removing `gateway.lock`/`gateway.pid`.
+- **Prevent false container-OOM alerts on external `SIGKILL`:** Captured the cgroup `oom_kill` baseline when a startup `/health` probe observes the gateway before `onGatewayLaunch`, on `watchdog.start()`, and in the idempotent `onGatewayLaunch` path. Also resolved nested cgroup v2 paths via `/proc/self/cgroup` and `/proc/self/mountinfo`, treated a monotonic `oom_kill` reading of `0` as conclusive proof of no kernel OOM, cleared stale exit evidence on benign exits and launches, and avoided blaming OOM when `oom_kill` is unreadable while fresh non-reclaimable container RAM is low.
+- **Reliable watchdog overseer verdict parsing:** Parsed raw `claude -p` JSON before secret redaction so `.env` values matching substrings inside unquoted JSON numbers (such as `total_cost_usd`) never break `JSON.parse`, while scrubbing every extracted verdict string before truncation and always scrubbing persisted transcript tails. Added dedicated `stdoutTail` capture (512 KiB cap), single-pass balanced JSON extraction that recovers from premature extra closing braces and multi-object retries (preferring the last complete verdict), JSON event array / `structured_output` / content-block support, and exit-0 CLI error envelope detection.
+
 ## [0.10.373] - 2026-12-06
 
 Enabling AlphaClaw's managed plugins or channel integrations no longer creates a restrictive `plugins.allow` list when none was configured, so OpenClaw's default-on bundled plugins stay active on fresh installs and configs without an explicit allowlist.

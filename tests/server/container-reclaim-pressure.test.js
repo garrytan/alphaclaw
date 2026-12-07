@@ -141,4 +141,44 @@ describe("container pressure ignores reclaimable page cache and needs reclaim ev
     expect(parseCgroupPressure()).toEqual({ psi: null,
       events: { source: "memory.failcnt", high: null, max: 42, oom: null, oomKill: 3 } });
   });
+
+  it("resolves host-namespace cgroup v2 paths via /proc/self/cgroup for oom_kill, memory, and ancestor limits", () => {
+    const leaf = "/sys/fs/cgroup/system.slice/app.service/work";
+    mockCgroup({
+      "/proc/self/cgroup": "0::/system.slice/app.service/work\n",
+      "/proc/self/mountinfo": "30 23 0:25 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n",
+      // Host root stat is present on Linux but must not override leaf memory.stat.
+      "/sys/fs/cgroup/memory.stat": `anon ${gb(90)}\nfile ${gb(1)}\nshmem 0\ninactive_file ${gb(1)}\n`,
+      [`${leaf}/memory.current`]: `${gb(20)}\n`,
+      [`${leaf}/memory.max`]: "max\n",
+      "/sys/fs/cgroup/system.slice/app.service/memory.max": `${gb(64)}\n`,
+      [`${leaf}/memory.stat`]: `anon ${gb(4)}\nfile ${gb(14)}\nshmem 0\ninactive_file ${gb(12)}\n`,
+      [`${leaf}/memory.events`]: "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n",
+    });
+    expect(readCgroupOomKillCount()).toBe(0);
+    expect(parseCgroupPressure().events).toEqual({
+      source: "memory.events",
+      high: 0,
+      max: 0,
+      oom: 0,
+      oomKill: 0,
+    });
+    const memory = getSystemResources({}).memory;
+    expect(memory).toMatchObject({
+      usedBytes: gb(6),
+      totalBytes: gb(64),
+      basis: "non_reclaimable",
+      rawUsedBytes: gb(20),
+      workingSetBytes: gb(8),
+    });
+  });
+
+  it("resolves delegated cgroup v2 mountinfo roots so nested container subpaths locate memory.events", () => {
+    mockCgroup({
+      "/proc/self/cgroup": "0::/kubepods/burstable/pod-1/app\n",
+      "/proc/self/mountinfo": "42 23 0:25 /kubepods/burstable/pod-1 /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n",
+      "/sys/fs/cgroup/app/memory.events": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 5\n",
+    });
+    expect(readCgroupOomKillCount()).toBe(5);
+  });
 });
