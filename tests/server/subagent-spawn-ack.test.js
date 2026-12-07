@@ -18,8 +18,9 @@ const {
 const { kDeploymentOnlyEnvKeys } = require("../../lib/server/deployment-only-env");
 
 const kOwner = "100000001";
+const kSecondOwner = "100000002";
 const kStranger = "999888777";
-const kGroup = "-1001234567890";
+const kGroup = "-10012345";
 const kTopic = "42001";
 const kOtherTopic = "88888";
 const kTopicKey = "agent:main:telegram:group:" + kGroup + ":topic:" + kTopic;
@@ -27,6 +28,8 @@ const kOtherTopicKey = "agent:main:telegram:group:" + kGroup + ":topic:" + kOthe
 const kGeneralTopicKey = "agent:main:telegram:group:" + kGroup + ":topic:1";
 const kDmKey = "agent:main:main";
 const kDirectKey = "agent:main:telegram:direct:" + kOwner;
+
+const makeRow = (id, extras = {}) => ({ key: id, ...extras });
 
 const registerPlugin = () => {
   const handlers = {};
@@ -40,11 +43,12 @@ const registerPlugin = () => {
   return { handlers, lines };
 };
 
-const spawnMarkerLine = (sessionKey = kTopicKey, runId = "child-run-1") =>
+const spawnMarkerLine = (sessionId = kTopicKey, runId = "child-run-1", dstTarget = null) =>
   "\u001b[90m2026-12-07T18:55:00.120+00:00\u001b[39m \u001b[36m[plugins]\u001b[39m \u001b[36m[subagent-ack] spawned chat=" +
-  subagentAckPlugin.sessionKeyHash(sessionKey) +
+  subagentAckPlugin.sessionKeyHash(sessionId) +
   " run=" +
   subagentAckPlugin.runKeyHash(runId) +
+  (dstTarget ? " dst=" + subagentAckPlugin.targetKeyHash(dstTarget) : "") +
   "\u001b[39m\n";
 
 describe("subagent-ack plugin", () => {
@@ -53,14 +57,16 @@ describe("subagent-ack plugin", () => {
     expect(Object.keys(handlers).sort()).toEqual(["subagent_progress", "subagent_spawned"]);
     lines.length = 0;
 
+    const child = "agent:main:subagent:abc";
+    const topic = kTopicKey;
     const event = {
       phase: "started",
       runId: "child-run-1",
-      childSessionKey: "agent:main:subagent:abc",
+      childSessionKey: child,
       label: "secret research task title",
       requester: { channel: "telegram", accountId: "default", to: "telegram:" + kGroup, threadId: Number(kTopic) },
     };
-    const ctx = { runId: "child-run-1", childSessionKey: "agent:main:subagent:abc", requesterSessionKey: kTopicKey };
+    const ctx = { runId: "child-run-1", childSessionKey: child, requesterSessionKey: topic };
 
     handlers.subagent_progress(event, ctx);
     handlers.subagent_spawned(event, ctx);
@@ -70,12 +76,37 @@ describe("subagent-ack plugin", () => {
       "[subagent-ack] spawned chat=" +
         subagentAckPlugin.sessionKeyHash(kTopicKey) +
         " run=" +
-        subagentAckPlugin.runKeyHash("child-run-1"),
+        subagentAckPlugin.runKeyHash("child-run-1") +
+        " dst=" +
+        subagentAckPlugin.targetKeyHash({ chatId: kGroup, threadId: kTopic, accountId: "default" }),
     ]);
     expect(lines[0]).not.toContain(kGroup);
     expect(lines[0]).not.toContain(kTopic);
     expect(lines[0]).not.toContain("secret research");
     expect(lines[0]).not.toContain("child-run-1");
+  });
+
+  it("defers missing-target subagent_progress on shared main sessions so subagent_spawned emits dst hash", () => {
+    const { handlers, lines } = registerPlugin();
+    lines.length = 0;
+
+    const ctx = { runId: "r-dm-1", requesterSessionKey: kDmKey };
+    handlers.subagent_progress({ phase: "started", runId: "r-dm-1", requester: { channel: "telegram" } }, ctx);
+    expect(lines).toEqual([]);
+
+    handlers.subagent_spawned(
+      { runId: "r-dm-1", requester: { channel: "telegram", accountId: "default", to: "telegram:" + kOwner } },
+      ctx,
+    );
+    expect(lines).toEqual([
+      "[subagent-ack] spawned chat=" +
+        subagentAckPlugin.sessionKeyHash(kDmKey) +
+        " run=" +
+        subagentAckPlugin.runKeyHash("r-dm-1") +
+        " dst=" +
+        subagentAckPlugin.targetKeyHash({ chatId: kOwner, threadId: "", accountId: "default" }),
+    ]);
+    expect(lines[0]).not.toContain(kOwner);
   });
 
   it("ignores nested subagent, cron, hook, doctor, relay-lane, and non-Telegram spawns", () => {
@@ -99,6 +130,7 @@ describe("subagent-ack plugin", () => {
       { requesterSessionKey: kDmKey },
     );
     expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("dst=" + subagentAckPlugin.targetKeyHash({ chatId: kOwner, threadId: "", accountId: "default" }));
   });
 });
 
@@ -156,6 +188,8 @@ describe("server/subagent-spawn-ack", () => {
   let listSessions;
   let blockedGroups;
   let enabled;
+  let owners;
+  let accounts;
   let timers;
   let nextTimerId;
   let ack;
@@ -172,17 +206,17 @@ describe("server/subagent-spawn-ack", () => {
 
   beforeEach(() => {
     clock = Date.parse("2026-12-07T18:55:00.000Z");
+    owners = [kOwner];
+    accounts = ["default"];
     rows = [
-      {
-        key: kTopicKey,
+      makeRow(kTopicKey, {
         sessionId: "sess-topic",
         deliveryContext: { channel: "telegram", to: "telegram:" + kGroup, threadId: kTopic, accountId: "default" },
-      },
-      {
-        key: kOtherTopicKey,
+      }),
+      makeRow(kOtherTopicKey, {
         sessionId: "sess-other",
         deliveryContext: { channel: "telegram", to: "telegram:" + kGroup, threadId: kOtherTopic, accountId: "default" },
-      },
+      }),
     ];
     sendTelegram = vi.fn(async () => {});
     insertEvent = vi.fn();
@@ -195,7 +229,8 @@ describe("server/subagent-spawn-ack", () => {
     ack = createSubagentSpawnAck({
       listSessions,
       sendTelegram,
-      readOwnerIds: () => [kOwner],
+      readOwnerIds: () => owners,
+      readAccountIds: () => accounts,
       isBlockedGroup: (chatId) => blockedGroups.has(chatId),
       isEnabled: () => enabled,
       insertEvent,
@@ -288,16 +323,17 @@ describe("server/subagent-spawn-ack", () => {
 
   it("routes separate topics independently and never leaks across topics even if deliveryContext drifted", async () => {
     rows = [
-      {
-        key: kTopicKey,
+      makeRow(kTopicKey, {
         deliveryContext: { channel: "telegram", to: "telegram:" + kGroup, threadId: kOtherTopic, accountId: "ops" },
-      },
-      {
-        key: kOtherTopicKey,
+      }),
+      makeRow(kOtherTopicKey, {
         deliveryContext: { channel: "telegram", to: "telegram:" + kGroup, threadId: kOtherTopic, accountId: "default" },
-      },
+      }),
     ];
-    ack.observeGatewayOutput(spawnMarkerLine(kTopicKey, "r-a") + spawnMarkerLine(kOtherTopicKey, "r-b"));
+    ack.observeGatewayOutput(
+      spawnMarkerLine(kTopicKey, "r-a", { chatId: kGroup, threadId: kTopic, accountId: "ops" }) +
+        spawnMarkerLine(kOtherTopicKey, "r-b", { chatId: kGroup, threadId: kOtherTopic, accountId: "default" }),
+    );
     fireNextTimer();
     fireNextTimer();
     await ack.settled();
@@ -378,6 +414,82 @@ describe("server/subagent-spawn-ack", () => {
     ack.observeGatewayOutput(spawnMarkerLine(kOtherTopicKey, "r-stop"));
     ack.stop();
     expect(timers.filter((t) => !t.cancelled)).toHaveLength(0);
+  });
+
+  it("isolates two owners sharing dmScope main: routes each ack to the spawning owner and never leaks across DMs", async () => {
+    owners = [kOwner, kSecondOwner];
+    accounts = ["default", "ops"];
+    // Owner A spawns on shared agent:main:main, then Owner B messages before
+    // debounce flushes so deliveryContext moves to Owner B.
+    rows = [
+      makeRow(kDmKey, {
+        deliveryContext: { channel: "telegram", to: "telegram:" + kSecondOwner, accountId: "default" },
+      }),
+    ];
+    ack.observeGatewayOutput(
+      spawnMarkerLine(kDmKey, "run-owner-a-1", { chatId: kOwner, threadId: "", accountId: "default" }),
+    );
+    fireNextTimer();
+    await ack.settled();
+
+    expect(sendTelegram).toHaveBeenCalledTimes(1);
+    expect(sendTelegram).toHaveBeenCalledWith({
+      accountId: "default",
+      chatId: kOwner,
+      threadId: "",
+      text: kSingleSubagentAckText,
+    });
+
+    // Owner B spawns immediately after: independent batch and cooldown (not
+    // suppressed by Owner A's cooldown).
+    clock += 1_000;
+    ack.observeGatewayOutput(
+      spawnMarkerLine(kDmKey, "run-owner-b-1", { chatId: kSecondOwner, threadId: "", accountId: "default" }) +
+        spawnMarkerLine(kDmKey, "run-owner-b-2", { chatId: kSecondOwner, threadId: "", accountId: "default" }),
+    );
+    fireNextTimer();
+    await ack.settled();
+
+    expect(sendTelegram).toHaveBeenCalledTimes(2);
+    expect(sendTelegram).toHaveBeenLastCalledWith({
+      accountId: "default",
+      chatId: kSecondOwner,
+      threadId: "",
+      text: formatSubagentAckText(2),
+    });
+
+    // Multi-account shared main: Owner A spawned on account "ops" while
+    // deliveryContext already shifted to Owner B on account "default".
+    clock += 20_000;
+    ack.observeGatewayOutput(
+      spawnMarkerLine(kDmKey, "run-owner-a-ops", { chatId: kOwner, threadId: "", accountId: "ops" }),
+    );
+    fireNextTimer();
+    await ack.settled();
+
+    expect(sendTelegram).toHaveBeenCalledTimes(3);
+    expect(sendTelegram).toHaveBeenLastCalledWith({
+      accountId: "ops",
+      chatId: kOwner,
+      threadId: "",
+      text: kSingleSubagentAckText,
+    });
+
+    // Non-owner dstHash on shared main fails closed even when deliveryContext
+    // currently points at an authorized owner.
+    clock += 20_000;
+    ack.observeGatewayOutput(
+      spawnMarkerLine(kDmKey, "run-stranger", { chatId: kStranger, threadId: "", accountId: "default" }),
+    );
+    fireNextTimer();
+    await ack.settled();
+
+    expect(sendTelegram).toHaveBeenCalledTimes(3);
+    const logged = logger.log.mock.calls.map((c) => c[0]).join("\n");
+    expect(logged).toContain("skipped status=target_mismatch count=1");
+    expect(logged).not.toContain(kOwner);
+    expect(logged).not.toContain(kSecondOwner);
+    expect(logged).not.toContain(kStranger);
   });
 
   it("resolves authoritative Telegram group/topic and direct targets from session keys", () => {

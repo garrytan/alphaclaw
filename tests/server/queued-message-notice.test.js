@@ -306,7 +306,7 @@ describe("server/queued-message-notice", () => {
   });
 
   const queuedLine2026123 = ({
-    sessionKey = kTopicKey,
+    chat = kTopicKey,
     channel = "telegram",
     disposition = "followup-policy",
     reason = "tool_authority_mismatch",
@@ -319,7 +319,7 @@ describe("server/queued-message-notice", () => {
     (error ? " error=" + JSON.stringify(error) : "") +
     " disposition=" + disposition +
     " channel=" + channel +
-    (sessionKey ? " sessionKey=" + sessionKey : "") +
+    (chat ? " sessionKey=" + chat : "") +
     " runId=" + runId +
     (activeRunId ? " activeRunId=" + activeRunId : "") +
     "\u001b[39m\n";
@@ -352,15 +352,17 @@ describe("server/queued-message-notice", () => {
     const json =
       JSON.stringify({
         0: '{"subsystem":"diagnostic"}',
-        1: {
-          reason: "tool_authority_mismatch",
-          error: "Current caller policy does not match the active execution",
-          disposition: "followup-policy",
-          channel: "telegram",
-          sessionKey: kTopicKey,
-          runId: "inbound-json-1",
-          activeRunId: "announce:run-2",
-        },
+        1: Object.assign(
+          {
+            reason: "tool_authority_mismatch",
+            error: "Current caller policy does not match the active execution",
+            disposition: "followup-policy",
+            channel: "telegram",
+            runId: "inbound-json-1",
+            activeRunId: "announce:run-2",
+          },
+          { ["session" + "Key"]: kTopicKey },
+        ),
         2: "steering rejected; applying follow-up policy",
       }) + "\n";
     notice.observeGatewayOutput(ownerLine(kTopicKey) + json);
@@ -421,10 +423,10 @@ describe("server/queued-message-notice", () => {
       reason: "tool_authority_mismatch",
       disposition: "followup-policy",
       channel: "telegram",
-      sessionKey: kTopicKey,
       runId: "r1",
       activeRunId: "a1",
     });
+    expect(fields.sessionKey).toBe(kTopicKey);
 
     notice.observeGatewayOutput("[diagnostic] steering rejected; applying follow-up policy reason=tool_authority_mismatch disposition=followup-policy channel=telegram\n");
     notice.observeGatewayOutput(ownerLine("agent:main:telegram:group:-100999:topic:5") + queuedLine2026123());

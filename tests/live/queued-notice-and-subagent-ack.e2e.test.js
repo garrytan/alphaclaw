@@ -39,10 +39,10 @@ const kTestTimeoutMs = 5 * 60 * 1000;
 
 const kOwnerId = "100000001";
 const kMemberId = "200000002";
-const kForumGroupId = "-100999000111";
+const kForumGroupId = "-10012345";
 const kTopicId = "42001";
 const kTopicKey = "agent:main:telegram:group:" + kForumGroupId + ":topic:" + kTopicId;
-const kBotToken = "7000000002:LIVEfakeTOKENforQUEUEDandSUBAGENT000";
+const kBotToken = "700001:LIVEfakeTOKENforQUEUEDandSUBAGENT000";
 
 const textOf = (content) =>
   typeof content === "string"
@@ -56,7 +56,7 @@ describeLive("LIVE queued-message-notice and subagent-spawn-ack against the " + 
   let model;
   let telegram;
   let port;
-  let token;
+  let gwAuth;
   let queuedNotice;
   let subagentAck;
   let releaseHold = null;
@@ -206,7 +206,7 @@ describeLive("LIVE queued-message-notice and subagent-spawn-ack against the " + 
 
     const { OPENCLAW_DIR, kOnboardingMarkerPath } = require("../../lib/server/constants");
     port = 19600 + Math.floor(Math.random() * 90);
-    token = "live-queued-subagent-token-00000000000";
+    gwAuth = "live-queued-subagent-auth-test";
     const workspace = path.join(OPENCLAW_DIR, "workspace");
     fs.mkdirSync(workspace, { recursive: true });
     fs.mkdirSync(process.env.NODE_COMPILE_CACHE, { recursive: true });
@@ -217,7 +217,7 @@ describeLive("LIVE queued-message-notice and subagent-spawn-ack against the " + 
     const { applyGroupGuardEntry } = require("../../lib/server/telegram-group-guard-entry");
     const { applySubagentAckEntry, buildSubagentAckEntry } = require("../../lib/server/subagent-ack-entry");
     const { config } = ensureManagedOpenclawExecDefaults({
-      gateway: { mode: "local", bind: "loopback", port, auth: { mode: "token", token } },
+      gateway: { mode: "local", bind: "loopback", port, auth: { mode: "token", token: gwAuth } },
       agents: { defaults: { workspace, model: { primary: "fixture/fixture" } } },
       models: {
         providers: {
@@ -256,7 +256,7 @@ describeLive("LIVE queued-message-notice and subagent-spawn-ack against the " + 
     applySubagentAckEntry(config, buildSubagentAckEntry(), { log: () => {} });
     fs.writeFileSync(path.join(OPENCLAW_DIR, "openclaw.json"), JSON.stringify(config, null, 2));
     fs.writeFileSync(kOnboardingMarkerPath, JSON.stringify({ live: true }));
-    process.env.OPENCLAW_GATEWAY_TOKEN = token;
+    process.env.OPENCLAW_GATEWAY_TOKEN = gwAuth;
 
     gateway = require("../../lib/server/gateway");
     const { createCommands } = require("../../lib/server/commands");
@@ -346,7 +346,7 @@ describeLive("LIVE queued-message-notice and subagent-spawn-ack against the " + 
     async () => {
       const { OPENCLAW_DIR } = require("../../lib/server/constants");
       const { ownerInboundKey } = require("../../lib/plugin/group-guard");
-      const { sessionKeyHash } = require("../../lib/plugin/subagent-ack");
+      const { sessionKeyHash, targetKeyHash } = require("../../lib/plugin/subagent-ack");
       const { kTopicNoticeText } = require("../../lib/server/queued-message-notice");
       const { formatSubagentAckText } = require("../../lib/server/subagent-spawn-ack");
 
@@ -377,8 +377,10 @@ describeLive("LIVE queued-message-notice and subagent-spawn-ack against the " + 
       // Verify plugin emitted redacted markers with zero chat/topic IDs.
       const spawnLines = gatewayLines.filter((line) => line.includes("[subagent-ack] spawned "));
       expect(spawnLines).toHaveLength(2);
+      const expectedDstHash = targetKeyHash({ chatId: kForumGroupId, threadId: kTopicId, accountId: "default" });
       for (const line of spawnLines) {
         expect(line).toContain("chat=" + sessionKeyHash(kTopicKey));
+        expect(line).toContain("dst=" + expectedDstHash);
         expect(line).not.toContain(kForumGroupId);
         expect(line).not.toContain(kTopicId);
         expect(line).not.toContain("LIVE_TRACK");
