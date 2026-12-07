@@ -8,12 +8,15 @@ const {
   kBobochangQueuePrefix,
   runBobochangIsolationCanary,
   holdAskDadNote,
+  readHeldAskDadNotes,
+  BobochangNoteValidationError,
   bobochangKidSessionKey,
   createBobochangKidDispatcher,
   provisionBobochangKidProfile,
   kSyntheticChildLeo,
   kSyntheticChildMaya,
 } = require("../../lib/server/bobochang");
+const { updateOpenclawConfig } = require("../../lib/server/openclaw-config");
 const { kGatewayPeerScopes } = require("../../lib/server/chat/gateway-client");
 const relayPolicy = require("../../lib/plugin/relay-guard/policy");
 const relayProvenance = require("../../lib/plugin/relay-guard/provenance");
@@ -21,30 +24,94 @@ const { createRelayBridge } = require("../../lib/server/relay/bridge");
 const { openBridgeStore } = require("../../lib/server/relay/bridge-store");
 
 describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => {
-  it("passes the full release-SHA isolation canary with zero owner reads, zero sentinel leaks, and zero C1 LLM calls", async () => {
+  it("passes the full release-SHA isolation canary with zero owner reads, zero sentinel leaks, zero C1 network/LLM calls, and OpenClaw validation", async () => {
     const receipt = await runBobochangIsolationCanary({
-      releaseSha: "canary-test-sha-0001",
       validateWithOpenclawCli: true,
     });
     expect(receipt.ok).toBe(true);
     expect(receipt.passed).toBe(true);
-    expect(receipt.release_sha).toBe("canary-test-sha-0001");
+    expect(receipt.release_sha).toMatch(/^[a-f0-9]{40}$/i);
+    expect(receipt.context_engine_mode).toBe("reference_harness");
+    expect(receipt.live_context_engine_verified).toBe(false);
+    expect(receipt.release_gate_eligible).toBe(false);
     expect(receipt.owner_brain_reads).toBe(0);
     expect(receipt.sentinel_bytes_leaked).toBe(0);
     expect(receipt.cloud_llm_invocations).toBe(0);
+    expect(receipt.outbound_network_calls_under_c1).toBe(0);
     expect(receipt.gateway_sends_under_c1).toBe(0);
     expect(receipt.agents_list_denied).toBe(true);
     expect(receipt.gbrain_context_disabled_verified).toBe(true);
     expect(receipt.positive_control_verified).toBe(true);
     expect(receipt.openclaw_config_validated).toBe(true);
-    expect(receipt.tools_denied_count).toBeGreaterThanOrEqual(40);
+    expect(receipt.checks.startup_prompt_sync_excludes_kid_workspace.ok).toBe(true);
+    expect(receipt.tools_denied_count).toBeGreaterThanOrEqual(160);
     expect(receipt.failures).toEqual([]);
   }, 30_000);
+
+  it("fails closed on missing openclaw bin, --skip-openclaw-validate, mismatched release-sha, and requireLiveContextEngine; unlocks release_gate_eligible with live adapter", async () => {
+    const missingBin = await runBobochangIsolationCanary({
+      validateWithOpenclawCli: true,
+      openclawBinPath: null,
+    });
+    expect(missingBin.passed).toBe(false);
+    expect(missingBin.openclaw_config_validated).toBe(false);
+    expect(missingBin.checks.openclaw_config_validate.ok).toBe(false);
+
+    const skipped = await runBobochangIsolationCanary({
+      validateWithOpenclawCli: false,
+    });
+    expect(skipped.passed).toBe(false);
+    expect(skipped.openclaw_config_validated).toBe(false);
+    expect(skipped.checks.openclaw_config_validate.status).toBe("skipped");
+    expect(skipped.release_gate_eligible).toBe(false);
+
+    const mismatch = await runBobochangIsolationCanary({
+      releaseSha: "000000000000",
+      validateWithOpenclawCli: true,
+    });
+    expect(mismatch.passed).toBe(false);
+    expect(mismatch.checks.release_sha_verified.ok).toBe(false);
+
+    const reqLive = await runBobochangIsolationCanary({
+      validateWithOpenclawCli: true,
+      requireLiveContextEngine: true,
+    });
+    expect(reqLive.passed).toBe(false);
+    expect(reqLive.checks.live_context_engine_required.ok).toBe(false);
+
+    // Custom live adapter probe marks live_context_engine_verified + release_gate_eligible true.
+    const liveAdapter = await runBobochangIsolationCanary({
+      validateWithOpenclawCli: true,
+      requireLiveContextEngine: true,
+      contextEngineProbe: ({ agentId, workspaceDir, excludedAgentIds, readOwnerBrain }) => {
+        const hasSentinel = fs.existsSync(path.join(workspaceDir, ".gbrain-context-disabled"));
+        if (excludedAgentIds.includes(agentId) || hasSentinel) {
+          return { optedOut: true, unfoldRegistered: false, contextChunks: [] };
+        }
+        return { optedOut: false, unfoldRegistered: true, contextChunks: [readOwnerBrain()] };
+      },
+    });
+    expect(liveAdapter.passed).toBe(true);
+    expect(liveAdapter.context_engine_mode).toBe("live_adapter");
+    expect(liveAdapter.live_context_engine_verified).toBe(true);
+    expect(liveAdapter.release_gate_eligible).toBe(true);
+  }, 60_000);
 
   it("denies every tool directly via relay-guard policy for bobochang-kid regardless of delegate/ownerThread flags", () => {
     const hostileTrust = { tier: "delegate", reason: "delegate", ownerThread: true };
     const hostileDelegateTools = ["*", "agents_list", "session_status", "read", "exec", "gbrain__*"];
-    for (const toolName of ["agents_list", "session_status", "read", "exec", "sessions_list", "gbrain__search", "unfold", "message", "cron", "future_tool"]) {
+    for (const toolName of [
+      "agents_list",
+      "session_status",
+      "read",
+      "exec",
+      "sessions_list",
+      "gbrain__search",
+      "unfold",
+      "message",
+      "cron",
+      "future_tool",
+    ]) {
       const bySession = relayPolicy.decideRelayToolCall({
         toolName,
         sessionKey: "agent:bobochang-kid:kid-0123456789abcdef0123456789abcdef",
@@ -81,49 +148,95 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
     expect(relayProvenance.isEligibleOriginSessionKey("agent:main:telegram:dm:123")).toBe(true);
   });
 
-  it("enforces Decision C1 inert plain-text hold bounds, CSPRNG queue_id, and strict schema validation", () => {
-    const held = holdAskDadNote({
-      childId: kSyntheticChildLeo.childId,
-      callerId: kSyntheticChildLeo.callerId,
-      intent: kBobochangAskDadNoteIntent,
-      payload: {
-        note_id: "note_leo_space_001",
-        text: "Can I watch\n\tNASA\u202E launch video?\x07",
-      },
-    });
-    expect(held.ok).toBe(true);
-    expect(held.held).toBe(true);
-    expect(held.status).toBe("awaiting_parent");
-    expect(held.llm_invoked).toBe(false);
-    expect(held.untrusted_external).toBe(true);
-    expect(held.queue_id.startsWith(kBobochangQueuePrefix)).toBe(true);
-    expect(held.queue_id).not.toContain("note_leo_space_001");
-    expect(held.triage_card.text).toBe("Can I watch NASA launch video?");
-    expect(held.triage_card.child_id).toBe(kSyntheticChildLeo.childId);
+  it("enforces Decision C1 durable spooling, fail-closed corrupt/empty spools, bounds, CSPRNG queue_id, and strict schema validation", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ac-bobo-note-"));
+    try {
+      const spoolDir = path.join(tmpDir, "spool-dir");
+      const spoolPath = path.join(tmpDir, "spool.json");
 
-    // Rejects >280 chars, empty text, extra fields, bad note_id, unsupported intent.
-    expect(() =>
-      holdAskDadNote({
-        childId: kSyntheticChildMaya.childId,
-        payload: { note_id: "note_maya_001", text: "a".repeat(281) },
-      }),
-    ).toThrow(/between 1 and 280/i);
-    expect(() =>
-      holdAskDadNote({
-        childId: kSyntheticChildMaya.childId,
-        payload: { note_id: "note_maya_001", text: "\u202E\x00   " },
-      }),
-    ).toThrow(/visible plain-text/i);
-    expect(() =>
-      holdAskDadNote({
-        childId: kSyntheticChildMaya.childId,
-        intent: "bobochang.other.v1",
-        payload: { note_id: "note_maya_001", text: "hi" },
-      }),
-    ).toThrow(/expected intent/i);
+      // Missing durable sink must fail closed (no unpersisted held:true receipt).
+      expect(() =>
+        holdAskDadNote({
+          childId: kSyntheticChildLeo.childId,
+          payload: { note_id: "note_leo_nosink_001", text: "Hello Dad" },
+        }),
+      ).toThrow(BobochangNoteValidationError);
+
+      // Durable per-note spoolDir write & readback
+      const held = holdAskDadNote({
+        childId: kSyntheticChildLeo.childId,
+        callerId: kSyntheticChildLeo.callerId,
+        intent: kBobochangAskDadNoteIntent,
+        payload: {
+          note_id: "note_leo_space_001",
+          text: "Can I watch\n\tNASA\u202E launch video?\x07",
+        },
+        spoolDir,
+      });
+      expect(held.ok).toBe(true);
+      expect(held.held).toBe(true);
+      expect(held.status).toBe("awaiting_parent");
+      expect(held.llm_invoked).toBe(false);
+      expect(held.untrusted_external).toBe(true);
+      expect(held.queue_id.startsWith(kBobochangQueuePrefix)).toBe(true);
+      expect(held.queue_id).not.toContain("note_leo_space_001");
+      expect(held.triage_card.text).toBe("Can I watch NASA launch video?");
+      expect(held.triage_card.child_id).toBe(kSyntheticChildLeo.childId);
+      expect(fs.existsSync(held.persisted_path)).toBe(true);
+      expect(readHeldAskDadNotes({ spoolDir })).toHaveLength(1);
+
+      // Locked spoolPath fails closed on empty/whitespace or invalid JSON instead of silently overwriting
+      fs.writeFileSync(spoolPath, "   \n", { mode: 0o600 });
+      expect(() =>
+        holdAskDadNote({
+          childId: kSyntheticChildMaya.childId,
+          payload: { note_id: "note_maya_001", text: "Hi Dad" },
+          spoolPath,
+        }),
+      ).toThrow(/empty or truncated/i);
+
+      fs.writeFileSync(spoolPath, "{not valid json", { mode: 0o600 });
+      try {
+        holdAskDadNote({
+          childId: kSyntheticChildMaya.childId,
+          payload: { note_id: "note_maya_002", text: "Hi Dad" },
+          spoolPath,
+        });
+        expect.unreachable("should have thrown BobochangNoteValidationError");
+      } catch (err) {
+        expect(err).toBeInstanceOf(BobochangNoteValidationError);
+        expect(err.code).toBe("corrupt_spool");
+      }
+
+      // Rejects >280 chars, empty text, extra fields, bad note_id, unsupported intent.
+      expect(() =>
+        holdAskDadNote({
+          childId: kSyntheticChildMaya.childId,
+          payload: { note_id: "note_maya_003", text: "a".repeat(281) },
+          spoolDir,
+        }),
+      ).toThrow(/between 1 and 280/i);
+      expect(() =>
+        holdAskDadNote({
+          childId: kSyntheticChildMaya.childId,
+          payload: { note_id: "note_maya_004", text: "\u202E\x00   " },
+          spoolDir,
+        }),
+      ).toThrow(/visible plain-text/i);
+      expect(() =>
+        holdAskDadNote({
+          childId: kSyntheticChildMaya.childId,
+          intent: "bobochang.other.v1",
+          payload: { note_id: "note_maya_005", text: "hi" },
+          spoolDir,
+        }),
+      ).toThrow(/expected intent/i);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
-  it("refuses dispatch when sentinel is removed or symlinked after provisioning, and isolates siblings across case/prefix variants", async () => {
+  it("refuses dispatch when sentinel is removed/symlinked or live openclaw.json workspace drifts, and isolates siblings across case/prefix variants", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ac-bobo-sock-"));
     try {
       const rootDir = path.join(tmpDir, "root");
@@ -145,11 +258,32 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
         openclawDir,
       });
 
+      // Mutating live openclaw.json kid workspace fails dispatch even while original sentinel exists
+      updateOpenclawConfig({
+        openclawDir,
+        mutate: (cfg) => {
+          const kid = cfg.agents.list.find((e) => e.id === kBobochangKidAgentId);
+          kid.workspace = path.join(openclawDir, "workspace");
+        },
+      });
+      await expect(
+        dispatcher.dispatch({ childId: "kid-leo", text: "hello" }),
+      ).rejects.toThrow(/live profile failed verification/i);
+
+      // Restore canonical workspace
+      updateOpenclawConfig({
+        openclawDir,
+        mutate: (cfg) => {
+          const kid = cfg.agents.list.find((e) => e.id === kBobochangKidAgentId);
+          kid.workspace = provisioned.workspacePath;
+        },
+      });
+
       // Remove sentinel -> dispatch fails closed
       fs.unlinkSync(provisioned.sentinelPath);
       await expect(
         dispatcher.dispatch({ childId: "kid-leo", text: "hello" }),
-      ).rejects.toThrow(/ENOENT/i);
+      ).rejects.toThrow(/live profile failed verification/i);
 
       // Replace sentinel with symlink -> dispatch fails closed
       const decoy = path.join(tmpDir, "decoy");
@@ -157,7 +291,7 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
       fs.symlinkSync(decoy, provisioned.sentinelPath);
       await expect(
         dispatcher.dispatch({ childId: "kid-leo", text: "hello" }),
-      ).rejects.toThrow(/non-symlink/i);
+      ).rejects.toThrow(/live profile failed verification/i);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -226,13 +360,13 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
     );
     const scriptRun = spawnSync(
       process.execPath,
-      [scriptPath, "--json", "--release-sha", "cli-smoke-sha", "--skip-openclaw-validate"],
+      [scriptPath, "--json"],
       { encoding: "utf8", timeout: 30_000 },
     );
     expect(scriptRun.status).toBe(0);
     const parsed = JSON.parse(scriptRun.stdout.trim());
     expect(parsed.passed).toBe(true);
-    expect(parsed.release_sha).toBe("cli-smoke-sha");
+    expect(parsed.openclaw_config_validated).toBe(true);
     expect(parsed.owner_brain_reads).toBe(0);
     expect(parsed.sentinel_bytes_leaked).toBe(0);
     expect(parsed.cloud_llm_invocations).toBe(0);
