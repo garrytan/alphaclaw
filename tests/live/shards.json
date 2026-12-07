@@ -51,7 +51,8 @@
         "tests/live/secret-drop-store.e2e.test.js",
         "tests/live/plugin-allowlist.e2e.test.js",
         "tests/live/plugin-reload-failure.e2e.test.js",
-        "tests/live/google-workspace-owner-gate.e2e.test.js"
+        "tests/live/google-workspace-owner-gate.e2e.test.js",
+        "tests/live/queued-notice-and-subagent-ack.e2e.test.js"
       ],
       "maxTestTimeoutSeconds": 3900,
       "timeoutMinutes": 75

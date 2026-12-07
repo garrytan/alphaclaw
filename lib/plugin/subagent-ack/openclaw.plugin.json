@@ -1,0 +1,15 @@
+{
+  "id": "subagent-ack",
+  "activation": {
+    "onStartup": true
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "_alphaclawManaged": {
+        "type": "string"
+      }
+    }
+  }
+}
