@@ -505,10 +505,13 @@ describe("server/subagent-spawn-ack", () => {
     expect(logged).not.toContain(kStranger);
   });
 
-  it("does not misclassify foreground agent or Telegram account names like doctor or hook as background", () => {
+  it("does not misclassify foreground agent or Telegram account names like doctor, hook, or cron as background", () => {
     expect(subagentAckPlugin.isBackgroundRequesterSession("agent:doctor:telegram:direct:" + kOwner)).toBe(false);
     expect(subagentAckPlugin.isBackgroundRequesterSession("agent:main:telegram:doctor:direct:" + kOwner)).toBe(false);
+    expect(subagentAckPlugin.isBackgroundRequesterSession("agent:main:telegram:cron:direct:" + kOwner)).toBe(false);
+    expect(subagentAckPlugin.isBackgroundRequesterSession("agent:main:telegram:subagent:direct:" + kOwner)).toBe(false);
     expect(subagentAckPlugin.isBackgroundRequesterSession("agent:hook:telegram:group:" + kGroup + ":topic:" + kTopic)).toBe(false);
+    expect(subagentAckPlugin.isBackgroundRequesterSession("agent:main:telegram:group:" + kGroup + ":topic:" + kTopic + ":heartbeat")).toBe(true);
     expect(subagentAckPlugin.isBackgroundRequesterSession("agent:main:doctor:check")).toBe(true);
     expect(subagentAckPlugin.isBackgroundRequesterSession("agent:main:main:heartbeat")).toBe(true);
     expect(subagentAckPlugin.isBackgroundRequesterSession("hook:gmail:1")).toBe(true);
@@ -591,30 +594,53 @@ describe("server/subagent-spawn-ack", () => {
     expect(resolveSubagentTelegramTarget({ key: "agent:main:discord:channel:123" })).toBeNull();
   });
 
-  it("resolves named Telegram account tokens strictly without substituting the default bot", () => {
+  it("resolves Telegram account credentials strictly: prefers explicit botToken, blocks non-Telegram env refs, and never substitutes another bot", () => {
     const defaultClient = { id: "default-bot" };
     const createStub = (getVal) => ({ resolved: getVal() });
+    const fakeOpsEnv = "12345:AAAAAAAAAAAAAAAAAAAAenv1";
+    const fakeOpsCfg = "12345:AAAAAAAAAAAAAAAAAAAAcfg2";
+    const fakeDefCfg = "12345:AAAAAAAAAAAAAAAAAAAAdef3";
     expect(resolveStrictAccountTelegramApi("default", defaultClient, { env: {}, createApi: createStub })).toBe(defaultClient);
+    // Explicit accounts.default.botToken wins over defaultClient.
     expect(
-      resolveStrictAccountTelegramApi("ops", defaultClient, {
-        env: { TELEGRAM_BOT_TOKEN_OPS: "12345:ops-env" },
-        createApi: createStub,
-      }),
-    ).toEqual({ resolved: "12345:ops-env" });
-    expect(
-      resolveStrictAccountTelegramApi("ops", defaultClient, {
+      resolveStrictAccountTelegramApi("default", defaultClient, {
         env: {},
-        readConfig: () => ({ channels: { telegram: { accounts: { ops: { botToken: "12345:ops-cfg" } } } } }),
+        readConfig: () => ({ channels: { telegram: { accounts: { default: { botToken: fakeDefCfg } } } } }),
         createApi: createStub,
       }),
-    ).toEqual({ resolved: "12345:ops-cfg" });
+    ).toEqual({ resolved: fakeDefCfg });
+    // Explicit accounts.ops.botToken wins over a stale derived env var.
     expect(
       resolveStrictAccountTelegramApi("ops", defaultClient, {
-        env: { CUSTOM_OPS_VAL: "12345:ops-ref" },
-        readConfig: () => ({ channels: { telegram: { accounts: { ops: { botToken: "${CUSTOM_OPS_VAL}" } } } } }),
+        env: { TELEGRAM_BOT_TOKEN_OPS: fakeOpsEnv },
+        readConfig: () => ({ channels: { telegram: { accounts: { ops: { botToken: fakeOpsCfg } } } } }),
         createApi: createStub,
       }),
-    ).toEqual({ resolved: "12345:ops-ref" });
+    ).toEqual({ resolved: fakeOpsCfg });
+    // Derived env var works when accounts.ops.botToken is omitted.
+    expect(
+      resolveStrictAccountTelegramApi("ops", defaultClient, {
+        env: { TELEGRAM_BOT_TOKEN_OPS: fakeOpsEnv },
+        createApi: createStub,
+      }),
+    ).toEqual({ resolved: fakeOpsEnv });
+    // Allowed TELEGRAM_BOT_TOKEN_* env placeholder resolves cleanly.
+    expect(
+      resolveStrictAccountTelegramApi("ops", defaultClient, {
+        env: { TELEGRAM_BOT_TOKEN_ROTATED: fakeOpsEnv },
+        readConfig: () => ({ channels: { telegram: { accounts: { ops: { botToken: "${TELEGRAM_BOT_TOKEN_ROTATED}" } } } } }),
+        createApi: createStub,
+      }),
+    ).toEqual({ resolved: fakeOpsEnv });
+    // Arbitrary non-Telegram env variable names are refused (never exfiltrated to Telegram).
+    expect(
+      resolveStrictAccountTelegramApi("ops", defaultClient, {
+        env: { UNRELATED_SERVER_VAR: fakeOpsEnv, TELEGRAM_BOT_TOKEN_OPS: fakeOpsCfg },
+        readConfig: () => ({ channels: { telegram: { accounts: { ops: { botToken: "${UNRELATED_SERVER_VAR}" } } } } }),
+        createApi: createStub,
+      }),
+    ).toBeNull();
+    // Missing named account returns null instead of falling back to defaultClient.
     expect(
       resolveStrictAccountTelegramApi("ops", defaultClient, {
         env: {},
@@ -622,5 +648,22 @@ describe("server/subagent-spawn-ack", () => {
         createApi: createStub,
       }),
     ).toBeNull();
+  });
+
+  it("stamps cooldown after sendTelegram completes so a slow send does not defeat the 15s cooldown", async () => {
+    sendTelegram.mockImplementationOnce(async () => {
+      clock += 20_000;
+    });
+    ack.observeGatewayOutput(spawnMarkerLine(kTopicKey, "r-slow-1", { chatId: kGroup, threadId: kTopic, accountId: "default" }));
+    fireNextTimer();
+    await ack.settled();
+    expect(sendTelegram).toHaveBeenCalledTimes(1);
+
+    // 5s after the slow send finished must still be inside the 15s cooldown.
+    clock += 5_000;
+    ack.observeGatewayOutput(spawnMarkerLine(kTopicKey, "r-slow-2", { chatId: kGroup, threadId: kTopic, accountId: "default" }));
+    fireNextTimer();
+    await ack.settled();
+    expect(sendTelegram).toHaveBeenCalledTimes(1);
   });
 });

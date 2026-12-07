@@ -440,13 +440,19 @@ describe("server/queued-message-notice", () => {
     expect(logged).not.toContain(kTopicKey);
   });
 
-  it("replaces a later 60s recheck timer when a 15s policy-mismatch rejection arrives for the same run, and strips trailing JSON quotes in flat fallback lines", async () => {
+  it("replaces a later 60s recheck timer when a 15s policy-mismatch rejection arrives for the same run, decodes flat JSON error strings safely, and preserves account on direct keys", async () => {
     const flatFields = parseDiagnosticFields(
-      '{"0":"[diagnostic] steering rejected; applying follow-up policy reason=tool_authority_mismatch disposition=followup-policy channel=telegram sessionKey=' +
-        kTopicKey +
-        '"}',
+      JSON.stringify({
+        0:
+          '[diagnostic] steering rejected; applying follow-up policy reason=tool_authority_mismatch error="bad channel=discord sessionKey=fake" disposition=followup-policy channel=telegram sessionKey=' +
+          kTopicKey,
+      }),
     );
+    expect(flatFields.channel).toBe("telegram");
     expect(flatFields.sessionKey).toBe(kTopicKey);
+
+    const directRef = "agent:main:telegram:ops:direct:12345";
+    expect(resolveTelegramTarget({ key: directRef })).toEqual({ chatId: "12345", threadId: "", accountId: "ops" });
 
     const cleared = [];
     const customTimers = [];
