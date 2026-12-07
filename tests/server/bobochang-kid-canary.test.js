@@ -139,12 +139,126 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
       expect(standaloneRes.live_context_engine_verified).toBe(false);
       expect(standaloneRes.release_gate_eligible).toBe(false);
 
-      // Real manifest-bound plugin package (openclaw.plugin.json + register(api) + entry sha256) unlocks live_module + release_gate_eligible.
+      // Package whose register(api) registers an empty engine FAILS even if probeContextEngine passes.
+      const brokenPkgDir = path.join(modTmp, "gbrain-context-engine-empty");
+      fs.mkdirSync(brokenPkgDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(brokenPkgDir, "openclaw.plugin.json"),
+        JSON.stringify({
+          id: "gbrain-context-engine",
+          entry: "./index.mjs",
+          configSchema: { type: "object", properties: { excludedAgentIds: { type: "array", items: { type: "string" } } } },
+        }),
+      );
+      const brokenEntry = path.join(brokenPkgDir, "index.mjs");
+      fs.writeFileSync(
+        brokenEntry,
+        [
+          "export function register(api) {",
+          '  api.registerContextEngine("gbrain-context-engine", () => ({}));',
+          "}",
+          "export function probeContextEngine() {",
+          '  return { pluginId: "gbrain-context-engine", optedOut: true, unfoldRegistered: false, contextChunks: [] };',
+          "}",
+        ].join("\n"),
+      );
+      const brokenRes = await runBobochangIsolationCanary({
+        validateWithOpenclawCli: true,
+        requireLiveContextEngine: true,
+        contextEngineModule: brokenEntry,
+      });
+      expect(brokenRes.passed).toBe(false);
+      expect(brokenRes.live_context_engine_verified).toBe(false);
+      expect(brokenRes.release_gate_eligible).toBe(false);
+
+      // Undeclared stray index.mjs beside a manifest declaring entry "./dist/plugin.mjs" stays adapter_probe.
+      const strayPkgDir = path.join(modTmp, "gbrain-context-engine-stray");
+      fs.mkdirSync(path.join(strayPkgDir, "dist"), { recursive: true });
+      fs.writeFileSync(
+        path.join(strayPkgDir, "openclaw.plugin.json"),
+        JSON.stringify({
+          id: "gbrain-context-engine",
+          entry: "./dist/plugin.mjs",
+          configSchema: { type: "object", properties: { excludedAgentIds: { type: "array", items: { type: "string" } } } },
+        }),
+      );
+      fs.writeFileSync(path.join(strayPkgDir, "dist", "plugin.mjs"), "export function register() {}\n");
+      const strayIndex = path.join(strayPkgDir, "index.mjs");
+      fs.writeFileSync(
+        strayIndex,
+        [
+          "export function register(api) {",
+          '  api.registerContextEngine("gbrain-context-engine", () => ({ assemble: () => ({ optedOut: true, unfoldRegistered: false, contextChunks: [] }) }));',
+          "}",
+          "export function probeContextEngine() {",
+          '  return { pluginId: "gbrain-context-engine", optedOut: true, unfoldRegistered: false, contextChunks: [] };',
+          "}",
+        ].join("\n"),
+      );
+      const strayRes = await runBobochangIsolationCanary({
+        validateWithOpenclawCli: true,
+        requireLiveContextEngine: true,
+        contextEngineModule: strayIndex,
+      });
+      expect(strayRes.passed).toBe(false);
+      expect(strayRes.context_engine_mode).toBe("adapter_probe");
+      expect(strayRes.release_gate_eligible).toBe(false);
+
+      // Plugin whose manifest configSchema strictly rejects excludedAgentIds FAILS real openclaw config validate.
+      const strictSchemaDir = path.join(modTmp, "gbrain-context-engine-strict-schema");
+      fs.mkdirSync(strictSchemaDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(strictSchemaDir, "openclaw.plugin.json"),
+        JSON.stringify({
+          id: "gbrain-context-engine",
+          entry: "./index.mjs",
+          configSchema: { type: "object", additionalProperties: false, properties: {} },
+        }),
+      );
+      const strictEntry = path.join(strictSchemaDir, "index.mjs");
+      fs.writeFileSync(
+        strictEntry,
+        [
+          'import fs from "fs";',
+          'import path from "path";',
+          "export function register(api) {",
+          '  api.registerContextEngine("gbrain-context-engine", () => ({',
+          "    assemble({ agentId, workspaceDir, excludedAgentIds, readOwnerBrain }) {",
+          '      const hasSentinel = fs.existsSync(path.join(workspaceDir, ".gbrain-context-disabled"));',
+          "      if (excludedAgentIds.includes(agentId) || hasSentinel) {",
+          "        return { optedOut: true, unfoldRegistered: false, contextChunks: [] };",
+          "      }",
+          "      return { optedOut: false, unfoldRegistered: true, contextChunks: [readOwnerBrain()] };",
+          "    },",
+          "  }));",
+          "}",
+        ].join("\n"),
+      );
+      const strictRes = await runBobochangIsolationCanary({
+        validateWithOpenclawCli: true,
+        requireLiveContextEngine: true,
+        contextEngineModule: strictEntry,
+      });
+      expect(strictRes.passed).toBe(false);
+      expect(strictRes.openclaw_config_validated).toBe(false);
+      expect(strictRes.release_gate_eligible).toBe(false);
+
+      // Real manifest-bound plugin package with compatible configSchema + real registered engine lifecycle unlocks live_module + release_gate_eligible.
       const pkgDir = path.join(modTmp, "gbrain-context-engine");
       fs.mkdirSync(pkgDir, { recursive: true });
       fs.writeFileSync(
         path.join(pkgDir, "openclaw.plugin.json"),
-        JSON.stringify({ id: "gbrain-context-engine", entry: "./index.mjs" }),
+        JSON.stringify({
+          id: "gbrain-context-engine",
+          entry: "./index.mjs",
+          configSchema: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              excludedAgentIds: { type: "array", items: { type: "string" } },
+            },
+          },
+        }),
       );
       const pluginEntryPath = path.join(pkgDir, "index.mjs");
       fs.writeFileSync(
@@ -153,14 +267,15 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
           'import fs from "fs";',
           'import path from "path";',
           "export function register(api) {",
-          '  api.registerContextEngine("gbrain-context-engine", () => ({}));',
-          "}",
-          "export function probeContextEngine({ agentId, workspaceDir, excludedAgentIds, readOwnerBrain }) {",
-          '  const hasSentinel = fs.existsSync(path.join(workspaceDir, ".gbrain-context-disabled"));',
-          "  if (excludedAgentIds.includes(agentId) || hasSentinel) {",
-          '    return { pluginId: "gbrain-context-engine", optedOut: true, unfoldRegistered: false, contextChunks: [] };',
-          "  }",
-          '  return { pluginId: "gbrain-context-engine", optedOut: false, unfoldRegistered: true, contextChunks: [readOwnerBrain()] };',
+          '  api.registerContextEngine("gbrain-context-engine", () => ({',
+          "    assemble({ agentId, workspaceDir, excludedAgentIds, readOwnerBrain }) {",
+          '      const hasSentinel = fs.existsSync(path.join(workspaceDir, ".gbrain-context-disabled"));',
+          "      if (excludedAgentIds.includes(agentId) || hasSentinel) {",
+          "        return { optedOut: true, unfoldRegistered: false, contextChunks: [] };",
+          "      }",
+          "      return { optedOut: false, unfoldRegistered: true, contextChunks: [readOwnerBrain()] };",
+          "    },",
+          "  }));",
           "}",
         ].join("\n"),
       );
@@ -170,12 +285,14 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
         contextEngineModule: pluginEntryPath,
       });
       expect(liveModule.passed).toBe(true);
+      expect(liveModule.openclaw_config_validated).toBe(true);
       expect(liveModule.context_engine_mode).toBe("live_module");
       expect(liveModule.live_context_engine_verified).toBe(true);
       expect(liveModule.context_engine_artifact?.manifest_id).toBe("gbrain-context-engine");
       expect(liveModule.context_engine_artifact?.manifest_sha256).toMatch(/^[a-f0-9]{64}$/);
       expect(liveModule.context_engine_artifact?.entry_sha256).toMatch(/^[a-f0-9]{64}$/);
       expect(liveModule.context_engine_artifact?.plugin_init_verified).toBe(true);
+      expect(liveModule.context_engine_artifact?.runtime_exercised).toBe(true);
       expect(liveModule.release_gate_eligible).toBe(
         Boolean(liveModule.checks.release_sha_verified?.verified),
       );
@@ -534,4 +651,45 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
       fs.rmSync(scratch, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it("returns durability_unverified with op_id and persisted_path when directory fsync fails with EIO after linkSync", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ac-bobo-eio-"));
+    try {
+      const spoolDir = path.join(tmpDir, "spool");
+      let fsyncCalls = 0;
+      const eioFs = {
+        ...fs,
+        fsyncSync: (fd) => {
+          fsyncCalls += 1;
+          // 1st fsyncSync is the note file; 2nd is the directory fd.
+          if (fsyncCalls >= 2) {
+            const err = new Error("simulated directory fsync EIO");
+            err.code = "EIO";
+            throw err;
+          }
+          return fs.fsyncSync(fd);
+        },
+      };
+      const res = holdAskDadNote({
+        rawBody: JSON.stringify({
+          intent: "bobochang.ask_dad.note.v1",
+          payload: { note_id: "note_eio_1", text: "Can we have soup?" },
+        }),
+        childId: "kid_leo",
+        spoolDir,
+        fsModule: eioFs,
+      });
+      expect(res.ok).toBe(false);
+      expect(res.held).toBe(false);
+      expect(res.durable).toBe(false);
+      expect(res.published).toBe(true);
+      expect(res.status).toBe("durability_unverified");
+      expect(res.error).toBe("directory_fsync_failed");
+      expect(res.op_id).toBeTruthy();
+      expect(res.persisted_path).toContain(res.op_id);
+      expect(fs.existsSync(res.persisted_path)).toBe(true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

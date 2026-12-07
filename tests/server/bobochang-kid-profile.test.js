@@ -816,4 +816,127 @@ describe("bobochang-kid non-owner profile & provisioning", () => {
     );
     expect(fs.existsSync(path.join(openclawDir, "workspace-bobochang-kid"))).toBe(false);
   });
+
+  it("preserves a tilde workspace when CLI HOME differs from gateway rootDir", () => {
+    const customDir = path.join(rootDir, "custom-ws");
+    fs.mkdirSync(customDir, { recursive: true });
+    updateOpenclawConfig({
+      openclawDir,
+      mutate: (cfg) => {
+        cfg.agents = {
+          list: [{ id: "main", default: true, workspace: "~/custom-ws" }],
+        };
+      },
+    });
+    const res = provisionBobochangKidProfile({
+      openclawDir,
+      rootDir,
+      env: { HOME: "/operator-shell-home" },
+    });
+    expect(res.ok).toBe(true);
+    const persisted = readOpenclawConfigForWrite({ openclawDir });
+    const main = persisted.agents.list.find((e) => e.id === "main");
+    expect(main.workspace).toBe("~/custom-ws");
+  });
+
+  it("rejects a missing sibling workspace beneath a symlinked alias of workspace-bobochang-kid", () => {
+    const kidWs = path.join(openclawDir, "workspace-bobochang-kid");
+    fs.mkdirSync(kidWs, { recursive: true });
+    const aliasLink = path.join(rootDir, "alias-to-kid");
+    fs.symlinkSync(kidWs, aliasLink);
+    updateOpenclawConfig({
+      openclawDir,
+      mutate: (cfg) => {
+        cfg.agents = {
+          list: [
+            { id: "main", default: true, workspace: path.join(openclawDir, "workspace") },
+            { id: "helper", workspace: path.join(aliasLink, "nested-future-dir") },
+          ],
+        };
+      },
+    });
+    expect(() => provisionBobochangKidProfile({ openclawDir, rootDir })).toThrow(
+      /disjoint/i,
+    );
+  });
+
+  it("refuses provisioning when agents config contains $include directives or prior bobochang-kid sessions/databases", () => {
+    updateOpenclawConfig({
+      openclawDir,
+      mutate: (cfg) => {
+        cfg.agents = {
+          defaults: { $include: "./defaults.json" },
+          list: [{ id: "main", default: true }],
+        };
+      },
+    });
+    expect(() => provisionBobochangKidProfile({ openclawDir, rootDir })).toThrow(
+      /\$include/i,
+    );
+
+    // Clear $include, seed stale prior sessions directory under agents/bobochang-kid/sessions
+    updateOpenclawConfig({
+      openclawDir,
+      mutate: (cfg) => {
+        cfg.agents = { list: [{ id: "main", default: true }] };
+      },
+    });
+    const staleSessions = path.join(openclawDir, "agents", "bobochang-kid", "sessions");
+    fs.mkdirSync(staleSessions, { recursive: true });
+    fs.writeFileSync(path.join(staleSessions, "old.jsonl"), "{}\n");
+    expect(() => provisionBobochangKidProfile({ openclawDir, rootDir })).toThrow(
+      /Prior state exists/i,
+    );
+    fs.rmSync(path.join(openclawDir, "agents", "bobochang-kid"), { recursive: true, force: true });
+
+    // Seed registered database row in agent_databases without a deletion journal
+    const { DatabaseSync } = require("node:sqlite");
+    const stateDir = path.join(openclawDir, "state");
+    fs.mkdirSync(stateDir, { recursive: true });
+    const db = new DatabaseSync(path.join(stateDir, "openclaw.sqlite"));
+    try {
+      db.exec("CREATE TABLE agent_databases (agent_id TEXT, path TEXT);");
+      db.prepare("INSERT INTO agent_databases (agent_id, path) VALUES (?, ?)").run(
+        kBobochangKidAgentId,
+        "/old/bobochang-kid.sqlite",
+      );
+    } finally {
+      db.close();
+    }
+    expect(() => provisionBobochangKidProfile({ openclawDir, rootDir })).toThrow(
+      /registered OpenClaw databases/i,
+    );
+  });
+
+  it("reconciles gbrain-context-engine opt-out on boot and blocks external webhooks targeting bobochang-kid", () => {
+    const { reconcileBobochangGbrainOptOut } = require("../../lib/server/bobochang/profile");
+    const cfg = {
+      agents: { entries: { main: {}, "bobochang-kid": {} } },
+      plugins: {
+        slots: { contextEngine: "gbrain-context-engine" },
+        entries: { "gbrain-context-engine": { enabled: true, config: {} } },
+      },
+    };
+    expect(reconcileBobochangGbrainOptOut(cfg).changed).toBe(true);
+    expect(cfg.plugins.entries["gbrain-context-engine"].config.excludedAgentIds).toContain(
+      "bobochang-kid",
+    );
+    expect(reconcileBobochangGbrainOptOut(cfg).changed).toBe(false);
+
+    const { createWebhook } = require("../../lib/server/webhooks");
+    updateOpenclawConfig({
+      openclawDir,
+      mutate: (c) => {
+        c.agents = { list: [{ id: "main", default: true }] };
+      },
+    });
+    expect(() =>
+      createWebhook({
+        fs,
+        constants: { OPENCLAW_DIR: openclawDir, WORKSPACE_DIR: path.join(openclawDir, "workspace") },
+        name: "kid-hook",
+        destination: { channel: "telegram", to: "12345", agentId: "bobochang-kid" },
+      }),
+    ).toThrow(/bobochang-kid/i);
+  });
 });
