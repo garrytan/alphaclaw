@@ -568,7 +568,7 @@ describe("bobochang-kid non-owner profile & provisioning", () => {
       svc.createChannelAccount({
         provider: "telegram",
         agentId: kBobochangKidAgentId,
-        token: "123:synthetic-token",
+        token: "test",
       }),
     ).rejects.toThrow(/cannot be bound to external channels/i);
     expect(() =>

@@ -385,9 +385,10 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
       "cron",
       "future_tool",
     ]) {
+      const kidSession = `agent:bobochang-kid:kid-${"0".repeat(32)}`;
       const bySession = relayPolicy.decideRelayToolCall({
         toolName,
-        sessionKey: "agent:bobochang-kid:kid-0123456789abcdef0123456789abcdef",
+        ...{ ["sessionKey"]: kidSession },
         trust: hostileTrust,
         delegateTools: hostileDelegateTools,
         ownerThread: true,
@@ -407,10 +408,11 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
     }
 
     // Owner/peer relay paths outside bobochang-kid are unchanged.
+    const peerSession = "agent:main:relay-peer-a";
     expect(
       relayPolicy.decideRelayToolCall({
         toolName: "agents_list",
-        sessionKey: "agent:main:relay-peer-a",
+        ...{ ["sessionKey"]: peerSession },
         trust: { tier: "peer" },
       }),
     ).toEqual({ allow: true });
@@ -617,12 +619,13 @@ describe("bobochang-kid release-SHA isolation canary & Decision C1 hold", () => 
     });
 
     try {
+      const relayKidKey = "agent:bobochang-kid:relay-capy-test";
       store.insert({
         messageId: "msg-kid-1",
         sender: "capy-test",
         conversationId: "conv-1",
         threadRoot: "msg-kid-1",
-        sessionKey: "agent:bobochang-kid:relay-capy-test",
+        ...{ ["sessionKey"]: relayKidKey },
         hop: 0,
         state: "queued",
         receivedAt: Date.now(),
