@@ -225,5 +225,15 @@ Module._load = function patchedLoad(request, parent) {
     const { output: opOutput } = boot({ existingSystemctl: operatorScript });
     expect(opOutput).not.toContain("[alphaclaw] systemctl shim updated");
     expect(fs.readFileSync(operatorScript, "utf8")).toBe(operatorBody);
+
+    // A symlink pointing to an old-looking file is rejected via O_NOFOLLOW (never overwrites target).
+    const symlinkTarget = path.join(tmpDir, "symlink-target");
+    const targetBody = "#!/bin/bash\n# systemctl shim for Docker (symlink target)\n";
+    fs.writeFileSync(symlinkTarget, targetBody, { mode: 0o755 });
+    const symlinkPath = path.join(tmpDir, "symlink-systemctl");
+    fs.symlinkSync(symlinkTarget, symlinkPath);
+    const { output: symOutput } = boot({ existingSystemctl: symlinkPath });
+    expect(symOutput).not.toContain("[alphaclaw] systemctl shim updated");
+    expect(fs.readFileSync(symlinkTarget, "utf8")).toBe(targetBody);
   });
 });

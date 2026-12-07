@@ -788,7 +788,8 @@ describe("createWatchdogOverseer", () => {
 
   it("scrubs JSON-escaped secrets (quotes/backslashes) from transcriptTail and never falls back to stderr when stdoutTail is provided", async () => {
     const specialSecret = 'pass"word\\secret123';
-    const jsonEscapedSecret = JSON.stringify(specialSecret).slice(1, -1);
+    const escapedOnce = JSON.stringify(specialSecret).slice(1, -1);
+    const escapedTwice = JSON.stringify(escapedOnce).slice(1, -1);
     const rawEnvelope = JSON.stringify({
       type: "result",
       subtype: "success",
@@ -815,7 +816,13 @@ describe("createWatchdogOverseer", () => {
     expect(current.verdict).toBe("monitoring");
     expect(current.summary).not.toContain(specialSecret);
     expect(current.transcriptTail).not.toContain(specialSecret);
-    expect(current.transcriptTail).not.toContain(jsonEscapedSecret);
+    expect(current.transcriptTail).not.toContain(escapedOnce);
+    expect(current.transcriptTail).not.toContain(escapedTwice);
+    // Even after decoding the outer envelope and inner JSON string, the secret must be gone.
+    const decodedOuter = JSON.parse(current.transcriptTail);
+    const decodedInner = JSON.parse(decodedOuter.result);
+    expect(decodedInner.summary).not.toContain(specialSecret);
+    expect(decodedInner.summary).toContain("***");
 
     // When stdoutTail is explicitly provided (even invalid/empty), stderr in tail
     // must never be parsed as a verdict (Astra #5).

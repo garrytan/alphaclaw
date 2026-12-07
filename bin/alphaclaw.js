@@ -1695,20 +1695,32 @@ if (fs.existsSync(path.join(openclawDir, ".git"))) {
   } else {
     // Refresh an existing AlphaClaw-owned shim in place on upgrade without
     // ever overwriting a native systemd binary, symlink, or operator script.
+    // Open with O_NOFOLLOW and validate, read, write, and chmod on the single
+    // file descriptor so a concurrent rename/symlink swap cannot redirect it.
     try {
-      const stat = fs.lstatSync(existingSystemctl);
-      if (stat.isFile() && stat.size < 65536) {
-        const current = fs.readFileSync(existingSystemctl, "utf8");
-        const desired = fs.readFileSync(shimSrc, "utf8");
-        if (
-          current.startsWith("#!/bin/bash\n") &&
-          current.includes(kSystemctlShimMarker) &&
-          current !== desired
-        ) {
-          fs.copyFileSync(shimSrc, existingSystemctl);
-          fs.chmodSync(existingSystemctl, 0o755);
-          console.log("[alphaclaw] systemctl shim updated");
+      const nofollow = fs.constants.O_NOFOLLOW || 0;
+      const fd = fs.openSync(existingSystemctl, fs.constants.O_RDWR | nofollow);
+      try {
+        const stat = fs.fstatSync(fd);
+        if (stat.isFile() && stat.size < 65536) {
+          const buf = Buffer.alloc(stat.size);
+          const bytesRead = stat.size > 0 ? fs.readSync(fd, buf, 0, stat.size, 0) : 0;
+          const current = buf.subarray(0, bytesRead).toString("utf8");
+          const desired = fs.readFileSync(shimSrc, "utf8");
+          if (
+            current.startsWith("#!/bin/bash\n") &&
+            current.includes(kSystemctlShimMarker) &&
+            current !== desired
+          ) {
+            const desiredBuf = Buffer.from(desired, "utf8");
+            fs.ftruncateSync(fd, 0);
+            fs.writeSync(fd, desiredBuf, 0, desiredBuf.length, 0);
+            fs.fchmodSync(fd, 0o755);
+            console.log("[alphaclaw] systemctl shim updated");
+          }
         }
+      } finally {
+        fs.closeSync(fd);
       }
     } catch (e) {
       console.log(`[alphaclaw] systemctl shim update skipped: ${e.message}`);
