@@ -393,10 +393,11 @@ Team endpoints live under `/api/team` (`enable`, `disable`, `invites`, `invites/
 | `alphaclaw diagnose [--json]`                              | Read-only diagnostic bundle from the data volume (boot reports, declared pin vs installed OpenClaw, boot migration, pidfile verdict, state DB schema, incidents, backups, log tail); markdown by default, one JSON line with `--json`. Works with the server down; the same bundle is served live at `GET /api/diagnose`. |
 | `alphaclaw admin <METHOD> /api/path`                       | Agent-admin CLI: drive the dashboard API (needs `features.agentAdmin`) |
 | `alphaclaw admin manifest`                                 | Print the agent-admin operation catalog       |
+| `alphaclaw bobochang <provision\|status\|canary> [--json]` | Provision, inspect, or run the isolation canary for the non-owner `bobochang-kid` agent profile (see `alphaclaw help` for options) |
 | `alphaclaw version`                                        | Print version                                 |
 | `alphaclaw help`                                           | Show help                                     |
 
-With `--json` (`git-sync`, `diagnose`, `telegram topics list`, `admin`), stdout carries exactly one JSON document. Every log line goes to stderr, including the boot lines such as `Loaded .env` and a pending self-update's npm output.
+With `--json` (`git-sync`, `diagnose`, `telegram topics list`, `admin`, `bobochang`), stdout carries exactly one JSON document. Every log line goes to stderr, including the boot lines such as `Loaded .env` and a pending self-update's npm output.
 
 ### Git sync with other writers
 

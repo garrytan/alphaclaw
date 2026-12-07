@@ -1510,4 +1510,97 @@ describe("server/routes/telegram accountId boundary", () => {
       expect(res.status, good).not.toBe(400);
     }
   });
+
+  describe("bobochang-kid Telegram topic isolation", () => {
+    beforeEach(() => {
+      fs.rmSync(kOpenclawJsonPath, { force: true });
+      fs.rmSync(topicRegistry.kRegistryPath, { force: true });
+    });
+
+    it("rejects POST /topics with agentId bobochang-kid or normalized variant without calling createForumTopic or writing the registry", async () => {
+      const telegramApi = makeTelegramApi();
+      const { app } = createApp({ telegramApi });
+      writeOpenclawJson({ channels: { telegram: { enabled: true } } });
+
+      for (const candidate of ["bobochang-kid", "Bobochang.Kid"]) {
+        const res = await request(app)
+          .post("/api/telegram/groups/-100/topics")
+          .send({ name: "Kids", agentId: candidate });
+        expect(res.status, candidate).toBe(400);
+        expect(res.body.ok).toBe(false);
+        expect(res.body.error).toMatch(/bobochang-kid/i);
+      }
+      expect(telegramApi.createForumTopic).not.toHaveBeenCalled();
+      expect(fs.existsSync(topicRegistry.kRegistryPath)).toBe(false);
+    });
+
+    it("rejects PUT /topics/:topicId with normalized agentId Bobochang.Kid without modifying the registry", async () => {
+      const telegramApi = makeTelegramApi();
+      const { app } = createApp({ telegramApi });
+      writeOpenclawJson({ channels: { telegram: { enabled: true } } });
+      writeRegistryFile({
+        groups: {
+          "-100": {
+            name: "Group Title",
+            topics: {
+              "5": { name: "General", agentId: "main" },
+            },
+          },
+        },
+      });
+
+      const res = await request(app)
+        .put("/api/telegram/groups/-100/topics/5")
+        .send({ name: "General", agentId: "Bobochang.Kid" });
+      expect(res.status).toBe(400);
+      expect(res.body.ok).toBe(false);
+      expect(res.body.error).toMatch(/bobochang-kid/i);
+      expect(telegramApi.editForumTopic).not.toHaveBeenCalled();
+      expect(readRegistryFile().groups["-100"].topics["5"].agentId).toBe("main");
+    });
+
+    it("rejects bobochang-kid entries in POST /topics/bulk while still creating sibling topics", async () => {
+      const telegramApi = makeTelegramApi({
+        createForumTopic: vi.fn(async (_chatId, name) => ({
+          message_thread_id: 9,
+          name,
+          icon_color: 7322096,
+        })),
+      });
+      const { app } = createApp({ telegramApi });
+      writeOpenclawJson({ channels: { telegram: { enabled: true } } });
+
+      const res = await request(app)
+        .post("/api/telegram/groups/-100/topics/bulk")
+        .send({
+          topics: [
+            { name: "Blocked Kid Topic", agentId: "Bobochang.Kid" },
+            { name: "Parent Updates", agentId: "main" },
+          ],
+        });
+      expect(res.status).toBe(200);
+      expect(res.body.ok).toBe(true);
+      expect(res.body.results).toEqual([
+        expect.objectContaining({
+          name: "Blocked Kid Topic",
+          ok: false,
+          error: expect.stringMatching(/bobochang-kid/i),
+        }),
+        expect.objectContaining({
+          name: "Parent Updates",
+          threadId: 9,
+          ok: true,
+        }),
+      ]);
+      expect(telegramApi.createForumTopic).toHaveBeenCalledTimes(1);
+      expect(telegramApi.createForumTopic).toHaveBeenCalledWith(
+        "-100",
+        "Parent Updates",
+        expect.any(Object),
+      );
+      const reg = readRegistryFile();
+      expect(Object.keys(reg.groups["-100"].topics)).toEqual(["9"]);
+      expect(reg.groups["-100"].topics["9"].agentId).toBe("main");
+    });
+  });
 });

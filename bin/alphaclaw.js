@@ -195,6 +195,7 @@ Commands:
   telegram topics list  List registered, discovered, and stale Telegram topics
   diagnose  Print a read-only diagnostic bundle from the data volume (boot reports, channel state, pidfile, state DB schema, incidents, backups, log tail)
   openclaw-package check [--pin <version>] [--json]  Verify the pinned OpenClaw package setting (ALPHACLAW_OPENCLAW_PACKAGES) without applying it
+  bobochang <provision|status|canary> [--json]  Provision, inspect, or run the isolation canary for the non-owner bobochang-kid profile
   guest-notes sweep [--apply]  List (and with --apply, delete) guest notes AlphaClaw can no longer reach
   admin <METHOD> <path>  Administer AlphaClaw via the local API (requires features.agentAdmin)
   admin manifest  Print the agent-admin operation catalog
@@ -250,6 +251,14 @@ diagnose options:
 openclaw-package check options:
   --pin <version>     Check the entry for this OpenClaw version instead of the installed one
   --json              One JSON line: { ok, reason, message, notChecked, ... }
+
+bobochang options:
+  --release-sha <sha> Tag the canary receipt with a specific release SHA
+  --context-engine-module <path>  Load an installed gbrain-context-engine probe module during canary
+  --require-live-context-engine   Fail canary unless a live context-engine module was verified
+  --configure-gbrain-context-engine  Always add gbrain-context-engine excludedAgentIds entry during provision
+  --skip-openclaw-validate  Skip spawning the local openclaw CLI during canary validation (marks canary incomplete)
+  --json              One JSON line with the provision, status, or canary result
 
 guest-notes options:
   --apply             Delete each listed note through the box's gbrain CLI (restorable for 72 h)
@@ -397,6 +406,31 @@ if (command === "openclaw-package") {
     );
   }
   process.exit(result.ok ? 0 : result.usage ? 2 : 1);
+}
+
+// 1a'''. `alphaclaw bobochang <provision|status|canary> [--json]`: early-exit
+// before the boot placeholder and without loading .env or touching the root on
+// read-only status/canary runs.
+if (command === "bobochang") {
+  require("../lib/cli/bobochang")
+    .runBobochangCommand({
+      argv: commandArgs.slice(1),
+      rootDir,
+      json: kJsonOutput,
+    })
+    .then((code) => process.exit(code))
+    .catch((error) => {
+      const msg = String(error?.message || error);
+      if (kJsonOutput) {
+        process.stdout.write(
+          JSON.stringify({ ok: false, code: "cli_error", message: msg }) + "\n",
+        );
+      } else {
+        process.stderr.write(`Error: ${msg}\n`);
+      }
+      process.exit(1);
+    });
+  return;
 }
 
 // ---------------------------------------------------------------------------
