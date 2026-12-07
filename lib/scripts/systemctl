@@ -2,8 +2,9 @@
 # systemctl shim for Docker (no real systemd available)
 # Translates restart/stop/status for OpenClaw/AlphaClaw gateway units into
 # process signals so the Express wrapper handles lifecycle. Non-gateway units
-# (e.g. tailscaled.service, cron.service) are rejected cleanly so external
-# tools never kill OpenClaw or delete its lock/pid files.
+# (e.g. tailscaled.service, cron.service) and unsupported/remote targeting
+# flags (--host, --machine, --root) are rejected cleanly so external tools
+# never kill OpenClaw or delete its lock/pid files.
 #
 # The process pattern must match BOTH launch shapes:
 #   /app/node_modules/.bin/openclaw gateway run        (pinned npm install)
@@ -49,16 +50,35 @@ for arg in "$@"; do
         END_OF_OPTS=1
         continue
         ;;
+      -h|--help)
+        echo "systemctl shim (Docker): manages OpenClaw/AlphaClaw gateway units"
+        exit 0
+        ;;
+      --version)
+        echo "systemd 255 (alphaclaw-shim)"
+        exit 0
+        ;;
       -q|--quiet)
         QUIET=1
         continue
         ;;
-      -p|--property|-H|--host|-M|--machine|-t|--type|--state|-n|--lines|-o|--output|-s|--signal|--kill-who|--root|--wait-for)
+      --user|--system|--no-pager|--no-block|--now|--runtime|--full|-l|--force|-f|--all|-a|--plain|--no-legend|--value)
+        continue
+        ;;
+      -p|--property|-t|--type|-n|--lines|-o|--output|--state)
         SKIP_NEXT=1
         continue
         ;;
-      -*)
+      --property=*|--type=*|--lines=*|--output=*|--state=*)
         continue
+        ;;
+      -H|--host|--host=*|-M|--machine|--machine=*|--root|--root=*)
+        echo "systemctl shim: unsupported option '${arg}'" >&2
+        exit 1
+        ;;
+      -*)
+        echo "systemctl shim: unsupported option '${arg}'" >&2
+        exit 1
         ;;
     esac
   fi
@@ -142,6 +162,9 @@ case "$ACTION" in
     ;;
   daemon-reload)
     reject_unsupported_units
+    exit 0
+    ;;
+  list-units|list-unit-files|show-environment)
     exit 0
     ;;
   *)

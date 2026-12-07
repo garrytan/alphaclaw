@@ -194,6 +194,36 @@ describe("container pressure ignores reclaimable page cache and needs reclaim ev
     });
   });
 
+  it("reads container pressure events from the limiting ancestor while keeping readCgroupOomKillCount on the leaf", () => {
+    mockCgroup({
+      "/proc/self/cgroup": "0::/system.slice/app.service/work\n",
+      "/proc/self/mountinfo": "30 23 0:25 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n",
+      "/sys/fs/cgroup/system.slice/app.service/work/memory.max": "max\n",
+      "/sys/fs/cgroup/system.slice/app.service/work/memory.events": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n",
+      "/sys/fs/cgroup/system.slice/app.service/memory.max": `${gb(8)}\n`,
+      "/sys/fs/cgroup/system.slice/app.service/memory.events": "low 0\nhigh 3\nmax 9\noom 1\noom_kill 1\n",
+    });
+    expect(parseCgroupPressure().events).toEqual({
+      source: "memory.events",
+      high: 3,
+      max: 9,
+      oom: 1,
+      oomKill: 1,
+    });
+    expect(readCgroupOomKillCount()).toBe(0);
+  });
+
+  it("applies the tighter of leaf cpuset and ancestor cpu.max quota", () => {
+    const { getAllocatedCpuInfo } = require("../../lib/server/system-resources");
+    mockCgroup({
+      "/proc/self/cgroup": "0::/system.slice/app.service/work\n",
+      "/proc/self/mountinfo": "30 23 0:25 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n",
+      "/sys/fs/cgroup/system.slice/app.service/work/cpuset.cpus.effective": "0\n",
+      "/sys/fs/cgroup/system.slice/app.service/cpu.max": "800000 100000\n",
+    });
+    expect(getAllocatedCpuInfo()).toEqual({ cores: 1, source: "cpuset" });
+  });
+
   it("resolves delegated cgroup v2 mountinfo roots so nested container subpaths locate memory.events", () => {
     mockCgroup({
       "/proc/self/cgroup": "0::/kubepods/burstable/pod-1/app\n",

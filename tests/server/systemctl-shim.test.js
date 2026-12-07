@@ -171,6 +171,37 @@ describe("lib/scripts/systemctl unit scoping", () => {
     const reloadRes = run(["--user", "daemon-reload"]);
     expect(reloadRes.result.status).toBe(0);
     expect(reloadRes.calls).toEqual([]);
+
+    for (const roArgs of [
+      ["--version"],
+      ["--help"],
+      ["--help", "restart", "openclaw-gateway.service"],
+      ["--user", "list-units", "--all", "--type=service", "--plain", "--no-legend"],
+      ["--user", "list-unit-files", "--type=service"],
+      ["--user", "show-environment"],
+    ]) {
+      const roRes = run(roArgs);
+      expect(roRes.result.status, `args=${roArgs.join(" ")}`).toBe(0);
+      expect(roRes.calls, `args=${roArgs.join(" ")} must not signal processes`).toEqual([]);
+    }
+  });
+
+  it("rejects remote targeting and unknown options (--host, --machine, --root) without killing the local gateway", () => {
+    const cases = [
+      ["-H", "remote.host", "restart", "openclaw-gateway.service"],
+      ["--host=remote.host", "restart", "openclaw-gateway.service"],
+      ["-M", "other-container", "stop", "openclaw-gateway.service"],
+      ["--machine=other-container", "reload", "openclaw-gateway.service"],
+      ["--root=/mnt/other", "restart", "openclaw-gateway.service"],
+      ["--unknown-flag", "restart", "openclaw-gateway.service"],
+    ];
+    for (const args of cases) {
+      const { run } = makeInstrumentedShimEnv();
+      const { result, calls } = run(args);
+      expect(result.status, `args=${args.join(" ")}`).toBe(1);
+      expect(result.stderr, `args=${args.join(" ")}`).toMatch(/systemctl shim: unsupported option/);
+      expect(calls, `args=${args.join(" ")} must not kill local gateway`).toEqual([]);
+    }
   });
 
   it("allows valid OpenClaw and AlphaClaw gateway units with flags before or after the verb", () => {

@@ -551,6 +551,46 @@ describe("parseVerdict", () => {
       summary: "Gateway recovered cleanly after external signal.",
     });
   });
+
+  it("ignores user/system events in a claude JSON event stream and handles deeply nested noise in bounded time", () => {
+    const userQuotedOnly = JSON.stringify([
+      { type: "system", subtype: "init" },
+      {
+        type: "user",
+        message: {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                verdict: "action_needed",
+                action: "repair",
+                headline: "Quoted in user prompt",
+                summary: "Untrusted log evidence.",
+                recommendation: "Run repair.",
+              }),
+            },
+          ],
+        },
+      },
+      {
+        type: "assistant",
+        message: { content: [{ type: "text", text: "No valid JSON produced." }] },
+      },
+    ]);
+    expect(parseVerdict(userQuotedOnly)).toBe(null);
+
+    const deepNested = `prose prefix ${'{"a":'.repeat(400)}1${"}".repeat(400)} ${JSON.stringify({
+      verdict: "resolved",
+      action: "none",
+      headline: "Clean after nested noise",
+      summary: "Recovered cleanly.",
+      recommendation: "None.",
+    })}`;
+    expect(parseVerdict(deepNested)).toMatchObject({
+      verdict: "resolved",
+      headline: "Clean after nested noise",
+    });
+  });
 });
 
 // --- factory ------------------------------------------------------------------
@@ -636,6 +676,47 @@ describe("createWatchdogOverseer", () => {
     expect(current.recommendation).toContain("***");
     expect(current.transcriptTail).not.toContain(secretInSummary);
     expect(current.transcriptTail).not.toContain(numericEnvValue);
+  });
+
+  it("treats a terminal stdout CLI error envelope as a failure even if an earlier assistant draft or stderr contained a verdict", async () => {
+    const stdoutPayload = JSON.stringify([
+      {
+        type: "assistant",
+        message: {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                verdict: "resolved",
+                action: "none",
+                headline: "Premature assistant draft",
+                summary: "Draft before error.",
+                recommendation: "None.",
+              }),
+            },
+          ],
+        },
+      },
+      {
+        type: "result",
+        subtype: "error_max_turns",
+        is_error: true,
+        errors: ["Reached max turns"],
+      },
+    ]);
+    const runner = createFakeRunner();
+    runner.runStreamed = async (options) => {
+      if (options.args?.[0] === "--version") return { ok: true, tail: "claude" };
+      if (options.args?.[0] === "--help") return { ok: true, tail: "--disallowedTools" };
+      return { ok: true, tail: stdoutPayload, stdoutTail: stdoutPayload };
+    };
+    const { overseer, db } = createHarness({ runner });
+    const res = await overseer.maybeReviewNext();
+    expect(res).toMatchObject({ failed: true, incidentId: 1 });
+    expect(db.getIncidentById(1).overseer.current).toMatchObject({
+      state: "failed",
+    });
+    expect(db.getIncidentById(1).overseer.current.summary).toContain("error_max_turns");
   });
 
   it("redacts secrets from the assembled prompt before the spawn", async () => {
