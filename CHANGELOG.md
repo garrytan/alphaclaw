@@ -7,7 +7,7 @@ Versions follow this repository's `package.json` release counter.
 
 ## [0.10.376] - 2026-12-07
 
-Updated the pinned OpenClaw runtime from `2026.12.3` to `2026.12.4`, bringing OpenClaw's bundled `tar 8.0.5` security update (CVE-2026-140252) and restart-recovery hardening while keeping the same SQLite database schema (state 41, agent 43) with no database migration from `2026.12.3`.
+Updated the pinned OpenClaw runtime from `2026.12.3` to `2026.12.4`, bringing OpenClaw's bundled `tar 8.0.5` archive-processing hardening (openclaw/openclaw#211800) and restart-recovery fixes while keeping the same SQLite database schema (state 41, agent 43) with no database migration from `2026.12.3`.
 
 ### Changed
 - **Update pinned OpenClaw to `2026.12.4`:** Bumped `dependencies.openclaw` from `2026.12.3` to `2026.12.4` while preserving root `express@4.22.3` (OpenClaw's `express@5.3.0` stays nested) and unchanged bundled plugins (79). Added `2026.12.4` schema fixture coverage (`state: 41, agent: 43`), sibling `2026.12.4` Doctor compatibility tests confirming the retired shim stays unarmed, updated upgrade/rollback documentation in `README.md`, and added a hermetic guard test ensuring `package.json`, `tests/live/database-fixture.js`, and `README.md` stay in sync on future pin bumps.
