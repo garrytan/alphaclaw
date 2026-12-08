@@ -556,6 +556,9 @@ describe("transcript-delta structured redaction, schema safety, depth cap & echo
     const b64Out = planRedaction("Reused credential " + b64Secret + " here.", { echoSet: b64Hydrated });
     expect(b64Out.text).not.toContain(b64Secret);
     expect(b64Out.text).toContain("[REDACTED:echo]");
+    const b64UrlOut = planRedaction("https://svc.example/cb?ref=" + b64Secret + "&ok=1", { echoSet: b64Hydrated });
+    expect(b64UrlOut.text).not.toContain(b64Secret);
+    expect(b64UrlOut.text).toBe("https://svc.example/cb?ref=[REDACTED:echo]&ok=1");
 
     // assertNoLeakedSecrets does NOT false-positive on structural IDs (agent_id='sk-ops-assistant')
     // or benign URL followed by newline + path (JSON-escaped '\n').
