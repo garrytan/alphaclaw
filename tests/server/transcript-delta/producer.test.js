@@ -1379,4 +1379,395 @@ describe("alphaclaw transcript-delta producer (OpenClaw 2026.12.4 v43)", () => {
     expect(run.frames.some((f) => f.type === "producer_error")).toBe(false);
     expect(run.frames.some((f) => f.type === "event")).toBe(false);
   });
+
+  it("does not wedge on api_key: anthropic, non-object JSON envelopes, or out-of-range timestamps", async () => {
+    const root = mkTempDir("alphaclaw-td-resilience-");
+    const stateDir = path.join(root, ".openclaw");
+    const keyPath = writeEchoKeyFile(path.join(root, "keys"));
+    const dbPath = path.join(stateDir, "agents", "main", "agent", "openclaw-agent.sqlite");
+    const db = createAgentSqliteV43(dbPath);
+    const t0 = 1796740800000;
+
+    db.prepare(
+      "INSERT INTO session_windows (session_id, session_key, created_at, updated_at, channel, model_provider, model) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run("sess-resil", "agent:main:telegram:direct:7001", t0, t0, "telegram", "anthropic", "claude-opus-5-5");
+
+    const ins = db.prepare(
+      "INSERT INTO transcript_events (session_id, seq, event_json, created_at) VALUES (?, ?, ?, ?)",
+    );
+    ins.run(
+      "sess-resil",
+      0,
+      JSON.stringify({
+        id: "e-provider-word",
+        type: "message",
+        timestamp: "2026-12-08T14:00:00.000Z",
+        message: { role: "user", content: "Set api_key: anthropic and pin: 100001" },
+      }),
+      t0,
+    );
+    ins.run("sess-resil", 1, "null", t0 + 1000);
+    ins.run(
+      "sess-resil",
+      2,
+      JSON.stringify({
+        id: "e-huge-ts",
+        type: "message",
+        timestamp: 9e20,
+        message: { role: "assistant", content: "Survived huge timestamp and null envelope." },
+      }),
+      t0 + 2000,
+    );
+    db.close();
+
+    const run = await collectRun({ openclawStateDir: stateDir, echoHmacKeyFile: keyPath, now: () => t0 });
+    expect(run.res.ok).toBe(true);
+    expect(run.res.exitCode).toBe(0);
+    const events = run.frames.filter((f) => f.type === "event").map((f) => f.event);
+    expect(events.some((e) => e.kind === "user_message" && e.text.includes("[REDACTED:labeled]"))).toBe(true);
+    expect(events.some((e) => e.kind === "gap_marker" && e.gap.reason === "archive_decode_error" && e.seq === 1)).toBe(true);
+    expect(events.some((e) => e.kind === "assistant_message" && e.text.includes("Survived huge timestamp"))).toBe(true);
+    const cur = run.frames.find((f) => f.type === "session_cursor" && f.session_id === "sess-resil");
+    expect(cur.last_transcript_seq).toBe(2);
+  });
+
+  it("enforces fatal UTF-8 and per-line oversized recovery in archives, stops watermark on stream failure, and flushes corrupt line before undecided Telegram channel", async () => {
+    const root = mkTempDir("alphaclaw-td-arch-robust-");
+    const stateDir = path.join(root, ".openclaw");
+    const keyPath = writeEchoKeyFile(path.join(root, "keys"));
+    const sessionsDir = path.join(stateDir, "agents", "main", "sessions");
+    fs.mkdirSync(sessionsDir, { recursive: true });
+
+    // File 1: line 1 corrupt JSON before channel is decided; line 2 invalid UTF-8 bytes; line 3 valid Telegram msg.
+    const validLine3 = Buffer.from(
+      JSON.stringify({
+        id: "tg-after-corrupt",
+        type: "message",
+        ["sessionKey"]: "agent:main:telegram:direct:7101",
+        timestamp: "2026-12-07T10:02:00.000Z",
+        message: { role: "user", content: "Recovered Telegram line 3" },
+      }) + "\n",
+      "utf8",
+    );
+    const badUtf8Line2 = Buffer.concat([
+      Buffer.from('{"id":"bad-utf8","type":"message","message":{"role":"user","content":"', "utf8"),
+      Buffer.from([0xff, 0xfe]),
+      Buffer.from('"}}\n', "utf8"),
+    ]);
+    const file1Raw = Buffer.concat([Buffer.from("{corrupt-line-1\n", "utf8"), badUtf8Line2, validLine3]);
+    const f1Name = "sess-tg-corrupt.jsonl.reset.2026-12-07T10-00-00.000Z.zst";
+    fs.writeFileSync(path.join(sessionsDir, f1Name), zlib.zstdCompressSync(file1Raw));
+    fs.utimesSync(path.join(sessionsDir, f1Name), new Date(1796637600000), new Date(1796637600000));
+
+    // File 2: truncated/corrupt zstd stream.
+    const f2Name = "sess-trunc.jsonl.reset.2026-12-07T11-00-00.000Z.zst";
+    fs.writeFileSync(path.join(sessionsDir, f2Name), Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x01, 0x02]));
+    fs.utimesSync(path.join(sessionsDir, f2Name), new Date(1796641200000), new Date(1796641200000));
+
+    // File 3: valid newer file that must NOT be marked complete past failed File 2.
+    writeResetArchiveZst({
+      sessionsDir,
+      fileName: "sess-after-trunc.jsonl.reset.2026-12-07T12-00-00.000Z.zst",
+      mtimeMs: 1796644800000,
+      envelopes: [
+        { type: "session", id: "h3", sessionKey: "agent:main:telegram:direct:7103", timestamp: "2026-12-07T12:00:00.000Z" },
+        { id: "m3", type: "message", timestamp: "2026-12-07T12:01:00.000Z", message: { role: "user", content: "After truncated" } },
+      ],
+    });
+
+    const run = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      channel: "telegram",
+      includeArchives: true,
+    });
+    expect(run.res.ok).toBe(true);
+    const events = run.frames.filter((f) => f.type === "event").map((f) => f.event);
+    // File 1 emitted BOTH corrupt-line gaps (line 1 & invalid UTF-8 line 2) AND recovered line 3!
+    const f1Gaps = events.filter((e) => e.session_id === "sess-tg-corrupt" && e.kind === "gap_marker");
+    expect(f1Gaps).toHaveLength(2);
+    expect(events.some((e) => e.session_id === "sess-tg-corrupt" && e.text === "Recovered Telegram line 3")).toBe(true);
+
+    // File 2 failed stream -> file_complete: false, complete_for_agent: false, and File 3 was NOT scanned past it.
+    const truncCur = run.frames.find((f) => f.type === "session_cursor" && f.session_id === "sess-trunc");
+    expect(truncCur.archive_watermark_step.file_complete).toBe(false);
+    expect(truncCur.complete_for_session).toBe(false);
+    const archCur = run.frames.find((f) => f.type === "agent_archive_cursor");
+    expect(archCur.complete_for_agent).toBe(false);
+    expect(archCur.archive_watermark.last_archive_file).toBe(f2Name);
+    expect(archCur.archive_watermark.file_complete).toBe(false);
+    expect(run.frames.some((f) => f.session_id === "sess-after-trunc")).toBe(false);
+  });
+
+  it("binds archive_watermark to channel_filter, supports --session archive continuation, and preserves live revision precedence", async () => {
+    const root = mkTempDir("alphaclaw-td-arch-prec-");
+    const stateDir = path.join(root, ".openclaw");
+    const keyPath = writeEchoKeyFile(path.join(root, "keys"));
+    const dbPath = path.join(stateDir, "agents", "main", "agent", "openclaw-agent.sqlite");
+    const sessionsDir = path.join(stateDir, "agents", "main", "sessions");
+    const t0 = 1796740800000;
+
+    // Live SQLite holds the newer rewritten copy of envelope "env-rewritten".
+    const db = createAgentSqliteV43(dbPath);
+    db.prepare(
+      "INSERT INTO session_windows (session_id, session_key, created_at, updated_at, channel) VALUES (?, ?, ?, ?, ?)",
+    ).run("sess-rew", "agent:main:telegram:direct:7201", t0, t0, "telegram");
+    db.prepare(
+      "INSERT INTO transcript_events (session_id, seq, event_json, created_at) VALUES (?, 0, ?, ?)",
+    ).run(
+      "sess-rew",
+      JSON.stringify({
+        id: "env-rewritten",
+        type: "message",
+        timestamp: "2026-12-08T14:00:00.000Z",
+        message: { role: "user", content: "NEWER LIVE VERSION" },
+      }),
+      t0,
+    );
+    db.close();
+
+    // Older archive has older copy of "env-rewritten", plus a Discord archive and a multi-block session archive.
+    writeResetArchiveZst({
+      sessionsDir,
+      fileName: "sess-rew.jsonl.reset.2026-12-07T09-00-00.000Z.zst",
+      mtimeMs: 1796634000000,
+      envelopes: [
+        { type: "session", id: "hr", sessionKey: "agent:main:telegram:direct:7201", timestamp: "2026-12-07T08:59:00.000Z" },
+        { id: "env-rewritten", type: "message", timestamp: "2026-12-07T09:00:00.000Z", message: { role: "user", content: "STALE ARCHIVE VERSION" } },
+      ],
+    });
+    writeResetArchiveZst({
+      sessionsDir,
+      fileName: "sess-disc.jsonl.reset.2026-12-07T10-00-00.000Z.zst",
+      mtimeMs: 1796637600000,
+      envelopes: [
+        { type: "session", id: "hd", sessionKey: "agent:main:discord:channel:9001", timestamp: "2026-12-07T09:59:00.000Z" },
+        { id: "md", type: "message", timestamp: "2026-12-07T10:00:00.000Z", message: { role: "user", content: "Discord archive message" } },
+      ],
+    });
+    writeResetArchiveZst({
+      sessionsDir,
+      fileName: "sess-multi.jsonl.reset.2026-12-07T11-00-00.000Z.zst",
+      mtimeMs: 1796641200000,
+      envelopes: [
+        { type: "session", id: "hm", sessionKey: "agent:main:telegram:direct:7202", timestamp: "2026-12-07T10:59:00.000Z" },
+        {
+          id: "mm",
+          type: "message",
+          timestamp: "2026-12-07T11:00:00.000Z",
+          message: {
+            role: "assistant",
+            content: [
+              { type: "thinking", thinking: "Block 0 thought" },
+              { type: "text", text: "Block 1 answer" },
+            ],
+          },
+        },
+      ],
+    });
+
+    // 1. Run --channel telegram --include-archives: stale archive copy must NOT supersede live SQLite with revision 1.
+    const rTg = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      channel: "telegram",
+      includeArchives: true,
+    });
+    expect(rTg.res.ok).toBe(true);
+    const rewEvents = rTg.frames
+      .filter((f) => f.type === "event" && f.event.base_envelope_id === "env-rewritten")
+      .map((f) => f.event);
+    expect(rewEvents).toHaveLength(1);
+    expect(rewEvents[0].text).toBe("NEWER LIVE VERSION");
+    expect(rewEvents[0].revision).toBe(0);
+
+    const tgArchCur = rTg.frames.find((f) => f.type === "agent_archive_cursor");
+    expect(tgArchCur.archive_watermark.channel_filter).toBe("telegram");
+
+    // 2. Subsequent --channel all using the telegram-filtered watermark still scans Discord archive!
+    const rAll = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      channel: "all",
+      includeArchives: true,
+      cursorJsonText: JSON.stringify({
+        protocol: 1,
+        echo_hmac_key_id: rTg.res.echoHmacKeyId,
+        agents: {
+          main: {
+            archive_watermark: tgArchCur.archive_watermark,
+            sessions: {},
+          },
+        },
+      }),
+    });
+    expect(rAll.res.ok).toBe(true);
+    expect(rAll.frames.some((f) => f.type === "event" && f.event.text === "Discord archive message")).toBe(true);
+
+    // 3. --session archive continuation with --max-events 2 resumes at exact next block on poll 2.
+    const rSess1 = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      session: "sess-multi",
+      includeArchives: true,
+      maxEvents: 2,
+    });
+    expect(rSess1.res.ok).toBe(true);
+    const sCur1 = rSess1.frames.find((f) => f.type === "session_cursor" && f.session_id === "sess-multi");
+    expect(sCur1.archive_watermark_step).toBe(null);
+    expect(sCur1.session_archive_cursor.file_complete).toBe(false);
+    expect(sCur1.session_archive_cursor.next_block_index).toBe(1);
+
+    const rSess2 = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      session: "sess-multi",
+      includeArchives: true,
+      cursorJsonText: JSON.stringify({
+        protocol: 1,
+        echo_hmac_key_id: rSess1.res.echoHmacKeyId,
+        agents: {
+          main: {
+            sessions: {
+              "sess-multi": {
+                ["scope_key"]: sCur1.scope_key,
+                session_archive_cursor: sCur1.session_archive_cursor,
+              },
+            },
+          },
+        },
+      }),
+    });
+    expect(rSess2.res.ok).toBe(true);
+    const s2Events = rSess2.frames.filter((f) => f.type === "event").map((f) => f.event);
+    expect(s2Events.map((e) => e.text)).toEqual(["Block 1 answer"]);
+  });
+
+  it("validates --from/--to strictly, freezes cursors at --to, catches first-scan prefix gaps, tombstones evictions, handles trajectory seq reuse, and respects --root-dir over OPENCLAW_STATE_DIR", async () => {
+    const root = mkTempDir("alphaclaw-td-bounds-");
+    const stateDir = path.join(root, ".openclaw");
+    const keyPath = writeEchoKeyFile(path.join(root, "keys"));
+    const dbPath = path.join(stateDir, "agents", "main", "agent", "openclaw-agent.sqlite");
+    const t0 = 1796740800000;
+
+    // 1. Invalid --from/--to or reversed range fails with exit 2 / trace_cli_usage.
+    const badFrom = await collectRun({ openclawStateDir: stateDir, echoHmacKeyFile: keyPath, from: "2026-02-31" });
+    expect(badFrom.res.exitCode).toBe(2);
+    expect(badFrom.res.errorCode).toBe("trace_cli_usage");
+    const badRange = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      from: "2026-12-09",
+      to: "2026-12-08",
+    });
+    expect(badRange.res.exitCode).toBe(2);
+
+    // 2. Canonical depth 128 hashing differentiates depth-70 nested tool inputs.
+    const { canonicalJson } = require("../../../lib/server/transcript-delta/canonical");
+    const nest = (depth, leaf) => {
+      let cur = leaf;
+      for (let i = 0; i < depth; i += 1) cur = { a: cur };
+      return cur;
+    };
+    expect(canonicalJson(nest(70, "v1"))).not.toBe(canonicalJson(nest(70, "v2")));
+
+    // 3. First-scan transcript prefix gap (first surviving row seq=7), --to freeze, trajectory seq reuse, eviction tombstone.
+    const db = createAgentSqliteV43(dbPath);
+    db.prepare(
+      "INSERT INTO session_windows (session_id, session_key, created_at, updated_at, channel) VALUES (?, ?, ?, ?, ?)",
+    ).run("sess-pref", "agent:main:telegram:direct:7301", t0, t0, "telegram");
+    db.prepare(
+      "INSERT INTO transcript_events (session_id, seq, event_json, created_at) VALUES (?, 7, ?, ?)",
+    ).run(
+      "sess-pref",
+      JSON.stringify({ id: "p7", type: "message", timestamp: "2026-12-08T10:00:00.000Z", message: { role: "user", content: "Morning msg" } }),
+      t0,
+    );
+    db.prepare(
+      "INSERT INTO transcript_events (session_id, seq, event_json, created_at) VALUES (?, 8, ?, ?)",
+    ).run(
+      "sess-pref",
+      JSON.stringify({ id: "p8", type: "message", timestamp: "2026-12-08T18:00:00.000Z", message: { role: "user", content: "Evening msg" } }),
+      t0 + 28800000,
+    );
+    // Trajectory swept and restarted at seq 0, 1 while cursor had last_trajectory_seq = 5.
+    db.prepare(
+      "INSERT INTO trajectory_runtime_events (session_id, seq, run_id, event_json, created_at) VALUES (?, 0, 'r-new', ?, ?)",
+    ).run("sess-pref", JSON.stringify({ type: "step", ts: "2026-12-08T10:01:00.000Z" }), t0 + 60000);
+    db.close();
+
+    const keyId = deriveEchoHmacKeyId(Buffer.from("fixture-echo-hmac-key-material-0123456789abcdef"));
+    const rTo1 = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      to: "2026-12-08T12:00:00.000Z",
+      cursorJsonText: JSON.stringify({
+        protocol: 1,
+        echo_hmac_key_id: keyId,
+        agents: {
+          main: {
+            sessions: {
+              "sess-evicted-already": {
+                ["scope_key"]: "agent:main:telegram:direct:7302",
+                last_transcript_seq: 3,
+                evicted: true,
+              },
+            },
+          },
+        },
+      }),
+    });
+    expect(rTo1.res.ok).toBe(true);
+    const e1 = rTo1.frames.filter((f) => f.type === "event").map((f) => f.event);
+    // Already-evicted tombstone did not re-emit eviction gap!
+    expect(rTo1.frames.some((f) => f.session_id === "sess-evicted-already")).toBe(false);
+    // First-scan prefix gap 0..6 detected!
+    expect(e1.some((e) => e.kind === "gap_marker" && e.gap.reason === "transcript_prefix_gap" && e.gap.expected_from_seq === 0 && e.gap.observed_to_seq === 6)).toBe(true);
+    // Morning msg emitted, Evening msg NOT emitted AND cursor stayed at seq 7 (not 8)!
+    expect(e1.some((e) => e.text === "Morning msg")).toBe(true);
+    expect(e1.some((e) => e.text === "Evening msg")).toBe(false);
+    const c1 = rTo1.frames.find((f) => f.type === "session_cursor" && f.session_id === "sess-pref");
+    expect(c1.last_transcript_seq).toBe(7);
+
+    // Poll 2 with later --to emits Evening msg!
+    const rTo2 = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      to: "2026-12-08T23:59:59.000Z",
+      cursorJsonText: JSON.stringify({
+        protocol: 1,
+        echo_hmac_key_id: keyId,
+        agents: {
+          main: {
+            sessions: {
+              "sess-pref": {
+                ["scope_key"]: c1.scope_key,
+                last_transcript_seq: c1.last_transcript_seq,
+                last_trajectory_seq: 5,
+                recent_envelopes: c1.recent_envelopes_delta,
+              },
+            },
+          },
+        },
+      }),
+    });
+    expect(rTo2.res.ok).toBe(true);
+    const e2 = rTo2.frames.filter((f) => f.type === "event").map((f) => f.event);
+    expect(e2.some((e) => e.text === "Evening msg")).toBe(true);
+    // Trajectory terminal sweep reset last_trajectory_seq and captured new seq 0 row!
+    expect(e2.some((e) => e.kind === "gap_marker" && e.gap.reason === "trajectory_terminal_sweep")).toBe(true);
+    expect(e2.some((e) => e.stream === "trajectory" && e.seq === 0)).toBe(true);
+    const c2 = rTo2.frames.find((f) => f.type === "session_cursor" && f.session_id === "sess-pref");
+    expect(c2.last_trajectory_seq).toBe(0);
+
+    // 4. Explicit --root-dir takes precedence over OPENCLAW_STATE_DIR env var.
+    const decoyStateDir = mkTempDir("alphaclaw-td-decoy-env-");
+    const cli = spawnSync(
+      process.execPath,
+      [binPath, "transcript-delta", "--root-dir", root, "--echo-hmac-key-file", keyPath],
+      { encoding: "utf8", env: { ...process.env, OPENCLAW_STATE_DIR: decoyStateDir } },
+    );
+    expect(cli.status).toBe(0);
+    expect(cli.stdout).toContain("sess-pref");
+  });
 });

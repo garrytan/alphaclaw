@@ -359,4 +359,75 @@ describe("transcript-delta structured redaction, schema safety, depth cap & echo
     expect(res.value.credentials.input_tokens).toBe(420);
     expect(res.value.credentials.token_type).toBe("Bearer");
   });
+
+  it("redacts GBRAIN_TRACE_KEY, {key,value} env pairs, capability URLs, secret-shaped object keys, and string *_tokens inside sensitive parents", () => {
+    expect(isSensitiveTraceKey("GBRAIN_TRACE_KEY")).toBe(true);
+    expect(isSensitiveTraceKey("trace_key")).toBe(true);
+    expect(isSensitiveTraceKey("trace_key_id")).toBe(false);
+
+    const echoSet = new EchoSet({ keyBytes: testKeyBytes });
+    const syntheticGhKey = ["ghp", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"].join("_");
+    const rescueToken = ["R3scu3Cap", "Tok3n9876543210XyZ"].join("");
+    const envSecretVal = ["PlainEnv", "SecretVal", "77"].join("");
+    const traceHexVal = "0123456789abcdef".repeat(4);
+
+    const payload = {
+      ["GBRAIN_TRACE_KEY"]: traceHexVal,
+      envPatch: [
+        { key: "OPENAI_API_KEY", value: envSecretVal },
+        { key: "GBRAIN_TRACE_KEY", value: "trace-pair-secret-88" },
+        { key: "session_key", value: "agent:main:telegram:direct:1001" },
+      ],
+      credentials: {
+        cached_tokens: "raw-cached-bearer-secret-99",
+        input_tokens: 420,
+      },
+      [syntheticGhKey]: "metadata-val",
+      rescueLink: "https://box.example.test/rescue/" + rescueToken,
+      bareRescue: "Open /rescue/" + rescueToken + " to recover",
+      safeCommitUrl: "https://github.com/acme/repo/commit/" + "a1b2c3d4".repeat(5),
+    };
+
+    const res = redactStructuredValue(payload, { echoSet });
+    expect(res.redacted).toBe(true);
+    expect(res.value.GBRAIN_TRACE_KEY).toBe("[REDACTED:key]");
+    expect(res.value.envPatch[0].value).toBe("[REDACTED:key]");
+    expect(res.value.envPatch[1].value).toBe("[REDACTED:key]");
+    expect(res.value.envPatch[2].value).toBe("agent:main:telegram:direct:1001");
+    expect(res.value.credentials.cached_tokens).toBe("[REDACTED:key]");
+    expect(res.value.credentials.input_tokens).toBe(420);
+    expect(Object.keys(res.value)).not.toContain(syntheticGhKey);
+    expect(res.value["[REDACTED:secret]"]).toBe("metadata-val");
+    expect(res.value.rescueLink).toBe("https://box.example.test/rescue/[REDACTED:url_capability]");
+    expect(res.value.bareRescue).toBe("Open /rescue/[REDACTED:url_capability] to recover");
+    expect(res.value.safeCommitUrl).toBe("https://github.com/acme/repo/commit/" + "a1b2c3d4".repeat(5));
+
+    // Echo harvesting works for env-pair values and capability tokens.
+    const echoCheck = planRedaction("Repeated " + envSecretVal + " and " + rescueToken, { echoSet });
+    expect(echoCheck.text).not.toContain(envSecretVal);
+    expect(echoCheck.text).not.toContain(rescueToken);
+    expect(echoCheck.text).toContain("[REDACTED:echo]");
+
+    // Frame-aware post-serialization check does not false-positive when a chat mentions
+    // "api_key: anthropic" or a numeric pin matching event.seq metadata.
+    const metaEcho = new EchoSet({ keyBytes: testKeyBytes });
+    planRedaction("api_key: anthropic and pin: 100001", { echoSet: metaEcho });
+    const frame = {
+      type: "event",
+      protocol: 1,
+      event: {
+        seq: 100001,
+        model_provider: "anthropic",
+        text: "api_key: [REDACTED:labeled] and pin: [REDACTED:labeled]",
+      },
+    };
+    expect(() =>
+      assertNoLeakedSecrets(JSON.stringify(frame), { echoSet: metaEcho, frame }),
+    ).not.toThrow();
+
+    // Capability URL unredacted in a serialized frame still fails closed.
+    expect(() =>
+      assertNoLeakedSecrets(JSON.stringify({ text: "https://box.example.test/rescue/" + rescueToken }), { echoSet }),
+    ).toThrow(TraceRedactionError);
+  });
 });

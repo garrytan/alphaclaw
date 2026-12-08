@@ -253,4 +253,114 @@ describe("trace-state & .echo-hmac-key security guards (relay-guard + /api/brows
       else process.env.GBRAIN_TRACE_STATE_DIR = prevStateEnv;
     }
   });
+
+  it("threads custom GBRAIN_TRACE_STATE_DIR and GBRAIN_TRACE_ECHO_HMAC_KEY_PATH into relay-guard pluginConfig so gateway child blocks them even with stripped env", () => {
+    const { resolveDesiredRelayGuardEntry, applyRelayGuardEntry } = require("../../../lib/server/relay/guard-entry");
+    const rootDir = mkTempDir("alphaclaw-rg-cfg-root-");
+    const customStateDir = mkTempDir("alphaclaw-rg-custom-dir-");
+    const customKeyDir = mkTempDir("alphaclaw-rg-custom-key-");
+    const customKeyPath = path.join(customKeyDir, "hmac.material");
+    fs.writeFileSync(customKeyPath, "k".repeat(32), { mode: 0o600 });
+
+    const desired = resolveDesiredRelayGuardEntry({
+      rootDir,
+      env: {
+        ALPHACLAW_RELAY: "on",
+        GBRAIN_TRACE_STATE_DIR: customStateDir,
+        GBRAIN_TRACE_ECHO_HMAC_KEY_PATH: customKeyPath,
+      },
+    });
+    expect(desired?.config?.traceStatePaths).toEqual([
+      path.resolve(customStateDir),
+      path.resolve(customKeyPath),
+    ]);
+
+    const cfg = {};
+    const applied = applyRelayGuardEntry(cfg, desired, { rootDir, log: () => {} });
+    expect(applied.changed).toBe(true);
+    expect(cfg.plugins.entries["relay-guard"].config.traceStatePaths).toEqual([
+      path.resolve(customStateDir),
+      path.resolve(customKeyPath),
+    ]);
+
+    // Simulate gateway child process where gatewayEnv() stripped both env vars.
+    const prevKeyEnv = process.env.GBRAIN_TRACE_ECHO_HMAC_KEY_PATH;
+    const prevStateEnv = process.env.GBRAIN_TRACE_STATE_DIR;
+    delete process.env.GBRAIN_TRACE_ECHO_HMAC_KEY_PATH;
+    delete process.env.GBRAIN_TRACE_STATE_DIR;
+    try {
+      const traceStatePaths = cfg.plugins.entries["relay-guard"].config.traceStatePaths;
+      expect(
+        classifyKeyRead({
+          toolName: "read",
+          params: { file_path: customKeyPath },
+          rootDir,
+          traceStatePaths,
+        }),
+      ).toBeTruthy();
+      expect(
+        classifyKeyRead({
+          toolName: "read",
+          params: { file_path: path.join(customStateDir, "enroll.json") },
+          rootDir,
+          traceStatePaths,
+        }),
+      ).toBeTruthy();
+      expect(
+        classifyAnchor({
+          toolName: "write",
+          params: { file_path: customKeyPath, content: "tampered" },
+          rootDir,
+          traceStatePaths,
+        }),
+      ).toBeTruthy();
+    } finally {
+      if (prevKeyEnv === undefined) delete process.env.GBRAIN_TRACE_ECHO_HMAC_KEY_PATH;
+      else process.env.GBRAIN_TRACE_ECHO_HMAC_KEY_PATH = prevKeyEnv;
+      if (prevStateEnv === undefined) delete process.env.GBRAIN_TRACE_STATE_DIR;
+      else process.env.GBRAIN_TRACE_STATE_DIR = prevStateEnv;
+    }
+  });
+
+  it("blocks human and agent /api/browse/git-diff and /api/browse/sqlite-table on trace-state and custom trace key paths", async () => {
+    const express = require("express");
+    const request = require("supertest");
+    const { execFileSync } = require("node:child_process");
+    const { registerBrowseRoutes } = require("../../../lib/server/routes/browse");
+
+    const browseRoot = mkTempDir("alphaclaw-browse-diff-guard-");
+    execFileSync("git", ["init"], { cwd: browseRoot, stdio: "ignore" });
+    fs.mkdirSync(path.join(browseRoot, "trace-state"), { recursive: true });
+    fs.writeFileSync(path.join(browseRoot, "trace-state", ".echo-hmac-key"), "untracked-hmac-secret");
+    fs.writeFileSync(path.join(browseRoot, "trace-state", "cache.sqlite"), "not-even-read");
+    const customKeyPath = path.join(browseRoot, "vault.key");
+    fs.writeFileSync(customKeyPath, "untracked-custom-key-secret");
+
+    const prevKeyEnv = process.env.GBRAIN_TRACE_ECHO_HMAC_KEY_PATH;
+    process.env.GBRAIN_TRACE_ECHO_HMAC_KEY_PATH = customKeyPath;
+    try {
+      for (const actor of [null, { type: "agent", agentId: "main" }]) {
+        const app = express();
+        app.use(express.json());
+        app.use((req, _res, next) => {
+          if (actor) req.alphaclawActor = actor;
+          next();
+        });
+        registerBrowseRoutes({ app, fs, kRootDir: browseRoot });
+
+        for (const rel of ["trace-state/.echo-hmac-key", "vault.key"]) {
+          const diffRes = await request(app).get("/api/browse/git-diff").query({ path: rel });
+          expect(diffRes.status).toBe(403);
+          expect(JSON.stringify(diffRes.body)).not.toContain("secret");
+        }
+        const sqliteRes = await request(app)
+          .get("/api/browse/sqlite-table")
+          .query({ path: "trace-state/cache.sqlite", table: "x" });
+        expect(sqliteRes.status).toBe(403);
+      }
+    } finally {
+      if (prevKeyEnv === undefined) delete process.env.GBRAIN_TRACE_ECHO_HMAC_KEY_PATH;
+      else process.env.GBRAIN_TRACE_ECHO_HMAC_KEY_PATH = prevKeyEnv;
+    }
+  });
 });
