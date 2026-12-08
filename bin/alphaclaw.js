@@ -162,7 +162,7 @@ const commandAction = commandArgs[2];
 // The verb writes its document with process.stdout.write. The verb list and
 // its flag parsing live in lib/boot-cli-verbs.js.
 const kJsonOutput = isJsonCliInvocation(commandArgs);
-if (kJsonOutput) {
+if (kJsonOutput || command === "transcript-delta") {
   console.log = (...logArgs) => console.error(...logArgs);
   console.info = console.log;
 }
@@ -196,6 +196,7 @@ Commands:
   diagnose  Print a read-only diagnostic bundle from the data volume (boot reports, channel state, pidfile, state DB schema, incidents, backups, log tail)
   openclaw-package check [--pin <version>] [--json]  Verify the pinned OpenClaw package setting (ALPHACLAW_OPENCLAW_PACKAGES) without applying it
   bobochang <provision|status|canary> [--json]  Provision, inspect, or run the isolation canary for the non-owner bobochang-kid profile
+  transcript-delta  Stream redacted OpenClaw SQLite transcript and trajectory deltas as NDJSON
   guest-notes sweep [--apply]  List (and with --apply, delete) guest notes AlphaClaw can no longer reach
   admin <METHOD> <path>  Administer AlphaClaw via the local API (requires features.agentAdmin)
   admin manifest  Print the agent-admin operation catalog
@@ -259,6 +260,26 @@ bobochang options:
   --configure-gbrain-context-engine  Always add gbrain-context-engine excludedAgentIds entry during provision
   --skip-openclaw-validate  Skip spawning the local openclaw CLI during canary validation (marks canary incomplete)
   --json              One JSON line with the provision, status, or canary result
+
+transcript-delta options:
+  --echo-hmac-key-file <path>  Path to 0600 echo HMAC key file (or env GBRAIN_TRACE_ECHO_HMAC_KEY_PATH)
+  --cursor-stdin        Read ProducerCursorInputV1 JSON from stdin
+  --cursor-file <path>  Read cursor JSON from a 0600 file inside a 0700 directory
+  --channel <name|all>  Filter sessions by channel (for example: telegram)
+  --agent <id>          Filter to specific agent ID (repeatable or comma-separated)
+  --session <id>        Filter to one session ID
+  --include-archives    Stream .jsonl.{reset,deleted}.*.zst archive backfill
+  --from <ISO|date>     Lower timestamp bound (inclusive)
+  --to <ISO|date>       Upper timestamp bound (inclusive)
+  --state-dir <path>    Override OpenClaw state dir (defaults to OPENCLAW_STATE_DIR or <root>/.openclaw)
+  --root-dir <path>     Deployment data root; overrides ALPHACLAW_ROOT_DIR, then ~/.alphaclaw
+  --host-id <id>        Host identifier announced in producer_hello
+  --max-bytes <n>       Soft cumulative output byte budget before clean checkpoint stop
+  --max-events <n>      Soft event count budget before clean checkpoint stop
+  --checkpoint-events <n>  Max events per envelope-atomic session_cursor (default 500)
+  --checkpoint-bytes <n>   Max uncompressed bytes per session_cursor (default 8388608)
+  --budget-ms <n>       Soft wall-clock budget in milliseconds
+  --json                Emit Trace Producer Protocol v1 NDJSON frames on stdout (default)
 
 guest-notes options:
   --apply             Delete each listed note through the box's gbrain CLI (restorable for 72 h)
@@ -406,6 +427,56 @@ if (command === "openclaw-package") {
     );
   }
   process.exit(result.ok ? 0 : result.usage ? 2 : 1);
+}
+
+// 1a''''. `alphaclaw transcript-delta`: host-local read-only OpenClaw SQLite
+// & .zst archive trace delta producer (Trace Producer Protocol v1 NDJSON).
+// Dispatched before the boot placeholder and without loading .env or touching
+// the volume.
+if (command === "transcript-delta") {
+  const flushStdoutAndExit = (code) => {
+    if (!process.stdout || !process.stdout.writable || process.stdout.writableEnded) {
+      process.exit(code);
+      return;
+    }
+    let exited = false;
+    const finish = () => {
+      if (exited) return;
+      exited = true;
+      process.stdout.off("error", finish);
+      process.stdout.off("close", finish);
+      process.exit(code);
+    };
+    process.stdout.once("error", finish);
+    process.stdout.once("close", finish);
+    process.stdout.write("", finish);
+  };
+  require("../lib/server/transcript-delta/cli")
+    .runTranscriptDeltaCli({
+      argv: commandArgs.slice(1),
+      rootDir,
+      rootDirExplicit: globalArgs.some((a) => a === "--root-dir" || a.startsWith("--root-dir=")),
+      env: process.env,
+      stdinStream: process.stdin,
+      stdout: process.stdout,
+    })
+    .then((code) => flushStdoutAndExit(code))
+    .catch((error) => {
+      const { redactSecretText } = require("../lib/server/utils/redact");
+      process.stdout.write(
+        JSON.stringify({
+          type: "producer_error",
+          protocol: 1,
+          code: "trace_producer_error",
+          fatal: true,
+          agent_id: null,
+          session_id: null,
+          message: redactSecretText(String(error?.message || error)),
+        }) + "\n",
+      );
+      flushStdoutAndExit(1);
+    });
+  return;
 }
 
 // 1a'''. `alphaclaw bobochang <provision|status|canary> [--json]`: early-exit

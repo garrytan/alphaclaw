@@ -19,6 +19,8 @@ describe("boot-cli-verbs isEarlyExitCliCommand", () => {
     { command: "diagnose", commandScope: "--json" },
     { command: "guest-notes", commandScope: "sweep" },
     { command: "bobochang", commandScope: "canary" },
+    { command: "transcript-delta" },
+    { command: "transcript-delta", commandScope: "--json" },
     { command: "doctor", commandScope: "finding", commandAction: "complete" },
     { command: "telegram", commandScope: "topic", commandAction: "add" },
     { command: "telegram", commandScope: "topic", commandAction: "create" },
@@ -69,6 +71,8 @@ describe("boot-cli-verbs isJsonCliInvocation", () => {
     [["guest-notes", "sweep", "--apply", "--json"]],
     [["bobochang", "canary", "--json"]],
     [["bobochang", "canary", "--release-sha", "abc123", "--json"]],
+    [["transcript-delta", "--json"]],
+    [["transcript-delta", "--channel", "telegram", "--json"]],
   ])("is a JSON invocation: %j", (commandArgs) => {
     expect(isJsonCliInvocation(commandArgs)).toBe(true);
   });
@@ -82,6 +86,7 @@ describe("boot-cli-verbs isJsonCliInvocation", () => {
     [["telegram", "topic", "add", "--json"]],
     [["admin", "GET", "/api/status"]],
     [["bobochang", "canary", "--release-sha", "--json"]],
+    [["transcript-delta", "--channel", "--json"]],
     [["start", "--json"]],
     [[]],
   ])("is not a JSON invocation: %j", (commandArgs) => {

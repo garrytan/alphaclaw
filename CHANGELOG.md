@@ -5,6 +5,15 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.381] - 2026-12-08
+
+Added the host-local read-only `alphaclaw transcript-delta` CLI so downstream archivers can stream incremental OpenClaw session transcripts, reasoning blocks, tool calls, and runtime trajectories as redacted NDJSON without maintaining custom OpenClaw patches.
+
+### Added
+- **Read-only `alphaclaw transcript-delta` trace producer CLI (`lib/server/transcript-delta/`):** Opens `agents/<id>/agent/openclaw-agent.sqlite` read-only via Node 24 `node:sqlite` (`PRAGMA busy_timeout = 2000`, `PRAGMA query_only = ON`, `BEGIN DEFERRED` snapshot) with a strict 7-table allowlist excluding `auth_profile_*` and never touching `state/openclaw.sqlite`. Supports Trace Producer Protocol v1 (`--cursor-stdin`, strict `0700`/`0600` `--cursor-file`, `--echo-hmac-key-file` / `GBRAIN_TRACE_ECHO_HMAC_KEY_PATH` constant-time `echo_hmac_key_id` handshake, all 7 NDJSON wire frames, keyed-HMAC `event_id`s, envelope-atomic checkpoints with mid-envelope `next_transcript_block_index` resume, active + non-current windows, inline / `event_zstd` / cold-storage / Brotli trajectory decoding, prefix + interior + terminal-sweep gap detection, window-inventory reconciliation, and streaming `zlib.createZstdDecompress()` `.jsonl.{reset,deleted}.*.zst` archive backfill).
+- **Redaction before stdout & trace-state security guards:** Added dedicated trace-key redaction (`isSensitiveTraceKey`), iterative depth/node caps (128 / 25,000 fail-closed), JSON-Schema `default`/`example`/`enum` inspection, session echo-set LRU redaction, and post-serialization leak assertions before any frame reaches stdout. Protected `.echo-hmac-key`, `.trace-key`, `trace-state/`, and `GBRAIN_TRACE_STATE_DIR` / `GBRAIN_TRACE_ECHO_HMAC_KEY_PATH` / `GBRAIN_TRACE_KEY` in `relay-guard`, `/api/browse`, and deployment-only env lists.
+- **OpenClaw schema-contract guard & cross-repo golden fixtures:** Added a CI guard asserting every allowlisted table and queried column exists in OpenClaw's `sqlite-agent-catalogs.json`, plus SHA-256-pinned `trace-cursor-input-v1-golden.json` and `trace-producer-v1-golden.ndjson` wire fixtures.
+
 ## [0.10.380] - 2026-12-08
 
 Added optional GBrain usage-ledger backend support (`local`, `dual`, and `gbrain` modes) so AlphaClaw can record OpenClaw usage, tool calls, and run status into a shared box-local ledger alongside other local harnesses while keeping the default local SQLite backend intact.

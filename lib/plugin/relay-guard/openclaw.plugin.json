@@ -30,6 +30,12 @@
         "items": {
           "type": "string"
         }
+      },
+      "traceStatePaths": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
       }
     }
   }
