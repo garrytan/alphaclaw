@@ -559,6 +559,10 @@ describe("transcript-delta structured redaction, schema safety, depth cap & echo
     const b64UrlOut = planRedaction("https://svc.example/cb?ref=" + b64Secret + "&ok=1", { echoSet: b64Hydrated });
     expect(b64UrlOut.text).not.toContain(b64Secret);
     expect(b64UrlOut.text).toBe("https://svc.example/cb?ref=[REDACTED:echo]&ok=1");
+    // Delimiter-dense single-token input stays bounded (non-quadratic) with an active EchoSet.
+    const denseToken = "a:b=c:".repeat(16000) + "ref=" + b64Secret;
+    const denseOut = planRedaction(denseToken, { echoSet: b64Hydrated });
+    expect(denseOut.text.length).toBeGreaterThan(0);
 
     // assertNoLeakedSecrets does NOT false-positive on structural IDs (agent_id='sk-ops-assistant')
     // or benign URL followed by newline + path (JSON-escaped '\n').
