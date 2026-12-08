@@ -5,6 +5,15 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.380] - 2026-12-08
+
+Added optional GBrain usage-ledger backend support (`local`, `dual`, and `gbrain` modes) so AlphaClaw can record OpenClaw usage, tool calls, and run status into a shared box-local ledger alongside other local harnesses while keeping the default local SQLite backend intact.
+
+### Added
+- **Deployment-controlled usage backend and gateway plugin config injection:** Registered `ALPHACLAW_USAGE_BACKEND`, `GBRAIN_HOME`, and `ALPHACLAW_GBRAIN_BIN` as deployment-only environment keys (`lib/server/deployment-only-env.js`) and wired `ensureUsageTrackerPluginConfig` / `ensureGatewayProxyConfig` to inject explicit typed plugin settings into `usage-tracker` without broad gateway env passthrough, overriding conflicting file settings.
+- **Crash-safe segmented bounded spool, durable cursors, and shared canonical pricing contract:** Extended `lib/plugin/usage-tracker` with a segmented bounded JSONL spool (50 MiB / 7 days, mode `0600`/`0700`, `O(1)` closed-segment eviction with explicit `dropped_events` and `dropped_bytes` counters, consumer-rotation resilience, and failure backoff), per-incarnation `source_db_id` SQLite cursors with bounded paged startup catch-up and rewound-backup detection, local `usage.db` preservation for cron and Telegram topic consumers across all modes, client attribution (`ghome`, `telegram`, `discord`, `slack`, `web`, `cron`, `hook`), no-content `agent_run` lifecycle records via `model_call_started`/`agent_end`, legacy pre-cache `unknown-legacy` export helpers, and a versioned canonical pricing contract (`lib/server/usage/pricing-contract.js`, returning `cost_usd: null` and `pricing_status: "unknown"` for unpriced models) verified against shared golden JSON fixtures.
+- **Versioned GBrain usage CLI client and sidecar path guards:** Added `lib/server/usage/gbrain-usage-client.js` running the default `/usr/local/bin/gbrain` (or validated absolute `ALPHACLAW_GBRAIN_BIN`) through the allowlisted `gbrainEnv` and process-group-bounded runner with concurrency limiting, strict summary validation, and HTTP `503` degraded error envelopes instead of fabricating zero spend, and protected GBrain `usage.sqlite*` (`-wal`, `-shm`, `-journal`) and `usage-spool/` in both `relay-guard` and `/api/browse`.
+
 ## [0.10.379] - 2026-12-08
 
 Updated deployed agent prompt rules and the cron admin skill reference so background workers started from command cron jobs survive exit cleanup and agents do not promise unlaunched follow-up steps in final replies.
