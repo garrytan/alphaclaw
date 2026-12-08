@@ -5,6 +5,14 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.379] - 2026-12-08
+
+Updated deployed agent prompt rules and the cron admin skill reference so background workers started from command cron jobs survive exit cleanup and agents do not promise unlaunched follow-up steps in final replies.
+
+### Fixed
+- **Document `setsid` detachment for `kind="command"` cron daemons:** Added explicit guidance to `lib/setup/core-prompts/AGENTS.md` and `lib/setup/skills/alphaclaw-admin/cron.md` explaining that OpenClaw's process-scope cleanup sends `SIGKILL` to the command's process group (PGID) on exit `0` (killing plain `nohup ... &`), and directing agents to detach long-lived workers with `setsid <cmd> </dev/null >/path/to/log 2>&1 &` and verify PID liveness and log progress instead of trusting exit `0`.
+- **Forbid empty follow-up promises in final replies:** Added a rule to both files directing agents never to announce unlaunched next steps unless an async/background job (with its handle or PID) was launched or a tool call runs in the same turn, and to report only completed results and what remains unrun when tools are unavailable or the turn is ending.
+
 ## [0.10.378] - 2026-12-07
 
 Added a locked-down non-owner `bobochang-kid` agent profile with zero tools, fail-closed runtime and admin boundaries, library helpers for non-admin session dispatch and inert plain-text parent notes, and an automated release-SHA isolation canary so kids' devices can integrate with OpenClaw without reading the owner's brain or workspace.

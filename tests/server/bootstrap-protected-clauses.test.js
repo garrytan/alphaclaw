@@ -58,6 +58,18 @@ const kAnchors = [
   { id: "P1", text: () => "For your own idea, first explain what, why and the risk." },
   { id: "P2", text: () => "Before diving into implementation, share your plan when the work is **significant**." },
   { id: "P2", text: () => "then **wait for the user's sign-off** before proceeding, unless the user or workspace instructions already said to go ahead; that never covers the approval rule above or a destructive, irreversible or ambiguous step." },
+  {
+    id: "P16",
+    text: () =>
+      '- **Cron `kind="command"` daemons:** `nohup` stays in the command\'s PGID and is `SIGKILL`ed on exit `0` by OpenClaw\'s process-scope cleanup. ' +
+      "Detach long-lived workers with `setsid <cmd> </dev/null >/path/to/log 2>&1 &` and verify PID liveness and log progress instead of trusting exit `0`.",
+  },
+  {
+    id: "P17",
+    text: () =>
+      '- **No empty follow-up promises:** Never announce unlaunched next steps (e.g., "running next: ...", "I\'ll run X next") in a final text reply unless you actually launched an async/background job (with its handle or PID) or are issuing a tool call in the same turn. ' +
+      "If tools are unavailable or the turn is ending, report only completed results and state plainly what remains unrun.",
+  },
   { id: "P3", text: () => "`/tmp` and other temp directories are not durable" },
   {
     id: "P3",
@@ -342,18 +354,18 @@ describe("slim bootstrap files (ALPH-58)", () => {
     vi.restoreAllMocks();
   });
 
-  it("keeps the rules file at most 5,400 chars on a default install with the machine profile", () => {
+  it("keeps the rules file at most 6,200 chars on a default install with the machine profile", () => {
     const { rules } = renderVariant(kVariants.machine);
     expect(rules).toContain("## Machine Resources");
-    expect(rules.length).toBeLessThanOrEqual(5400);
+    expect(rules.length).toBeLessThanOrEqual(6200);
   });
 
-  it("keeps the rules file at most 6,500 chars with the git writer, the admin stanza, the Telegram rule and the gog-cli skill", () => {
+  it("keeps the rules file at most 7,300 chars with the git writer, the admin stanza, the Telegram rule and the gog-cli skill", () => {
     const { rules } = renderVariant(kVariants.full);
     expect(rules).toContain("sanctioned writer");
     expect(rules).toContain("### AlphaClaw Administration");
     expect(rules).toContain("- **Topics:**");
-    expect(rules.length).toBeLessThanOrEqual(6500);
+    expect(rules.length).toBeLessThanOrEqual(7300);
   });
 
   it("renders no duplicate ## or ### heading in any variant", () => {
