@@ -2171,6 +2171,53 @@ describe("alphaclaw transcript-delta producer (OpenClaw 2026.12.4 v43)", () => {
     const oooCur = rOoo.frames.find((f) => f.type === "session_cursor" && f.session_id === "sess-ooo-to");
     expect(oooCur.last_transcript_seq).toBe(-1);
 
+    // Repeating the same --to run MUST STILL keep last_transcript_seq = -1 (duplicate seq 1 must not advance past held seq 0)!
+    const rOoo2 = await collectRun({
+      openclawStateDir: r3State,
+      echoHmacKeyFile: r3Key,
+      ["session"]: "sess-ooo-to",
+      to: new Date(t2).toISOString(),
+      cursorJsonText: JSON.stringify({
+        protocol: 1,
+        echo_hmac_key_id: rOoo.frames[0].echo_hmac_key_id,
+        agents: {
+          main: {
+            sessions: {
+              "sess-ooo-to": {
+                last_transcript_seq: oooCur.last_transcript_seq,
+                live_observed: true,
+                recent_envelopes: oooCur.recent_envelopes_delta,
+              },
+            },
+          },
+        },
+      }),
+    });
+    const oooCur2 = rOoo2.frames.find((f) => f.type === "session_cursor" && f.session_id === "sess-ooo-to");
+    expect(oooCur2.last_transcript_seq).toBe(-1);
+    // Widening --to now emits the previously held seq 0 cleanly!
+    const rOoo3 = await collectRun({
+      openclawStateDir: r3State,
+      echoHmacKeyFile: r3Key,
+      ["session"]: "sess-ooo-to",
+      cursorJsonText: JSON.stringify({
+        protocol: 1,
+        echo_hmac_key_id: rOoo.frames[0].echo_hmac_key_id,
+        agents: {
+          main: {
+            sessions: {
+              "sess-ooo-to": {
+                last_transcript_seq: oooCur2.last_transcript_seq,
+                live_observed: true,
+                recent_envelopes: oooCur.recent_envelopes_delta,
+              },
+            },
+          },
+        },
+      }),
+    });
+    expect(rOoo3.frames.some((f) => f.type === "event" && f.event.text === "Future seq 0")).toBe(true);
+
     // --from backfill does not poison recent_envelopes_delta for pre---from lines, and filtered resume recovers late channel on line > 1!
     fs.mkdirSync(r3SessDir, { recursive: true });
     writeResetArchiveZst({

@@ -398,6 +398,7 @@ describe("trace-state & .echo-hmac-key security guards (relay-guard + /api/brows
     for (const unsafeRel of [
       path.join("workspace", "my-custom.key"),
       path.join("workspace", ".alphaclaw", "echo.key"),
+      path.join(".alphaclaw", "custom-name.key"),
       "..keys",
     ]) {
       const unsafeKey = path.join(stateDir, unsafeRel);
@@ -409,11 +410,14 @@ describe("trace-state & .echo-hmac-key security guards (relay-guard + /api/brows
       ).toThrow(TraceEchoKeyError);
     }
     expect(isProtectedStatePath("workspace/.alphaclaw/echo.key")).toBe(true);
+    const nonAsciiLatin1 = Buffer.from("workspace/café-trace/cursor.json", "utf8").toString("latin1");
+    const nonAsciiPrefixLatin1 = Buffer.from("workspace/café-trace", "utf8").toString("latin1");
+    expect(isProtectedStatePath(nonAsciiLatin1, "", [nonAsciiPrefixLatin1])).toBe(true);
 
-    // Allowed inside trace-state/, .alphaclaw/, with .echo-hmac-key basename, or outside stateDir.
+    // Allowed inside trace-state/, with .echo-hmac-key/.trace-key basename, or outside stateDir.
     for (const okPath of [
       path.join(stateDir, "trace-state", "custom.key"),
-      path.join(stateDir, ".alphaclaw", "trace.key"),
+      path.join(stateDir, ".alphaclaw", ".trace-key"),
       path.join(stateDir, "workspace", ".echo-hmac-key"),
       path.join(root, "external.key"),
     ]) {
@@ -453,6 +457,8 @@ describe("trace-state & .echo-hmac-key security guards (relay-guard + /api/brows
       log: () => {},
     });
     expect(res.changed).toBe(true);
+    // Unions new env path with previously stored traceStatePaths so neither protection is lost.
     expect(cfg.plugins.entries["relay-guard"].config.traceStatePaths).toContain(path.resolve(customTraceDir));
+    expect(cfg.plugins.entries["relay-guard"].config.traceStatePaths).toContain(path.join(root, "stale-trace"));
   });
 });

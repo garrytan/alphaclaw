@@ -537,5 +537,47 @@ describe("transcript-delta structured redaction, schema safety, depth cap & echo
       { maxNodes: 8 },
     );
     expect(nestedJsonRes.depthTruncated).toBe(true);
+
+    // --password=value in command strings and argv arrays.
+    const eqSecret = ["Eq", "Pass", "99!x"].join("");
+    const eqRes = redactStructuredValue(
+      { cmd: "psql --password=" + eqSecret + " mydb", argv: ["tool", "--token=" + eqSecret] },
+      { echoSet: cliEcho },
+    );
+    expect(eqRes.value.cmd).not.toContain(eqSecret);
+    expect(eqRes.value.cmd).toContain("--password=[REDACTED:labeled]");
+    expect(eqRes.value.argv[1]).toBe("--token=[REDACTED:labeled]");
+
+    // Resumed single-word base64 credential containing '/' and '=' matches as whole whitespace token.
+    const b64Secret = ["YWJj", "L2Rl", "Zitn", "aGk9"].join("") + "/x==";
+    const b64Echo1 = new EchoSet({ keyBytes: testKeyBytes });
+    planRedaction("secret: " + b64Secret, { echoSet: b64Echo1 });
+    const b64Hydrated = new EchoSet({ keyBytes: testKeyBytes, initialDigests: b64Echo1.drainDelta() });
+    const b64Out = planRedaction("Reused credential " + b64Secret + " here.", { echoSet: b64Hydrated });
+    expect(b64Out.text).not.toContain(b64Secret);
+    expect(b64Out.text).toContain("[REDACTED:echo]");
+
+    // assertNoLeakedSecrets does NOT false-positive on structural IDs (agent_id='sk-ops-assistant')
+    // or benign URL followed by newline + path (JSON-escaped '\n').
+    const safeMetaFrame = {
+      type: "session_meta",
+      agent_id: "sk-ops-assistant",
+      account_id: "pk-support-desk",
+      display_name: "Ops Assistant",
+    };
+    expect(() =>
+      assertNoLeakedSecrets(JSON.stringify(safeMetaFrame), { frame: safeMetaFrame }),
+    ).not.toThrow();
+
+    const safeUrlNewlineFrame = {
+      type: "event",
+      event: {
+        agent_id: "sk-ops-assistant",
+        tool_output: "Docs at https://example.com\n/home/MyProject2024Final/build.log",
+      },
+    };
+    expect(() =>
+      assertNoLeakedSecrets(JSON.stringify(safeUrlNewlineFrame), { frame: safeUrlNewlineFrame }),
+    ).not.toThrow();
   });
 });
