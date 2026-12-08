@@ -434,6 +434,23 @@ if (command === "openclaw-package") {
 // Dispatched before the boot placeholder and without loading .env or touching
 // the volume.
 if (command === "transcript-delta") {
+  const flushStdoutAndExit = (code) => {
+    if (!process.stdout || !process.stdout.writable || process.stdout.writableEnded) {
+      process.exit(code);
+      return;
+    }
+    let exited = false;
+    const finish = () => {
+      if (exited) return;
+      exited = true;
+      process.stdout.off("error", finish);
+      process.stdout.off("close", finish);
+      process.exit(code);
+    };
+    process.stdout.once("error", finish);
+    process.stdout.once("close", finish);
+    process.stdout.write("", finish);
+  };
   require("../lib/server/transcript-delta/cli")
     .runTranscriptDeltaCli({
       argv: commandArgs.slice(1),
@@ -442,7 +459,7 @@ if (command === "transcript-delta") {
       stdinStream: process.stdin,
       stdout: process.stdout,
     })
-    .then((code) => process.exit(code))
+    .then((code) => flushStdoutAndExit(code))
     .catch((error) => {
       const { redactSecretText } = require("../lib/server/utils/redact");
       process.stdout.write(
@@ -456,7 +473,7 @@ if (command === "transcript-delta") {
           message: redactSecretText(String(error?.message || error)),
         }) + "\n",
       );
-      process.exit(1);
+      flushStdoutAndExit(1);
     });
   return;
 }

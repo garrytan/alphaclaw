@@ -1122,4 +1122,171 @@ describe("alphaclaw transcript-delta producer (OpenClaw 2026.12.4 v43)", () => {
     const cur4 = r4.frames.find((f) => f.type === "session_cursor" && f.session_id === "sess-contract");
     expect(cur4.coverage).toBe("unknown");
   });
+
+  it("marks archive coverage partial and emits archive_decode_error gap on malformed .zst JSONL line", async () => {
+    const root = mkTempDir("alphaclaw-td-arch-corrupt-");
+    const stateDir = path.join(root, ".openclaw");
+    const keyPath = writeEchoKeyFile(path.join(root, "keys"));
+    const sessionsDir = path.join(stateDir, "agents", "main", "sessions");
+    fs.mkdirSync(sessionsDir, { recursive: true });
+
+    const lines = [
+      JSON.stringify({ type: "session", id: "h1", ["sessionKey"]: "agent:main:telegram:direct:6001", timestamp: "2026-12-07T10:00:00.000Z" }),
+      "{corrupt-not-json",
+      JSON.stringify({ id: "m-valid", type: "message", timestamp: "2026-12-07T10:01:00.000Z", message: { role: "user", content: "After corrupt line" } }),
+    ].join("\n") + "\n";
+    const filePath = path.join(sessionsDir, "sess-corrupt-1.jsonl.reset.2026-12-07T10-05-00.000Z.zst");
+    fs.writeFileSync(filePath, zlib.zstdCompressSync(Buffer.from(lines, "utf8")));
+
+    const run = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      includeArchives: true,
+    });
+    expect(run.res.ok).toBe(true);
+    const errFrame = run.frames.find((f) => f.type === "producer_error" && f.code === "archive_decode_error");
+    expect(errFrame).toBeTruthy();
+    const gapFrame = run.frames.find((f) => f.type === "event" && f.event.kind === "gap_marker" && f.event.gap.reason === "archive_decode_error");
+    expect(gapFrame).toBeTruthy();
+    const validEv = run.frames.find((f) => f.type === "event" && f.event.kind === "user_message" && f.event.text === "After corrupt line");
+    expect(validEv).toBeTruthy();
+    const cur = run.frames.find((f) => f.type === "session_cursor" && f.session_id === "sess-corrupt-1");
+    expect(cur.coverage).toBe("partial");
+    expect(cur.gap_detected).toBe(true);
+  });
+
+  it("does not advance agent-wide archive watermark when --session filter is active", async () => {
+    const root = mkTempDir("alphaclaw-td-arch-sess-filter-");
+    const stateDir = path.join(root, ".openclaw");
+    const keyPath = writeEchoKeyFile(path.join(root, "keys"));
+    const sessionsDir = path.join(stateDir, "agents", "main", "sessions");
+
+    writeResetArchiveZst({
+      sessionsDir,
+      fileName: "sess-a.jsonl.reset.2026-12-07T09-00-00.000Z.zst",
+      mtimeMs: 1796634000000,
+      envelopes: [
+        { type: "session", id: "ha", ["sessionKey"]: "agent:main:telegram:direct:6101", timestamp: "2026-12-07T09:00:00.000Z" },
+        { id: "ma", type: "message", timestamp: "2026-12-07T09:00:01.000Z", message: { role: "user", content: "Session A note" } },
+      ],
+    });
+    writeResetArchiveZst({
+      sessionsDir,
+      fileName: "sess-b.jsonl.reset.2026-12-07T10-00-00.000Z.zst",
+      mtimeMs: 1796637600000,
+      envelopes: [
+        { type: "session", id: "hb", ["sessionKey"]: "agent:main:telegram:direct:6102", timestamp: "2026-12-07T10:00:00.000Z" },
+        { id: "mb", type: "message", timestamp: "2026-12-07T10:00:01.000Z", message: { role: "user", content: "Session B note" } },
+      ],
+    });
+
+    // Filtered --session sess-b run must NOT move watermark past sess-a.
+    const rFiltered = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      includeArchives: true,
+      session: "sess-b",
+    });
+    expect(rFiltered.res.ok).toBe(true);
+    const archCurFiltered = rFiltered.frames.find((f) => f.type === "agent_archive_cursor");
+    expect(archCurFiltered.archive_watermark).toBe(null);
+    expect(archCurFiltered.complete_for_agent).toBe(false);
+    const sessCurFiltered = rFiltered.frames.find((f) => f.type === "session_cursor" && f.session_id === "sess-b");
+    expect(sessCurFiltered.archive_watermark_step).toBe(null);
+
+    // Subsequent unfiltered run with that cursor still streams sess-a.
+    const rUnfiltered = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      includeArchives: true,
+      cursorJsonText: JSON.stringify({
+        protocol: 1,
+        echo_hmac_key_id: rFiltered.res.echoHmacKeyId,
+        agents: {
+          main: {
+            archive_watermark: archCurFiltered.archive_watermark,
+            sessions: {},
+          },
+        },
+      }),
+    });
+    expect(rUnfiltered.res.ok).toBe(true);
+    const texts = rUnfiltered.frames
+      .filter((f) => f.type === "event" && f.event.kind === "user_message")
+      .map((f) => f.event.text);
+    expect(texts).toContain("Session A note");
+    expect(texts).toContain("Session B note");
+  });
+
+  it("rejects traversal and reserved agent_ids in cursor JSON and --agent CLI flag", async () => {
+    const root = mkTempDir("alphaclaw-td-agent-valid-");
+    const stateDir = path.join(root, ".openclaw");
+    const keyPath = writeEchoKeyFile(path.join(root, "keys"));
+
+    const badCursor = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      cursorJsonText: JSON.stringify({
+        protocol: 1,
+        agents: { "../../outside": { sessions: {} } },
+      }),
+    });
+    expect(badCursor.res.ok).toBe(false);
+    expect(badCursor.frames[0].code).toBe("trace_cursor_invalid");
+
+    const badCli = spawnSync(
+      process.execPath,
+      [binPath, "transcript-delta", "--root-dir", root, "--echo-hmac-key-file", keyPath, "--agent", "../outside"],
+      { encoding: "utf8", env: { ...process.env, ALPHACLAW_ROOT_DIR: root } },
+    );
+    expect(badCli.status).toBe(2);
+    expect(JSON.parse(badCli.stdout.trim()).code).toBe("trace_cli_usage");
+  });
+
+  it("flushes large (>300 KB) piped NDJSON output cleanly through producer_done via real bin/alphaclaw.js", () => {
+    const root = mkTempDir("alphaclaw-td-pipe-flush-");
+    const stateDir = path.join(root, ".openclaw");
+    const keyPath = writeEchoKeyFile(path.join(root, "keys"));
+    const dbPath = path.join(stateDir, "agents", "main", "agent", "openclaw-agent.sqlite");
+
+    const db = createAgentSqliteV43(dbPath);
+    db.prepare(
+      "INSERT INTO session_windows (session_id, session_key, created_at, updated_at, channel) VALUES (?, ?, ?, ?, ?)",
+    ).run("sess-large-pipe", "agent:main:telegram:direct:9999", 1796740800000, 1796740800000, "telegram");
+    const ins = db.prepare(
+      "INSERT INTO transcript_events (session_id, seq, event_json, created_at) VALUES (?, ?, ?, ?)",
+    );
+    const chunkText = "x".repeat(2400);
+    for (let s = 0; s < 150; s += 1) {
+      ins.run(
+        "sess-large-pipe",
+        s,
+        JSON.stringify({
+          id: `pipe-ev-${s}`,
+          type: "message",
+          timestamp: "2026-12-08T14:30:00.000Z",
+          message: { role: "user", content: `Message ${s}: ${chunkText}` },
+        }),
+        1796740800000 + s,
+      );
+    }
+    db.close();
+
+    const proc = spawnSync(
+      process.execPath,
+      [binPath, "transcript-delta", "--root-dir", root, "--echo-hmac-key-file", keyPath, "--channel", "telegram"],
+      {
+        encoding: "utf8",
+        maxBuffer: 16 * 1024 * 1024,
+        env: { ...process.env, ALPHACLAW_ROOT_DIR: root },
+      },
+    );
+    expect(proc.status).toBe(0);
+    expect(Buffer.byteLength(proc.stdout, "utf8")).toBeGreaterThan(350 * 1024);
+    const lines = proc.stdout.trim().split("\n").map((l) => JSON.parse(l));
+    expect(lines[0].type).toBe("producer_hello");
+    expect(lines.filter((f) => f.type === "event")).toHaveLength(150);
+    expect(lines[lines.length - 1].type).toBe("producer_done");
+    expect(lines[lines.length - 1].events_emitted).toBe(150);
+  });
 });

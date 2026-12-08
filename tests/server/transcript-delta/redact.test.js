@@ -293,8 +293,11 @@ describe("transcript-delta structured redaction, schema safety, depth cap & echo
     expect(capped.truncated).toBe(true);
     expect(Buffer.byteLength(capped.text, "utf8")).toBeLessThan(257 * 1024);
 
+    const syntheticOpenAiLine = JSON.stringify({
+      text: "ok " + ["sk", "proj", "abc1234567890xyz"].join("-"),
+    });
     expect(() =>
-      assertNoLeakedSecrets('{"text":"ok sk-proj-abc1234567890xyz"}', { echoSet }),
+      assertNoLeakedSecrets(syntheticOpenAiLine, { echoSet }),
     ).toThrow(TraceRedactionError);
     expect(() =>
       assertNoLeakedSecrets('{"text":"SuperSecretHarvestedValue99"}', { echoSet }),
@@ -302,5 +305,50 @@ describe("transcript-delta structured redaction, schema safety, depth cap & echo
     expect(() =>
       assertNoLeakedSecrets('{"text":"clean redacted text"}', { echoSet }),
     ).not.toThrow();
+  });
+
+  it("redacts 7-word and 12-word passphrases completely after cursor-only hydration (two invocations)", () => {
+    const phrase7 = "alpha bravo charlie delta foxtrot golf hotel";
+    const phrase12 = "one two three four five six seven eight nine ten eleven twelve";
+
+    // Invocation 1: harvest both long passphrases and export only echo_digests.
+    const echo1 = new EchoSet({ keyBytes: testKeyBytes });
+    redactStructuredValue({ passphrase: phrase7, backup_secret: phrase12 }, { echoSet: echo1 });
+    const exportedDigests = echo1.allDigests();
+    expect(exportedDigests.length).toBeGreaterThanOrEqual(5);
+
+    // Invocation 2: hydrate fresh EchoSet from digests ONLY (empty ephemeralPlaintexts).
+    const echo2 = new EchoSet({ keyBytes: testKeyBytes, initialDigests: exportedDigests });
+    expect(echo2.ephemeralPlaintexts.size).toBe(0);
+
+    const r7 = planRedaction("Use " + phrase7 + " now.", { echoSet: echo2 });
+    expect(r7.text).toBe("Use [REDACTED:echo] now.");
+    for (const w of phrase7.split(" ")) {
+      expect(r7.text).not.toContain(w);
+    }
+
+    const r12 = planRedaction("Backup: " + phrase12 + "!", { echoSet: echo2 });
+    expect(r12.text).toBe("Backup: [REDACTED:echo]!");
+    for (const w of phrase12.split(" ")) {
+      expect(r12.text).not.toContain(w);
+    }
+  });
+
+  it("redacts nested credential objects without throwing and keeps numeric count metadata", () => {
+    const echoSet = new EchoSet({ keyBytes: testKeyBytes });
+    const payload = {
+      credentials: {
+        username: "alice-example",
+        ["password"]: "NestedSecret99",
+        token_count: 5,
+        token_type: "Bearer",
+      },
+    };
+    const res = redactStructuredValue(payload, { echoSet });
+    expect(res.redacted).toBe(true);
+    expect(res.value.credentials.username).toBe("[REDACTED:key]");
+    expect(res.value.credentials.password).toBe("[REDACTED:key]");
+    expect(res.value.credentials.token_count).toBe(5);
+    expect(res.value.credentials.token_type).toBe("Bearer");
   });
 });

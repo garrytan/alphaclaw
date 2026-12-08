@@ -191,4 +191,66 @@ describe("trace-state & .echo-hmac-key security guards (relay-guard + /api/brows
     expect(isDeniedGatewayEnvKey("GBRAIN_TRACE_ECHO_HMAC_KEY_PATH")).toBe(true);
     expect(isDeniedGatewayEnvKey("GBRAIN_TRACE_KEY")).toBe(true);
   });
+
+  it("blocks /api/browse and admin-manifest access to custom-named GBRAIN_TRACE_ECHO_HMAC_KEY_PATH and GBRAIN_TRACE_STATE_DIR", async () => {
+    const express = require("express");
+    const request = require("supertest");
+    const { registerBrowseRoutes } = require("../../../lib/server/routes/browse");
+    const browseManifest = require("../../../lib/server/admin-manifest/domains/browse");
+
+    const browseRoot = mkTempDir("alphaclaw-custom-trace-browse-");
+    const subDir = path.join(browseRoot, "keys-dir");
+    const customStateDir = path.join(browseRoot, "my-custom-archiver");
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.mkdirSync(customStateDir, { recursive: true });
+    const customKeyFile = path.join(subDir, "archive.key");
+    const customCursorFile = path.join(customStateDir, "cursor.json");
+    fs.writeFileSync(customKeyFile, "custom-hmac-key-material");
+    fs.writeFileSync(customCursorFile, '{"protocol":1}');
+
+    const prevKeyEnv = process.env.GBRAIN_TRACE_ECHO_HMAC_KEY_PATH;
+    const prevStateEnv = process.env.GBRAIN_TRACE_STATE_DIR;
+    process.env.GBRAIN_TRACE_ECHO_HMAC_KEY_PATH = customKeyFile;
+    process.env.GBRAIN_TRACE_STATE_DIR = customStateDir;
+
+    try {
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => {
+        req.alphaclawActor = { type: "agent", agentId: "main" };
+        next();
+      });
+      registerBrowseRoutes({
+        app,
+        fs,
+        kRootDir: browseRoot,
+      });
+
+      // Admin manifest tierResolver classifies both custom paths as denied.
+      const readOp = browseManifest.ops.find((o) => o.id === "browse.read");
+      const deleteOp = browseManifest.ops.find((o) => o.id === "browse.delete");
+      expect(readOp.tierResolver({ app, query: { path: "keys-dir/archive.key" } })).toBe("denied");
+      expect(readOp.tierResolver({ app, query: { path: "my-custom-archiver/cursor.json" } })).toBe("denied");
+      expect(deleteOp.tierResolver({ app, body: { path: "keys-dir" } })).toBe("denied");
+      expect(deleteOp.tierResolver({ app, body: { path: "my-custom-archiver" } })).toBe("denied");
+
+      // HTTP endpoints reject read, download, write, delete, move, and enclosing dir delete/move.
+      for (const rel of ["keys-dir/archive.key", "my-custom-archiver/cursor.json"]) {
+        expect((await request(app).get("/api/browse/read").query({ path: rel })).status).toBe(403);
+        expect((await request(app).get("/api/browse/download").query({ path: rel })).status).toBe(403);
+        expect((await request(app).put("/api/browse/write").send({ path: rel, content: "x" })).status).toBe(403);
+        expect((await request(app).delete("/api/browse/delete").send({ path: rel })).status).toBe(403);
+        expect((await request(app).post("/api/browse/move").send({ from: rel, to: "out.txt" })).status).toBe(403);
+      }
+      for (const dir of ["keys-dir", "my-custom-archiver"]) {
+        expect((await request(app).delete("/api/browse/delete").send({ path: dir })).status).toBe(403);
+        expect((await request(app).post("/api/browse/move").send({ from: dir, to: dir + "-moved" })).status).toBe(403);
+      }
+    } finally {
+      if (prevKeyEnv === undefined) delete process.env.GBRAIN_TRACE_ECHO_HMAC_KEY_PATH;
+      else process.env.GBRAIN_TRACE_ECHO_HMAC_KEY_PATH = prevKeyEnv;
+      if (prevStateEnv === undefined) delete process.env.GBRAIN_TRACE_STATE_DIR;
+      else process.env.GBRAIN_TRACE_STATE_DIR = prevStateEnv;
+    }
+  });
 });
