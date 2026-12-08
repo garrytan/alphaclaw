@@ -318,9 +318,10 @@ describe("agent-admin skill builder", () => {
     expect(cronRef).toContain("PGID");
     expect(cronRef).toContain("nohup");
     expect(cronRef).toContain("setsid <cmd> </dev/null >/path/to/log 2>&1 &");
+    expect(cronRef).toContain("flock -n");
     expect(cronRef).toContain("verify PID liveness and log progress");
-    expect(cronRef).toContain("No empty follow-up promises");
-    expect(cronRef).toContain("report only completed results and state plainly what remains unrun");
+    expect(cronRef).toContain("Honest cron completion replies");
+    expect(cronRef).toContain("never promise unlaunched follow-up steps in a final text reply");
     expect(cronRef.length).toBeLessThan(kReferenceFileMaxChars);
     expect(Buffer.byteLength(cronRef, "utf8")).toBeLessThan(kOpenclawReadFloorBytes);
   });

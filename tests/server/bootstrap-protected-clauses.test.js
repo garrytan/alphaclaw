@@ -61,13 +61,13 @@ const kAnchors = [
   {
     id: "P16",
     text: () =>
-      '- **Cron `kind="command"` daemons:** `nohup` stays in the command\'s PGID and is `SIGKILL`ed on exit `0` by OpenClaw\'s process-scope cleanup. ' +
-      "Detach long-lived workers with `setsid <cmd> </dev/null >/path/to/log 2>&1 &` and verify PID liveness and log progress instead of trusting exit `0`.",
+      '- **Cron `kind="command"` daemons:** OpenClaw `SIGKILL`s the command\'s PGID on exit (even exit `0`), killing `nohup ... &`. ' +
+      "Detach long-lived workers with `setsid <cmd> </dev/null >/path/to/log 2>&1 &`, guard singletons with a pidfile/`flock -n`, and verify PID liveness/log progress instead of exit `0`.",
   },
   {
     id: "P17",
     text: () =>
-      '- **No empty follow-up promises:** Never announce unlaunched next steps (e.g., "running next: ...", "I\'ll run X next") in a final text reply unless you actually launched an async/background job (with its handle or PID) or are issuing a tool call in the same turn. ' +
+      '- **No unlaunched follow-up promises:** Never claim unlaunched work is running or about to run (e.g., "running next: ...", "I\'ll run X next") in a final reply unless you actually launched an async/background job (with its handle/PID) or issue a tool call in the same turn (plans explicitly awaiting user sign-off are fine). ' +
       "If tools are unavailable or the turn is ending, report only completed results and state plainly what remains unrun.",
   },
   { id: "P3", text: () => "`/tmp` and other temp directories are not durable" },
