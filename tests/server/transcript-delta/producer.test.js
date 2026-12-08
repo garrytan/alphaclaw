@@ -1289,4 +1289,94 @@ describe("alphaclaw transcript-delta producer (OpenClaw 2026.12.4 v43)", () => {
     expect(lines[lines.length - 1].type).toBe("producer_done");
     expect(lines[lines.length - 1].events_emitted).toBe(150);
   });
+
+  it("scans, accepts cursors for, and filters OpenClaw agents with underscores and dots (ops_bot, agent.v2)", async () => {
+    const root = mkTempDir("alphaclaw-td-underscore-agent-");
+    const stateDir = path.join(root, ".openclaw");
+    const keyPath = writeEchoKeyFile(path.join(root, "keys"));
+
+    for (const agentId of ["ops_bot", "agent.v2"]) {
+      const dbPath = path.join(stateDir, "agents", agentId, "agent", "openclaw-agent.sqlite");
+      const db = createAgentSqliteV43(dbPath);
+      db.prepare(
+        "INSERT INTO session_windows (session_id, session_key, created_at, updated_at, channel) VALUES (?, ?, ?, ?, ?)",
+      ).run(`sess-${agentId}`, `agent:${agentId}:telegram:direct:8101`, 1796740800000, 1796740800000, "telegram");
+      db.prepare(
+        "INSERT INTO transcript_events (session_id, seq, event_json, created_at) VALUES (?, 0, ?, ?)",
+      ).run(
+        `sess-${agentId}`,
+        JSON.stringify({
+          id: `ev-${agentId}-0`,
+          type: "message",
+          timestamp: "2026-12-08T14:30:00.000Z",
+          message: { role: "user", content: `Hello from ${agentId}` },
+        }),
+        1796740800000,
+      );
+      db.close();
+    }
+
+    // 1. Discovery + cursor with ops_bot and agent.v2 succeeds.
+    const r1 = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      cursorJsonText: JSON.stringify({
+        protocol: 1,
+        agents: {
+          ops_bot: { sessions: {} },
+          "agent.v2": { sessions: {} },
+        },
+      }),
+    });
+    expect(r1.res.ok).toBe(true);
+    const metaAgents = r1.frames.filter((f) => f.type === "session_meta").map((f) => f.agent_id).sort();
+    expect(metaAgents).toEqual(["agent.v2", "ops_bot"]);
+
+    // 2. Real CLI --agent ops_bot works end-to-end.
+    const cli = spawnSync(
+      process.execPath,
+      [binPath, "transcript-delta", "--root-dir", root, "--echo-hmac-key-file", keyPath, "--agent", "ops_bot"],
+      { encoding: "utf8", env: { ...process.env, ALPHACLAW_ROOT_DIR: root } },
+    );
+    expect(cli.status).toBe(0);
+    const cliFrames = cli.stdout.trim().split("\n").map((l) => JSON.parse(l));
+    expect(cliFrames.some((f) => f.type === "session_meta" && f.agent_id === "ops_bot")).toBe(true);
+    expect(cliFrames.some((f) => f.type === "session_meta" && f.agent_id === "agent.v2")).toBe(false);
+  });
+
+  it("does not emit session_meta, producer_error, or gap frames for malformed lines in out-of-channel archives", async () => {
+    const root = mkTempDir("alphaclaw-td-arch-ch-filter-");
+    const stateDir = path.join(root, ".openclaw");
+    const keyPath = writeEchoKeyFile(path.join(root, "keys"));
+    const sessionsDir = path.join(stateDir, "agents", "main", "sessions");
+    fs.mkdirSync(sessionsDir, { recursive: true });
+
+    const slackLines = [
+      JSON.stringify({ type: "session", id: "sh1", ["sessionKey"]: "agent:main:slack:channel:C123", channel: "slack", timestamp: "2026-12-07T10:00:00.000Z" }),
+      "{corrupt-slack-json",
+      JSON.stringify({ id: "sm1", type: "message", timestamp: "2026-12-07T10:01:00.000Z", message: { role: "user", content: "Slack msg" } }),
+    ].join("\n") + "\n";
+    fs.writeFileSync(
+      path.join(sessionsDir, "sess-slack-corrupt.jsonl.reset.2026-12-07T10-05-00.000Z.zst"),
+      zlib.zstdCompressSync(Buffer.from(slackLines, "utf8")),
+    );
+
+    const unknownFirstLine = "{corrupt-first-line\n";
+    fs.writeFileSync(
+      path.join(sessionsDir, "sess-unknown-corrupt.jsonl.reset.2026-12-07T10-06-00.000Z.zst"),
+      zlib.zstdCompressSync(Buffer.from(unknownFirstLine, "utf8")),
+    );
+
+    const run = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      channel: "telegram",
+      includeArchives: true,
+    });
+    expect(run.res.ok).toBe(true);
+    expect(run.frames.some((f) => f.session_id === "sess-slack-corrupt")).toBe(false);
+    expect(run.frames.some((f) => f.session_id === "sess-unknown-corrupt")).toBe(false);
+    expect(run.frames.some((f) => f.type === "producer_error")).toBe(false);
+    expect(run.frames.some((f) => f.type === "event")).toBe(false);
+  });
 });

@@ -334,13 +334,17 @@ describe("transcript-delta structured redaction, schema safety, depth cap & echo
     }
   });
 
-  it("redacts nested credential objects without throwing and keeps numeric count metadata", () => {
+  it("redacts nested credential objects including prompt/input/output strings while keeping token count metadata", () => {
     const echoSet = new EchoSet({ keyBytes: testKeyBytes });
     const payload = {
       credentials: {
         username: "alice-example",
         ["password"]: "NestedSecret99",
+        prompt: "correct horse battery staple",
+        input: "nested-secret-input-val",
+        output: "nested-secret-output-val",
         token_count: 5,
+        input_tokens: 420,
         token_type: "Bearer",
       },
     };
@@ -348,7 +352,11 @@ describe("transcript-delta structured redaction, schema safety, depth cap & echo
     expect(res.redacted).toBe(true);
     expect(res.value.credentials.username).toBe("[REDACTED:key]");
     expect(res.value.credentials.password).toBe("[REDACTED:key]");
+    expect(res.value.credentials.prompt).toBe("[REDACTED:key]");
+    expect(res.value.credentials.input).toBe("[REDACTED:key]");
+    expect(res.value.credentials.output).toBe("[REDACTED:key]");
     expect(res.value.credentials.token_count).toBe(5);
+    expect(res.value.credentials.input_tokens).toBe(420);
     expect(res.value.credentials.token_type).toBe("Bearer");
   });
 });
