@@ -71,4 +71,46 @@ describe("frontend/usage strip model", () => {
   it("marks cells loading before the first read", () => {
     for (const cell of buildUsageStripCells({ loading: true })) expect(cell.loading).toBe(true);
   });
+
+  it("surfaces partial and unknown pricing instead of displaying partial spend as complete or unpriced spend as $0.00", () => {
+    const partialCells = buildUsageStripCells({
+      summary: {
+        totals: {
+          turnCount: 2,
+          totalTokens: 103000,
+          totalCost: 0.121,
+          knownCostUsd: 0.121,
+          costUsd: null,
+          unknownCostEvents: 1,
+          hasUnknownPricing: true,
+        },
+        daily: [{ date: "2026-11-07", totalTokens: 103000, totalCost: 0.121 }],
+      },
+      days: 30,
+      nowMs: kNow,
+    });
+    expect(partialCells[0].value).toBe("$0.121+");
+    expect(partialCells[0].detail).toContain("Partial (1 unpriced turn)");
+    expect(partialCells[1].detail).toBe("Partial pricing (unknown model)");
+
+    const allUnknownCells = buildUsageStripCells({
+      summary: {
+        totals: {
+          turnCount: 2,
+          totalTokens: 12000,
+          totalCost: 0,
+          knownCostUsd: 0,
+          costUsd: null,
+          unknownCostEvents: 2,
+          hasUnknownPricing: true,
+        },
+        daily: [],
+      },
+      days: 30,
+      nowMs: kNow,
+    });
+    expect(allUnknownCells[0].value).toBe("Unknown");
+    expect(allUnknownCells[0].detail).toContain("Partial (2 unpriced turns)");
+    expect(allUnknownCells[1].detail).toBe("Partial pricing (unknown model)");
+  });
 });

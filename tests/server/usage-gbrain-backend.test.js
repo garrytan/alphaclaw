@@ -377,6 +377,129 @@ describe("Wave 1B: crash-safe commit-before-spool catch-up, overlap dedupe & bou
     expect(fs.statSync(spool.statePath).mode & 0o777).toBe(0o600);
   });
 
+  it("evicts expired records on append even below maxBytes and repairs truncated tails before recovery", () => {
+    const rootDir = mkTempDir("alphaclaw-spool-age-tail-");
+    const spoolDir = path.join(rootDir, "usage-spool", "openclaw");
+    let clock = 1796688000000;
+    const spool = createBoundedSpool({
+      spoolDir,
+      maxBytes: 1024 * 1024,
+      maxAgeDays: 7,
+      now: () => clock,
+    });
+
+    // Write one small record at T0, then advance clock 9 days and append another small record (far below maxBytes).
+    spool.appendRecords([
+      {
+        contract_version: "v1",
+        record_type: "usage_event",
+        event_id: "old-low-vol",
+        timestamp_ms: clock,
+        harness: "openclaw",
+      },
+    ]);
+    clock += 9 * 24 * 60 * 60 * 1000;
+    const stateAfterAppend = spool.appendRecords([
+      {
+        contract_version: "v1",
+        record_type: "usage_event",
+        event_id: "new-low-vol",
+        timestamp_ms: clock,
+        harness: "openclaw",
+      },
+    ]);
+    expect(stateAfterAppend.dropped_events).toBe(1);
+    expect(stateAfterAppend.dropped_bytes).toBeGreaterThan(0);
+    expect(spool.readPendingEntries().map((e) => e.record.event_id)).toEqual(["new-low-vol"]);
+
+    // Append a truncated partial JSON tail with no trailing newline, then append another valid record.
+    fs.appendFileSync(spool.pendingPath, '{"contract_version":"v1","record_t');
+    spool.appendRecords([
+      {
+        contract_version: "v1",
+        record_type: "usage_event",
+        event_id: "after-corrupt-tail",
+        timestamp_ms: clock + 1000,
+        harness: "openclaw",
+      },
+    ]);
+    const rawLines = fs.readFileSync(spool.pendingPath, "utf8").trim().split("\n");
+    expect(rawLines).toHaveLength(2);
+    expect(rawLines.map((l) => JSON.parse(l).event_id)).toEqual([
+      "new-low-vol",
+      "after-corrupt-tail",
+    ]);
+  });
+
+  it("keeps local capture active when dual-mode startup catch-up fails and replays skipped rows contiguously once spool recovers", () => {
+    const rootDir = mkTempDir("alphaclaw-dual-resilience-");
+    // Block spoolDir creation with a regular file so initial spool write/catch-up fails.
+    const blockerPath = path.join(rootDir, "spool-blocker");
+    fs.writeFileSync(blockerPath, "not-a-directory");
+    const blockedSpoolDir = path.join(blockerPath, "openclaw");
+
+    const plugin = createPlugin({ rootDirOverride: rootDir, now: () => 1796688100000 });
+    const handlers = {};
+    plugin.register({
+      pluginConfig: { backend: "dual", spoolDir: blockedSpoolDir },
+      logger: { info: () => {}, error: () => {} },
+      on: (name, fn) => {
+        handlers[name] = fn;
+      },
+    });
+    // Local handlers MUST still be registered despite startup catch-up failure.
+    expect(typeof handlers.llm_output).toBe("function");
+    expect(typeof handlers.tool_result_persist).toBe("function");
+
+    // Emit event #1 and tool #1 while spool is blocked — local usage.db MUST capture both.
+    handlers.llm_output(
+      {
+        runId: "r-fail-1",
+        sessionId: "s-1",
+        provider: "anthropic",
+        model: "claude-opus-5-5",
+        usage: { input: 500, output: 100, cacheRead: 0, cacheWrite: 0, total: 600 },
+      },
+      { sessionKey: "agent:main:web:1" },
+    );
+    handlers.tool_result_persist(
+      { toolName: "read", durationMs: 12 },
+      { sessionKey: "agent:main:web:1", sessionId: "s-1" },
+    );
+
+    // Now unblock spool directory before event #2 and tool #2 arrive.
+    fs.unlinkSync(blockerPath);
+    fs.mkdirSync(blockedSpoolDir, { recursive: true });
+
+    handlers.llm_output(
+      {
+        runId: "r-ok-2",
+        sessionId: "s-1",
+        provider: "anthropic",
+        model: "claude-opus-5-5",
+        usage: { input: 700, output: 200, cacheRead: 0, cacheWrite: 0, total: 900 },
+      },
+      { sessionKey: "agent:main:web:1" },
+    );
+    handlers.tool_result_persist(
+      { toolName: "bash", durationMs: 25 },
+      { sessionKey: "agent:main:web:1", sessionId: "s-1" },
+    );
+    plugin.close();
+
+    // Both row #1 (previously failed spool) AND row #2 MUST be present in spool (never skipped!).
+    const spool = createBoundedSpool({ spoolDir: blockedSpoolDir });
+    const entries = spool.readPendingEntries();
+    const usageIds = entries
+      .filter((e) => e.record.record_type === "usage_event")
+      .map((e) => e.record.source_row_id);
+    const toolIds = entries
+      .filter((e) => e.record.record_type === "tool_event")
+      .map((e) => e.record.source_row_id);
+    expect(usageIds).toEqual([1, 2]);
+    expect(toolIds).toEqual([1, 2]);
+  });
+
   it("exports legacy usage.db rows with unknown-legacy cache markers and deduplicates overlap by (source_db_id, source_row_id)", () => {
     const rootDir = mkTempDir("alphaclaw-legacy-export-");
     const dbPath = path.join(rootDir, "usage.db");
@@ -911,6 +1034,28 @@ describe("Wave 1B: relay-guard and browse.js guard usage.sqlite* and usage-spool
       const result = await ctx.call(ownerRun, toolName, params);
       expect(result.block, `owner ${label}`).toBe(true);
       expect(result.blockReason, `owner ${label}`).toMatch(
+        /is refused in every relay session|would change what decides relay trust on this box/,
+      );
+    }
+
+    // Even when GBRAIN_HOME is stripped from the gateway child environment (filterGatewayChildEnv),
+    // custom external usage-spool/ and usage.sqlite* paths are still refused outright.
+    delete process.env.GBRAIN_HOME;
+    const customDir = path.join(ctx.rootDir, "custom-external-gbrain", ".gbrain");
+    const customSpool = path.join(customDir, "usage-spool", "openclaw");
+    fs.mkdirSync(customSpool, { recursive: true });
+    fs.writeFileSync(path.join(customSpool, "pending.jsonl"), "{}\n");
+    fs.writeFileSync(path.join(customDir, "usage.sqlite-wal"), "x");
+
+    for (const [label, toolName, params] of [
+      ["env-stripped read custom spool", "read", { path: path.join(customSpool, "pending.jsonl") }],
+      ["env-stripped write custom spool", "write", { path: path.join(customSpool, "pending.jsonl"), content: "{}" }],
+      ["env-stripped read custom usage.sqlite-wal", "read", { path: path.join(customDir, "usage.sqlite-wal") }],
+      ["env-stripped write custom usage.sqlite-wal", "write", { path: path.join(customDir, "usage.sqlite-wal"), content: "x" }],
+    ]) {
+      const resOwner = await ctx.call(ownerRun, toolName, params);
+      expect(resOwner.block, label).toBe(true);
+      expect(resOwner.blockReason, label).toMatch(
         /is refused in every relay session|would change what decides relay trust on this box/,
       );
     }
