@@ -570,6 +570,10 @@ describe("transcript-delta structured redaction, schema safety, depth cap & echo
     expect(manyKvOut.text).not.toContain(b64Secret);
     expect(manyKvOut.text).toContain("ref=[REDACTED:echo]");
 
+    const repeatedEqSegments = ("=".repeat(500) + "&").repeat(520) + "ref=" + b64Secret;
+    const repEqOut = planRedaction(repeatedEqSegments, { echoSet: b64Hydrated });
+    expect(repEqOut.text).toBeDefined();
+
     // assertNoLeakedSecrets does NOT false-positive on structural IDs (agent_id='sk-ops-assistant')
     // or benign URL followed by newline + path (JSON-escaped '\n').
     const safeMetaFrame = {
