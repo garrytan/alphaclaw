@@ -104,13 +104,14 @@ describe("frontend/usage strip model", () => {
           unknownCostEvents: 2,
           hasUnknownPricing: true,
         },
-        daily: [],
+        daily: [{ date: "2026-11-07", totalTokens: 12000, totalCost: 0 }],
       },
       days: 30,
       nowMs: kNow,
     });
     expect(allUnknownCells[0].value).toBe("Unknown");
-    expect(allUnknownCells[0].detail).toContain("Partial (2 unpriced turns)");
+    expect(allUnknownCells[0].detail).toBe("Partial (2 unpriced turns)");
+    expect(allUnknownCells[0].detail).not.toContain("$0.00");
     expect(allUnknownCells[1].detail).toBe("Partial pricing (unknown model)");
   });
 });
