@@ -1,0 +1,1125 @@
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const zlib = require("node:zlib");
+const { spawnSync } = require("node:child_process");
+const { DatabaseSync } = require("node:sqlite");
+const {
+  runTranscriptDelta,
+  deriveEchoHmacKeyId,
+  sha256Hex16,
+} = require("../../../lib/server/transcript-delta");
+const {
+  createAgentSqliteV43,
+  writeEchoKeyFile,
+  buildColdArchivePayload,
+  writeResetArchiveZst,
+} = require("./fixture-builder");
+
+const binPath = path.resolve(__dirname, "../../../bin/alphaclaw.js");
+
+const collectRun = async (opts) => {
+  const frames = [];
+  const rawLines = [];
+  const res = await runTranscriptDelta({
+    ...opts,
+    onFrame: (line, frame) => {
+      rawLines.push(line);
+      frames.push(frame);
+    },
+  });
+  return { res, frames, rawLines };
+};
+
+describe("alphaclaw transcript-delta producer (OpenClaw 2026.12.4 v43)", () => {
+  const dirsToClean = [];
+  const mkTempDir = (prefix) => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    dirsToClean.push(d);
+    return d;
+  };
+
+  afterEach(() => {
+    while (dirsToClean.length) {
+      fs.rmSync(dirsToClean.pop(), { recursive: true, force: true });
+    }
+  });
+
+  it("never queries auth_profile_* decoy tables or opens state/openclaw.sqlite, and redacts all secrets before stdout", async () => {
+    const root = mkTempDir("alphaclaw-td-decoy-");
+    const stateDir = path.join(root, ".openclaw");
+    const keyPath = writeEchoKeyFile(path.join(root, "trace-state"));
+
+    // Plant an unreadable state/openclaw.sqlite to prove we never open it.
+    fs.mkdirSync(path.join(stateDir, "state"), { recursive: true });
+    const stateDbPath = path.join(stateDir, "state", "openclaw.sqlite");
+    const fakeProj = (suffix) => ["sk", "proj", suffix].join("-");
+    const fakeAnt = (suffix) => ["sk", "ant", suffix].join("-");
+    fs.writeFileSync(stateDbPath, "DO_NOT_OPEN_STATE_DB_TOKEN=" + fakeProj("STATE_SENTINEL_1234567890"));
+    fs.chmodSync(stateDbPath, 0o000);
+
+    const dbPath = path.join(stateDir, "agents", "main", "agent", "openclaw-agent.sqlite");
+    const db = createAgentSqliteV43(dbPath);
+    // Decoy auth_profile rows that MUST NEVER appear in output.
+    db.prepare("INSERT INTO auth_profile_store (profile_id, provider, secret_json) VALUES (?, ?, ?)").run(
+      "anthropic:default",
+      "anthropic",
+      JSON.stringify({ apiKey: fakeAnt("DECOY_AUTH_STORE_999999999999") }),
+    );
+    db.prepare("INSERT INTO auth_profile_state (profile_id, access_token, refresh_token) VALUES (?, ?, ?)").run(
+      "openai:default",
+      fakeProj("DECOY_AUTH_STATE_888888888888"),
+      "rt_DECOY_REFRESH_777777777777",
+    );
+
+    const nowMs = 1796740800000;
+    db.prepare(
+      "INSERT INTO session_nodes (session_key, current_session_id, updated_at, display_name) VALUES (?, ?, ?, ?)",
+    ).run("agent:main:telegram:group:-100555:topic:11", "sess-alice-001", nowMs, "Sprint " + fakeProj("TITLE_SECRET_1234567890"));
+    db.prepare(
+      "INSERT INTO session_windows (session_id, session_key, created_at, updated_at, status, chat_type, channel, primary_conversation_id, model_provider, model) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    ).run(
+      "sess-alice-001",
+      "agent:main:telegram:group:-100555:topic:11",
+      nowMs - 60000,
+      nowMs,
+      "active",
+      "group",
+      "telegram",
+      "-100555",
+      "anthropic",
+      "claude-opus-5-5",
+    );
+    db.prepare("INSERT INTO transcript_rewrite_watermarks (session_id, generation, updated_at) VALUES (?, ?, ?)").run(
+      "sess-alice-001",
+      "gen-1",
+      nowMs,
+    );
+
+    const env0 = {
+      id: "env-001",
+      type: "message",
+      timestamp: "2026-12-08T14:00:00.000Z",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "Checking token " + fakeProj("THINKING_SECRET_1234567890") + " and password: mySecret's123" },
+          { type: "redacted_thinking", signature: "opaque-sig-payload" },
+          {
+            type: "toolCall",
+            id: "tc-1",
+            name: "deploy_service",
+            arguments: JSON.stringify({
+              db_password: "hunter2",
+              pin: 482910,
+              ["sessionKey"]: ["agent", "main", "telegram", "group", "-100555", "topic", "11"].join(":"),
+              input_tokens: 410,
+              token_type: "Bearer",
+            }),
+          },
+          { type: "text", text: "Deployed cleanly using mySecret's123 and code 482910." },
+        ],
+      },
+    };
+    db.prepare("INSERT INTO transcript_events (session_id, seq, event_json, created_at) VALUES (?, ?, ?, ?)").run(
+      "sess-alice-001",
+      0,
+      JSON.stringify(env0),
+      nowMs,
+    );
+    db.close();
+
+    try {
+      const { res, frames, rawLines } = await collectRun({
+        openclawStateDir: stateDir,
+        echoHmacKeyFile: keyPath,
+        hostId: "host-example-1",
+        now: () => nowMs,
+      });
+
+      expect(res.ok).toBe(true);
+      expect(res.exitCode).toBe(0);
+      const joined = rawLines.join("\n");
+      expect(joined).not.toContain("DECOY_AUTH_STORE");
+      expect(joined).not.toContain("DECOY_AUTH_STATE");
+      expect(joined).not.toContain("DECOY_REFRESH");
+      expect(joined).not.toContain("STATE_SENTINEL");
+      expect(joined).not.toContain("TITLE_SECRET");
+      expect(joined).not.toContain("THINKING_SECRET");
+      expect(joined).not.toContain("mySecret's123");
+      expect(joined).not.toContain("hunter2");
+      expect(joined).not.toContain("482910");
+
+      const meta = frames.find((f) => f.type === "session_meta");
+      expect(meta.conversation_key).toBe("sess-alice-001");
+      expect(meta.conversation_key_hash).toBe(sha256Hex16("sess-alice-001"));
+      expect(meta.scope_key).toBe("agent:main:telegram:group:-100555:topic:11");
+
+      const evs = frames.filter((f) => f.type === "event").map((f) => f.event);
+      expect(evs.map((e) => e.kind)).toEqual([
+        "thinking",
+        "redacted_thinking",
+        "tool_call",
+        "assistant_message",
+      ]);
+      expect(evs[1].opaque_reason).toBe("provider_redacted_thinking");
+      expect(evs[2].tool_input.db_password).toBe("[REDACTED:key]");
+      expect(evs[2].tool_input.pin).toBe("[REDACTED:key]");
+      expect(evs[2].tool_input.sessionKey).toBe("agent:main:telegram:group:-100555:topic:11");
+      expect(evs[2].tool_input.input_tokens).toBe(410);
+      expect(evs[2].tool_input.token_type).toBe("Bearer");
+    } finally {
+      fs.chmodSync(stateDbPath, 0o600);
+    }
+  });
+
+  it("enforces fail-closed echo_hmac_key_id handshake and strict 0700/0600 key & cursor file modes", async () => {
+    const root = mkTempDir("alphaclaw-td-handshake-");
+    const stateDir = path.join(root, ".openclaw");
+    fs.mkdirSync(stateDir, { recursive: true });
+
+    // 1. Missing key file -> fail closed.
+    const noKey = await collectRun({ openclawStateDir: stateDir, env: {} });
+    expect(noKey.res.ok).toBe(false);
+    expect(noKey.frames).toHaveLength(1);
+    expect(noKey.frames[0].type).toBe("producer_error");
+    expect(noKey.frames[0].code).toBe("trace_echo_key_mismatch");
+
+    // 2. Loose key file (0644) -> fail closed.
+    const looseKeyPath = path.join(root, "loose.key");
+    fs.writeFileSync(looseKeyPath, "a".repeat(32), { mode: 0o644 });
+    fs.chmodSync(looseKeyPath, 0o644);
+    const looseKey = await collectRun({ openclawStateDir: stateDir, echoHmacKeyFile: looseKeyPath });
+    expect(looseKey.res.ok).toBe(false);
+    expect(looseKey.frames[0].code).toBe("trace_echo_key_mismatch");
+
+    // 3. Mismatched echo_hmac_key_id in cursor -> fail closed.
+    const keyPath = writeEchoKeyFile(path.join(root, "keys"));
+    const mismatch = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      cursorJsonText: JSON.stringify({ protocol: 1, echo_hmac_key_id: "0000000000000000", agents: {} }),
+    });
+    expect(mismatch.res.ok).toBe(false);
+    expect(mismatch.frames).toHaveLength(1);
+    expect(mismatch.frames[0].code).toBe("trace_echo_key_mismatch");
+
+    // 4. Cursor file inside loose 0755 dir -> fail closed.
+    const looseCursorDir = path.join(root, "loose-cursor");
+    fs.mkdirSync(looseCursorDir, { mode: 0o755 });
+    fs.chmodSync(looseCursorDir, 0o755);
+    const looseCursorFile = path.join(looseCursorDir, "cursor.json");
+    fs.writeFileSync(looseCursorFile, JSON.stringify({ protocol: 1 }), { mode: 0o600 });
+    const badDir = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      cursorFile: looseCursorFile,
+    });
+    expect(badDir.res.ok).toBe(false);
+    expect(badDir.frames[0].code).toBe("trace_cursor_invalid");
+
+    // 5. Cursor file inside strict 0700 dir + 0600 file -> succeeds.
+    const strictCursorDir = path.join(root, "strict-cursor");
+    fs.mkdirSync(strictCursorDir, { mode: 0o700 });
+    fs.chmodSync(strictCursorDir, 0o700);
+    const strictCursorFile = path.join(strictCursorDir, "cursor.json");
+    fs.writeFileSync(strictCursorFile, JSON.stringify({ protocol: 1 }), { mode: 0o600 });
+    fs.chmodSync(strictCursorFile, 0o600);
+    const goodCursor = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      cursorFile: strictCursorFile,
+    });
+    expect(goodCursor.res.ok).toBe(true);
+    expect(goodCursor.frames[0].type).toBe("producer_hello");
+    expect(goodCursor.frames[0].echo_state).toBe("keyed");
+  });
+
+  it("decodes all v43 encodings: active + non-current windows, inline + event_zstd + cold-storage (file & sqlite) + brotli trajectories, and channel filter", async () => {
+    const root = mkTempDir("alphaclaw-td-v43-");
+    const stateDir = path.join(root, ".openclaw");
+    const keyPath = writeEchoKeyFile(path.join(root, "keys"));
+    const dbPath = path.join(stateDir, "agents", "main", "agent", "openclaw-agent.sqlite");
+    const sessionsDir = path.join(stateDir, "agents", "main", "sessions");
+    const coldDir = path.join(sessionsDir, "cold");
+    fs.mkdirSync(coldDir, { recursive: true });
+
+    const db = createAgentSqliteV43(dbPath);
+    const t0 = 1796740800000;
+
+    // Active Telegram window (has inline, zstd, and brotli trajectory).
+    db.prepare("INSERT INTO session_nodes (session_key, current_session_id, updated_at) VALUES (?, ?, ?)").run(
+      "agent:main:telegram:direct:1001",
+      "sess-tg-active",
+      t0,
+    );
+    db.prepare(
+      "INSERT INTO session_windows (session_id, session_key, created_at, updated_at, status, channel) VALUES (?, ?, ?, ?, ?, ?)",
+    ).run("sess-tg-active", "agent:main:telegram:direct:1001", t0 - 1000, t0, "active", "telegram");
+    db.prepare("INSERT INTO transcript_rewrite_watermarks (session_id, generation, updated_at) VALUES (?, ?, ?)").run(
+      "sess-tg-active",
+      "gen-a1",
+      t0,
+    );
+
+    const inlineEnv = JSON.stringify({
+      id: "m-inline",
+      type: "message",
+      timestamp: "2026-12-08T14:00:01.000Z",
+      message: { role: "user", content: "Hello from inline event" },
+    });
+    db.prepare("INSERT INTO transcript_events (session_id, seq, event_json, created_at) VALUES (?, ?, ?, ?)").run(
+      "sess-tg-active",
+      0,
+      inlineEnv,
+      t0 + 1000,
+    );
+
+    const zstdEnvStr = JSON.stringify({
+      id: "m-zstd",
+      type: "message",
+      timestamp: "2026-12-08T14:00:02.000Z",
+      message: { role: "assistant", content: [{ type: "text", text: "Hello from zstd event" }] },
+    });
+    const zstdBuf = zlib.zstdCompressSync(Buffer.from(zstdEnvStr, "utf8"));
+    db.prepare(
+      "INSERT INTO transcript_events (session_id, seq, event_json, created_at, event_zstd, event_utf8_bytes) VALUES (?, ?, NULL, ?, ?, ?)",
+    ).run("sess-tg-active", 1, t0 + 2000, zstdBuf, Buffer.byteLength(zstdEnvStr, "utf8"));
+
+    // Inline + brotli trajectory events.
+    const trajInline = JSON.stringify({ type: "run.start", ts: "2026-12-08T14:00:01.500Z", runId: "run-1" });
+    db.prepare(
+      "INSERT INTO trajectory_runtime_events (session_id, seq, run_id, event_json, created_at) VALUES (?, ?, ?, ?, ?)",
+    ).run("sess-tg-active", 0, "run-1", trajInline, t0 + 1500);
+
+    const trajBrObj = {
+      type: "tool.timing",
+      ts: "2026-12-08T14:00:02.500Z",
+      runId: "run-1",
+      toolName: "read_file",
+      durationMs: 42,
+      padding: "x".repeat(1200),
+    };
+    const trajBrStr = JSON.stringify(trajBrObj);
+    const trajBrBuf = zlib.brotliCompressSync(Buffer.from(trajBrStr, "utf8"));
+    db.prepare(
+      "INSERT INTO trajectory_runtime_events (session_id, seq, run_id, event_json, created_at, event_utf8_bytes, event_payload, event_codec) VALUES (?, ?, ?, '', ?, ?, ?, 'br')",
+    ).run("sess-tg-active", 1, "run-1", t0 + 2500, Buffer.byteLength(trajBrStr, "utf8"), trajBrBuf);
+
+    // Non-current Telegram window backed by external cold-storage file.
+    db.prepare(
+      "INSERT INTO session_windows (session_id, session_key, created_at, updated_at, ended_at, status, channel) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run("sess-tg-cold-file", "agent:main:telegram:direct:1001", t0 - 50000, t0 - 10000, t0 - 10000, "ended", null);
+    db.prepare("INSERT INTO transcript_rewrite_watermarks (session_id, generation, updated_at) VALUES (?, ?, ?)").run(
+      "sess-tg-cold-file",
+      "gen-cold-1",
+      t0 - 10000,
+    );
+    const coldEventStr = JSON.stringify({
+      id: "m-cold-file",
+      type: "message",
+      timestamp: "2026-12-08T12:00:00.000Z",
+      message: { role: "user", content: "Restored from external cold archive file" },
+    });
+    const coldPkg = buildColdArchivePayload({
+      sessionId: "sess-tg-cold-file",
+      generation: "gen-cold-1",
+      events: [{ seq: 0, event_json: coldEventStr, created_at: t0 - 20000 }],
+    });
+    fs.writeFileSync(path.join(coldDir, coldPkg.archiveName), coldPkg.compressed);
+    db.prepare(
+      "INSERT INTO session_transcript_cold_archives (session_id, generation, archive_name, archive_sha256, event_count, raw_bytes, archive_bytes, last_seq, archived_at, storage, archive_blob) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'file', NULL)",
+    ).run(
+      "sess-tg-cold-file",
+      "gen-cold-1",
+      coldPkg.archiveName,
+      coldPkg.sha256,
+      1,
+      coldPkg.rawBytes,
+      coldPkg.archiveBytes,
+      0,
+      t0 - 10000,
+    );
+    db.prepare(
+      "INSERT INTO transcript_events (session_id, seq, event_json, created_at, event_zstd, event_utf8_bytes, navigation_json) VALUES (?, 0, NULL, ?, NULL, ?, '{}')",
+    ).run("sess-tg-cold-file", t0 - 20000, Buffer.byteLength(coldEventStr, "utf8"));
+
+    // Discord window that MUST be filtered out by --channel telegram.
+    db.prepare(
+      "INSERT INTO session_windows (session_id, session_key, created_at, updated_at, status, channel) VALUES (?, ?, ?, ?, ?, ?)",
+    ).run("sess-discord-1", "agent:main:discord:channel:999", t0 - 1000, t0, "active", "discord");
+    db.prepare("INSERT INTO transcript_events (session_id, seq, event_json, created_at) VALUES (?, 0, ?, ?)").run(
+      "sess-discord-1",
+      JSON.stringify({ id: "m-disc", type: "message", timestamp: "2026-12-08T14:00:00.000Z", message: { role: "user", content: "Discord msg" } }),
+      t0,
+    );
+    db.close();
+
+    const { res, frames } = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      channel: "telegram",
+      now: () => t0,
+    });
+    expect(res.ok).toBe(true);
+    const metas = frames.filter((f) => f.type === "session_meta");
+    expect(metas.map((m) => m.session_id).sort()).toEqual(["sess-tg-active", "sess-tg-cold-file"]);
+    expect(metas.find((m) => m.session_id === "sess-tg-active").is_current_window).toBe(true);
+    expect(metas.find((m) => m.session_id === "sess-tg-cold-file").is_current_window).toBe(false);
+
+    const events = frames.filter((f) => f.type === "event").map((f) => f.event);
+    expect(events.find((e) => e.text === "Hello from inline event")).toBeTruthy();
+    expect(events.find((e) => e.text === "Hello from zstd event")).toBeTruthy();
+    expect(events.find((e) => e.text === "Restored from external cold archive file")?.source).toBe("cold_archive");
+    expect(events.find((e) => e.stream === "trajectory" && e.seq === 0)?.runtime_event?.event_type).toBe("run.start");
+    expect(events.find((e) => e.stream === "trajectory" && e.seq === 1)?.runtime_event?.event_type).toBe("tool.timing");
+  });
+
+  it("refuses symlink-escaped cold-storage files fail-closed without leaking host data", async () => {
+    const root = mkTempDir("alphaclaw-td-cold-symlink-");
+    const stateDir = path.join(root, ".openclaw");
+    const keyPath = writeEchoKeyFile(path.join(root, "keys"));
+    const dbPath = path.join(stateDir, "agents", "main", "agent", "openclaw-agent.sqlite");
+    const coldDir = path.join(stateDir, "agents", "main", "sessions", "cold");
+    fs.mkdirSync(coldDir, { recursive: true });
+
+    const outsideFile = path.join(root, "outside-host-secret.zst");
+    const coldPkg = buildColdArchivePayload({
+      sessionId: "sess-symlink",
+      generation: "gen-1",
+      events: [{ seq: 0, event_json: JSON.stringify({ id: "e1", type: "message", message: { role: "user", content: "ESCAPED_CONTENT" } }), created_at: 1796740800000 }],
+    });
+    fs.writeFileSync(outsideFile, coldPkg.compressed);
+    fs.symlinkSync(outsideFile, path.join(coldDir, coldPkg.archiveName));
+
+    const db = createAgentSqliteV43(dbPath);
+    db.prepare("INSERT INTO session_windows (session_id, session_key, created_at, updated_at, channel) VALUES (?, ?, ?, ?, ?)").run(
+      "sess-symlink",
+      "agent:main:telegram:direct:1",
+      1796740800000,
+      1796740800000,
+      "telegram",
+    );
+    db.prepare(
+      "INSERT INTO session_transcript_cold_archives (session_id, generation, archive_name, archive_sha256, event_count, raw_bytes, archive_bytes, last_seq, archived_at, storage) VALUES (?, 'gen-1', ?, ?, 1, ?, ?, 0, ?, 'file')",
+    ).run("sess-symlink", coldPkg.archiveName, coldPkg.sha256, coldPkg.rawBytes, coldPkg.archiveBytes, 1796740800000);
+    db.prepare("INSERT INTO transcript_events (session_id, seq, event_json, created_at, event_zstd, event_utf8_bytes, navigation_json) VALUES (?, 0, NULL, ?, NULL, 100, '{}')").run(
+      "sess-symlink",
+      1796740800000,
+    );
+    db.close();
+
+    const { res, frames, rawLines } = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+    });
+    expect(res.ok).toBe(true);
+    expect(rawLines.join("\n")).not.toContain("ESCAPED_CONTENT");
+    expect(frames.some((f) => f.type === "event" && f.event.gap?.reason === "cold_storage_missing")).toBe(true);
+    expect(frames.some((f) => f.type === "producer_error" && f.code === "trace_blob_corrupt")).toBe(true);
+  });
+
+  it("produces keyed-HMAC event_ids (no PIN oracle) that match identically between live SQLite and .zst reset archives with 0 duplicates", async () => {
+    const root = mkTempDir("alphaclaw-td-dedup-");
+    const stateDir = path.join(root, ".openclaw");
+    const keyPathA = writeEchoKeyFile(path.join(root, "keys-a"), "echo-key-alpha-1111111111111111111111");
+    const keyPathB = writeEchoKeyFile(path.join(root, "keys-b"), "echo-key-bravo-2222222222222222222222");
+    const dbPath = path.join(stateDir, "agents", "main", "agent", "openclaw-agent.sqlite");
+    const sessionsDir = path.join(stateDir, "agents", "main", "sessions");
+
+    const envWithPin = {
+      type: "message",
+      timestamp: "2026-12-08T14:10:00.000Z",
+      message: { role: "user", content: "My code is 482910" },
+    };
+    const envWithId = {
+      id: "uuid-shared-1",
+      type: "message",
+      timestamp: "2026-12-08T14:10:05.000Z",
+      message: { role: "assistant", content: [{ type: "thinking", thinking: "Step 1" }, { type: "text", text: "Done." }] },
+    };
+
+    const db = createAgentSqliteV43(dbPath);
+    db.prepare("INSERT INTO session_windows (session_id, session_key, created_at, updated_at, channel) VALUES (?, ?, ?, ?, ?)").run(
+      "sess-dedup",
+      "agent:main:telegram:direct:2002",
+      1796740800000,
+      1796740800000,
+      "telegram",
+    );
+    db.prepare("INSERT INTO transcript_events (session_id, seq, event_json, created_at) VALUES (?, 0, ?, ?)").run(
+      "sess-dedup",
+      JSON.stringify(envWithPin),
+      1796740800000,
+    );
+    db.prepare("INSERT INTO transcript_events (session_id, seq, event_json, created_at) VALUES (?, 1, ?, ?)").run(
+      "sess-dedup",
+      JSON.stringify(envWithId),
+      1796740805000,
+    );
+    db.close();
+
+    // Key A vs Key B produce completely different event_ids for the same 6-digit PIN (zero brute-force hash oracle).
+    const runA = await collectRun({ openclawStateDir: stateDir, echoHmacKeyFile: keyPathA });
+    const runB = await collectRun({ openclawStateDir: stateDir, echoHmacKeyFile: keyPathB });
+    const idA = runA.frames.filter((f) => f.type === "event").map((f) => f.event.event_id);
+    const idB = runB.frames.filter((f) => f.type === "event").map((f) => f.event.event_id);
+    expect(idA).toHaveLength(3);
+    expect(idA[0]).not.toBe(idB[0]);
+    expect(idA[0]).not.toContain(crypto.createHash("sha256").update("482910").digest("hex").slice(0, 16));
+
+    // Write identical envelopes + 1 extra envelope into a .jsonl.reset.*.zst archive (shifted line numbers!).
+    writeResetArchiveZst({
+      sessionsDir,
+      fileName: "sess-dedup.jsonl.reset.2026-12-08T14-15-00.000Z.zst",
+      mtimeMs: 1796741700000,
+      envelopes: [
+        { type: "session", id: "hdr-1", sessionKey: "agent:main:telegram:direct:2002", timestamp: "2026-12-08T14:09:59.000Z" },
+        envWithPin,
+        envWithId,
+      ],
+    });
+
+    // Combined live + --include-archives emits 0 duplicates of envWithPin / envWithId!
+    const combined = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPathA,
+      includeArchives: true,
+    });
+    const combinedIds = combined.frames.filter((f) => f.type === "event").map((f) => f.event.event_id);
+    expect(new Set(combinedIds).size).toBe(combinedIds.length);
+    // 3 live events + 1 session header from archive = 4 total (0 duplicates of the 3 live events).
+    expect(combinedIds).toHaveLength(4);
+
+    // Archive-only (after deleting SQLite DB) produces BYTE-IDENTICAL event_ids for envWithPin & envWithId!
+    fs.unlinkSync(dbPath);
+    const archiveOnly = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPathA,
+      includeArchives: true,
+    });
+    const archiveIds = archiveOnly.frames
+      .filter((f) => f.type === "event" && f.event.kind !== "session_event")
+      .map((f) => f.event.event_id);
+    expect(archiveIds).toEqual(idA);
+  });
+
+  it("handles generation bump past 512 envelopes modifying 1 old envelope: 0 unchanged duplicates + 1 revision", async () => {
+    const root = mkTempDir("alphaclaw-td-genbump-");
+    const stateDir = path.join(root, ".openclaw");
+    const keyPath = writeEchoKeyFile(path.join(root, "keys"));
+    const dbPath = path.join(stateDir, "agents", "main", "agent", "openclaw-agent.sqlite");
+
+    const db = createAgentSqliteV43(dbPath);
+    const t0 = 1796740800000;
+    db.prepare("INSERT INTO session_windows (session_id, session_key, created_at, updated_at, channel) VALUES (?, ?, ?, ?, ?)").run(
+      "sess-big",
+      "agent:main:telegram:direct:3003",
+      t0,
+      t0,
+      "telegram",
+    );
+    db.prepare("INSERT INTO transcript_rewrite_watermarks (session_id, generation, updated_at) VALUES (?, 'gen-1', ?)").run(
+      "sess-big",
+      t0,
+    );
+    const ins = db.prepare("INSERT INTO transcript_events (session_id, seq, event_json, created_at) VALUES (?, ?, ?, ?)");
+    for (let i = 0; i < 550; i += 1) {
+      ins.run(
+        "sess-big",
+        i,
+        JSON.stringify({
+          id: "env-" + String(i).padStart(4, "0"),
+          type: "message",
+          timestamp: new Date(t0 + i * 1000).toISOString(),
+          message: { role: "user", content: "Turn number " + i },
+        }),
+        t0 + i * 1000,
+      );
+    }
+
+    // Run 1 captures all 550 envelopes across checkpoints.
+    const run1 = await collectRun({ openclawStateDir: stateDir, echoHmacKeyFile: keyPath });
+    expect(run1.res.ok).toBe(true);
+    const cursors1 = run1.frames.filter((f) => f.type === "session_cursor");
+    expect(cursors1.length).toBeGreaterThanOrEqual(2);
+    expect(cursors1[0].complete_for_session).toBe(false);
+    expect(cursors1[cursors1.length - 1].complete_for_session).toBe(true);
+
+    // Fold recent_envelopes_delta across all checkpoints into ProducerCursorInputV1.
+    const mergedRecent = {};
+    for (const c of cursors1) {
+      Object.assign(mergedRecent, c.recent_envelopes_delta);
+    }
+    expect(Object.keys(mergedRecent)).toHaveLength(550);
+    const lastCursor1 = cursors1[cursors1.length - 1];
+
+    // Bump generation to gen-2 and modify ONLY envelope #5 out of 550!
+    db.prepare("UPDATE transcript_rewrite_watermarks SET generation = 'gen-2', updated_at = ? WHERE session_id = 'sess-big'").run(
+      t0 + 999000,
+    );
+    db.prepare("UPDATE transcript_events SET event_json = ? WHERE session_id = 'sess-big' AND seq = 5").run(
+      JSON.stringify({
+        id: "env-0005",
+        type: "message",
+        timestamp: new Date(t0 + 5000).toISOString(),
+        message: { role: "user", content: "Turn number 5 (edited after rewrite)" },
+      }),
+    );
+    db.close();
+
+    const keyId = run1.frames[0].echo_hmac_key_id;
+    const cursorInput = {
+      protocol: 1,
+      echo_hmac_key_id: keyId,
+      agents: {
+        main: {
+          sessions: {
+            "sess-big": {
+              ["scope_key"]: "agent:main:telegram:direct:3003",
+              generation: lastCursor1.generation,
+              last_transcript_seq: lastCursor1.last_transcript_seq,
+              next_transcript_block_index: 0,
+              last_trajectory_seq: -1,
+              recent_envelopes: mergedRecent,
+            },
+          },
+        },
+      },
+    };
+
+    const run2 = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      cursorJsonText: JSON.stringify(cursorInput),
+    });
+    expect(run2.res.ok).toBe(true);
+    const events2 = run2.frames.filter((f) => f.type === "event").map((f) => f.event);
+    expect(events2).toHaveLength(1);
+    expect(events2[0].base_envelope_id).toBe("env-0005");
+    expect(events2[0].revision).toBe(1);
+    expect(events2[0].text).toBe("Turn number 5 (edited after rewrite)");
+  });
+
+  it("splits a 501-block envelope mid-envelope at block 500 and resumes cleanly at block index 500 (501st block) with 0 duplicates", async () => {
+    const root = mkTempDir("alphaclaw-td-501-");
+    const stateDir = path.join(root, ".openclaw");
+    const keyPath = writeEchoKeyFile(path.join(root, "keys"));
+    const dbPath = path.join(stateDir, "agents", "main", "agent", "openclaw-agent.sqlite");
+
+    const db = createAgentSqliteV43(dbPath);
+    const t0 = 1796740800000;
+    db.prepare("INSERT INTO session_windows (session_id, session_key, created_at, updated_at, channel) VALUES (?, ?, ?, ?, ?)").run(
+      "sess-501",
+      "agent:main:telegram:direct:4004",
+      t0,
+      t0,
+      "telegram",
+    );
+    db.prepare("INSERT INTO transcript_rewrite_watermarks (session_id, generation, updated_at) VALUES (?, 'gen-501', ?)").run(
+      "sess-501",
+      t0,
+    );
+    const blocks = [];
+    for (let i = 0; i < 501; i += 1) {
+      blocks.push({ type: "text", text: "Block item #" + i });
+    }
+    db.prepare("INSERT INTO transcript_events (session_id, seq, event_json, created_at) VALUES (?, 0, ?, ?)").run(
+      "sess-501",
+      JSON.stringify({
+        id: "env-huge",
+        type: "message",
+        timestamp: "2026-12-08T14:20:00.000Z",
+        message: { role: "assistant", content: blocks },
+      }),
+      t0,
+    );
+    db.close();
+
+    // Run 1 stops at 500 events (simulating kill/budget stop right after checkpoint 1).
+    const run1 = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      maxEvents: 500,
+      checkpointMaxEvents: 500,
+    });
+    expect(run1.res.ok).toBe(true);
+    expect(run1.res.budgetExhausted).toBe(true);
+    const events1 = run1.frames.filter((f) => f.type === "event").map((f) => f.event);
+    expect(events1).toHaveLength(500);
+    expect(events1[0].block_index).toBe(0);
+    expect(events1[499].block_index).toBe(499);
+
+    const cp1 = run1.frames.filter((f) => f.type === "session_cursor")[0];
+    expect(cp1.last_transcript_seq).toBe(0);
+    expect(cp1.next_transcript_block_index).toBe(500);
+    expect(cp1.complete_for_session).toBe(false);
+
+    // Run 2 resumes from cp1 -> emits ONLY block_index 500 (the 501st block)!
+    const cursor2 = {
+      protocol: 1,
+      echo_hmac_key_id: run1.frames[0].echo_hmac_key_id,
+      agents: {
+        main: {
+          sessions: {
+            "sess-501": {
+              ["scope_key"]: "agent:main:telegram:direct:4004",
+              generation: cp1.generation,
+              last_transcript_seq: cp1.last_transcript_seq,
+              next_transcript_block_index: cp1.next_transcript_block_index,
+              last_trajectory_seq: -1,
+            },
+          },
+        },
+      },
+    };
+    const run2 = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      cursorJsonText: JSON.stringify(cursor2),
+    });
+    expect(run2.res.ok).toBe(true);
+    const events2 = run2.frames.filter((f) => f.type === "event").map((f) => f.event);
+    expect(events2).toHaveLength(1);
+    expect(events2[0].block_index).toBe(500);
+    expect(events2[0].text).toBe("Block item #500");
+
+    const cp2 = run2.frames.find((f) => f.type === "session_cursor");
+    expect(cp2.next_transcript_block_index).toBe(0);
+    expect(cp2.complete_for_session).toBe(true);
+
+    const allIds = [...events1, ...events2].map((e) => e.event_id);
+    expect(new Set(allIds).size).toBe(501);
+  });
+
+  it("detects trajectory prefix gaps, interior gaps (14d/512 MiB sweep), terminal-group sweeps, and vanished tracked sessions (reset_eviction)", async () => {
+    const root = mkTempDir("alphaclaw-td-gaps-");
+    const stateDir = path.join(root, ".openclaw");
+    const keyPath = writeEchoKeyFile(path.join(root, "keys"));
+    const dbPath = path.join(stateDir, "agents", "main", "agent", "openclaw-agent.sqlite");
+
+    const db = createAgentSqliteV43(dbPath);
+    const t0 = 1796740800000;
+
+    // Session 1: prefix gap (last_trajectory_seq=2, min_seq=6) + interior gap (seqs 6, 7, 12).
+    db.prepare("INSERT INTO session_windows (session_id, session_key, created_at, updated_at, channel) VALUES (?, ?, ?, ?, ?)").run(
+      "sess-gaps",
+      "agent:main:telegram:direct:5001",
+      t0,
+      t0,
+      "telegram",
+    );
+    const insR = db.prepare(
+      "INSERT INTO trajectory_runtime_events (session_id, seq, run_id, event_json, created_at) VALUES (?, ?, ?, ?, ?)",
+    );
+    insR.run("sess-gaps", 6, "r2", JSON.stringify({ type: "step", n: 6 }), t0 + 6000);
+    insR.run("sess-gaps", 7, "r2", JSON.stringify({ type: "step", n: 7 }), t0 + 7000);
+    insR.run("sess-gaps", 12, "r4", JSON.stringify({ type: "step", n: 12 }), t0 + 12000);
+
+    // Session 2: terminal-group sweep (last_trajectory_seq=20, table now empty -> coverage: unknown).
+    db.prepare("INSERT INTO session_windows (session_id, session_key, created_at, updated_at, channel) VALUES (?, ?, ?, ?, ?)").run(
+      "sess-term-sweep",
+      "agent:main:telegram:direct:5002",
+      t0,
+      t0,
+      "telegram",
+    );
+    db.close();
+
+    const keyId = deriveEchoHmacKeyId(Buffer.from("fixture-echo-hmac-key-material-0123456789abcdef"));
+    const cursor = {
+      protocol: 1,
+      echo_hmac_key_id: keyId,
+      agents: {
+        main: {
+          sessions: {
+            "sess-gaps": {
+              ["scope_key"]: "agent:main:telegram:direct:5001",
+              last_transcript_seq: -1,
+              last_trajectory_seq: 2,
+            },
+            "sess-term-sweep": {
+              ["scope_key"]: "agent:main:telegram:direct:5002",
+              last_transcript_seq: -1,
+              last_trajectory_seq: 20,
+            },
+            "sess-vanished": {
+              ["scope_key"]: "agent:main:telegram:direct:5003",
+              last_transcript_seq: 8,
+              last_trajectory_seq: 4,
+            },
+          },
+        },
+      },
+    };
+
+    const { res, frames } = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      cursorJsonText: JSON.stringify(cursor),
+      now: () => t0,
+    });
+    expect(res.ok).toBe(true);
+
+    const gapEvents = frames
+      .filter((f) => f.type === "event" && f.event.kind === "gap_marker")
+      .map((f) => f.event);
+    const cursorsById = new Map(
+      frames.filter((f) => f.type === "session_cursor").map((c) => [c.session_id, c]),
+    );
+
+    // Prefix gap 3..5 and interior gap 8..11 on sess-gaps.
+    const prefixGap = gapEvents.find(
+      (e) => e.session_id === "sess-gaps" && e.gap.reason === "trajectory_prefix_gap",
+    );
+    expect(prefixGap.gap.expected_from_seq).toBe(3);
+    expect(prefixGap.gap.observed_to_seq).toBe(5);
+    const interiorGap = gapEvents.find(
+      (e) => e.session_id === "sess-gaps" && e.gap.reason === "trajectory_interior_gap",
+    );
+    expect(interiorGap.gap.expected_from_seq).toBe(8);
+    expect(interiorGap.gap.observed_to_seq).toBe(11);
+    expect(cursorsById.get("sess-gaps").coverage).toBe("partial");
+    expect(cursorsById.get("sess-gaps").gap_detected).toBe(true);
+
+    // Terminal-group sweep -> coverage: unknown.
+    const termGap = gapEvents.find(
+      (e) => e.session_id === "sess-term-sweep" && e.gap.reason === "trajectory_terminal_sweep",
+    );
+    expect(termGap).toBeTruthy();
+    expect(cursorsById.get("sess-term-sweep").coverage).toBe("unknown");
+
+    // Vanished tracked session -> reset_eviction + coverage: unknown.
+    const evictGap = gapEvents.find(
+      (e) => e.session_id === "sess-vanished" && e.gap.reason === "reset_eviction",
+    );
+    expect(evictGap).toBeTruthy();
+    expect(cursorsById.get("sess-vanished").coverage).toBe("unknown");
+  });
+
+  it("streams .jsonl.{reset,deleted}.*.zst archives in (mtime_ms ASC, filename ASC) order with O(new files) watermark skip", async () => {
+    const root = mkTempDir("alphaclaw-td-zst-");
+    const stateDir = path.join(root, ".openclaw");
+    const keyPath = writeEchoKeyFile(path.join(root, "keys"));
+    const sessionsDir = path.join(stateDir, "agents", "main", "sessions");
+
+    writeResetArchiveZst({
+      sessionsDir,
+      fileName: "sess-b.jsonl.deleted.2026-12-07T12-00-00.000Z.zst",
+      mtimeMs: 1796650000000,
+      envelopes: [
+        { type: "session", id: "sb-0", sessionKey: "agent:main:telegram:direct:7002", timestamp: "2026-12-07T11:59:00.000Z" },
+        { id: "sb-1", type: "message", timestamp: "2026-12-07T11:59:05.000Z", message: { role: "user", content: "Second file by mtime" } },
+      ],
+    });
+    writeResetArchiveZst({
+      sessionsDir,
+      fileName: "sess-a.jsonl.reset.2026-12-07T10-00-00.000Z.zst",
+      mtimeMs: 1796640000000,
+      envelopes: [
+        { type: "session", id: "sa-0", sessionKey: "agent:main:telegram:direct:7001", timestamp: "2026-12-07T09:59:00.000Z" },
+        { id: "sa-1", type: "message", timestamp: "2026-12-07T09:59:05.000Z", message: { role: "user", content: "First file by mtime" } },
+      ],
+    });
+
+    const run1 = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      includeArchives: true,
+    });
+    expect(run1.res.ok).toBe(true);
+    const msgs = run1.frames
+      .filter((f) => f.type === "event" && f.event.kind === "user_message")
+      .map((f) => f.event.text);
+    expect(msgs).toEqual(["First file by mtime", "Second file by mtime"]);
+
+    const archCursor1 = run1.frames.find((f) => f.type === "agent_archive_cursor");
+    expect(archCursor1.files_scanned).toBe(2);
+    expect(archCursor1.files_skipped_before_watermark).toBe(0);
+    expect(archCursor1.archive_watermark.last_archive_file).toBe(
+      "sess-b.jsonl.deleted.2026-12-07T12-00-00.000Z.zst",
+    );
+    expect(archCursor1.archive_watermark.file_complete).toBe(true);
+
+    // Add a 3rd newer archive and rerun with watermark: old 2 skipped in O(1), only new 1 scanned!
+    writeResetArchiveZst({
+      sessionsDir,
+      fileName: "sess-c.jsonl.reset.2026-12-08T01-00-00.000Z.zst",
+      mtimeMs: 1796690000000,
+      envelopes: [
+        { type: "session", id: "sc-0", sessionKey: "agent:main:telegram:direct:7003", timestamp: "2026-12-08T00:59:00.000Z" },
+        { id: "sc-1", type: "message", timestamp: "2026-12-08T00:59:05.000Z", message: { role: "user", content: "Third archive" } },
+      ],
+    });
+
+    const run2 = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      includeArchives: true,
+      cursorJsonText: JSON.stringify({
+        protocol: 1,
+        echo_hmac_key_id: run1.frames[0].echo_hmac_key_id,
+        agents: {
+          main: {
+            archive_watermark: archCursor1.archive_watermark,
+            sessions: {},
+          },
+        },
+      }),
+    });
+    expect(run2.res.ok).toBe(true);
+    const archCursor2 = run2.frames.find((f) => f.type === "agent_archive_cursor");
+    expect(archCursor2.files_scanned).toBe(1);
+    expect(archCursor2.files_skipped_before_watermark).toBe(2);
+    const msgs2 = run2.frames
+      .filter((f) => f.type === "event" && f.event.kind === "user_message")
+      .map((f) => f.event.text);
+    expect(msgs2).toEqual(["Third archive"]);
+  });
+
+  it("runs end-to-end via real bin/alphaclaw.js transcript-delta --cursor-stdin with zero temp files and rejects raw CLI secret flags", () => {
+    const root = mkTempDir("alphaclaw-td-cli-");
+    const stateDir = path.join(root, ".openclaw");
+    const keyPath = writeEchoKeyFile(path.join(root, "keys"));
+    const dbPath = path.join(stateDir, "agents", "main", "agent", "openclaw-agent.sqlite");
+
+    const db = createAgentSqliteV43(dbPath);
+    db.prepare("INSERT INTO session_windows (session_id, session_key, created_at, updated_at, channel) VALUES (?, ?, ?, ?, ?)").run(
+      "sess-cli-1",
+      "agent:main:telegram:direct:9001",
+      1796740800000,
+      1796740800000,
+      "telegram",
+    );
+    db.prepare("INSERT INTO transcript_events (session_id, seq, event_json, created_at) VALUES (?, 0, ?, ?)").run(
+      "sess-cli-1",
+      JSON.stringify({ id: "cli-e1", type: "message", timestamp: "2026-12-08T14:30:00.000Z", message: { role: "user", content: "Hello CLI" } }),
+      1796740800000,
+    );
+    db.close();
+
+    // Raw CLI secret flag MUST be refused with exit 2.
+    const bad = spawnSync(
+      process.execPath,
+      [binPath, "transcript-delta", "--echo-hmac-key=raw-secret-on-argv"],
+      { encoding: "utf8", env: { ...process.env, ALPHACLAW_ROOT_DIR: root } },
+    );
+    expect(bad.status).toBe(2);
+    expect(JSON.parse(bad.stdout.trim()).code).toBe("trace_cli_usage");
+
+    // Valid --cursor-stdin invocation via real bin.
+    const cursorStdin = JSON.stringify({ protocol: 1, host_id: "host-cli-test", agents: {} });
+    const good = spawnSync(
+      process.execPath,
+      [
+        binPath,
+        "transcript-delta",
+        "--root-dir",
+        root,
+        "--cursor-stdin",
+        "--echo-hmac-key-file",
+        keyPath,
+        "--channel",
+        "telegram",
+      ],
+      {
+        input: cursorStdin,
+        encoding: "utf8",
+        env: { ...process.env, ALPHACLAW_ROOT_DIR: root },
+      },
+    );
+    expect(good.status).toBe(0);
+    const lines = good.stdout.trim().split("\n").map((l) => JSON.parse(l));
+    expect(lines[0].type).toBe("producer_hello");
+    expect(lines[0].host_id).toBe("host-cli-test");
+    expect(lines.some((f) => f.type === "event" && f.event.text === "Hello CLI")).toBe(true);
+    expect(lines[lines.length - 1].type).toBe("producer_done");
+  });
+
+  it("handles first rewrite generation (null -> gen-1), post-compaction seq contraction, and zero-row truncation", async () => {
+    const root = mkTempDir("alphaclaw-td-gen-contract-");
+    const stateDir = path.join(root, ".openclaw");
+    const keyPath = writeEchoKeyFile(path.join(root, "keys"));
+    const dbPath = path.join(stateDir, "agents", "main", "agent", "openclaw-agent.sqlite");
+
+    const db = createAgentSqliteV43(dbPath);
+    db.prepare(
+      "INSERT INTO session_windows (session_id, session_key, created_at, updated_at, channel) VALUES (?, ?, ?, ?, ?)",
+    ).run("sess-contract", "agent:main:telegram:direct:7777", 1796740800000, 1796740800000, "telegram");
+    const insertEvent = db.prepare(
+      "INSERT INTO transcript_events (session_id, seq, event_json, created_at) VALUES (?, ?, ?, ?)",
+    );
+    for (let s = 0; s < 4; s += 1) {
+      insertEvent.run(
+        "sess-contract",
+        s,
+        JSON.stringify({
+          id: `ev-${s}`,
+          type: "message",
+          timestamp: `2026-12-08T14:30:0${s}.000Z`,
+          message: { role: "user", content: `Turn ${s}` },
+        }),
+        1796740800000 + s * 1000,
+      );
+    }
+    db.close();
+
+    // Poll 1: no watermark yet (generation = null), reads seq 0..3.
+    const r1 = await collectRun({ openclawStateDir: stateDir, echoHmacKeyFile: keyPath });
+    expect(r1.res.ok).toBe(true);
+    const cur1 = r1.frames.find((f) => f.type === "session_cursor" && f.session_id === "sess-contract");
+    expect(cur1.generation).toBe(null);
+    expect(cur1.last_transcript_seq).toBe(3);
+
+    // First rewrite compacts seq 0..3 down to seq 0..1 (with ev-0 unchanged, ev-1 revised) and sets generation = gen-1.
+    const db2 = new DatabaseSync(dbPath);
+    db2.prepare("DELETE FROM transcript_events WHERE session_id = ?").run("sess-contract");
+    const ins2 = db2.prepare(
+      "INSERT INTO transcript_events (session_id, seq, event_json, created_at) VALUES (?, ?, ?, ?)",
+    );
+    ins2.run(
+      "sess-contract",
+      0,
+      JSON.stringify({
+        id: "ev-0",
+        type: "message",
+        timestamp: "2026-12-08T14:30:00.000Z",
+        message: { role: "user", content: "Turn 0" },
+      }),
+      1796740800000,
+    );
+    ins2.run(
+      "sess-contract",
+      1,
+      JSON.stringify({
+        id: "ev-1",
+        type: "message",
+        timestamp: "2026-12-08T14:30:01.000Z",
+        message: { role: "user", content: "Turn 1 revised after compaction" },
+      }),
+      1796740801000,
+    );
+    db2.prepare(
+      "INSERT INTO transcript_rewrite_watermarks (session_id, generation, updated_at) VALUES (?, ?, ?)",
+    ).run("sess-contract", "gen-1", 1796740900000);
+    db2.close();
+
+    const r2 = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      cursorJsonText: JSON.stringify({
+        protocol: 1,
+        echo_hmac_key_id: r1.res.echoHmacKeyId,
+        agents: {
+          main: {
+            sessions: {
+              "sess-contract": {
+                ["scope_key"]: cur1.scope_key,
+                generation: cur1.generation,
+                last_transcript_seq: cur1.last_transcript_seq,
+                next_transcript_block_index: cur1.next_transcript_block_index,
+                last_trajectory_seq: cur1.last_trajectory_seq,
+                recent_envelopes: cur1.recent_envelopes_delta,
+                echo_digests: cur1.echo_digests_delta,
+              },
+            },
+          },
+        },
+      }),
+    });
+    expect(r2.res.ok).toBe(true);
+    const evs2 = r2.frames.filter((f) => f.type === "event");
+    // ev-0 is deduped (0 duplicates); ev-1 is emitted with revision 1.
+    expect(evs2).toHaveLength(1);
+    expect(evs2[0].event.text).toBe("Turn 1 revised after compaction");
+    expect(evs2[0].event.revision).toBe(1);
+    const cur2 = r2.frames.find((f) => f.type === "session_cursor" && f.session_id === "sess-contract");
+    expect(cur2.generation).toBe("gen-1");
+    // High-water mark contracted cleanly to 1 (not stuck at 3!).
+    expect(cur2.last_transcript_seq).toBe(1);
+
+    // Poll 3: new seq 2 arrives cleanly with ZERO false gaps.
+    const db3 = new DatabaseSync(dbPath);
+    db3.prepare(
+      "INSERT INTO transcript_events (session_id, seq, event_json, created_at) VALUES (?, ?, ?, ?)",
+    ).run(
+      "sess-contract",
+      2,
+      JSON.stringify({
+        id: "ev-2-new",
+        type: "message",
+        timestamp: "2026-12-08T14:32:00.000Z",
+        message: { role: "user", content: "Post-compaction turn" },
+      }),
+      1796740920000,
+    );
+    db3.close();
+
+    const mergedRecent = { ...cur1.recent_envelopes_delta, ...cur2.recent_envelopes_delta };
+    const r3 = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      cursorJsonText: JSON.stringify({
+        protocol: 1,
+        echo_hmac_key_id: r1.res.echoHmacKeyId,
+        agents: {
+          main: {
+            sessions: {
+              "sess-contract": {
+                ["scope_key"]: cur2.scope_key,
+                generation: cur2.generation,
+                last_transcript_seq: cur2.last_transcript_seq,
+                next_transcript_block_index: cur2.next_transcript_block_index,
+                last_trajectory_seq: cur2.last_trajectory_seq,
+                recent_envelopes: mergedRecent,
+                echo_digests: cur1.echo_digests_delta,
+              },
+            },
+          },
+        },
+      }),
+    });
+    expect(r3.res.ok).toBe(true);
+    const evs3 = r3.frames.filter((f) => f.type === "event");
+    expect(evs3).toHaveLength(1);
+    expect(evs3[0].event.text).toBe("Post-compaction turn");
+    expect(evs3[0].event.kind).toBe("user_message");
+
+    // Poll 4: rows deleted to 0 WITHOUT generation change -> unobserved_window gap + coverage unknown.
+    const db4 = new DatabaseSync(dbPath);
+    db4.prepare("DELETE FROM transcript_events WHERE session_id = ?").run("sess-contract");
+    db4.close();
+
+    const cur3 = r3.frames.find((f) => f.type === "session_cursor" && f.session_id === "sess-contract");
+    const r4 = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      cursorJsonText: JSON.stringify({
+        protocol: 1,
+        echo_hmac_key_id: r1.res.echoHmacKeyId,
+        agents: {
+          main: {
+            sessions: {
+              "sess-contract": {
+                ["scope_key"]: cur3.scope_key,
+                generation: cur3.generation,
+                last_transcript_seq: cur3.last_transcript_seq,
+                next_transcript_block_index: cur3.next_transcript_block_index,
+                last_trajectory_seq: cur3.last_trajectory_seq,
+                recent_envelopes: mergedRecent,
+                echo_digests: cur1.echo_digests_delta,
+              },
+            },
+          },
+        },
+      }),
+    });
+    expect(r4.res.ok).toBe(true);
+    const gap4 = r4.frames.find((f) => f.type === "event" && f.event.kind === "gap_marker");
+    expect(gap4).toBeTruthy();
+    expect(gap4.event.gap.reason).toBe("unobserved_window");
+    const cur4 = r4.frames.find((f) => f.type === "session_cursor" && f.session_id === "sess-contract");
+    expect(cur4.coverage).toBe("unknown");
+  });
+});

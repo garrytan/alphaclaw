@@ -24,6 +24,7 @@ const kCases = {
   "guest-notes": { argv: ["guest-notes", "sweep", "--json"], loadsEnv: true },
   "openclaw-package check": { argv: ["openclaw-package", "check", "--json"], loadsEnv: false },
   bobochang: { argv: ["bobochang", "status", "--json"], loadsEnv: false },
+  "transcript-delta": { argv: ["transcript-delta", "--json"], loadsEnv: false },
 };
 
 const readHelpJsonVerbs = (helpText) => {

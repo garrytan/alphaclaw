@@ -1,0 +1,306 @@
+const crypto = require("node:crypto");
+const {
+  isSensitiveTraceKey,
+  kPluralTokenCountWords,
+  kSettingSuffixes,
+} = require("../../../lib/server/transcript-delta/sensitive-key");
+const {
+  EchoSet,
+  TraceRedactionError,
+  planRedaction,
+  redactStructuredValue,
+  applyBlockSizeCap,
+  assertNoLeakedSecrets,
+} = require("../../../lib/server/transcript-delta/redact");
+
+const testKeyBytes = crypto.createHash("sha256").update("unit-test-echo-key-v1").digest();
+
+describe("transcript-delta dedicated isSensitiveTraceKey (Section 7.1)", () => {
+  it("flags explicit secret words and qualified *_key names", () => {
+    const sensitive = [
+      "db_password",
+      "password",
+      "passwd",
+      "pwd",
+      "passphrase",
+      "secret",
+      "client_secret",
+      "bot_token",
+      "access_token",
+      "refresh_token",
+      "id_token",
+      "cache_token",
+      "read_token",
+      "token_input",
+      "input_secret",
+      "max_password",
+      "cache_api_key",
+      "credentials",
+      "credential",
+      "authorization",
+      "bearer",
+      "cookie",
+      "cookies",
+      "set_cookie",
+      "set-cookie",
+      "pin",
+      "user_pin",
+      "otp",
+      "passcode",
+      "x_api_key",
+      "x-api-key",
+      "apikey",
+      "apikeys",
+      "openai_api_key",
+      "apiKey",
+      "private_key",
+      "privateKey",
+      "access_key",
+      "signing_key",
+      "encryption_key",
+      "master_key",
+      "auth_key",
+      "client_key",
+      "hmac_key",
+      "ssh_key",
+    ];
+    for (const k of sensitive) {
+      expect(isSensitiveTraceKey(k), `expected sensitive: ${k}`).toBe(true);
+    }
+  });
+
+  it("never scrubs bare key, routing keys, count/setting prefixes/suffixes, or token stats", () => {
+    const safe = [
+      "key",
+      "keys",
+      "sessionKey",
+      "session_key",
+      "conversation_key",
+      "scope_key",
+      "idempotency_key",
+      "cache_key",
+      "sort_key",
+      "primary_key",
+      "public_key",
+      "api_key_id",
+      "echo_hmac_key_id",
+      "encryption_key_id",
+      "token_type",
+      "token_kind",
+      "token_name",
+      "token_length",
+      "token_id",
+      "token_count",
+      "token_limit",
+      "password_min_length",
+      "password_length",
+      "input_tokens",
+      "output_tokens",
+      "total_tokens",
+      "max_tokens",
+      "min_tokens",
+      "cache_read_tokens",
+      "cache_write_tokens",
+      "cache_read_input_tokens",
+      "cache_creation_input_tokens",
+      "cached_tokens",
+      "prompt_tokens",
+      "completion_tokens",
+      "promptTokenCount",
+      "tokens_used",
+      "tokens_remaining",
+      "reasoning_tokens",
+      "thinking_tokens",
+      "pinned",
+      "pinned_at",
+    ];
+    for (const k of safe) {
+      expect(isSensitiveTraceKey(k), `expected safe: ${k}`).toBe(false);
+    }
+    expect(kPluralTokenCountWords.has("input")).toBe(true);
+    expect(kSettingSuffixes.has("type")).toBe(true);
+  });
+});
+
+describe("transcript-delta structured redaction, schema safety, depth cap & echo set", () => {
+  it("redacts sensitive fields while keeping safe metadata untouched", () => {
+    const echoSet = new EchoSet({ keyBytes: testKeyBytes });
+    const input = {
+      db_password: "mySecret's123",
+      ["cookie"]: ["sid", "abc123456789xyz"].join("="),
+      ["set_cookie"]: ["session", "def987654321"].join("="),
+      pin: 482910,
+      otp: "918273",
+      ["openai_api_key"]: ["sk", "proj", "fake1234567890abcdef"].join("-"),
+      passphrase: "my secret passphrase",
+      key: "Enter",
+      ["sessionKey"]: ["agent", "main", "telegram", "group", "-100123", "topic", "42"].join(":"),
+      conversation_key: "sess-example-001",
+      cache_key: "cache:v1:alice-example",
+      token_type: "Bearer",
+      password_min_length: 12,
+      input_tokens: 1520,
+      output_tokens: 340,
+      token_count: 1860,
+    };
+
+    const res = redactStructuredValue(input, { echoSet });
+    expect(res.redacted).toBe(true);
+    expect(res.value.db_password).toBe("[REDACTED:key]");
+    expect(res.value.cookie).toBe("[REDACTED:key]");
+    expect(res.value.set_cookie).toBe("[REDACTED:key]");
+    expect(res.value.pin).toBe("[REDACTED:key]");
+    expect(res.value.otp).toBe("[REDACTED:key]");
+    expect(res.value.openai_api_key).toBe("[REDACTED:key]");
+    expect(res.value.passphrase).toBe("[REDACTED:key]");
+
+    // Non-sensitive keys stay verbatim.
+    expect(res.value.key).toBe("Enter");
+    expect(res.value.sessionKey).toBe("agent:main:telegram:group:-100123:topic:42");
+    expect(res.value.conversation_key).toBe("sess-example-001");
+    expect(res.value.cache_key).toBe("cache:v1:alice-example");
+    expect(res.value.token_type).toBe("Bearer");
+    expect(res.value.password_min_length).toBe(12);
+    expect(res.value.input_tokens).toBe(1520);
+    expect(res.value.output_tokens).toBe(340);
+    expect(res.value.token_count).toBe(1860);
+
+    // Later unlabeled echoes of apostrophe secret, PIN, and multiword passphrase are caught.
+    const echo1 = planRedaction("Logged in using mySecret's123.", { echoSet });
+    expect(echo1.text).not.toContain("mySecret's123");
+    expect(echo1.text).toContain("[REDACTED:echo]");
+
+    const echo2 = planRedaction("The vault uses my secret passphrase for backup.", { echoSet });
+    expect(echo2.text).not.toContain("my secret passphrase");
+    expect(echo2.text).toContain("[REDACTED:echo]");
+
+    const echo3 = planRedaction("Entered code 482910 at prompt.", { echoSet });
+    expect(echo3.text).not.toContain("482910");
+
+    // Non-secrets like Enter, Bearer, sessionKey were NEVER harvested into echoSet.
+    const safeCheck = planRedaction("Press Enter with Bearer and agent:main:telegram:group:-100123:topic:42", {
+      echoSet,
+    });
+    expect(safeCheck.text).toBe("Press Enter with Bearer and agent:main:telegram:group:-100123:topic:42");
+  });
+
+  it("inspects JSON-Schema default/example/enum for secrets without poisoning echo set with schema words", () => {
+    const echoSet = new EchoSet({ keyBytes: testKeyBytes });
+    const schema = {
+      type: "object",
+      properties: {
+        db_password: {
+          type: "string",
+          description: "Database password",
+          default: "hunter2",
+          example: "ExamplePass99!",
+          enum: ["hunter2", "BackupSecret88!"],
+        },
+        endpoint: {
+          type: "string",
+          default: "https://" + "alice:" + "topsecretpw@" + "db.acme-example.internal/app",
+        },
+        mode: {
+          type: "string",
+          default: "standard",
+        },
+      },
+    };
+
+    const res = redactStructuredValue(schema, { echoSet });
+    expect(res.value.type).toBe("object");
+    expect(res.value.properties.db_password.type).toBe("string");
+    expect(res.value.properties.db_password.default).toBe("[REDACTED:key]");
+    expect(res.value.properties.db_password.example).toBe("[REDACTED:key]");
+    expect(res.value.properties.db_password.enum).toEqual(["[REDACTED:key]", "[REDACTED:key]"]);
+    expect(res.value.properties.endpoint.default).not.toContain("topsecretpw");
+    expect(res.value.properties.mode.default).toBe("standard");
+
+    // Schema vocabulary ("string", "object") must NOT poison echo set.
+    const later = planRedaction("Expected a string or object with hunter2 inside.", { echoSet });
+    expect(later.text).toContain("string");
+    expect(later.text).toContain("object");
+    expect(later.text).not.toContain("hunter2");
+  });
+
+  it("handles inline query params, PASS=SECRET;, dangling labels, and delimiter-split echoes", () => {
+    const echoSet = new EchoSet({ keyBytes: testKeyBytes });
+    const q = planRedaction("GET https://api.acme-example.test/v1?key=SECRET9988&x=1", { echoSet });
+    expect(q.text).toBe("GET https://api.acme-example.test/v1?key=[REDACTED:secret]&x=1");
+
+    const envLine = planRedaction("PASS=MyCmdSecret77; echo done", { echoSet });
+    expect(envLine.text).not.toContain("MyCmdSecret77");
+    expect(envLine.text).toContain("echo done");
+
+    // Unlabeled echo inside query param and semicolon delimiter.
+    const later = planRedaction("curl https://other.test/?foo=SECRET9988&bar=MyCmdSecret77;", { echoSet });
+    expect(later.text).not.toContain("SECRET9988");
+    expect(later.text).not.toContain("MyCmdSecret77");
+
+    // Dangling label across two consecutive events.
+    const turn1 = planRedaction("Please store my password:", { echoSet });
+    expect(turn1.trailingDanglingLabel).toBe("password");
+    const turn2 = planRedaction("hunter2", { echoSet, leadingDangling: turn1.trailingDanglingLabel });
+    expect(turn2.text).toBe("[REDACTED:labeled]");
+    const turn3 = planRedaction("Confirming hunter2 works.", { echoSet });
+    expect(turn3.text).not.toContain("hunter2");
+  });
+
+  it("uses iterative traversal: scrubs depth-35 PIN and omits depth-130 fail-closed", () => {
+    const echoSet = new EchoSet({ keyBytes: testKeyBytes });
+
+    // Build depth-35 object containing numeric pin: 482910.
+    let deep35 = { pin: 482910, note: "safe" };
+    for (let i = 0; i < 35; i += 1) deep35 = { child: deep35 };
+    const r35 = redactStructuredValue(deep35, { echoSet });
+    expect(r35.depthTruncated).toBe(false);
+    let cur = r35.value;
+    for (let i = 0; i < 35; i += 1) cur = cur.child;
+    expect(cur.pin).toBe("[REDACTED:key]");
+    expect(cur.note).toBe("safe");
+
+    // Build depth-130 object exceeding 128-depth cap.
+    let deep130 = { pin: 999888 };
+    for (let i = 0; i < 130; i += 1) deep130 = { child: deep130 };
+    const r130 = redactStructuredValue(deep130, { echoSet });
+    expect(r130.depthTruncated).toBe(true);
+    const serialized = JSON.stringify(r130.value);
+    expect(serialized).toContain("<OMITTED:depth_limit_exceeded>");
+    expect(serialized).not.toContain("999888");
+  });
+
+  it("flags echo_capacity_overflow on the 513th distinct secret in a session", () => {
+    const echoSet = new EchoSet({ keyBytes: testKeyBytes });
+    for (let i = 0; i < 512; i += 1) {
+      echoSet.harvest("UniqueSecretVal_" + String(i).padStart(4, "0"), { isLabeledOrVendor: true });
+    }
+    expect(echoSet.overflow).toBe(false);
+    expect(echoSet.size).toBe(512);
+
+    echoSet.harvest("UniqueSecretVal_0512", { isLabeledOrVendor: true });
+    expect(echoSet.overflow).toBe(true);
+    expect(echoSet.size).toBe(512);
+    expect(echoSet.drainDelta()).toHaveLength(513);
+    expect(echoSet.drainDelta()).toEqual([]);
+  });
+
+  it("applies 256 KiB cap AFTER redaction and fails closed on post-serialization leak assertion", () => {
+    const echoSet = new EchoSet({ keyBytes: testKeyBytes });
+    echoSet.harvest("SuperSecretHarvestedValue99", { isLabeledOrVendor: true });
+
+    const big = "a".repeat(300 * 1024);
+    const capped = applyBlockSizeCap({ text: big, truncated: false }, 256 * 1024);
+    expect(capped.truncated).toBe(true);
+    expect(Buffer.byteLength(capped.text, "utf8")).toBeLessThan(257 * 1024);
+
+    expect(() =>
+      assertNoLeakedSecrets('{"text":"ok sk-proj-abc1234567890xyz"}', { echoSet }),
+    ).toThrow(TraceRedactionError);
+    expect(() =>
+      assertNoLeakedSecrets('{"text":"SuperSecretHarvestedValue99"}', { echoSet }),
+    ).toThrow(TraceRedactionError);
+    expect(() =>
+      assertNoLeakedSecrets('{"text":"clean redacted text"}', { echoSet }),
+    ).not.toThrow();
+  });
+});

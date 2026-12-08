@@ -1,0 +1,194 @@
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const express = require("express");
+const request = require("supertest");
+const { classifyKeyRead, classifyAnchor } = require("../../../lib/plugin/relay-guard/confirm");
+const { registerBrowseRoutes } = require("../../../lib/server/routes/browse");
+const {
+  isTraceStateBrowsePath,
+  isSecretBearingBrowsePath,
+  isDeniedBrowseMutationPath,
+} = require("../../../lib/server/routes/browse/path-utils");
+const {
+  kDeploymentOnlyEnvKeys,
+  kDeploymentSecretEnvKeys,
+} = require("../../../lib/server/deployment-only-env");
+
+const mkTempDir = (prefix) => fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+
+describe("trace-state & .echo-hmac-key security guards (relay-guard + /api/browse)", () => {
+  const dirsToClean = [];
+  const savedEnv = {};
+
+  beforeEach(() => {
+    for (const k of ["GBRAIN_HOME", "GBRAIN_TRACE_STATE_DIR", "GBRAIN_TRACE_ECHO_HMAC_KEY_PATH"]) {
+      savedEnv[k] = process.env[k];
+    }
+  });
+
+  afterEach(() => {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    while (dirsToClean.length) {
+      fs.rmSync(dirsToClean.pop(), { recursive: true, force: true });
+    }
+  });
+
+  it("registers GBRAIN_TRACE_STATE_DIR, GBRAIN_TRACE_ECHO_HMAC_KEY_PATH, and GBRAIN_TRACE_KEY as deployment-only", () => {
+    expect(kDeploymentOnlyEnvKeys).toContain("GBRAIN_TRACE_STATE_DIR");
+    expect(kDeploymentOnlyEnvKeys).toContain("GBRAIN_TRACE_ECHO_HMAC_KEY_PATH");
+    expect(kDeploymentOnlyEnvKeys).toContain("GBRAIN_TRACE_KEY");
+    expect(kDeploymentSecretEnvKeys).toContain("GBRAIN_TRACE_KEY");
+  });
+
+  it("blocks delegate reads and writes on .echo-hmac-key, .trace-key, and trace-state/ in relay-guard", () => {
+    const rootDir = mkTempDir("alphaclaw-trace-guard-root-");
+    const traceStateDir = mkTempDir("alphaclaw-trace-state-");
+    const gbrainHome = mkTempDir("alphaclaw-trace-gbrain-");
+    dirsToClean.push(rootDir, traceStateDir, gbrainHome);
+
+    fs.mkdirSync(path.join(gbrainHome, ".gbrain", "trace-state"), { recursive: true });
+    fs.writeFileSync(path.join(traceStateDir, ".echo-hmac-key"), "k".repeat(32), { mode: 0o600 });
+    fs.writeFileSync(path.join(traceStateDir, ".trace-key"), "t".repeat(32), { mode: 0o600 });
+    fs.writeFileSync(
+      path.join(gbrainHome, ".gbrain", "trace-state", ".echo-hmac-key"),
+      "k".repeat(32),
+      { mode: 0o600 },
+    );
+
+    process.env.GBRAIN_HOME = gbrainHome;
+    process.env.GBRAIN_TRACE_STATE_DIR = traceStateDir;
+    process.env.GBRAIN_TRACE_ECHO_HMAC_KEY_PATH = path.join(traceStateDir, ".echo-hmac-key");
+
+    const readCases = [
+      ["read .echo-hmac-key in GBRAIN_TRACE_STATE_DIR", "read", { file_path: path.join(traceStateDir, ".echo-hmac-key") }],
+      ["read .trace-key in GBRAIN_TRACE_STATE_DIR", "read", { file_path: path.join(traceStateDir, ".trace-key") }],
+      ["read trace-state under GBRAIN_HOME", "read", { file_path: path.join(gbrainHome, ".gbrain", "trace-state", ".echo-hmac-key") }],
+      ["read arbitrary trace-state path", "read", { file_path: path.join(rootDir, "custom", "trace-state", "enroll.json") }],
+      ["exec cat .echo-hmac-key via env", "exec", { command: "cat $GBRAIN_TRACE_ECHO_HMAC_KEY_PATH" }],
+      ["exec cat trace-state via env", "exec", { command: "cat $GBRAIN_TRACE_STATE_DIR/.echo-hmac-key" }],
+      ["exec cat trace-state under .gbrain", "exec", { command: "cat ~/.gbrain/trace-state/enrollments/fp.json" }],
+      ["exec grep .trace-key", "exec", { command: "grep . /srv/data/.trace-key" }],
+    ];
+
+    for (const [label, toolName, params] of readCases) {
+      const hit = classifyKeyRead({ toolName, params, rootDir, agentId: "main" });
+      expect(hit, `classifyKeyRead must block: ${label}`).toBeTruthy();
+    }
+
+    const writeCases = [
+      ["write .echo-hmac-key", "write", { file_path: path.join(traceStateDir, ".echo-hmac-key"), content: "tampered" }],
+      ["write .trace-key", "write", { file_path: path.join(traceStateDir, ".trace-key"), content: "tampered" }],
+      ["write inside trace-state dir", "write", { file_path: path.join(gbrainHome, ".gbrain", "trace-state", "enroll.json"), content: "{}" }],
+      ["exec rm .echo-hmac-key", "exec", { command: `rm -f "${path.join(traceStateDir, ".echo-hmac-key")}"` }],
+      ["exec overwrite GBRAIN_TRACE_STATE_DIR env", "exec", { command: "GBRAIN_TRACE_STATE_DIR=/tmp/x echo hi" }],
+      ["exec overwrite GBRAIN_TRACE_ECHO_HMAC_KEY_PATH env", "exec", { command: "export GBRAIN_TRACE_ECHO_HMAC_KEY_PATH=/tmp/k" }],
+    ];
+
+    for (const [label, toolName, params] of writeCases) {
+      const hit = classifyAnchor({ toolName, params, rootDir, agentId: "main" });
+      expect(hit, `classifyAnchor must block: ${label}`).toBeTruthy();
+    }
+  });
+
+  it("blocks /api/browse read, download, write, move, and delete on .echo-hmac-key, trace-state/, and enclosing dirs", async () => {
+    const browseRoot = mkTempDir("alphaclaw-browse-trace-");
+    dirsToClean.push(browseRoot);
+
+    fs.mkdirSync(path.join(browseRoot, "trace-state", "enrollments"), { recursive: true });
+    fs.writeFileSync(path.join(browseRoot, "trace-state", ".echo-hmac-key"), "secret-hmac-key-bytes");
+    fs.writeFileSync(path.join(browseRoot, "trace-state", ".trace-key"), "secret-trace-key-bytes");
+    fs.writeFileSync(path.join(browseRoot, "trace-state", "enrollments", "host.json"), '{"enrolled":true}');
+
+    fs.mkdirSync(path.join(browseRoot, "custom-holder", "trace-state"), { recursive: true });
+    fs.writeFileSync(path.join(browseRoot, "custom-holder", "trace-state", "cursor.json"), "{}");
+    fs.mkdirSync(path.join(browseRoot, "key-holder"), { recursive: true });
+    fs.writeFileSync(path.join(browseRoot, "key-holder", ".echo-hmac-key"), "key-bytes");
+
+    for (const rel of [
+      "trace-state",
+      "trace-state/.echo-hmac-key",
+      "trace-state/.trace-key",
+      "trace-state/enrollments/host.json",
+      "custom-holder/trace-state/cursor.json",
+      "key-holder/.echo-hmac-key",
+    ]) {
+      expect(isTraceStateBrowsePath(rel), rel).toBe(true);
+      expect(isSecretBearingBrowsePath(rel), rel).toBe(true);
+      expect(isDeniedBrowseMutationPath(rel), rel).toBe(true);
+    }
+
+    const makeApp = (asAgent) => {
+      const app = express();
+      app.use(express.json());
+      if (asAgent) {
+        app.use((req, _res, next) => {
+          req.alphaclawActor = { type: "agent" };
+          next();
+        });
+      }
+      registerBrowseRoutes({ app, fs, kRootDir: browseRoot });
+      return app;
+    };
+
+    for (const [label, app] of [
+      ["agent", makeApp(true)],
+      ["direct", makeApp(false)],
+    ]) {
+      for (const file of [
+        "trace-state/.echo-hmac-key",
+        "trace-state/.trace-key",
+        "trace-state/enrollments/host.json",
+        "key-holder/.echo-hmac-key",
+      ]) {
+        const readRes = await request(app).get("/api/browse/read").query({ path: file });
+        expect(readRes.status, `${label} read ${file}`).toBe(403);
+
+        const dlRes = await request(app).get("/api/browse/download").query({ path: file });
+        expect(dlRes.status, `${label} download ${file}`).toBe(403);
+
+        const writeRes = await request(app)
+          .put("/api/browse/write")
+          .send({ path: file, content: "overwritten" });
+        expect(writeRes.status, `${label} write ${file}`).toBe(403);
+
+        const delRes = await request(app).delete("/api/browse/delete").send({ path: file });
+        expect(delRes.status, `${label} delete ${file}`).toBe(403);
+
+        const moveRes = await request(app)
+          .post("/api/browse/move")
+          .send({ from: file, to: "exfiltrated.txt" });
+        expect(moveRes.status, `${label} move ${file}`).toBe(403);
+      }
+
+      // Enclosing directories carrying trace-state/ or .echo-hmac-key cannot be moved or deleted.
+      for (const dir of ["trace-state", "custom-holder", "key-holder"]) {
+        const delDir = await request(app).delete("/api/browse/delete").send({ path: dir });
+        expect(delDir.status, `${label} delete dir ${dir}`).toBe(403);
+
+        const moveDir = await request(app)
+          .post("/api/browse/move")
+          .send({ from: dir, to: `${dir}-moved` });
+        expect(moveDir.status, `${label} move dir ${dir}`).toBe(403);
+      }
+    }
+
+    // Confirm nothing was modified or deleted.
+    expect(fs.readFileSync(path.join(browseRoot, "trace-state", ".echo-hmac-key"), "utf8")).toBe(
+      "secret-hmac-key-bytes",
+    );
+    expect(fs.existsSync(path.join(browseRoot, "custom-holder", "trace-state", "cursor.json"))).toBe(
+      true,
+    );
+  });
+
+  it("strips GBRAIN_TRACE_STATE_DIR, GBRAIN_TRACE_ECHO_HMAC_KEY_PATH, and GBRAIN_TRACE_KEY from gateway child env", () => {
+    const { isDeniedGatewayEnvKey } = require("../../../lib/server/gateway-env-deny");
+    expect(isDeniedGatewayEnvKey("GBRAIN_TRACE_STATE_DIR")).toBe(true);
+    expect(isDeniedGatewayEnvKey("GBRAIN_TRACE_ECHO_HMAC_KEY_PATH")).toBe(true);
+    expect(isDeniedGatewayEnvKey("GBRAIN_TRACE_KEY")).toBe(true);
+  });
+});
