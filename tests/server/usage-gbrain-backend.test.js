@@ -37,6 +37,9 @@ const {
   reconcileExistingUsageTrackerRuntimeConfig,
 } = require("../../lib/server/usage-tracker-config");
 const { registerUsageRoutes } = require("../../lib/server/routes/usage");
+const { registerBrowseRoutes } = require("../../lib/server/routes/browse");
+const { createGbrainRunner } = require("../../lib/server/relay/brain-archive/gbrain");
+const { EventEmitter } = require("events");
 const { createPlugin } = require("../../lib/plugin/usage-tracker");
 const { createBoundedSpool } = require("../../lib/plugin/usage-tracker/spool");
 const {
@@ -1230,6 +1233,8 @@ process.stdout.write(JSON.stringify({
       { ok: true, contract_version: "v1", summary: { totals: {}, daily: [] } },
       { ok: true, contract_version: "v1", summary: { totals: { turnCount: 1, totalTokens: 100 }, daily: [] } },
       { ok: true, contract_version: "v1", summary: { totals: {}, daily: "bad" } },
+      { ok: true, contract_version: "v1", summary: { totals: { turnCount: 1, totalTokens: 100, totalCost: 0.1 }, daily: [null] } },
+      { ok: true, contract_version: "v1", summary: { totals: { turnCount: 1, totalTokens: 100, totalCost: 0.1 }, daily: [{ date: "2026-12-08", models: [null] }] } },
     ];
     for (const payload of malformedPayloads) {
       let bad = true;
@@ -1840,5 +1845,305 @@ process.stdout.write(JSON.stringify({ ok: true, contract_version: "v1", pad: "x"
       httpStatus: 503,
       retryable: false,
     });
+  });
+
+  it("preserves deriveToolSuccess parity across ok:false, string error, isError, details.status, and details.error", () => {
+    const rootDir = mkTempDir("alphaclaw-tool-success-");
+    const plugin = createPlugin({ rootDirOverride: rootDir, now: () => 1796688800000 });
+    const handlers = {};
+    plugin.register({
+      pluginConfig: { backend: "local" },
+      logger: { info: () => {}, error: () => {} },
+      on: (n, fn) => {
+        handlers[n] = fn;
+      },
+    });
+
+    const cases = [
+      [{ toolName: "t1", error: "top-level" }, 0],
+      [{ toolName: "t2", message: { isError: true } }, 0],
+      [{ toolName: "t3", message: { ok: false } }, 0],
+      [{ toolName: "t4", message: { error: "tool failed" } }, 0],
+      [{ toolName: "t5", message: { details: { status: "error" } } }, 0],
+      [{ toolName: "t6", message: { details: { error: "detail boom" } } }, 0],
+      [{ toolName: "t7", message: { ok: true, content: [] } }, 1],
+    ];
+    for (const [ev] of cases) {
+      handlers.tool_result_persist(ev, { sessionKey: "agent:main:web:1", sessionId: "s-ts" });
+    }
+    plugin.close();
+
+    const db = new DatabaseSync(path.join(rootDir, "db", "usage.db"), { readOnly: true });
+    const rows = db.prepare("SELECT tool_name, success FROM tool_events ORDER BY id ASC").all();
+    db.close();
+    expect(rows.map((r) => [r.tool_name, r.success])).toEqual(
+      cases.map(([ev, expected]) => [ev.toolName, expected]),
+    );
+  });
+
+  it("blocks /api/browse move and delete on enclosing custom directories holding usage.sqlite* or usage-spool/", async () => {
+    const browseRoot = mkTempDir("alphaclaw-browse-enclosing-");
+    const customGbrain = path.join(browseRoot, "custom-home", ".gbrain");
+    fs.mkdirSync(customGbrain, { recursive: true });
+    fs.writeFileSync(path.join(customGbrain, "usage.sqlite"), "ledger");
+    const customSpool = path.join(browseRoot, "custom-spool-parent", "usage-spool", "openclaw");
+    fs.mkdirSync(customSpool, { recursive: true });
+    fs.writeFileSync(path.join(customSpool, "pending.jsonl"), "{}\n");
+
+    const app = express();
+    app.use(express.json());
+    registerBrowseRoutes({ app, fs, kRootDir: browseRoot });
+
+    for (const dirName of ["custom-home", "custom-spool-parent"]) {
+      const delRes = await request(app).delete("/api/browse/delete").send({ path: dirName });
+      expect(delRes.status, `delete ${dirName}`).toBe(403);
+      const moveRes = await request(app)
+        .post("/api/browse/move")
+        .send({ from: dirName, to: `${dirName}-moved` });
+      expect(moveRes.status, `move ${dirName}`).toBe(403);
+    }
+    expect(fs.existsSync(path.join(customGbrain, "usage.sqlite"))).toBe(true);
+    expect(fs.existsSync(path.join(customSpool, "pending.jsonl"))).toBe(true);
+  });
+
+  it("resets oldest_timestamp_ms after empty drain and names rotated segments with rotation time so fresh records keep 7d retention", () => {
+    const dir = mkTempDir("alphaclaw-seg-rot-ts-");
+    const spoolDir = path.join(dir, "spool");
+    const dayMs = 24 * 60 * 60 * 1000;
+    let clock = 1796688000000;
+    const spool = createBoundedSpool({
+      spoolDir,
+      maxBytes: 16384,
+      segmentMaxBytes: 512,
+      maxAgeDays: 7,
+      now: () => clock,
+    });
+
+    // Day 0 write + consumer drains pending.jsonl away.
+    spool.appendRecords([{ contract_version: "v1", record_type: "usage_event", event_id: "d0", timestamp_ms: clock, pad: "a".repeat(200) }]);
+    fs.rmSync(path.join(spoolDir, "pending.jsonl"));
+
+    // Day 5 writes trigger rotation: segment must get Day 5 rotation ts (not stale Day 0 ts).
+    clock += 5 * dayMs;
+    const day5 = clock;
+    spool.appendRecords([{ contract_version: "v1", record_type: "usage_event", event_id: "d5-1", timestamp_ms: day5, pad: "b".repeat(350) }]);
+    spool.appendRecords([{ contract_version: "v1", record_type: "usage_event", event_id: "d5-2", timestamp_ms: day5 + 1000, pad: "c".repeat(350) }]);
+    const segs = spool.listSegmentFiles();
+    expect(segs.length).toBeGreaterThan(0);
+    expect(segs[0].ts).toBeGreaterThanOrEqual(day5);
+
+    // On day 7.1, the day-5 records (only 2.1 days old) MUST survive pruning.
+    clock += Math.floor(2.1 * dayMs);
+    spool.prune();
+    const survivingIds = spool.readPendingEntries().map((e) => e.record.event_id);
+    expect(survivingIds).toContain("d5-1");
+    expect(survivingIds).toContain("d5-2");
+
+    // Also verify a pending file with day-0 + day-6 records rotated on day-6 keeps day-6 records alive at day 7.1.
+    const dir2 = mkTempDir("alphaclaw-seg-fresh-keep-");
+    const spoolDir2 = path.join(dir2, "spool");
+    let clock2 = 1796688000000;
+    const spool2 = createBoundedSpool({
+      spoolDir: spoolDir2,
+      maxBytes: 16384,
+      segmentMaxBytes: 512,
+      maxAgeDays: 7,
+      now: () => clock2,
+    });
+    spool2.appendRecords([{ contract_version: "v1", record_type: "usage_event", event_id: "keep-d0", timestamp_ms: clock2, pad: "a".repeat(200) }]);
+    clock2 += 6 * dayMs;
+    spool2.appendRecords([{ contract_version: "v1", record_type: "usage_event", event_id: "keep-d6", timestamp_ms: clock2, pad: "b".repeat(350) }]);
+    clock2 += Math.floor(1.2 * dayMs);
+    spool2.prune();
+    expect(spool2.readPendingEntries().map((e) => e.record.event_id)).toContain("keep-d6");
+  });
+
+  it("buffers null-id usage/tool/agent_run events during backoff and flushes them via one-shot retry timer on an idle gateway", async () => {
+    const rootDir = mkTempDir("alphaclaw-null-id-timer-");
+    const spoolDir = path.join(rootDir, ".gbrain", "usage-spool", "openclaw");
+    // Block BOTH local db dir and spoolDir simultaneously.
+    fs.writeFileSync(path.join(rootDir, "db"), "db-blocked");
+    fs.mkdirSync(path.dirname(spoolDir), { recursive: true });
+    fs.writeFileSync(spoolDir, "spool-blocked");
+
+    const plugin = createPlugin({
+      rootDirOverride: rootDir,
+      spoolFailureBackoffMs: 25,
+    });
+    const handlers = {};
+    plugin.register({
+      pluginConfig: { backend: "gbrain", spoolDir },
+      logger: { info: () => {}, error: () => {} },
+      on: (n, fn) => {
+        handlers[n] = fn;
+      },
+    });
+
+    // All three events fail spool write (and local usage.db write) -> buffered with retry timer armed.
+    handlers.llm_output(
+      { runId: "r-idle-1", sessionId: "s-idle", provider: "anthropic", model: "claude-opus-5-5", usage: { input: 100, output: 20, total: 120 } },
+      { sessionKey: "agent:main:ghome:1" },
+    );
+    handlers.tool_result_persist(
+      { toolName: "read", durationMs: 5 },
+      { sessionKey: "agent:main:ghome:1", sessionId: "s-idle" },
+    );
+    handlers.agent_end(
+      { runId: "r-idle-1", success: true, durationMs: 100 },
+      { sessionKey: "agent:main:ghome:1" },
+    );
+
+    // Unblock spoolDir without emitting any further hooks; one-shot timer must flush all 3 records.
+    fs.rmSync(spoolDir, { force: true });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    plugin.close();
+
+    const records = createBoundedSpool({ spoolDir }).readPendingEntries().map((e) => e.record);
+    expect(records.map((r) => r.record_type)).toEqual(["usage_event", "tool_event", "agent_run"]);
+    expect(records[2].status).toBe("completed");
+  });
+
+  it("preserves unaffected table delivery cursor when only the other table rewinds after a backup restore", () => {
+    const dir = mkTempDir("alphaclaw-partial-rewind-");
+    const dbPath = path.join(dir, "usage.db");
+    const spoolDir = path.join(dir, "spool");
+    const nowMs = 1796688000000;
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE usage_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE usage_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        timestamp INTEGER NOT NULL,
+        session_id TEXT,
+        session_key TEXT,
+        run_id TEXT,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        total_tokens INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE tool_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        timestamp INTEGER NOT NULL,
+        session_id TEXT,
+        session_key TEXT,
+        tool_name TEXT NOT NULL,
+        success INTEGER NOT NULL DEFAULT 1,
+        duration_ms INTEGER
+      );
+    `);
+    const baseDbId = ensureSourceDbId(db);
+    const insU = db.prepare(
+      "INSERT INTO usage_events (timestamp, session_id, session_key, run_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens) VALUES (?, 's1', 'agent:main:web:1', ?, 'anthropic', 'claude-opus-5-5', 100, 10, 0, 0, 110)",
+    );
+    const insT = db.prepare(
+      "INSERT INTO tool_events (timestamp, session_id, session_key, tool_name, success, duration_ms) VALUES (?, 's1', 'agent:main:web:1', ?, 1, 5)",
+    );
+    for (let i = 1; i <= 3; i += 1) insU.run(nowMs - 1000 + i, `u-${i}`);
+    for (let i = 1; i <= 2; i += 1) insT.run(nowMs - 1000 + i, `tool-${i}`);
+
+    // Saved spool state has usage cursor=5 (rewound!), tool cursor=0 (unaffected, 2 unexported rows!).
+    const spool = createBoundedSpool({ spoolDir, now: () => nowMs });
+    spool.writeState({
+      ...spool.readState(baseDbId, baseDbId),
+      source_db_id: baseDbId,
+      base_source_db_id: baseDbId,
+      cursors: { usage_events: 5, tool_events: 0 },
+    });
+
+    const rec = spool.catchUpFromSqlite(db, { sourceDbId: baseDbId });
+    db.close();
+
+    expect(rec.rotatedSourceDbId).toBeTruthy();
+    expect(rec.recoveredUsage).toBe(0);
+    expect(rec.recoveredTools).toBe(2);
+    expect(rec.state.cursors.usage_events).toBe(3);
+    expect(rec.state.cursors.tool_events).toBe(2);
+    const toolRecords = spool.readPendingEntries().map((e) => e.record);
+    expect(toolRecords.map((r) => r.source_row_id)).toEqual([1, 2]);
+    expect(toolRecords.every((r) => r.source_db_id === baseDbId)).toBe(true);
+  });
+
+  it("normalizes x-client-timezone before calling gbrain --tz and skips Telegram topic discovery for non-OpenClaw harnesses", async () => {
+    const seenZones = [];
+    const discovered = [];
+    const app = express();
+    const client = {
+      getDailySummary: vi.fn(async ({ timeZone }) => {
+        seenZones.push(timeZone);
+        return { totals: { turnCount: 1, totalTokens: 100, totalCost: 0.05 }, daily: [] };
+      }),
+      getSessionsList: vi.fn(async () => [
+        {
+          harness: "openclaw",
+          sessionId: "oc-1",
+          sessionKey: "agent:main:telegram:group:-100123:topic:42",
+          totalTokens: 100,
+        },
+        {
+          harness: "claude_code",
+          sessionId: "cc-1",
+          sessionKey: "agent:main:telegram:group:-100999:topic:77",
+          totalTokens: 200,
+        },
+      ]),
+      getSessionDetail: vi.fn(async () => null),
+      getSessionTimeSeries: vi.fn(async () => ({ sessionId: "", points: [] })),
+    };
+
+    registerUsageRoutes({
+      app,
+      requireAuth: (_req, _res, next) => next(),
+      getDailySummary: () => ({ totals: { turnCount: 0, totalTokens: 0, totalCost: 0 }, daily: [] }),
+      getSessionsList: () => [],
+      getSessionDetail: () => null,
+      getSessionTimeSeries: () => ({ sessionId: "", points: [] }),
+      topicDiscovery: { noteSessionSeen: (key) => discovered.push(key) },
+      usageBackendConfig: { backend: "gbrain", gbrainHome: "/data/gbrain", gbrainBin: "/usr/local/bin/gbrain" },
+      gbrainUsageClient: client,
+    });
+
+    await request(app).get("/api/usage/summary?days=7").set("x-client-timezone", "--harness=claude_code");
+    await request(app).get("/api/usage/summary?days=7").set("x-client-timezone", "america/new_york");
+    expect(seenZones).toEqual(["UTC", "America/New_York"]);
+
+    const sessRes = await request(app).get("/api/usage/sessions?limit=10");
+    expect(sessRes.status).toBe(200);
+    expect(discovered).toEqual(["agent:main:telegram:group:-100123:topic:42"]);
+  });
+
+  it("decodes multi-byte UTF-8 JSON across stdout chunk boundaries without corruption in createGbrainRunner", async () => {
+    const payload = Buffer.from(JSON.stringify({ ok: true, contract_version: "v1", sessionId: "café" }), "utf8");
+    const eAcuteIdx = payload.indexOf(0xc3);
+    expect(eAcuteIdx).toBeGreaterThan(0);
+    // Split right between the two bytes (0xc3 | 0xa9) of "é".
+    const chunk1 = payload.subarray(0, eAcuteIdx + 1);
+    const chunk2 = payload.subarray(eAcuteIdx + 1);
+
+    const spawnImpl = () => {
+      const child = new EventEmitter();
+      child.pid = 999999;
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.stdin = new EventEmitter();
+      child.stdin.end = () => {
+        setImmediate(() => {
+          child.stdout.emit("data", chunk1);
+          child.stdout.emit("data", chunk2);
+          child.emit("close", 0, null);
+        });
+      };
+      child.kill = () => {};
+      return child;
+    };
+
+    const runner = createGbrainRunner({ bin: "/usr/local/bin/gbrain", spawnImpl });
+    const res = await runner.run(["usage", "status", "--json", "--contract", "v1"]);
+    expect(res.exitCode).toBe(0);
+    expect(res.json?.sessionId).toBe("café");
+    expect(res.stdout).not.toContain("\uFFFD");
   });
 });
