@@ -394,12 +394,21 @@ describe("trace-state & .echo-hmac-key security guards (relay-guard + /api/brows
     fs.mkdirSync(path.join(stateDir, "trace-state"), { recursive: true });
     fs.mkdirSync(path.join(stateDir, ".alphaclaw"), { recursive: true });
 
-    const unsafeKey = path.join(stateDir, "workspace", "my-custom.key");
-    fs.writeFileSync(unsafeKey, "k".repeat(48), { mode: 0o600 });
-    fs.chmodSync(unsafeKey, 0o600);
-    expect(() =>
-      loadEchoHmacKeyFile({ keyFilePath: unsafeKey, openclawStateDir: stateDir }),
-    ).toThrow(TraceEchoKeyError);
+    const { isProtectedStatePath } = require("../../../lib/cli/git-sync");
+    for (const unsafeRel of [
+      path.join("workspace", "my-custom.key"),
+      path.join("workspace", ".alphaclaw", "echo.key"),
+      "..keys",
+    ]) {
+      const unsafeKey = path.join(stateDir, unsafeRel);
+      fs.mkdirSync(path.dirname(unsafeKey), { recursive: true });
+      fs.writeFileSync(unsafeKey, "k".repeat(48), { mode: 0o600 });
+      fs.chmodSync(unsafeKey, 0o600);
+      expect(() =>
+        loadEchoHmacKeyFile({ keyFilePath: unsafeKey, openclawStateDir: stateDir }),
+      ).toThrow(TraceEchoKeyError);
+    }
+    expect(isProtectedStatePath("workspace/.alphaclaw/echo.key")).toBe(true);
 
     // Allowed inside trace-state/, .alphaclaw/, with .echo-hmac-key basename, or outside stateDir.
     for (const okPath of [
@@ -421,8 +430,22 @@ describe("trace-state & .echo-hmac-key security guards (relay-guard + /api/brows
       expect(() => loadEchoHmacKeyFile({ keyFilePath: fifoPath })).toThrow(TraceEchoKeyError);
     }
 
-    // applyRelayGuardEntry honors injected env in bobochang-kid fallback when relay is off.
-    const cfg = { agents: { entries: { "bobochang-kid": {} } } };
+    // applyRelayGuardEntry honors injected env in bobochang-kid fallback and refreshes stale traceStatePaths.
+    const cfg = {
+      agents: { entries: { "bobochang-kid": {} } },
+      plugins: {
+        entries: {
+          "relay-guard": {
+            enabled: true,
+            config: {
+              _alphaclawManaged: "relay",
+              rootDir: stateDir,
+              traceStatePaths: [path.join(root, "stale-trace")],
+            },
+          },
+        },
+      },
+    };
     const customTraceDir = path.join(root, "custom-trace-env");
     const res = applyRelayGuardEntry(cfg, null, {
       rootDir: stateDir,

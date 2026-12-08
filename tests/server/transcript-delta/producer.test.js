@@ -2075,5 +2075,158 @@ describe("alphaclaw transcript-delta producer (OpenClaw 2026.12.4 v43)", () => {
     expect(rMissingDir.res.ok).toBe(false);
     expect(rMissingDir.frames.some((f) => f.type === "producer_error" && f.code === "trace_state_dir_unreadable" && f.fatal === true)).toBe(true);
     expect(rMissingDir.frames.some((f) => f.type === "event" && f.event.gap?.reason === "reset_eviction")).toBe(false);
+
+    // 7. Empty explicit CLI selectors fail closed (exit 2) and global --root-dir overrides OPENCLAW_STATE_DIR.
+    for (const badArgs of [
+      ["transcript-delta", "--agent", "", "--echo-hmac-key-file", keyPath],
+      ["transcript-delta", "--agent", ",,", "--echo-hmac-key-file", keyPath],
+      ["transcript-delta", "--session", "", "--echo-hmac-key-file", keyPath],
+      ["transcript-delta", "--channel", "", "--echo-hmac-key-file", keyPath],
+    ]) {
+      const badCli = spawnSync(process.execPath, [binPath, ...badArgs], { encoding: "utf8" });
+      expect(badCli.status).toBe(2);
+      expect(badCli.stdout).toContain("trace_cli_usage");
+    }
+    const globalRootCli = spawnSync(
+      process.execPath,
+      [binPath, "--root-dir", root, "transcript-delta", "--echo-hmac-key-file", keyPath],
+      { encoding: "utf8", env: { ...process.env, OPENCLAW_STATE_DIR: path.join(root, "does-not-exist") } },
+    );
+    expect(globalRootCli.status).toBe(0);
+    expect(globalRootCli.stdout).toContain("sess-new-win");
+
+    // 8. Permanent cold miss (missing seq in SHA-verified archive) advances cursor & still streams trajectory;
+    //    out-of-order --to emits later in-range row while holding cursor; --max-events 1 on trajectory prefix gap advances past gap;
+    //    corrupt .zst archive does not stall later healthy archives; --from does not poison recent_envelopes.
+    const r3Root = mkTempDir("alphaclaw-td-r3-fixes-");
+    const r3State = path.join(r3Root, ".openclaw");
+    const r3Key = writeEchoKeyFile(path.join(r3Root, "trace-state"));
+    const r3DbPath = path.join(r3State, "agents", "main", "agent", "openclaw-agent.sqlite");
+    const r3SessDir = path.join(r3State, "agents", "main", "sessions");
+    const r3Db = createAgentSqliteV43(r3DbPath);
+
+    // Permanent cold miss: verified archive contains seq 1, NOT seq 0 -> must advance past seq 0 and emit seq 1 + trajectory!
+    const permCold = buildColdArchivePayload({
+      sessionId: "sess-perm-cold",
+      generation: "gen-p1",
+      events: [{ seq: 1, event_json: JSON.stringify({ id: "pc-1", type: "message", timestamp: new Date(t1).toISOString(), message: { role: "user", content: "Surviving seq 1" } }), created_at: t1 }],
+    });
+    fs.mkdirSync(path.join(r3SessDir, "cold"), { recursive: true });
+    fs.writeFileSync(path.join(r3SessDir, "cold", permCold.archiveName), permCold.compressed);
+    r3Db.prepare("INSERT INTO session_windows (session_id, session_key, created_at, updated_at, channel) VALUES (?, ?, ?, ?, ?)").run(
+      "sess-perm-cold", "agent:main:telegram:direct:50", t1, t3, "telegram",
+    );
+    r3Db.prepare("INSERT INTO session_transcript_cold_archives (session_id, generation, archive_name, archive_sha256, event_count, raw_bytes, archive_bytes, last_seq, archived_at, storage) VALUES (?, 'gen-p1', ?, ?, 1, ?, ?, 1, ?, 'file')").run(
+      "sess-perm-cold", permCold.archiveName, permCold.sha256, permCold.rawBytes, permCold.archiveBytes, t1,
+    );
+    r3Db.prepare("INSERT INTO transcript_events (session_id, seq, event_json, created_at, event_zstd, event_utf8_bytes, navigation_json) VALUES (?, 0, NULL, ?, NULL, 100, '{}')").run("sess-perm-cold", t1);
+    r3Db.prepare("INSERT INTO transcript_events (session_id, seq, event_json, created_at, event_zstd, event_utf8_bytes, navigation_json) VALUES (?, 1, NULL, ?, NULL, 100, '{}')").run("sess-perm-cold", t1 + 1000);
+    r3Db.prepare("INSERT INTO trajectory_runtime_events (session_id, seq, run_id, event_json, created_at, event_utf8_bytes) VALUES (?, 5, 'r-gap', ?, ?, 40)").run(
+      "sess-perm-cold", JSON.stringify({ type: "lifecycle", phase: "after-gap", ts: t1 }), t1,
+    );
+
+    // Out-of-order --to window: seq 0 is at t3 (> t2), seq 1 is at t1 (<= t2)!
+    r3Db.prepare("INSERT INTO session_windows (session_id, session_key, created_at, updated_at, channel) VALUES (?, ?, ?, ?, ?)").run(
+      "sess-ooo-to", "agent:main:telegram:direct:51", t1, t2, "telegram",
+    );
+    r3Db.prepare("INSERT INTO transcript_events (session_id, seq, event_json, created_at, event_utf8_bytes, navigation_json) VALUES (?, 0, ?, ?, 60, '{}')").run(
+      "sess-ooo-to", JSON.stringify({ id: "ooo-0", type: "message", timestamp: new Date(t3).toISOString(), message: { role: "user", content: "Future seq 0" } }), t3,
+    );
+    r3Db.prepare("INSERT INTO transcript_events (session_id, seq, event_json, created_at, event_utf8_bytes, navigation_json) VALUES (?, 1, ?, ?, 60, '{}')").run(
+      "sess-ooo-to", JSON.stringify({ id: "ooo-1", type: "message", timestamp: new Date(t1).toISOString(), message: { role: "user", content: "In-range seq 1" } }), t1,
+    );
+    r3Db.close();
+
+    const rPerm = await collectRun({ openclawStateDir: r3State, echoHmacKeyFile: r3Key, ["session"]: "sess-perm-cold" });
+    expect(rPerm.frames.some((f) => f.type === "event" && f.event.text === "Surviving seq 1")).toBe(true);
+    expect(rPerm.frames.some((f) => f.type === "event" && f.event.stream === "trajectory" && f.event.seq === 5)).toBe(true);
+    const permCur = rPerm.frames.find((f) => f.type === "session_cursor" && f.session_id === "sess-perm-cold");
+    expect(permCur.last_transcript_seq).toBe(1);
+
+    // Prefix gap under --max-events 1 advances last_trajectory_seq to min_seq - 1 (4) and marks incomplete!
+    const rGap1 = await collectRun({
+      openclawStateDir: r3State,
+      echoHmacKeyFile: r3Key,
+      ["session"]: "sess-perm-cold",
+      maxEvents: 1,
+      cursorJsonText: JSON.stringify({
+        protocol: 1,
+        echo_hmac_key_id: rPerm.frames[0].echo_hmac_key_id,
+        agents: { main: { sessions: { "sess-perm-cold": { last_transcript_seq: 1, last_trajectory_seq: -1, live_observed: true } } } },
+      }),
+    });
+    const gap1Cur = rGap1.frames.find((f) => f.type === "session_cursor" && f.session_id === "sess-perm-cold");
+    expect(gap1Cur.last_trajectory_seq).toBe(4);
+    expect(gap1Cur.complete_for_session).toBe(false);
+
+    // Out-of-order --to emits seq 1 (<= t2) while holding last_transcript_seq = -1 before excluded seq 0!
+    const rOoo = await collectRun({
+      openclawStateDir: r3State,
+      echoHmacKeyFile: r3Key,
+      ["session"]: "sess-ooo-to",
+      to: new Date(t2).toISOString(),
+    });
+    expect(rOoo.frames.some((f) => f.type === "event" && f.event.text === "In-range seq 1")).toBe(true);
+    expect(rOoo.frames.some((f) => f.type === "event" && f.event.text === "Future seq 0")).toBe(false);
+    const oooCur = rOoo.frames.find((f) => f.type === "session_cursor" && f.session_id === "sess-ooo-to");
+    expect(oooCur.last_transcript_seq).toBe(-1);
+
+    // --from backfill does not poison recent_envelopes_delta for pre---from lines, and filtered resume recovers late channel on line > 1!
+    fs.mkdirSync(r3SessDir, { recursive: true });
+    writeResetArchiveZst({
+      sessionsDir: r3SessDir,
+      fileName: "sess-from-resume.jsonl.reset.2026-12-08T10-00-00.000Z.zst",
+      envelopes: [
+        { id: "fr-1", type: "message", timestamp: new Date(t1).toISOString(), message: { role: "user", content: "Early archived line" } },
+        { id: "fr-2", type: "message", timestamp: new Date(t2).toISOString(), channel: "telegram", message: { role: "assistant", content: "Mid telegram reveal" } },
+        { id: "fr-3", type: "message", timestamp: new Date(t3).toISOString(), message: { role: "user", content: "Late untagged line" } },
+      ],
+      mtimeMs: t1,
+    });
+
+    const rArchFrom = await collectRun({
+      openclawStateDir: r3State,
+      echoHmacKeyFile: r3Key,
+      includeArchives: true,
+      from: new Date(t2).toISOString(),
+    });
+    expect(rArchFrom.frames.some((f) => f.type === "event" && f.event.text === "Late untagged line")).toBe(true);
+    const frCur = rArchFrom.frames.find((f) => f.type === "session_cursor" && f.session_id === "sess-from-resume");
+    // Pre---from envelope "fr-1" must NOT be marked delivered in recent_envelopes_delta!
+    expect(frCur.recent_envelopes_delta["fr-1"]).toBeUndefined();
+    expect(frCur.recent_envelopes_delta["fr-3"]).toBeDefined();
+
+    // Resuming at line 2 under --channel telegram recovers channel from skipped line 2 and emits line 3!
+    const rArchResumeCh = await collectRun({
+      openclawStateDir: r3State,
+      echoHmacKeyFile: r3Key,
+      includeArchives: true,
+      channel: "telegram",
+      ["session"]: "sess-from-resume",
+      cursorJsonText: JSON.stringify({
+        protocol: 1,
+        echo_hmac_key_id: rArchFrom.frames[0].echo_hmac_key_id,
+        agents: {
+          main: {
+            sessions: {
+              "sess-from-resume": {
+                last_transcript_seq: -1,
+                last_trajectory_seq: -1,
+                live_observed: false,
+                session_archive_cursor: {
+                  last_archive_mtime_ms: t1,
+                  last_archive_file: "sess-from-resume.jsonl.reset.2026-12-08T10-00-00.000Z.zst",
+                  last_line_offset: 2,
+                  next_block_index: 0,
+                  file_complete: false,
+                  channel_filter: "telegram",
+                },
+              },
+            },
+          },
+        },
+      }),
+    });
+    expect(rArchResumeCh.frames.some((f) => f.type === "event" && f.event.text === "Late untagged line")).toBe(true);
   });
 });

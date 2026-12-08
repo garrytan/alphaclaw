@@ -455,6 +455,7 @@ if (command === "transcript-delta") {
     .runTranscriptDeltaCli({
       argv: commandArgs.slice(1),
       rootDir,
+      rootDirExplicit: globalArgs.some((a) => a === "--root-dir" || a.startsWith("--root-dir=")),
       env: process.env,
       stdinStream: process.stdin,
       stdout: process.stdout,

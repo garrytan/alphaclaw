@@ -493,4 +493,49 @@ describe("transcript-delta structured redaction, schema safety, depth cap & echo
       ),
     ).toThrow(TraceRedactionError);
   });
+
+  it("redacts CLI secret flags in shell strings and argv arrays, resumed passphrases in >140 KiB text, and bounds wide/JSON-string nodes", () => {
+    const cliEcho = new EchoSet({ keyBytes: testKeyBytes });
+    const cmdSecret = ["Tr0ub", "4dor", "Cli99!"].join("");
+    const argvSecret = ["Argv", "Secr3t", "Pass88!"].join("");
+    const cmdRes = redactStructuredValue(
+      {
+        cmd: "psql --user alice --password " + cmdSecret + " mydb",
+        argv: ["mycli", "--api-key", argvSecret, "--verbose"],
+      },
+      { echoSet: cliEcho },
+    );
+    expect(cmdRes.value.cmd).not.toContain(cmdSecret);
+    expect(cmdRes.value.cmd).toContain("--password [REDACTED:labeled]");
+    expect(cmdRes.value.argv).toEqual(["mycli", "--api-key", "[REDACTED:labeled]", "--verbose"]);
+    // Echo harvested from CLI flags catches later bare repeats.
+    expect(planRedaction("Leaked " + cmdSecret + " and " + argvSecret, { echoSet: cliEcho }).text).toBe(
+      "Leaked [REDACTED:echo] and [REDACTED:echo]",
+    );
+
+    // Resumed multiword passphrase inside a >140 KiB tool output (> 131,072 chars).
+    const phraseEcho1 = new EchoSet({ keyBytes: testKeyBytes });
+    const phrase = "correct horse battery staple";
+    planRedaction("passphrase: " + phrase, { echoSet: phraseEcho1 });
+    const hydratedPhraseEcho = new EchoSet({
+      keyBytes: testKeyBytes,
+      initialDigests: phraseEcho1.drainDelta(),
+    });
+    const bigToolOut = "prefix " + phrase + " " + "x".repeat(145000);
+    const bigRes = planRedaction(bigToolOut, { echoSet: hydratedPhraseEcho });
+    expect(bigRes.text).not.toContain(phrase);
+    expect(bigRes.text.slice(0, 40)).toContain("[REDACTED:echo]");
+
+    // Wide array and recursive JSON-string payloads strictly enforce maxNodes.
+    const wideRes = redactStructuredValue(new Array(200).fill("ok"), { maxNodes: 25 });
+    expect(wideRes.depthTruncated).toBe(true);
+    expect(wideRes.value.length).toBeLessThanOrEqual(26);
+    expect(wideRes.value[wideRes.value.length - 1]).toBe("<OMITTED:node_limit_exceeded>");
+
+    const nestedJsonRes = redactStructuredValue(
+      { a: JSON.stringify({ x: [1, 2, 3, 4] }), b: JSON.stringify({ y: [1, 2, 3, 4] }) },
+      { maxNodes: 8 },
+    );
+    expect(nestedJsonRes.depthTruncated).toBe(true);
+  });
 });
