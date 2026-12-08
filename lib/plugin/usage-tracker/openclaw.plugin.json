@@ -3,6 +3,25 @@
   "configSchema": {
     "type": "object",
     "additionalProperties": false,
-    "properties": {}
+    "properties": {
+      "backend": {
+        "type": "string",
+        "enum": ["local", "dual", "gbrain"]
+      },
+      "gbrainHome": {
+        "type": "string"
+      },
+      "spoolDir": {
+        "type": "string"
+      },
+      "spoolMaxBytes": {
+        "type": "integer",
+        "minimum": 1024
+      },
+      "spoolMaxAgeDays": {
+        "type": "integer",
+        "minimum": 1
+      }
+    }
   }
 }

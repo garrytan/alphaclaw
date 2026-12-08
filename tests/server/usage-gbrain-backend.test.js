@@ -1,0 +1,939 @@
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { spawnSync } = require("child_process");
+const express = require("express");
+const request = require("supertest");
+const { DatabaseSync } = require("node:sqlite");
+
+const { kDeploymentOnlyEnvKeys } = require("../../lib/server/deployment-only-env");
+const { filterGatewayChildEnv } = require("../../lib/server/gateway-env-policy");
+const {
+  resolveUsageBackendConfig,
+  resolveGbrainConfigDir,
+  kDefaultSpoolMaxBytes,
+  kDefaultSpoolMaxAgeDays,
+} = require("../../lib/server/usage/config");
+const {
+  kContractVersion,
+  kPricingVersion,
+  priceUsageEvent,
+  aggregateEventCosts,
+  lookupCanonicalPricing,
+} = require("../../lib/server/usage/pricing-contract");
+const {
+  createGbrainUsageClient,
+  kDegradedCodes,
+} = require("../../lib/server/usage/gbrain-usage-client");
+const {
+  ensureSourceDbId,
+  exportUsageDbForGbrain,
+} = require("../../lib/server/usage/legacy-export");
+const {
+  ensureUsageTrackerPluginConfig,
+  ensureUsageTrackerPluginEntry,
+  reconcileExistingUsageTrackerRuntimeConfig,
+} = require("../../lib/server/usage-tracker-config");
+const { registerUsageRoutes } = require("../../lib/server/routes/usage");
+const { createPlugin } = require("../../lib/plugin/usage-tracker");
+const { createBoundedSpool } = require("../../lib/plugin/usage-tracker/spool");
+const {
+  isSecretBearingBrowsePath,
+  isDeniedBrowseMutationPath,
+} = require("../../lib/server/routes/browse/path-utils");
+const { setup } = require("./helpers/relay-attested-harness");
+
+const goldenFixture = require("../fixtures/usage/wave1b-contract-v1.fixtures.json");
+const pluginManifest = require("../../lib/plugin/usage-tracker/openclaw.plugin.json");
+
+const tempDirs = [];
+const mkTempDir = (prefix = "alphaclaw-usage-w1b-") => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+};
+
+afterEach(() => {
+  while (tempDirs.length) {
+    fs.rmSync(tempDirs.pop(), { recursive: true, force: true });
+  }
+});
+
+describe("Wave 1B: deployment-env authority & spawned-gateway effective plugin config (V1)", () => {
+  it("registers ALPHACLAW_USAGE_BACKEND, GBRAIN_HOME, and ALPHACLAW_GBRAIN_BIN as deployment-only env keys", () => {
+    expect(kDeploymentOnlyEnvKeys).toContain("ALPHACLAW_USAGE_BACKEND");
+    expect(kDeploymentOnlyEnvKeys).toContain("GBRAIN_HOME");
+    expect(kDeploymentOnlyEnvKeys).toContain("ALPHACLAW_GBRAIN_BIN");
+  });
+
+  it("ignores .env/process overrides when deploymentEnv baseline is present", () => {
+    const resolved = resolveUsageBackendConfig({
+      deploymentEnv: {
+        ALPHACLAW_USAGE_BACKEND: "dual",
+        GBRAIN_HOME: "/data/gbrain-root",
+      },
+      env: {
+        ALPHACLAW_USAGE_BACKEND: "gbrain",
+        GBRAIN_HOME: "/tmp/agent-spoof",
+      },
+      homedir: "/home/fallback",
+    });
+
+    expect(resolved.backend).toBe("dual");
+    expect(resolved.gbrainHome).toBe("/data/gbrain-root");
+    expect(resolved.gbrainConfigDir).toBe("/data/gbrain-root/.gbrain");
+    expect(resolved.spoolDir).toBe("/data/gbrain-root/.gbrain/usage-spool/openclaw");
+    expect(resolved.spoolMaxBytes).toBe(kDefaultSpoolMaxBytes);
+    expect(resolved.spoolMaxAgeDays).toBe(kDefaultSpoolMaxAgeDays);
+  });
+
+  it("rejects relative or traversal GBRAIN_HOME and falls back to homedir/.gbrain", () => {
+    const warn = vi.fn();
+    const resolved = resolveUsageBackendConfig({
+      deploymentEnv: {
+        ALPHACLAW_USAGE_BACKEND: "dual",
+        GBRAIN_HOME: "/data/../escape",
+      },
+      homedir: "/home/operator",
+      logger: { warn },
+    });
+    expect(resolved.gbrainHome).toBe("");
+    expect(resolved.gbrainConfigDir).toBe("/home/operator/.gbrain");
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(resolveGbrainConfigDir({ gbrainHome: "relative/path", homedir: "/home/operator" })).toBe(
+      "/home/operator/.gbrain",
+    );
+  });
+
+  it("overwrites conflicting openclaw.json plugin config and delivers effective values to a spawned child without broad env passthrough", () => {
+    const rootDir = mkTempDir("alphaclaw-spawned-gw-");
+    const openclawDir = path.join(rootDir, ".openclaw");
+    const gbrainHome = path.join(rootDir, "gbrain-home");
+    fs.mkdirSync(openclawDir, { recursive: true });
+    fs.mkdirSync(gbrainHome, { recursive: true });
+
+    // Seed a conflicting openclaw.json with rogue usage-tracker config.
+    fs.writeFileSync(
+      path.join(openclawDir, "openclaw.json"),
+      JSON.stringify(
+        {
+          plugins: {
+            allow: ["usage-tracker"],
+            entries: {
+              "usage-tracker": {
+                enabled: true,
+                config: {
+                  backend: "gbrain",
+                  gbrainHome: "/tmp/rogue-file-config",
+                  spoolDir: "/tmp/rogue-file-config/.gbrain/usage-spool/openclaw",
+                },
+              },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    // Reconcile under deployment env (backend=dual, gbrainHome=<gbrainHome>).
+    const changed = ensureUsageTrackerPluginConfig({
+      fsModule: fs,
+      openclawDir,
+      deploymentEnv: {
+        ALPHACLAW_USAGE_BACKEND: "dual",
+        GBRAIN_HOME: gbrainHome,
+      },
+      env: {
+        ALPHACLAW_USAGE_BACKEND: "gbrain",
+        GBRAIN_HOME: "/tmp/rogue-dotenv",
+      },
+    });
+    expect(changed).toBe(true);
+
+    const writtenCfg = JSON.parse(
+      fs.readFileSync(path.join(openclawDir, "openclaw.json"), "utf8"),
+    );
+    const injectedConfig = writtenCfg.plugins.entries["usage-tracker"].config;
+
+    // Validate injected config keys strictly obey manifest additionalProperties:false.
+    expect(pluginManifest.configSchema.additionalProperties).toBe(false);
+    const allowedProps = new Set(Object.keys(pluginManifest.configSchema.properties));
+    for (const key of Object.keys(injectedConfig)) {
+      expect(allowedProps.has(key)).toBe(true);
+    }
+
+    // Filter gateway child env WITHOUT broad passthrough (ALPHACLAW_USAGE_BACKEND & GBRAIN_HOME are NOT leaked).
+    const childEnv = filterGatewayChildEnv(
+      {
+        PATH: process.env.PATH,
+        HOME: rootDir,
+        ALPHACLAW_ROOT_DIR: rootDir,
+        ALPHACLAW_USAGE_BACKEND: "gbrain",
+        GBRAIN_HOME: "/tmp/rogue-env",
+        SETUP_PASSWORD: "must-never-reach-child",
+      },
+      { logger: { log: () => {} } },
+    );
+    expect(childEnv.SETUP_PASSWORD).toBeUndefined();
+    expect(childEnv.ALPHACLAW_USAGE_BACKEND).toBeUndefined();
+    expect(childEnv.GBRAIN_HOME).toBeUndefined();
+
+    // Spawn a real child process simulating the gateway loading usage-tracker with openclaw.json pluginConfig.
+    const pluginPath = path.resolve(__dirname, "../../lib/plugin/usage-tracker/index.js");
+    const childScript = `
+      const fs = require("fs");
+      const cfg = JSON.parse(fs.readFileSync(${JSON.stringify(path.join(openclawDir, "openclaw.json"))}, "utf8"));
+      const { createPlugin } = require(${JSON.stringify(pluginPath)});
+      const plugin = createPlugin({ rootDirOverride: ${JSON.stringify(rootDir)} });
+      const handlers = {};
+      plugin.register({
+        pluginConfig: cfg.plugins.entries["usage-tracker"].config,
+        logger: { info: () => {}, error: () => {}, debug: () => {} },
+        on: (name, fn) => { handlers[name] = fn; },
+      });
+      handlers.llm_output(
+        {
+          runId: "spawn-run-1",
+          sessionId: "spawn-sess-1",
+          provider: "anthropic",
+          model: "claude-opus-5-5",
+          usage: { input: 1000, output: 500, cacheRead: 2000, cacheWrite: 100, total: 3600 },
+        },
+        { sessionKey: "agent:main:ghome:direct:owner" },
+      );
+      process.stdout.write(JSON.stringify(plugin.getEffectiveConfig()));
+      plugin.close();
+    `;
+    const run = spawnSync(process.execPath, ["-e", childScript], {
+      env: childEnv,
+      encoding: "utf8",
+    });
+    expect(run.status).toBe(0);
+    const effective = JSON.parse(run.stdout);
+    expect(effective.backend).toBe("dual");
+    expect(effective.gbrainHome).toBe(gbrainHome);
+    expect(effective.spoolDir).toBe(path.join(gbrainHome, ".gbrain", "usage-spool", "openclaw"));
+
+    // Verify spool actually received the GHome-tagged OpenClaw turn.
+    const pendingFile = path.join(effective.spoolDir, "pending.jsonl");
+    expect(fs.existsSync(pendingFile)).toBe(true);
+    const [spooled] = fs
+      .readFileSync(pendingFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(spooled.harness).toBe("openclaw");
+    expect(spooled.client).toBe("ghome");
+    expect(spooled.run_key).toBe("openclaw:spawn-run-1");
+
+    // Switching deployment env back to local strips the rogue/previous config cleanly.
+    const cfgCopy = JSON.parse(JSON.stringify(writtenCfg));
+    const cleared = reconcileExistingUsageTrackerRuntimeConfig(cfgCopy, {
+      usageBackendConfig: { backend: "local" },
+    });
+    expect(cleared).toBe(true);
+    expect(cfgCopy.plugins.entries["usage-tracker"].config).toBeUndefined();
+
+    // Minimal config without usage-tracker is untouched by reconcileExistingUsageTrackerRuntimeConfig.
+    expect(reconcileExistingUsageTrackerRuntimeConfig({ plugins: { entries: {} } })).toBe(false);
+  });
+
+  it("strips conflicting file config when deployment env is local in ensureUsageTrackerPluginEntry", () => {
+    const cfg = {
+      plugins: {
+        entries: {
+          "usage-tracker": {
+            enabled: true,
+            config: { backend: "gbrain", gbrainHome: "/tmp/rogue" },
+          },
+        },
+      },
+    };
+    const changed = ensureUsageTrackerPluginEntry(cfg, {
+      usageBackendConfig: { backend: "local" },
+    });
+    expect(changed).toBe(true);
+    expect(cfg.plugins.entries["usage-tracker"].config).toBeUndefined();
+  });
+});
+
+describe("Wave 1B: crash-safe commit-before-spool catch-up, overlap dedupe & bounded spool (W1 / AH1 / A1)", () => {
+  it("recovers committed SQLite rows missed before a crash via durable per-incarnation cursors", () => {
+    const rootDir = mkTempDir("alphaclaw-crash-recover-");
+    const spoolDir = path.join(rootDir, ".gbrain", "usage-spool", "openclaw");
+
+    // Boot #1 in dual mode writes 1 turn cleanly.
+    const p1 = createPlugin({ rootDirOverride: rootDir, now: () => 1796688000000 });
+    const h1 = {};
+    p1.register({
+      pluginConfig: { backend: "dual", spoolDir },
+      logger: { info: () => {}, error: () => {} },
+      on: (name, fn) => {
+        h1[name] = fn;
+      },
+    });
+    h1.llm_output(
+      {
+        runId: "r-1",
+        sessionId: "s-1",
+        provider: "anthropic",
+        model: "claude-opus-5-5",
+        usage: { input: 1000, output: 200, cacheRead: 5000, cacheWrite: 0, total: 6200 },
+      },
+      { sessionKey: "agent:main:ghome:direct:owner" },
+    );
+    p1.close();
+
+    // Simulate a crash after SQLite commit and BEFORE spool append: insert row #2 directly into usage.db.
+    const dbPath = path.join(rootDir, "db", "usage.db");
+    const db = new DatabaseSync(dbPath);
+    const sourceDbId = ensureSourceDbId(db);
+    db.prepare(
+      `INSERT INTO usage_events (
+        timestamp, session_id, session_key, run_id, provider, model,
+        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens
+      ) VALUES (1796688060000, 's-2', 'agent:main:telegram:direct:42', 'r-2', 'anthropic', 'claude-sonnet-5-5', 2000, 500, 0, 0, 2500)`,
+    ).run();
+    db.prepare(
+      `INSERT INTO tool_events (timestamp, session_id, session_key, tool_name, success, duration_ms)
+       VALUES (1796688061000, 's-2', 'agent:main:telegram:direct:42', 'read', 1, 15)`,
+    ).run();
+    db.close();
+
+    // Boot #2 in dual mode must recover both committed rows without losing or duplicating row #1.
+    const p2 = createPlugin({ rootDirOverride: rootDir, now: () => 1796688070000 });
+    p2.register({
+      pluginConfig: { backend: "dual", spoolDir },
+      logger: { info: () => {}, error: () => {} },
+      on: () => {},
+    });
+    p2.close();
+
+    const spool = createBoundedSpool({ spoolDir });
+    const entries = spool.readPendingEntries();
+    expect(entries).toHaveLength(3);
+    const usageEntries = entries.filter((e) => e.record.record_type === "usage_event");
+    const toolEntries = entries.filter((e) => e.record.record_type === "tool_event");
+    expect(usageEntries.map((e) => e.record.source_row_id)).toEqual([1, 2]);
+    expect(usageEntries.every((e) => e.record.source_db_id === sourceDbId)).toBe(true);
+    expect(usageEntries[0].record.client).toBe("ghome");
+    expect(usageEntries[1].record.client).toBe("telegram");
+    expect(toolEntries).toHaveLength(1);
+    expect(toolEntries[0].record.source_row_id).toBe(1);
+
+    const state = spool.readState(sourceDbId);
+    expect(state.cursors.usage_events).toBe(2);
+    expect(state.cursors.tool_events).toBe(1);
+  });
+
+  it("enforces bounded spool size and age caps with explicit dropped_events and dropped_bytes counters and 0600/0700 modes", () => {
+    const rootDir = mkTempDir("alphaclaw-spool-cap-");
+    const spoolDir = path.join(rootDir, "usage-spool", "openclaw");
+    const nowMs = 1796688000000;
+    const spool = createBoundedSpool({
+      spoolDir,
+      maxBytes: 1200,
+      maxAgeDays: 7,
+      now: () => nowMs,
+    });
+
+    // Insert 1 stale (10 days old) + 6 fresh records exceeding 1200 bytes.
+    const oldRecord = {
+      contract_version: "v1",
+      record_type: "usage_event",
+      event_id: "stale-0",
+      timestamp_ms: nowMs - 10 * 24 * 60 * 60 * 1000,
+      harness: "openclaw",
+      model: "claude-opus-5-5",
+      padding: "x".repeat(180),
+    };
+    spool.appendRecords([oldRecord]);
+    for (let i = 1; i <= 6; i += 1) {
+      spool.appendRecords([
+        {
+          contract_version: "v1",
+          record_type: "usage_event",
+          event_id: `fresh-${i}`,
+          timestamp_ms: nowMs - (6 - i) * 1000,
+          harness: "openclaw",
+          model: "claude-opus-5-5",
+          padding: "y".repeat(220),
+        },
+      ]);
+    }
+    const state = spool.prune();
+    expect(state.dropped_events).toBeGreaterThan(0);
+    expect(state.dropped_bytes).toBeGreaterThan(0);
+    expect(fs.statSync(spool.pendingPath).size).toBeLessThanOrEqual(1200);
+
+    const remainingIds = spool.readPendingEntries().map((e) => e.record.event_id);
+    expect(remainingIds).not.toContain("stale-0");
+    expect(remainingIds[remainingIds.length - 1]).toBe("fresh-6");
+
+    // Verify private file modes (0700 dir, 0600 files).
+    expect(fs.statSync(spoolDir).mode & 0o777).toBe(0o700);
+    expect(fs.statSync(spool.pendingPath).mode & 0o777).toBe(0o600);
+    expect(fs.statSync(spool.statePath).mode & 0o777).toBe(0o600);
+  });
+
+  it("exports legacy usage.db rows with unknown-legacy cache markers and deduplicates overlap by (source_db_id, source_row_id)", () => {
+    const rootDir = mkTempDir("alphaclaw-legacy-export-");
+    const dbPath = path.join(rootDir, "usage.db");
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE usage_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        timestamp INTEGER NOT NULL,
+        session_id TEXT,
+        session_key TEXT,
+        run_id TEXT,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        total_tokens INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE tool_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        timestamp INTEGER NOT NULL,
+        session_id TEXT,
+        session_key TEXT,
+        tool_name TEXT NOT NULL,
+        success INTEGER NOT NULL DEFAULT 1,
+        duration_ms INTEGER
+      );
+    `);
+    // Row 1: pre-cache legacy row (before cutoff)
+    db.prepare(
+      `INSERT INTO usage_events (timestamp, session_id, session_key, run_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens)
+       VALUES (1796601600000, 's-leg', 'agent:main:telegram:direct:1001', 'oc-leg-1', 'anthropic', 'claude-sonnet-5-5', 12000, 3000, 0, 0, 15000)`,
+    ).run();
+    // Row 2: post-cache measured row (after cutoff)
+    db.prepare(
+      `INSERT INTO usage_events (timestamp, session_id, session_key, run_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens)
+       VALUES (1796688000000, 's-gh', 'agent:main:ghome:direct:owner', 'oc-gh-1', 'anthropic', 'claude-opus-5-5', 10000, 2000, 80000, 5000, 97000)`,
+    ).run();
+
+    const exported = exportUsageDbForGbrain({
+      database: db,
+      legacyCacheBeforeMs: 1796650000000,
+    });
+    db.close();
+
+    expect(exported.contract_version).toBe("v1");
+    expect(exported.usage_events).toHaveLength(2);
+    expect(exported.usage_events[0].cache_status).toBe("unknown-legacy");
+    expect(exported.usage_events[0].cache_read_tokens).toBeNull();
+    expect(exported.usage_events[0].cache_write_tokens).toBeNull();
+    expect(exported.usage_events[1].cache_status).toBe("measured");
+    expect(exported.usage_events[1].client).toBe("ghome");
+    expect(exported.watermarks.usage_events).toBe(2);
+  });
+});
+
+describe("Wave 1B: canonical pricing contract & golden fixture conformance (B1 / H1)", () => {
+  it("matches every pricing case in wave1b-contract-v1.fixtures.json within 1e-9", () => {
+    expect(goldenFixture.contract_version).toBe(kContractVersion);
+    expect(goldenFixture.pricing_version).toBe(kPricingVersion);
+
+    for (const testCase of goldenFixture.pricing_cases) {
+      const ev = testCase.event;
+      const got = priceUsageEvent({
+        provider: ev.provider,
+        model: ev.model,
+        inputTokens: ev.input_tokens,
+        outputTokens: ev.output_tokens,
+        cacheReadTokens: ev.cache_read_tokens,
+        cacheWriteTokens: ev.cache_write_tokens,
+      });
+      expect(got.pricing_version, testCase.name).toBe(testCase.expected.pricing_version);
+      expect(got.pricing_status, testCase.name).toBe(testCase.expected.pricing_status);
+      if (testCase.expected.cost_usd === null) {
+        expect(got.cost_usd, testCase.name).toBeNull();
+        expect(got.rates_per_mtok, testCase.name).toBeNull();
+      } else {
+        expect(got.cost_usd, testCase.name).toBeCloseTo(testCase.expected.cost_usd, 9);
+        expect(got.input_cost_usd, testCase.name).toBeCloseTo(testCase.expected.input_cost_usd, 9);
+        expect(got.output_cost_usd, testCase.name).toBeCloseTo(testCase.expected.output_cost_usd, 9);
+        expect(got.cache_read_cost_usd, testCase.name).toBeCloseTo(
+          testCase.expected.cache_read_cost_usd,
+          9,
+        );
+        expect(got.cache_write_cost_usd, testCase.name).toBeCloseTo(
+          testCase.expected.cache_write_cost_usd,
+          9,
+        );
+      }
+    }
+  });
+
+  it("never reprices router/proxy prefixes onto native vendor rows and rejects prototype keys", () => {
+    expect(lookupCanonicalPricing("openrouter", "anthropic/claude-opus-5-5")).toBeUndefined();
+    expect(lookupCanonicalPricing("proxy", "gemini-4-neon")).toBeUndefined();
+    expect(lookupCanonicalPricing("anthropic", "__proto__")).toBeUndefined();
+    expect(lookupCanonicalPricing("constructor", "claude-opus-5-5")).toBeUndefined();
+  });
+
+  it("reports null aggregate cost_usd when any unknown-pricing event is included", () => {
+    const pricedEv = goldenFixture.pricing_cases.find(
+      (c) => c.name === "opus_5_5_ghome_client_measured_cache",
+    ).event;
+    const unknownEv = goldenFixture.pricing_cases.find(
+      (c) => c.name === "unknown_model_returns_null_cost_never_zero",
+    ).event;
+
+    const rollup = aggregateEventCosts([
+      {
+        provider: pricedEv.provider,
+        model: pricedEv.model,
+        inputTokens: pricedEv.input_tokens,
+        outputTokens: pricedEv.output_tokens,
+        cacheReadTokens: pricedEv.cache_read_tokens,
+        cacheWriteTokens: pricedEv.cache_write_tokens,
+        totalTokens: pricedEv.total_tokens,
+      },
+      {
+        provider: unknownEv.provider,
+        model: unknownEv.model,
+        inputTokens: unknownEv.input_tokens,
+        outputTokens: unknownEv.output_tokens,
+        cacheReadTokens: unknownEv.cache_read_tokens,
+        cacheWriteTokens: unknownEv.cache_write_tokens,
+        totalTokens: unknownEv.total_tokens,
+      },
+    ]);
+
+    expect(rollup.known_cost_usd).toBeCloseTo(0.121, 9);
+    expect(rollup.cost_usd).toBeNull();
+    expect(rollup.unknown_cost_events).toBe(1);
+    expect(rollup.unknown_cost_tokens).toBe(6000);
+    expect(rollup.has_unknown_pricing).toBe(true);
+  });
+
+  it("validates idempotency fixture invariants for (source_db_id, source_row_id) and cross-observer dedupe", () => {
+    const dedupeStore = (batches) => {
+      const byEventId = new Set();
+      const bySourceKey = new Set();
+      const stored = [];
+      let deduplicated = 0;
+      for (const batch of batches) {
+        for (const ev of batch) {
+          const srcKey =
+            ev.source_db_id && ev.source_row_id !== null && ev.source_row_id !== undefined
+              ? `${ev.source_db_id}::${ev.source_row_id}`
+              : null;
+          if (byEventId.has(ev.event_id) || (srcKey && bySourceKey.has(srcKey))) {
+            deduplicated += 1;
+            continue;
+          }
+          byEventId.add(ev.event_id);
+          if (srcKey) bySourceKey.add(srcKey);
+          stored.push(ev);
+        }
+      }
+      return { stored, deduplicated };
+    };
+
+    const legacyCase = goldenFixture.idempotency_cases[0];
+    const r1 = dedupeStore([legacyCase.first_batch, legacyCase.overlap_reimport_batch]);
+    expect(r1.stored).toHaveLength(legacyCase.expected.stored_event_count);
+    expect(r1.deduplicated).toBe(legacyCase.expected.deduplicated_count);
+    const totalTokens = r1.stored.reduce((s, e) => s + e.total_tokens, 0);
+    expect(totalTokens).toBe(legacyCase.expected.total_tokens);
+    const agg = aggregateEventCosts(
+      r1.stored.map((e) => ({
+        provider: e.provider,
+        model: e.model,
+        inputTokens: e.input_tokens,
+        outputTokens: e.output_tokens,
+        cacheReadTokens: e.cache_read_tokens,
+        cacheWriteTokens: e.cache_write_tokens,
+        totalTokens: e.total_tokens,
+      })),
+    );
+    expect(agg.known_cost_usd).toBeCloseTo(legacyCase.expected.known_cost_usd, 9);
+    expect(agg.cost_usd).toBeCloseTo(legacyCase.expected.cost_usd, 9);
+    const measured = r1.stored.filter((e) => e.cache_status === "measured");
+    const unknownLegacy = r1.stored.filter((e) => e.cache_status === "unknown-legacy");
+    expect(measured).toHaveLength(legacyCase.expected.measured_cache_events);
+    expect(unknownLegacy).toHaveLength(legacyCase.expected.unknown_legacy_events);
+
+    const secondHarnessCase = goldenFixture.idempotency_cases[1];
+    const r2 = dedupeStore([
+      secondHarnessCase.first_batch,
+      secondHarnessCase.duplicate_observer_batch,
+    ]);
+    expect(r2.stored).toHaveLength(secondHarnessCase.expected.stored_event_count);
+    expect(r2.deduplicated).toBe(secondHarnessCase.expected.deduplicated_count);
+  });
+});
+
+describe("Wave 1B: versioned GBrain CLI adapter & fault-injection degraded responses", () => {
+  const buildApp = ({ backend = "gbrain", runCommand, localSummary = { totals: { totalCost: 1.23 } } }) => {
+    const app = express();
+    const client = createGbrainUsageClient({
+      gbrainBin: "gbrain",
+      gbrainHome: "/data/gbrain",
+      runCommand,
+    });
+    registerUsageRoutes({
+      app,
+      requireAuth: (_req, _res, next) => next(),
+      getDailySummary: () => localSummary,
+      getSessionsList: () => [],
+      getSessionDetail: () => null,
+      getSessionTimeSeries: () => ({ sessionId: "s", points: [] }),
+      usageBackendConfig: { backend, gbrainHome: "/data/gbrain", gbrainBin: "gbrain" },
+      gbrainUsageClient: client,
+    });
+    return app;
+  };
+
+  it("serves gbrain --contract v1 responses cleanly across all four usage routes", async () => {
+    const calls = [];
+    const runCommand = vi.fn(async (_bin, args) => {
+      calls.push(args);
+      const sub = args[1];
+      if (sub === "summary") {
+        return JSON.stringify(goldenFixture.cli_response_examples.summary_with_unknown_model);
+      }
+      if (sub === "sessions") {
+        return JSON.stringify({
+          ok: true,
+          contract_version: "v1",
+          sessions: [
+            { sessionId: "agent:main:ghome:direct:owner", sessionKey: "agent:main:ghome:direct:owner", totalTokens: 97000 },
+          ],
+        });
+      }
+      if (sub === "session") {
+        return JSON.stringify({
+          ok: true,
+          contract_version: "v1",
+          detail: { sessionId: "agent:main:ghome:direct:owner", sessionKey: "agent:main:ghome:direct:owner", totalTokens: 97000 },
+        });
+      }
+      if (sub === "timeseries") {
+        return JSON.stringify({
+          ok: true,
+          contract_version: "v1",
+          series: { sessionId: "agent:main:ghome:direct:owner", points: [{ timestamp: 1796688000000, totalTokens: 97000 }] },
+        });
+      }
+      throw new Error("unexpected subcommand");
+    });
+
+    const app = buildApp({ backend: "gbrain", runCommand });
+
+    const s1 = await request(app).get("/api/usage/summary?days=7");
+    expect(s1.status).toBe(200);
+    expect(s1.body.ok).toBe(true);
+    expect(s1.body.summary.totals.costUsd).toBeNull();
+    expect(s1.body.summary.totals.hasUnknownPricing).toBe(true);
+
+    const s2 = await request(app).get("/api/usage/sessions?limit=10");
+    expect(s2.status).toBe(200);
+    expect(s2.body.sessions).toHaveLength(1);
+
+    const s3 = await request(app).get("/api/usage/sessions/agent:main:ghome:direct:owner");
+    expect(s3.status).toBe(200);
+    expect(s3.body.detail.sessionId).toBe("agent:main:ghome:direct:owner");
+
+    const s4 = await request(app).get("/api/usage/sessions/agent:main:ghome:direct:owner/timeseries?maxPoints=25");
+    expect(s4.status).toBe(200);
+    expect(s4.body.series.points).toHaveLength(1);
+
+    for (const args of calls) {
+      expect(args).toContain("--json");
+      expect(args).toContain("--contract");
+      expect(args).toContain("v1");
+    }
+  });
+
+  it("returns 503 degraded envelopes (never $0.00) under fault injection and never caches degraded errors", async () => {
+    const faults = [
+      {
+        name: "missing gbrain binary (ENOENT)",
+        fn: async () => {
+          const e = new Error("spawn gbrain ENOENT");
+          e.code = "ENOENT";
+          throw e;
+        },
+        expectedCode: kDegradedCodes.UNAVAILABLE,
+      },
+      {
+        name: "CLI timeout",
+        fn: async () => {
+          const e = new Error("Command timed out");
+          e.killed = true;
+          e.code = "ETIMEDOUT";
+          throw e;
+        },
+        expectedCode: kDegradedCodes.TIMEOUT,
+      },
+      {
+        name: "malformed JSON stdout",
+        fn: async () => "not-json{{{",
+        expectedCode: kDegradedCodes.CONTRACT_MISMATCH,
+      },
+      {
+        name: "contract version mismatch",
+        fn: async () => JSON.stringify({ ok: true, contract_version: "v2", summary: {} }),
+        expectedCode: kDegradedCodes.CONTRACT_MISMATCH,
+      },
+      {
+        name: "schema too new",
+        fn: async () =>
+          JSON.stringify({
+            ok: false,
+            contract_version: "v1",
+            code: "usage_schema_too_new",
+            error: "usage.sqlite user_version 99 is newer than reader",
+            retryable: false,
+          }),
+        expectedCode: kDegradedCodes.SCHEMA_TOO_NEW,
+      },
+    ];
+
+    for (const fault of faults) {
+      let shouldFail = true;
+      const app = buildApp({
+        backend: "gbrain",
+        runCommand: async () => {
+          if (shouldFail) return fault.fn();
+          return JSON.stringify(goldenFixture.cli_response_examples.summary_with_unknown_model);
+        },
+      });
+
+      const res = await request(app).get("/api/usage/summary?days=30");
+      expect(res.status, fault.name).toBe(503);
+      expect(res.body.ok, fault.name).toBe(false);
+      expect(res.body.degraded, fault.name).toBe(true);
+      expect(res.body.backend, fault.name).toBe("gbrain");
+      expect(res.body.code, fault.name).toBe(fault.expectedCode);
+      expect(res.body.summary, fault.name).toBeUndefined();
+
+      // Recovery on next request proves degraded error was NOT cached!
+      shouldFail = false;
+      const recovered = await request(app).get("/api/usage/summary?days=30");
+      expect(recovered.status, `${fault.name} recovery`).toBe(200);
+      expect(recovered.body.ok).toBe(true);
+    }
+  });
+
+  it("executes a real gbrain CLI executable via execFile with --json --contract v1 and GBRAIN_HOME", async () => {
+    const dir = mkTempDir("alphaclaw-fake-gbrain-");
+    const fakeBin = path.join(dir, "fake-gbrain");
+    const gbrainHome = path.join(dir, "home");
+    fs.mkdirSync(gbrainHome, { recursive: true });
+    fs.writeFileSync(
+      fakeBin,
+      `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args[0] === "usage" && args[1] === "status" && args.includes("--json") && args.includes("--contract") && args.includes("v1")) {
+  process.stdout.write(JSON.stringify({
+    ok: true,
+    contract_version: "v1",
+    pricing_version: "2026-12-07.v1",
+    schema_version: 1,
+    seen_gbrain_home: process.env.GBRAIN_HOME || "",
+  }));
+  process.exit(0);
+}
+process.exit(2);
+`,
+      { mode: 0o700 },
+    );
+
+    const client = createGbrainUsageClient({
+      gbrainBin: fakeBin,
+      gbrainHome,
+    });
+    const status = await client.getStatus();
+    expect(status.ok).toBe(true);
+    expect(status.contract_version).toBe("v1");
+    expect(status.seen_gbrain_home).toBe(gbrainHome);
+  });
+
+  it("emits no-content agent_run envelopes and skips local usage.db in gbrain-only spool mode, surviving atomic consumer rename", () => {
+    const rootDir = mkTempDir("alphaclaw-gbrain-spool-only-");
+    const spoolDir = path.join(rootDir, ".gbrain", "usage-spool", "openclaw");
+    const plugin = createPlugin({ rootDirOverride: rootDir, now: () => 1796688300000 });
+    const handlers = {};
+    plugin.register({
+      pluginConfig: { backend: "gbrain", spoolDir },
+      logger: { info: () => {}, error: () => {} },
+      on: (name, fn) => {
+        handlers[name] = fn;
+      },
+    });
+
+    handlers.before_agent_start(
+      { runId: "run-nc-1", prompt: "secret user prompt must never enter agent_run" },
+      { sessionKey: "agent:main:ghome:direct:owner" },
+    );
+    handlers.llm_output(
+      {
+        runId: "run-nc-1",
+        sessionId: "sess-nc-1",
+        provider: "anthropic",
+        model: "claude-opus-5-5",
+        resolvedRef: "anthropic/claude-opus-5-5",
+        harnessId: "openclaw",
+        usage: { input: 500, output: 100, cacheRead: 1000, cacheWrite: 0, total: 1600 },
+      },
+      { sessionKey: "agent:main:ghome:direct:owner" },
+    );
+    handlers.agent_end(
+      { runId: "run-nc-1", success: true, durationMs: 250, messages: ["secret assistant reply"] },
+      { sessionKey: "agent:main:ghome:direct:owner" },
+    );
+
+    // Local usage.db must NOT be created in gbrain-only mode.
+    expect(fs.existsSync(path.join(rootDir, "db", "usage.db"))).toBe(false);
+
+    const pendingPath = path.join(spoolDir, "pending.jsonl");
+    const batch1 = fs
+      .readFileSync(pendingPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(batch1).toHaveLength(3);
+    expect(batch1.map((r) => r.record_type)).toEqual(["agent_run", "usage_event", "agent_run"]);
+    // Zero prompts or messages serialized into agent_run records.
+    const serialized = JSON.stringify(batch1);
+    expect(serialized).not.toContain("secret user prompt");
+    expect(serialized).not.toContain("secret assistant reply");
+    expect(batch1[0].status).toBe("running");
+    expect(batch1[2].status).toBe("completed");
+    expect(batch1[2].run_key).toBe("openclaw:run-nc-1");
+
+    // Simulate GBrain consumer atomically renaming pending.jsonl before ingesting.
+    const drainingPath = path.join(spoolDir, "draining-1.jsonl");
+    fs.renameSync(pendingPath, drainingPath);
+
+    // Next turn creates a fresh pending.jsonl seamlessly with zero lost events.
+    handlers.llm_output(
+      {
+        runId: "run-nc-2",
+        sessionId: "sess-nc-2",
+        provider: "anthropic",
+        model: "claude-sonnet-5-5",
+        usage: { input: 300, output: 100, cacheRead: 0, cacheWrite: 0, total: 400 },
+      },
+      { sessionKey: "agent:main:web:1" },
+    );
+    plugin.close();
+
+    expect(fs.existsSync(pendingPath)).toBe(true);
+    const batch2 = fs
+      .readFileSync(pendingPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(batch2).toHaveLength(1);
+    expect(batch2[0].run_key).toBe("openclaw:run-nc-2");
+    expect(batch2[0].client).toBe("web");
+  });
+
+  it("keeps local usage.db reads intact when backend is local or dual (AM1)", async () => {
+    const runCommand = vi.fn();
+    for (const backend of ["local", "dual"]) {
+      const app = buildApp({ backend, runCommand, localSummary: { totals: { totalCost: 4.56 } } });
+      const res = await request(app).get("/api/usage/summary?days=7");
+      expect(res.status).toBe(200);
+      expect(res.body.summary.totals.totalCost).toBe(4.56);
+    }
+    expect(runCommand).not.toHaveBeenCalled();
+  });
+});
+
+describe("Wave 1B: relay-guard and browse.js guard usage.sqlite* and usage-spool/ (AC1)", () => {
+  let ctx;
+  let savedGbrainHome;
+
+  beforeEach(() => {
+    savedGbrainHome = process.env.GBRAIN_HOME;
+  });
+
+  afterEach(() => {
+    if (savedGbrainHome === undefined) delete process.env.GBRAIN_HOME;
+    else process.env.GBRAIN_HOME = savedGbrainHome;
+    ctx?.cleanup();
+    ctx = null;
+  });
+
+  it("blocks delegate file reads, writes, and shell inspection of usage.sqlite* and usage-spool/ in relay-guard", async () => {
+    ctx = setup();
+    const gbrainHome = path.join(ctx.rootDir, "gbrain-home");
+    const gbrainDir = path.join(gbrainHome, ".gbrain");
+    const spoolDir = path.join(gbrainDir, "usage-spool", "openclaw");
+    fs.mkdirSync(spoolDir, { recursive: true });
+    for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+      fs.writeFileSync(path.join(gbrainDir, `usage.sqlite${suffix}`), "x");
+    }
+    fs.writeFileSync(path.join(spoolDir, "pending.jsonl"), "{}\n");
+    process.env.GBRAIN_HOME = gbrainHome;
+
+    const reads = [
+      ["read usage.sqlite", "read", { path: path.join(gbrainDir, "usage.sqlite") }],
+      ["read usage.sqlite-wal", "read", { path: path.join(gbrainDir, "usage.sqlite-wal") }],
+      ["read usage.sqlite-shm", "read", { path: path.join(gbrainDir, "usage.sqlite-shm") }],
+      ["read usage.sqlite-journal", "read", { path: path.join(gbrainDir, "usage.sqlite-journal") }],
+      ["read usage-spool pending.jsonl", "read", { path: path.join(spoolDir, "pending.jsonl") }],
+      ["shell cat usage.sqlite", "exec", { command: "cat $GBRAIN_HOME/.gbrain/usage.sqlite" }],
+      ["shell cat usage-spool", "exec", { command: "cat $GBRAIN_HOME/.gbrain/usage-spool/openclaw/pending.jsonl" }],
+    ];
+    const writes = [
+      ["write usage.sqlite", "write", { path: path.join(gbrainDir, "usage.sqlite"), content: "corrupt" }],
+      ["write usage-spool pending.jsonl", "write", { path: path.join(spoolDir, "pending.jsonl"), content: "{}" }],
+      ["rm usage.sqlite-wal", "exec", { command: `rm ${path.join(gbrainDir, "usage.sqlite-wal")}` }],
+    ];
+
+    // Unattested delegate: reads refused outright; writes blocked.
+    const unattested = await ctx.deliver(ctx.oauthDelegate().agent);
+    for (const [label, toolName, params] of reads) {
+      const result = await ctx.call(unattested, toolName, params);
+      expect(result.block, `unattested ${label}`).toBe(true);
+      expect(result.blockReason, `unattested ${label}`).toContain("is refused in every relay session");
+    }
+    for (const [label, toolName, params] of writes) {
+      const result = await ctx.call(unattested, toolName, params);
+      expect(result.block, `unattested ${label}`).toBe(true);
+    }
+
+    // Attested owner relay session: both reads AND writes refused outright without confirmation.
+    const ownerRun = await ctx.deliver((await ctx.attestedAgent()).agent);
+    for (const [label, toolName, params] of [...reads, ...writes]) {
+      const result = await ctx.call(ownerRun, toolName, params);
+      expect(result.block, `owner ${label}`).toBe(true);
+      expect(result.blockReason, `owner ${label}`).toMatch(
+        /is refused in every relay session|would change what decides relay trust on this box/,
+      );
+    }
+  });
+
+  it("blocks browse reads and mutations on usage.sqlite* and usage-spool/ paths", () => {
+    const guarded = [
+      "usage.sqlite",
+      "usage.sqlite-wal",
+      "usage.sqlite-shm",
+      "usage.sqlite-journal",
+      "usage.sqlite.bak",
+      ".gbrain/usage.sqlite",
+      ".gbrain/usage.sqlite-wal",
+      "usage-spool",
+      "usage-spool/openclaw/pending.jsonl",
+      ".gbrain/usage-spool/openclaw/spool-state.json",
+    ];
+    for (const p of guarded) {
+      expect(isSecretBearingBrowsePath(p), `read guard ${p}`).toBe(true);
+      expect(isDeniedBrowseMutationPath(p), `mutation guard ${p}`).toBe(true);
+    }
+    expect(isSecretBearingBrowsePath("notes/usage-report.md")).toBe(false);
+    expect(isDeniedBrowseMutationPath("notes/usage-report.md")).toBe(false);
+  });
+});

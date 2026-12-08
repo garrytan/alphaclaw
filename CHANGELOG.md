@@ -5,6 +5,15 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.379] - 2026-12-08
+
+Added optional GBrain usage-ledger backend support (`local`, `dual`, and `gbrain` modes) so AlphaClaw can record OpenClaw usage, tool calls, and run status into a shared box-local ledger alongside other local harnesses while keeping the default local SQLite backend intact.
+
+### Added
+- **Deployment-controlled usage backend and gateway plugin config injection:** Registered `ALPHACLAW_USAGE_BACKEND`, `GBRAIN_HOME`, and `ALPHACLAW_GBRAIN_BIN` as deployment-only environment keys (`lib/server/deployment-only-env.js`) and wired `ensureUsageTrackerPluginConfig` / `ensureGatewayProxyConfig` to inject explicit typed plugin settings into `usage-tracker` without broad gateway env passthrough, overriding conflicting file settings.
+- **Crash-safe bounded spool, durable cursors, and shared canonical pricing contract:** Extended `lib/plugin/usage-tracker` with a bounded JSONL spool (50 MiB / 7 days, mode `0600`/`0700`, explicit `dropped_events` and `dropped_bytes` counters), per-incarnation `source_db_id` SQLite cursors with startup catch-up recovery, client attribution (`ghome`, `telegram`, `discord`, `slack`, `web`, `cron`, `hook`), no-content `agent_run` lifecycle records, legacy pre-cache `unknown-legacy` export helpers, and a versioned canonical pricing contract (`lib/server/usage/pricing-contract.js`, returning `cost_usd: null` and `pricing_status: "unknown"` for unpriced models) verified against shared golden JSON fixtures.
+- **Versioned GBrain usage CLI client and sidecar path guards:** Added `lib/server/usage/gbrain-usage-client.js` reading `gbrain usage ... --json --contract v1` via `execFile` (never opening `usage.sqlite` directly) with HTTP `503` degraded error envelopes instead of fabricating zero spend, and protected `usage.sqlite*` (`-wal`, `-shm`, `-journal`) and `usage-spool/` in both `relay-guard` and `/api/browse`.
+
 ## [0.10.378] - 2026-12-07
 
 Added a locked-down non-owner `bobochang-kid` agent profile with zero tools, fail-closed runtime and admin boundaries, library helpers for non-admin session dispatch and inert plain-text parent notes, and an automated release-SHA isolation canary so kids' devices can integrate with OpenClaw without reading the owner's brain or workspace.
