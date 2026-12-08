@@ -570,9 +570,23 @@ describe("transcript-delta structured redaction, schema safety, depth cap & echo
     expect(manyKvOut.text).not.toContain(b64Secret);
     expect(manyKvOut.text).toContain("ref=[REDACTED:echo]");
 
-    const repeatedEqSegments = ("=".repeat(500) + "&").repeat(520) + "ref=" + b64Secret;
+    // Repeated '=' segments, many '&' segments, middle '=' credentials, and 6-char '&' segments stay O(N) AND redact cleanly.
+    const repeatedEqSegments = ("=".repeat(500) + "&").repeat(500) + "ref=" + b64Secret;
     const repEqOut = planRedaction(repeatedEqSegments, { echoSet: b64Hydrated });
-    expect(repEqOut.text).toBeDefined();
+    expect(repEqOut.text).not.toContain(b64Secret);
+    expect(repEqOut.text).toContain("ref=[REDACTED:echo]");
+
+    const manyAmpSegs = "aaaaaaa&".repeat(30000) + "ref=" + b64Secret;
+    const manyAmpOut = planRedaction(manyAmpSegs, { echoSet: b64Hydrated });
+    expect(manyAmpOut.text).not.toContain(b64Secret);
+    expect(manyAmpOut.text).toContain("ref=[REDACTED:echo]");
+
+    const midEqEcho = new EchoSet({ keyBytes: testKeyBytes });
+    planRedaction("secret: SEC=RET", { echoSet: midEqEcho });
+    planRedaction("secret: abcdef", { echoSet: midEqEcho });
+    const midEqHydrated = new EchoSet({ keyBytes: testKeyBytes, initialDigests: midEqEcho.drainDelta() });
+    expect(planRedaction("a=b=c=SEC=RET", { echoSet: midEqHydrated }).text).toBe("a=b=c=[REDACTED:echo]");
+    expect(planRedaction("x=1&abcdef", { echoSet: midEqHydrated }).text).toBe("x=1&[REDACTED:echo]");
 
     // assertNoLeakedSecrets does NOT false-positive on structural IDs (agent_id='sk-ops-assistant')
     // or benign URL followed by newline + path (JSON-escaped '\n').
