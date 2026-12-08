@@ -309,4 +309,20 @@ describe("agent-admin skill builder", () => {
     expect(stanza).toContain("alphaclaw admin GET /api/status");
     expect(stanza.length).toBeLessThan(700);
   });
+
+  it("documents command-payload cron setsid detachment and honest final replies in references/cron.md", () => {
+    const files = buildMaximalFiles();
+    const cronRef = files["references/cron.md"];
+    expect(cronRef).toContain('kind="command"');
+    expect(cronRef).toContain("SIGKILL");
+    expect(cronRef).toContain("PGID");
+    expect(cronRef).toContain("nohup");
+    expect(cronRef).toContain("setsid <cmd> </dev/null >/path/to/log 2>&1 &");
+    expect(cronRef).toContain("flock -n");
+    expect(cronRef).toContain("verify PID liveness and log progress");
+    expect(cronRef).toContain("Honest cron completion replies");
+    expect(cronRef).toContain("never promise unlaunched follow-up steps in a final text reply");
+    expect(cronRef.length).toBeLessThan(kReferenceFileMaxChars);
+    expect(Buffer.byteLength(cronRef, "utf8")).toBeLessThan(kOpenclawReadFloorBytes);
+  });
 });

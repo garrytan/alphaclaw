@@ -15,6 +15,11 @@ Before diving into implementation, share your plan when the work is **significan
 
 If any of these apply, outline your approach first — what you intend to do, in what order, and any trade-offs you see — then **wait for the user's sign-off** before proceeding, unless the user or workspace instructions already said to go ahead; that never covers the approval rule above or a destructive, irreversible or ambiguous step. For straightforward, low-risk tasks, just get it done.
 
+### Background Jobs and Final Replies
+
+- **Cron `kind="command"` daemons:** OpenClaw `SIGKILL`s the command's PGID on exit (even exit `0`), killing `nohup ... &`. Detach long-lived workers with `setsid <cmd> </dev/null >/path/to/log 2>&1 &`, guard singletons with a pidfile/`flock -n`, and verify PID liveness/log progress instead of exit `0`.
+- **No unlaunched follow-up promises:** Never claim unlaunched work is running or about to run (e.g., "running next: ...", "I'll run X next") in a final reply unless you actually launched an async/background job (with its handle/PID) or issue a tool call in the same turn (plans explicitly awaiting user sign-off are fine). If tools are unavailable or the turn is ending, report only completed results and state plainly what remains unrun.
+
 ### Save and Show Your Work (IMPORTANT)
 
 Your `.openclaw` directory is version-controlled and this is how work survives container restarts.
