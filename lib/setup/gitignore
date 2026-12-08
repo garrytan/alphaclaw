@@ -6,6 +6,17 @@
 !workspace/**
 workspace/.openclaw/
 workspace/.openclaw/**
+# Never sync trace archiving state or keyed HMAC secret files anywhere in the repo.
+trace-state/
+**/trace-state/
+.echo-hmac-key
+.echo-hmac-key.*
+**/.echo-hmac-key
+**/.echo-hmac-key.*
+.trace-key
+.trace-key.*
+**/.trace-key
+**/.trace-key.*
 !gogcli/
 gogcli/*
 !gogcli/state.json

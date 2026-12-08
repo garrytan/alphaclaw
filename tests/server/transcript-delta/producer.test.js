@@ -1770,4 +1770,310 @@ describe("alphaclaw transcript-delta producer (OpenClaw 2026.12.4 v43)", () => {
     expect(cli.status).toBe(0);
     expect(cli.stdout).toContain("sess-pref");
   });
+
+  it("handles same-max_seq trajectory sweeps with distinct keyed event_ids, --to across transcript/trajectory/archive, filtered archive resume, late channel identification, archive-only non-eviction, cold retry, byte-capped paging, and unreadable dirs", async () => {
+    const { queryTranscriptEventsPage } = require("../../../lib/server/transcript-delta/sqlite-reader");
+    const root = mkTempDir("alphaclaw-td-r2-fixes-");
+    const stateDir = path.join(root, ".openclaw");
+    const keyPath = writeEchoKeyFile(path.join(root, "trace-state"));
+    const dbPath = path.join(stateDir, "agents", "main", "agent", "openclaw-agent.sqlite");
+    const sessionsDir = path.join(stateDir, "agents", "main", "sessions");
+
+    const t1 = Date.parse("2026-12-08T10:00:00.000Z");
+    const t2 = Date.parse("2026-12-08T12:00:00.000Z");
+    const t3 = Date.parse("2026-12-08T14:00:00.000Z");
+
+    const db = createAgentSqliteV43(dbPath);
+    // Old unchanged window vs newer updated window (proves updated_at DESC ordering).
+    db.prepare("INSERT INTO session_windows (session_id, session_key, created_at, updated_at, channel) VALUES (?, ?, ?, ?, ?)").run(
+      "sess-old-win",
+      "agent:main:telegram:direct:10",
+      t1 - 10000,
+      t1,
+      "telegram",
+    );
+    db.prepare("INSERT INTO transcript_events (session_id, seq, event_json, created_at, event_utf8_bytes, navigation_json) VALUES (?, ?, ?, ?, 80, '{}')").run(
+      "sess-old-win",
+      0,
+      JSON.stringify({ id: "old-0", type: "message", timestamp: new Date(t1).toISOString(), message: { role: "user", content: "Old window msg" } }),
+      t1,
+    );
+
+    db.prepare("INSERT INTO session_windows (session_id, session_key, created_at, updated_at, channel) VALUES (?, ?, ?, ?, ?)").run(
+      "sess-new-win",
+      "agent:main:telegram:direct:20",
+      t1,
+      t3,
+      "telegram",
+    );
+    // Transcript has one msg at t1 and one at t3 (past --to=t2), while trajectory has an event at t1 (<= --to=t2)!
+    db.prepare("INSERT INTO transcript_events (session_id, seq, event_json, created_at, event_utf8_bytes, navigation_json) VALUES (?, ?, ?, ?, 80, '{}')").run(
+      "sess-new-win",
+      0,
+      JSON.stringify({ id: "new-t0", type: "message", timestamp: new Date(t1).toISOString(), message: { role: "user", content: "Before cutoff" } }),
+      t1,
+    );
+    db.prepare("INSERT INTO transcript_events (session_id, seq, event_json, created_at, event_utf8_bytes, navigation_json) VALUES (?, ?, ?, ?, 80, '{}')").run(
+      "sess-new-win",
+      1,
+      JSON.stringify({ id: "new-t1", type: "message", timestamp: new Date(t3).toISOString(), message: { role: "user", content: "After cutoff" } }),
+      t3,
+    );
+    db.prepare("INSERT INTO trajectory_runtime_events (session_id, seq, run_id, event_json, created_at, event_utf8_bytes) VALUES (?, ?, ?, ?, ?, 60)").run(
+      "sess-new-win",
+      0,
+      "run-a",
+      JSON.stringify({ type: "lifecycle", phase: "start", ts: t1 }),
+      t1,
+    );
+    db.prepare("INSERT INTO trajectory_runtime_events (session_id, seq, run_id, event_json, created_at, event_utf8_bytes) VALUES (?, ?, ?, ?, ?, 60)").run(
+      "sess-new-win",
+      1,
+      "run-a",
+      JSON.stringify({ type: "lifecycle", phase: "mid", ts: t1 + 5000 }),
+      t1 + 5000,
+    );
+
+    // Byte-capped page check: tiny maxPageBytes must return hasMore: true after 1 row instead of truncating.
+    const cappedPage = queryTranscriptEventsPage(db, "sess-new-win", 0, { limit: 500, maxPageBytes: 10 });
+    expect(cappedPage.rows).toHaveLength(1);
+    expect(cappedPage.hasMore).toBe(true);
+
+    // 1. updated_at DESC: under --max-events 1, sess-new-win is visited BEFORE sess-old-win!
+    const rOrder = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      maxEvents: 1,
+    });
+    const orderEvents = rOrder.frames.filter((f) => f.type === "event").map((f) => f.event);
+    expect(orderEvents).toHaveLength(1);
+    expect(orderEvents[0].session_id).toBe("sess-new-win");
+
+    // 2. Transcript --to cutoff does NOT freeze trajectory scan!
+    const rToTraj = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      session: "sess-new-win",
+      to: new Date(t2).toISOString(),
+    });
+    const toEvents = rToTraj.frames.filter((f) => f.type === "event").map((f) => f.event);
+    expect(toEvents.some((e) => e.stream === "transcript" && e.text === "Before cutoff")).toBe(true);
+    expect(toEvents.some((e) => e.stream === "transcript" && e.text === "After cutoff")).toBe(false);
+    expect(toEvents.some((e) => e.stream === "trajectory" && e.seq === 0)).toBe(true);
+    expect(toEvents.some((e) => e.stream === "trajectory" && e.seq === 1)).toBe(true);
+    const traj0Before = toEvents.find((e) => e.stream === "trajectory" && e.seq === 0);
+    const curAfterTraj = rToTraj.frames.find((f) => f.type === "session_cursor" && f.session_id === "sess-new-win");
+    expect(curAfterTraj.last_trajectory_seq).toBe(1);
+    expect(curAfterTraj.last_trajectory_tail_hmac).toMatch(/^[a-f0-9]{16}$/);
+
+    // 3. Same-max_seq trajectory sweep (nextSeq reset to 0 and refilled up to seq=1 with new payloads)
+    // detects trajectory_terminal_sweep via tail HMAC and produces distinct keyed event_ids!
+    db.prepare("DELETE FROM trajectory_runtime_events WHERE session_id = ?").run("sess-new-win");
+    db.prepare("INSERT INTO trajectory_runtime_events (session_id, seq, run_id, event_json, created_at, event_utf8_bytes) VALUES (?, ?, ?, ?, ?, 60)").run(
+      "sess-new-win",
+      0,
+      "run-post-sweep",
+      JSON.stringify({ type: "lifecycle", phase: "restarted-0", ts: t3 }),
+      t3,
+    );
+    db.prepare("INSERT INTO trajectory_runtime_events (session_id, seq, run_id, event_json, created_at, event_utf8_bytes) VALUES (?, ?, ?, ?, ?, 60)").run(
+      "sess-new-win",
+      1,
+      "run-post-sweep",
+      JSON.stringify({ type: "lifecycle", phase: "restarted-1", ts: t3 + 1000 }),
+      t3 + 1000,
+    );
+    const rSweep = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      session: "sess-new-win",
+      cursorJsonText: JSON.stringify({
+        protocol: 1,
+        echo_hmac_key_id: rToTraj.frames[0].echo_hmac_key_id,
+        agents: {
+          main: {
+            sessions: {
+              "sess-new-win": {
+                ["scope_key"]: curAfterTraj.scope_key,
+                last_transcript_seq: 1,
+                last_trajectory_seq: curAfterTraj.last_trajectory_seq,
+                last_trajectory_tail_hmac: curAfterTraj.last_trajectory_tail_hmac,
+                live_observed: true,
+              },
+            },
+          },
+        },
+      }),
+    });
+    const sweepEvents = rSweep.frames.filter((f) => f.type === "event").map((f) => f.event);
+    expect(sweepEvents.some((e) => e.kind === "gap_marker" && e.gap.reason === "trajectory_terminal_sweep")).toBe(true);
+    const traj0After = sweepEvents.find((e) => e.stream === "trajectory" && e.seq === 0);
+    expect(traj0After).toBeDefined();
+    expect(traj0After.event_id).not.toBe(traj0Before.event_id);
+
+    // 4. Transient cold_storage_missing holds cursor before missing row and recovers once restored!
+    const coldPkg = buildColdArchivePayload({
+      sessionId: "sess-cold-retry",
+      generation: "gen-c1",
+      events: [
+        {
+          seq: 0,
+          event_json: JSON.stringify({
+            id: "cold-rec-0",
+            type: "message",
+            timestamp: new Date(t1).toISOString(),
+            message: { role: "user", content: "Recovered cold text" },
+          }),
+          created_at: t1,
+        },
+      ],
+    });
+    db.prepare("INSERT INTO session_windows (session_id, session_key, created_at, updated_at, channel) VALUES (?, ?, ?, ?, ?)").run(
+      "sess-cold-retry",
+      "agent:main:telegram:direct:30",
+      t1,
+      t3 + 5000,
+      "telegram",
+    );
+    db.prepare(
+      "INSERT INTO session_transcript_cold_archives (session_id, generation, archive_name, archive_sha256, event_count, raw_bytes, archive_bytes, last_seq, archived_at, storage) VALUES (?, 'gen-c1', ?, ?, 1, ?, ?, 0, ?, 'file')",
+    ).run("sess-cold-retry", coldPkg.archiveName, coldPkg.sha256, coldPkg.rawBytes, coldPkg.archiveBytes, t1);
+    db.prepare("INSERT INTO transcript_events (session_id, seq, event_json, created_at, event_zstd, event_utf8_bytes, navigation_json) VALUES (?, 0, NULL, ?, NULL, 100, '{}')").run(
+      "sess-cold-retry",
+      t1,
+    );
+    db.close();
+
+    const coldRetryId = "sess-cold-retry";
+    const rColdMiss = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      ["session"]: coldRetryId,
+    });
+    const coldMissCur = rColdMiss.frames.find((f) => f.type === "session_cursor" && f.session_id === coldRetryId);
+    expect(coldMissCur.last_transcript_seq).toBe(-1);
+    expect(coldMissCur.complete_for_session).toBe(false);
+
+    // Restore cold file and re-poll with cursor -> recovers row cleanly!
+    const coldDir = path.join(sessionsDir, "cold");
+    fs.mkdirSync(coldDir, { recursive: true });
+    fs.writeFileSync(path.join(coldDir, coldPkg.archiveName), coldPkg.compressed);
+    const rColdOk = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      ["session"]: coldRetryId,
+      cursorJsonText: JSON.stringify({
+        protocol: 1,
+        echo_hmac_key_id: rColdMiss.frames[0].echo_hmac_key_id,
+        agents: {
+          main: {
+            sessions: {
+              "sess-cold-retry": {
+                ["scope_key"]: coldMissCur.scope_key,
+                last_transcript_seq: coldMissCur.last_transcript_seq,
+                live_observed: true,
+              },
+            },
+          },
+        },
+      }),
+    });
+    expect(rColdOk.frames.some((f) => f.type === "event" && f.event.text === "Recovered cold text")).toBe(true);
+
+    // 5. Late channel identification preserves prefix lines + --session --to sets file_complete: false
+    //    + --from without --session resumes via session_archive_cursor + archive-only session never falsely evicts!
+    writeResetArchiveZst({
+      sessionsDir,
+      fileName: "sess-late-ch.jsonl.reset.2026-12-08T10-00-00.000Z.zst",
+      envelopes: [
+        { id: "lc-1", type: "message", timestamp: new Date(t1).toISOString(), message: { role: "user", content: "Prefix line 1" } },
+        { id: "lc-2", type: "message", timestamp: new Date(t2).toISOString(), message: { role: "assistant", content: "Prefix line 2" } },
+        { id: "lc-3", type: "message", timestamp: new Date(t3).toISOString(), channel: "telegram", message: { role: "user", content: "Late telegram reveal" } },
+      ],
+      mtimeMs: t1,
+    });
+
+    // Late channel identification under --channel telegram preserves lines 1, 2, AND 3!
+    const rLate = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      includeArchives: true,
+      channel: "telegram",
+      session: "sess-late-ch",
+    });
+    const lateTexts = rLate.frames
+      .filter((f) => f.type === "event" && f.event.session_id === "sess-late-ch")
+      .map((f) => f.event.text);
+    expect(lateTexts).toEqual(["Prefix line 1", "Prefix line 2", "Late telegram reveal"]);
+    const lateCur = rLate.frames.find((f) => f.type === "session_cursor" && f.session_id === "sess-late-ch");
+    expect(lateCur.live_observed).toBe(false);
+
+    // Archive-only session (live_observed: false) NEVER triggers false reset_eviction on next poll!
+    const rNoFalseEvict = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      cursorJsonText: JSON.stringify({
+        protocol: 1,
+        echo_hmac_key_id: rLate.frames[0].echo_hmac_key_id,
+        agents: {
+          main: {
+            sessions: {
+              "sess-late-ch": {
+                ["scope_key"]: lateCur.scope_key,
+                last_transcript_seq: -1,
+                last_trajectory_seq: -1,
+                live_observed: false,
+                recent_envelopes: lateCur.recent_envelopes_delta,
+              },
+            },
+          },
+        },
+      }),
+    });
+    expect(
+      rNoFalseEvict.frames.some(
+        (f) => f.type === "event" && f.event.session_id === "sess-late-ch" && f.event.gap?.reason === "reset_eviction",
+      ),
+    ).toBe(false);
+
+    // --session + --to sets file_complete: false and stops last_line_offset before excluded line!
+    const rArchTo = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      includeArchives: true,
+      session: "sess-late-ch",
+      to: new Date(t2).toISOString(),
+    });
+    const archToCur = rArchTo.frames.find((f) => f.type === "session_cursor" && f.session_id === "sess-late-ch");
+    expect(archToCur.session_archive_cursor.file_complete).toBe(false);
+    expect(archToCur.session_archive_cursor.last_line_offset).toBe(2);
+
+    // --from WITHOUT --session + --max-events 1 writes session_archive_cursor (with from_ms) and resumes cleanly!
+    const rFrom1 = await collectRun({
+      openclawStateDir: stateDir,
+      echoHmacKeyFile: keyPath,
+      includeArchives: true,
+      from: new Date(t2).toISOString(),
+      maxEvents: 4, // lets live sessions finish and stops mid-archive
+    });
+    const fromArchCur = rFrom1.frames.find((f) => f.type === "session_cursor" && f.session_id === "sess-late-ch");
+    if (fromArchCur) {
+      expect(fromArchCur.session_archive_cursor).toBeTruthy();
+      expect(fromArchCur.session_archive_cursor.from_ms).toBe(t2);
+    }
+
+    // 6. Missing openclawStateDir fails closed (never silently succeeds or tombstones tracked sessions!).
+    const rMissingDir = await collectRun({
+      openclawStateDir: path.join(root, "does-not-exist"),
+      echoHmacKeyFile: keyPath,
+      cursorJsonText: JSON.stringify({
+        protocol: 1,
+        echo_hmac_key_id: rLate.frames[0].echo_hmac_key_id,
+        agents: { main: { sessions: { "sess-new-win": { last_transcript_seq: 1, live_observed: true } } } },
+      }),
+    });
+    expect(rMissingDir.res.ok).toBe(false);
+    expect(rMissingDir.frames.some((f) => f.type === "producer_error" && f.code === "trace_state_dir_unreadable" && f.fatal === true)).toBe(true);
+    expect(rMissingDir.frames.some((f) => f.type === "event" && f.event.gap?.reason === "reset_eviction")).toBe(false);
+  });
 });

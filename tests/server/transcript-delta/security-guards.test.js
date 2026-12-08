@@ -363,4 +363,73 @@ describe("trace-state & .echo-hmac-key security guards (relay-guard + /api/brows
       else process.env.GBRAIN_TRACE_ECHO_HMAC_KEY_PATH = prevKeyEnv;
     }
   });
+
+  it("excludes trace-state, echo/trace key files, and custom trace paths in git-sync and setup gitignore", () => {
+    const { isProtectedStatePath } = require("../../../lib/cli/git-sync");
+    const gitignoreText = fs.readFileSync(path.join(__dirname, "../../../lib/setup/gitignore"), "utf8");
+
+    expect(gitignoreText).toContain("trace-state/");
+    expect(gitignoreText).toContain("**/trace-state/");
+    expect(gitignoreText).toContain("**/.echo-hmac-key");
+    expect(gitignoreText).toContain("**/.trace-key");
+
+    expect(isProtectedStatePath("trace-state/cursor.json")).toBe(true);
+    expect(isProtectedStatePath("workspace/trace-state/cursor.json")).toBe(true);
+    expect(isProtectedStatePath("workspace/.echo-hmac-key")).toBe(true);
+    expect(isProtectedStatePath("workspace/.echo-hmac-key.bak")).toBe(true);
+    expect(isProtectedStatePath("workspace/.trace-key")).toBe(true);
+    expect(isProtectedStatePath("workspace/custom-vault/secret.key", "", ["workspace/custom-vault/secret.key"])).toBe(true);
+    expect(isProtectedStatePath("workspace/custom-trace/cursor.json", "", ["workspace/custom-trace"])).toBe(true);
+    expect(isProtectedStatePath("workspace/notes.md", "", ["workspace/custom-trace"])).toBe(false);
+  });
+
+  it("rejects unprotected echo HMAC key paths inside openclawStateDir and fails fast on FIFOs via O_NONBLOCK", () => {
+    const { execFileSync } = require("node:child_process");
+    const { loadEchoHmacKeyFile, TraceEchoKeyError } = require("../../../lib/server/transcript-delta/key-file");
+    const { applyRelayGuardEntry } = require("../../../lib/server/relay/guard-entry");
+
+    const root = mkTempDir("alphaclaw-keyfile-guard-");
+    const stateDir = path.join(root, ".openclaw");
+    fs.mkdirSync(path.join(stateDir, "workspace"), { recursive: true });
+    fs.mkdirSync(path.join(stateDir, "trace-state"), { recursive: true });
+    fs.mkdirSync(path.join(stateDir, ".alphaclaw"), { recursive: true });
+
+    const unsafeKey = path.join(stateDir, "workspace", "my-custom.key");
+    fs.writeFileSync(unsafeKey, "k".repeat(48), { mode: 0o600 });
+    fs.chmodSync(unsafeKey, 0o600);
+    expect(() =>
+      loadEchoHmacKeyFile({ keyFilePath: unsafeKey, openclawStateDir: stateDir }),
+    ).toThrow(TraceEchoKeyError);
+
+    // Allowed inside trace-state/, .alphaclaw/, with .echo-hmac-key basename, or outside stateDir.
+    for (const okPath of [
+      path.join(stateDir, "trace-state", "custom.key"),
+      path.join(stateDir, ".alphaclaw", "trace.key"),
+      path.join(stateDir, "workspace", ".echo-hmac-key"),
+      path.join(root, "external.key"),
+    ]) {
+      fs.writeFileSync(okPath, "m".repeat(48), { mode: 0o600 });
+      fs.chmodSync(okPath, 0o600);
+      const loaded = loadEchoHmacKeyFile({ keyFilePath: okPath, openclawStateDir: stateDir });
+      expect(loaded.keyId).toMatch(/^[a-f0-9]{16}$/);
+    }
+
+    // Named pipe (FIFO) must fail immediately without blocking.
+    if (process.platform !== "win32") {
+      const fifoPath = path.join(root, "pipe.key");
+      execFileSync("mkfifo", ["-m", "0600", fifoPath]);
+      expect(() => loadEchoHmacKeyFile({ keyFilePath: fifoPath })).toThrow(TraceEchoKeyError);
+    }
+
+    // applyRelayGuardEntry honors injected env in bobochang-kid fallback when relay is off.
+    const cfg = { agents: { entries: { "bobochang-kid": {} } } };
+    const customTraceDir = path.join(root, "custom-trace-env");
+    const res = applyRelayGuardEntry(cfg, null, {
+      rootDir: stateDir,
+      env: { GBRAIN_TRACE_STATE_DIR: customTraceDir },
+      log: () => {},
+    });
+    expect(res.changed).toBe(true);
+    expect(cfg.plugins.entries["relay-guard"].config.traceStatePaths).toContain(path.resolve(customTraceDir));
+  });
 });

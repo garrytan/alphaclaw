@@ -430,4 +430,67 @@ describe("transcript-delta structured redaction, schema safety, depth cap & echo
       assertNoLeakedSecrets(JSON.stringify({ text: "https://box.example.test/rescue/" + rescueToken }), { echoSet }),
     ).toThrow(TraceRedactionError);
   });
+
+  it("redacts numeric JSON scalar echoes after cursor hydration and checks metadata fields in assertNoLeakedSecrets", () => {
+    const echoSet1 = new EchoSet({ keyBytes: testKeyBytes });
+    const harvested = redactStructuredValue({ pin: 847291 }, { echoSet: echoSet1 });
+    expect(harvested.value.pin).toBe("[REDACTED:key]");
+    const digests = echoSet1.drainDelta();
+    expect(digests.length).toBeGreaterThan(0);
+
+    // Hydrate a fresh EchoSet from cursor digests only (no ephemeral plaintexts).
+    const hydrated = new EchoSet({ keyBytes: testKeyBytes, initialDigests: digests });
+
+    // Non-sensitive object key holding numeric scalar echo
+    const objEcho = redactStructuredValue({ retry_num: 847291, normal_port: 443 }, { echoSet: hydrated });
+    expect(objEcho.redacted).toBe(true);
+    expect(objEcho.value.retry_num).toBe("[REDACTED:echo]");
+    expect(objEcho.value.normal_port).toBe(443);
+
+    // Array holding numeric scalar echo + left-to-right harvest inside one array
+    const arrEcho = redactStructuredValue([847291, 999999], { echoSet: hydrated });
+    expect(arrEcho.redacted).toBe(true);
+    expect(arrEcho.value).toEqual(["[REDACTED:echo]", 999999]);
+
+    const sameArrayEcho = new EchoSet({ keyBytes: testKeyBytes });
+    const ltr = redactStructuredValue(["pin: 739104", 739104], { echoSet: sameArrayEcho });
+    expect(ltr.redacted).toBe(true);
+    expect(ltr.value[1]).toBe("[REDACTED:echo]");
+
+    // Top-level numeric scalar echo
+    const topNum = redactStructuredValue(847291, { echoSet: hydrated });
+    expect(topNum.redacted).toBe(true);
+    expect(topNum.value).toBe("[REDACTED:echo]");
+
+    // assertNoLeakedSecrets catches harvested secret echo in event.tool_name, session_meta.account_id, and producer_error.message.
+    const metaLeakEcho = new EchoSet({ keyBytes: testKeyBytes });
+    planRedaction("secret: UltraRareSecretVal99", { echoSet: metaLeakEcho });
+    expect(() =>
+      assertNoLeakedSecrets(
+        JSON.stringify({ type: "event", event: { tool_name: "UltraRareSecretVal99" } }),
+        {
+          echoSet: metaLeakEcho,
+          frame: { type: "event", event: { tool_name: "UltraRareSecretVal99" } },
+        },
+      ),
+    ).toThrow(TraceRedactionError);
+    expect(() =>
+      assertNoLeakedSecrets(
+        JSON.stringify({ type: "session_meta", account_id: "UltraRareSecretVal99" }),
+        {
+          echoSet: metaLeakEcho,
+          frame: { type: "session_meta", account_id: "UltraRareSecretVal99" },
+        },
+      ),
+    ).toThrow(TraceRedactionError);
+    expect(() =>
+      assertNoLeakedSecrets(
+        JSON.stringify({ type: "producer_error", message: "Failed on UltraRareSecretVal99" }),
+        {
+          echoSet: metaLeakEcho,
+          frame: { type: "producer_error", message: "Failed on UltraRareSecretVal99" },
+        },
+      ),
+    ).toThrow(TraceRedactionError);
+  });
 });

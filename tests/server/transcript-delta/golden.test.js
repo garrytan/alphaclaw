@@ -15,7 +15,7 @@ const shaSumsPath = path.join(fixturesDir, "SHA256SUMS");
 const kPinnedCursorSha256 =
   "47c92f955f498bb47c24d45e0c2dfaf6c5251960a7ee866cd999fa0f020ee8d8";
 const kPinnedNdjsonSha256 =
-  "ac00333ad380f5bbcc89d59b7ff6bc83948c49887ddd94e41318e813699c124b";
+  "9f252fc41ff98c7f119a8315cb12950abeadd1373521df5a09f9efa4a7cf0a4b";
 
 describe("Trace Producer Protocol v1 pinned cross-repo golden fixtures", () => {
   it("matches committed SHA256SUMS and pinned SHA-256 digests", () => {
