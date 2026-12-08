@@ -1227,6 +1227,8 @@ process.stdout.write(JSON.stringify({
       { ok: true, contract_version: "v1", summary: [] },
       { ok: true, contract_version: "v1", summary: {} },
       { ok: true, contract_version: "v1", summary: { totals: null } },
+      { ok: true, contract_version: "v1", summary: { totals: {}, daily: [] } },
+      { ok: true, contract_version: "v1", summary: { totals: { turnCount: 1, totalTokens: 100 }, daily: [] } },
       { ok: true, contract_version: "v1", summary: { totals: {}, daily: "bad" } },
     ];
     for (const payload of malformedPayloads) {
@@ -1257,26 +1259,28 @@ process.stdout.write(JSON.stringify({
       expect(r2.status).toBe(200);
     }
 
-    // Concurrency cap rejects excess simultaneous CLI spawns cleanly.
-    let release;
-    const gate = new Promise((resolve) => {
-      release = resolve;
+    // Concurrency limiter queues bounded bursts cleanly and rejects when queue is full.
+    let releaseQueue;
+    const queueGate = new Promise((resolve) => {
+      releaseQueue = resolve;
     });
-    const limited = createGbrainUsageClient({
+    const queuedClient = createGbrainUsageClient({
       gbrainBin: "/usr/local/bin/gbrain",
       maxConcurrent: 1,
+      maxQueue: 1,
       runCommand: async () => {
-        await gate;
+        await queueGate;
         return JSON.stringify({ ok: true, contract_version: "v1" });
       },
     });
-    const first = limited.getStatus();
-    await expect(limited.getStatus()).rejects.toMatchObject({
+    const q1 = queuedClient.getStatus();
+    const q2 = queuedClient.getStatus();
+    await expect(queuedClient.getStatus()).rejects.toMatchObject({
       code: kDegradedCodes.UNAVAILABLE,
       httpStatus: 503,
     });
-    release();
-    await expect(first).resolves.toMatchObject({ ok: true });
+    releaseQueue();
+    await expect(Promise.all([q1, q2])).resolves.toHaveLength(2);
   });
 
   it("prices raw snake_case golden fixture envelopes unchanged via priceUsageEvent and aggregateEventCosts", () => {
@@ -1514,6 +1518,20 @@ process.stdout.write(JSON.stringify({
     expect(newIncarnationRows).toHaveLength(1);
     expect(newIncarnationRows[0].source_row_id).toBe(4);
     expect(newIncarnationRows[0].run_id).toBe("r-99");
+
+    // Re-exporting usage.db MUST keep originalDbId on retained rows 1..3 (zero double-counting)
+    // and stamp the new rewind incarnation ID ONLY on post-restore row 4.
+    const exportDb = new DatabaseSync(dbPath, { readOnly: true });
+    const exported = exportUsageDbForGbrain({ database: exportDb });
+    exportDb.close();
+    expect(exported.source_db_id).toBe(originalDbId);
+    expect(exported.usage_events.slice(0, 3).map((e) => e.source_db_id)).toEqual([
+      originalDbId,
+      originalDbId,
+      originalDbId,
+    ]);
+    expect(exported.usage_events[3].source_db_id).toBe(stateAfterRewind.source_db_id);
+    expect(exported.usage_events[3].event_id).toBe(newIncarnationRows[0].event_id);
   });
 
   it("backs off cleanly when the spool directory is unwritable without re-scanning SQLite on every turn", () => {
@@ -1570,5 +1588,257 @@ process.stdout.write(JSON.stringify({
 
     const recovered = createBoundedSpool({ spoolDir: blockingFile }).readPendingEntries();
     expect(recovered).toHaveLength(6);
+  });
+
+  it("never skips in-window spend when an older timestamp appears after a recent row ID", () => {
+    const dir = mkTempDir("alphaclaw-ooo-ts-");
+    const dbPath = path.join(dir, "usage.db");
+    const spoolDir = path.join(dir, "spool");
+    const nowMs = 1796688000000;
+    const dayMs = 24 * 60 * 60 * 1000;
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE usage_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE usage_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        timestamp INTEGER NOT NULL,
+        session_id TEXT,
+        session_key TEXT,
+        run_id TEXT,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        total_tokens INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE tool_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        timestamp INTEGER NOT NULL,
+        session_id TEXT,
+        session_key TEXT,
+        tool_name TEXT NOT NULL,
+        success INTEGER NOT NULL DEFAULT 1,
+        duration_ms INTEGER
+      );
+    `);
+    const sourceDbId = ensureSourceDbId(db);
+    const ins = db.prepare(
+      "INSERT INTO usage_events (timestamp, session_id, session_key, run_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens) VALUES (?, ?, 'agent:main:ghome:1', ?, 'anthropic', 'claude-opus-5-5', 100, 20, 0, 0, 120)",
+    );
+    ins.run(nowMs - dayMs, "s1", "r-yesterday");
+    ins.run(nowMs - 8 * dayMs, "s2", "r-expired");
+    ins.run(nowMs - 1000, "s3", "r-today");
+
+    const spool = createBoundedSpool({ spoolDir, maxBytes: 1024 * 1024, maxAgeDays: 7, now: () => nowMs });
+    const rec = spool.catchUpFromSqlite(db, { sourceDbId });
+    db.close();
+
+    expect(rec.recoveredUsage).toBe(2);
+    const ids = spool.readPendingEntries().map((e) => e.record.source_row_id);
+    expect(ids).toEqual([1, 3]);
+  });
+
+  it("schedules bounded background continuation until remaining usage and tool catch-up rows drain", async () => {
+    const rootDir = mkTempDir("alphaclaw-cont-catchup-");
+    const spoolDir = path.join(rootDir, ".gbrain", "usage-spool", "openclaw");
+    const nowMs = 1796688000000;
+
+    // Seed 6 usage rows + 4 tool rows in local mode first.
+    const seed = createPlugin({ rootDirOverride: rootDir, now: () => nowMs });
+    const sh = {};
+    seed.register({
+      pluginConfig: { backend: "local" },
+      logger: { info: () => {}, error: () => {} },
+      on: (n, fn) => {
+        sh[n] = fn;
+      },
+    });
+    for (let i = 1; i <= 6; i += 1) {
+      sh.llm_output(
+        { runId: `u-${i}`, sessionId: "s1", provider: "anthropic", model: "claude-opus-5-5", usage: { input: 50, output: 10, total: 60 } },
+        { sessionKey: "agent:main:ghome:1" },
+      );
+    }
+    for (let i = 1; i <= 4; i += 1) {
+      sh.tool_result_persist({ toolName: `tool-${i}`, durationMs: 10 }, { sessionKey: "agent:main:ghome:1", sessionId: "s1" });
+    }
+    seed.close();
+
+    // Boot in dual mode with maxRowsPerCall=5: first pass catches 5 usage rows,
+    // background continuation drains the remaining 1 usage + 4 tool rows automatically.
+    const dual = createPlugin({
+      rootDirOverride: rootDir,
+      now: () => nowMs + 1000,
+      catchUpMaxRowsPerCall: 5,
+      catchUpContinuationDelayMs: 10,
+    });
+    dual.register({
+      pluginConfig: { backend: "dual", spoolDir },
+      logger: { info: () => {}, error: () => {} },
+      on: () => {},
+    });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    dual.close();
+
+    const entries = createBoundedSpool({ spoolDir }).readPendingEntries();
+    const usageCount = entries.filter((e) => e.record.record_type === "usage_event").length;
+    const toolCount = entries.filter((e) => e.record.record_type === "tool_event").length;
+    expect(usageCount).toBe(6);
+    expect(toolCount).toBe(4);
+  });
+
+  it("keeps hooks registered and continues GBrain spool capture when local usage.db fails transiently at boot", () => {
+    const rootDir = mkTempDir("alphaclaw-db-fallback-");
+    const spoolDir = path.join(rootDir, ".gbrain", "usage-spool", "openclaw");
+    const dbBlocker = path.join(rootDir, "db");
+    fs.writeFileSync(dbBlocker, "not-a-directory");
+
+    const plugin = createPlugin({ rootDirOverride: rootDir, now: () => 1796688600000 });
+    const handlers = {};
+    plugin.register({
+      pluginConfig: { backend: "gbrain", spoolDir },
+      logger: { info: () => {}, error: () => {} },
+      on: (n, fn) => {
+        handlers[n] = fn;
+      },
+    });
+    expect(typeof handlers.llm_output).toBe("function");
+    expect(typeof handlers.model_call_started).toBe("function");
+    expect(typeof handlers.agent_end).toBe("function");
+
+    // Local SQLite is broken, yet GBrain spool still captures the event cleanly.
+    handlers.llm_output(
+      { runId: "r-nosqlite", sessionId: "s-1", provider: "anthropic", model: "claude-opus-5-5", usage: { input: 200, output: 50, total: 250 } },
+      { sessionKey: "agent:main:ghome:1" },
+    );
+    expect(createBoundedSpool({ spoolDir }).readPendingEntries()).toHaveLength(1);
+
+    // Once local db path clears, the next turn initializes local usage.db seamlessly.
+    fs.rmSync(dbBlocker);
+    handlers.llm_output(
+      { runId: "r-recovered", sessionId: "s-1", provider: "anthropic", model: "claude-opus-5-5", usage: { input: 300, output: 50, total: 350 } },
+      { sessionKey: "agent:main:ghome:1" },
+    );
+    plugin.close();
+    expect(fs.existsSync(path.join(rootDir, "db", "usage.db"))).toBe(true);
+    expect(createBoundedSpool({ spoolDir }).readPendingEntries()).toHaveLength(2);
+  });
+
+  it("buffers agent_end transitions during spool backoff and replays them once spool recovers", () => {
+    const rootDir = mkTempDir("alphaclaw-run-buffer-");
+    const spoolDir = path.join(rootDir, ".gbrain", "usage-spool", "openclaw");
+    let clock = 1796688700000;
+    const plugin = createPlugin({
+      rootDirOverride: rootDir,
+      now: () => clock,
+      spoolFailureBackoffMs: 30_000,
+    });
+    const handlers = {};
+    plugin.register({
+      pluginConfig: { backend: "gbrain", spoolDir },
+      logger: { info: () => {}, error: () => {} },
+      on: (n, fn) => {
+        handlers[n] = fn;
+      },
+    });
+
+    // Run starts cleanly before spool fails.
+    handlers.model_call_started({ runId: "run-buf-1" }, { sessionKey: "agent:main:ghome:1" });
+
+    // Simulate transient spool outage: replace spoolDir with a regular file.
+    fs.rmSync(spoolDir, { recursive: true, force: true });
+    fs.writeFileSync(spoolDir, "blocked");
+    clock += 1000;
+    handlers.llm_output(
+      { runId: "run-buf-1", sessionId: "s1", provider: "anthropic", model: "claude-opus-5-5", usage: { input: 100, output: 20, total: 120 } },
+      { sessionKey: "agent:main:ghome:1" },
+    );
+    // agent_end arrives during backoff -> must be buffered, not dropped!
+    clock += 500;
+    handlers.agent_end({ runId: "run-buf-1", success: true, durationMs: 1500 }, { sessionKey: "agent:main:ghome:1" });
+
+    // Restore spool directory and advance past backoff.
+    fs.rmSync(spoolDir, { force: true });
+    clock += 31_000;
+    handlers.llm_output(
+      { runId: "run-buf-2", sessionId: "s2", provider: "anthropic", model: "claude-opus-5-5", usage: { input: 100, output: 20, total: 120 } },
+      { sessionKey: "agent:main:ghome:1" },
+    );
+    plugin.close();
+
+    const runs = createBoundedSpool({ spoolDir })
+      .readPendingEntries()
+      .map((e) => e.record)
+      .filter((r) => r.record_type === "agent_run");
+    expect(runs.some((r) => r.run_key === "openclaw:run-buf-1" && r.status === "completed")).toBe(true);
+  });
+
+  it("evicts expired active records instead of rotating them into fresh segments and persists segment drops on prune()", () => {
+    const dir = mkTempDir("alphaclaw-seg-prune-");
+    const spoolDir = path.join(dir, "spool");
+    const dayMs = 24 * 60 * 60 * 1000;
+    let clock = 1796688000000;
+    const spool = createBoundedSpool({
+      spoolDir,
+      maxBytes: 4096,
+      segmentMaxBytes: 512,
+      maxAgeDays: 7,
+      now: () => clock,
+    });
+
+    // Append one record at t=0, advance 8 days, then append enough to trigger rotation:
+    // the expired record MUST be evicted rather than sealed into a fresh segment.
+    spool.appendRecords([
+      { contract_version: "v1", record_type: "usage_event", event_id: "stale-1", timestamp_ms: clock, pad: "a".repeat(300) },
+    ]);
+    clock += 8 * dayMs;
+    spool.appendRecords([
+      { contract_version: "v1", record_type: "usage_event", event_id: "fresh-1", timestamp_ms: clock, pad: "b".repeat(300) },
+    ]);
+    const idsAfterRotateCheck = spool.readPendingEntries().map((e) => e.record.event_id);
+    expect(idsAfterRotateCheck).toEqual(["fresh-1"]);
+    expect(spool.readState().dropped_events).toBe(1);
+
+    // Now test prune() persisting dropped_events/dropped_bytes when an expired closed
+    // segment is unlinked and pending.jsonl is missing or empty.
+    const expiredSegPath = path.join(spoolDir, `seg-${clock - 10 * dayMs}-000099.jsonl`);
+    fs.writeFileSync(expiredSegPath, JSON.stringify({ event_id: "seg-old-1", timestamp_ms: clock - 10 * dayMs }) + "\n", { mode: 0o600 });
+    fs.rmSync(path.join(spoolDir, "pending.jsonl"), { force: true });
+
+    const beforeDrops = spool.readState().dropped_events;
+    spool.prune();
+    // Fresh readState() from disk MUST reflect the persisted segment eviction counters!
+    const persisted = createBoundedSpool({ spoolDir, now: () => clock }).readState();
+    expect(persisted.dropped_events).toBe(beforeDrops + 1);
+    expect(persisted.dropped_bytes).toBeGreaterThan(0);
+    expect(fs.existsSync(expiredSegPath)).toBe(false);
+  });
+
+  it("preserves a 10 MiB CLI response limit and reports stdout overflow explicitly instead of parsing truncated JSON", async () => {
+    const dir = mkTempDir("alphaclaw-cli-overflow-");
+    const bigBin = path.join(dir, "big-gbrain");
+    fs.writeFileSync(
+      bigBin,
+      `#!${process.execPath}
+const size = Number(process.argv[process.argv.length - 1]) || 0;
+process.stdout.write(JSON.stringify({ ok: true, contract_version: "v1", pad: "x".repeat(size) }));
+`,
+      { mode: 0o700 },
+    );
+
+    // >4 MiB payload succeeds under the 10 MiB usage client bound.
+    const bigClient = createGbrainUsageClient({ gbrainBin: bigBin });
+    const bigRes = await bigClient.getSessionDetail({ sessionId: String(4.5 * 1024 * 1024) });
+    expect(bigRes).toBeNull();
+
+    // Payload exceeding maxOutputBytes fails with explicit UNAVAILABLE overflow (not CONTRACT_MISMATCH).
+    const smallCapClient = createGbrainUsageClient({ gbrainBin: bigBin, maxOutputBytes: 4096 });
+    await expect(smallCapClient.getSessionDetail({ sessionId: "8192" })).rejects.toMatchObject({
+      code: kDegradedCodes.UNAVAILABLE,
+      httpStatus: 503,
+      retryable: false,
+    });
   });
 });
