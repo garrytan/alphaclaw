@@ -912,31 +912,9 @@ describe("server/agents/service coverage", () => {
   });
 
   describe("channels domain: login", () => {
-    it("defaults to the default account for login and login status", async () => {
-      const clawCmd = vi.fn(async () => ({
-        ok: true,
-        stdout: "linked",
-        stderr: "",
-        code: 0,
-      }));
-      const { service } = buildService({ clawCmd });
-
-      const login = await service.runChannelAccountLogin({
-        provider: "whatsapp",
-      });
-      expect(login).toEqual({
-        ok: true,
-        stdout: "linked",
-        stderr: "",
-        completed: true,
-      });
-      // Leader-only kill: the login CLI must keep linking after the QR call.
-      expect(clawCmd).toHaveBeenCalledWith("channels login --channel 'whatsapp'", {
-        quiet: true,
-        timeoutMs: 12000,
-        killSignal: "SIGKILL",
-        killScope: "leader",
-      });
+    it("defaults to the default account for login status", () => {
+      const { service } = buildService();
+      expect(service.runChannelAccountLogin).toBeUndefined();
 
       const status = service.getChannelAccountLoginStatus({
         provider: "whatsapp",
@@ -990,12 +968,6 @@ describe("server/agents/service coverage", () => {
       await expect(
         service.deleteChannelAccount({ provider: "discord" }),
       ).resolves.toEqual({ ok: true });
-
-      const login = await service.runChannelAccountLogin({
-        provider: "whatsapp",
-      });
-      expect(login.ok).toBe(false);
-      expect(login.stderr).toContain("openclaw command unavailable");
     });
   });
 
