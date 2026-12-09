@@ -79,7 +79,7 @@ describe("frontend/channel create progress model", () => {
   it("says how long OpenClaw gets once the add is overdue", () => {
     const view = buildChannelCreateView(run(kThroughInstall), kT0 + 80_000);
     expect(view.overdueNote).toBe(
-      "OpenClaw gets up to 2 min for this step. After that AlphaClaw undoes the change and tells you why.",
+      "OpenClaw gets up to 2 min for this step. If it runs out, AlphaClaw tries to restore your previous settings and tells you why.",
     );
   });
 
@@ -212,6 +212,18 @@ describe("frontend/channel create progress model", () => {
     const refused = restartFailed(kThroughStop, { code: "stop_refused", error: "Nothing was stopped." });
     expect(buildChannelCreateView(refused, kT0).failure.action).toBe("restart");
     expect(describeChannelCreateTitle(refused)).toBe("WhatsApp channel saved, restart needed");
+    const cancelled = restartFailed(kThroughStop, { code: "aborted", error: "The restart was cancelled." });
+    expect(buildChannelCreateView(cancelled, kT0).failure.action).toBe("restart");
+  });
+
+  it("calls a restart that needs something fixed first blocked, not retryable", () => {
+    for (const code of ["openclaw_package_refused", "required_plugins_refused"]) {
+      const blocked = restartFailed(kThroughStop, { code, error: "Nothing was stopped.", hint: "Fix it, then try again." });
+      expect(describeChannelCreateTitle(blocked)).toBe("WhatsApp channel saved, restart blocked");
+      const blockedView = buildChannelCreateView(blocked, kT0);
+      expect(blockedView.failure.action).toBe("status");
+      expect(blockedView.failure.headline).toBe("The channel is saved, but the gateway restart could not start.");
+    }
     const deferred = restartFailed(
       [...kThroughInstall, phase("restarting", kT0 + 25_300)],
       { code: "blocked", error: "An upgrade is running." },
@@ -220,8 +232,9 @@ describe("frontend/channel create progress model", () => {
     );
     const view = buildChannelCreateView(deferred, kT0 + 26_000);
     expect(states(view)).toEqual(["done", "done", "failed", "pending", "pending"]);
+    expect(view.title).toBe("WhatsApp channel saved, restart blocked");
     expect(view.failure.headline).toBe("The channel is saved, but the gateway restart could not start.");
-    expect(view.failure.action).toBe("restart");
+    expect(view.failure.action).toBe("status");
   });
 
   it("fails the row OpenClaw refused and says the settings were restored only when they were", () => {
@@ -244,9 +257,11 @@ describe("frontend/channel create progress model", () => {
       Object.assign(new Error("refused"), { rollback: "incomplete" }),
       kT0 + 30_000,
     );
-    expect(buildChannelCreateView(incomplete, kT0 + 30_000).failure.hint).toBe(
+    const incompleteView = buildChannelCreateView(incomplete, kT0 + 30_000);
+    expect(incompleteView.failure.hint).toBe(
       "AlphaClaw could not undo every part of this change. Check the Channels list before you try again.",
     );
+    expect(incompleteView.failure.action).toBe("channels");
     const unknown = settleChannelCreateFailure(run([]), new Error("Owner number is required"), kT0 + 200);
     const unknownView = buildChannelCreateView(unknown, kT0 + 200);
     expect(unknownView.failure.headline).toBe("Couldn't save the channel settings.");

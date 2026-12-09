@@ -278,6 +278,25 @@ describe("frontend/channel create progress panel", () => {
     expect(onBackToForm).toHaveBeenCalledTimes(1);
   });
 
+  it("sends the operator to the channel list, not the form, when the undo did not finish", () => {
+    const onClose = vi.fn();
+    const onBackToForm = vi.fn();
+    global.window = { location: { hash: "#/agents/main" } };
+    const operation = settleChannelCreateFailure(
+      runTo(kRestarting.slice(0, 2)),
+      Object.assign(new Error("OpenClaw refused the add"), { rollback: "incomplete" }),
+      kT0 + 9000,
+    );
+    const view = render({ operation, onClose, onBackToForm });
+    expect(view.chip.error.hint).toBe(
+      "AlphaClaw could not undo every part of this change. Check the Channels list before you try again.",
+    );
+    expect(view.buttons.map((button) => [button.idleLabel, button.tone])).toEqual([["Check channels", "primary"]]);
+    view.buttons[0].onClick();
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(global.window.location.hash).toBe("/channels");
+  });
+
   it("offers only a refresh when the progress stream is lost", () => {
     const lost = Object.assign(new Error("Channel operation stream disconnected"), { code: "stream_lost" });
     const operation = settleChannelCreateFailure(runTo(kRestarting), lost, kT0 + 90_000);

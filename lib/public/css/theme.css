@@ -1032,7 +1032,7 @@ textarea:focus {
 
 .ac-step-glyph--unknown {
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: var(--font-size-caption);
   font-weight: 600;
   line-height: 1;
 }
