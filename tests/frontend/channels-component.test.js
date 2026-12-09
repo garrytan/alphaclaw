@@ -58,6 +58,11 @@ vi.mock("../../lib/public/js/lib/api.js", async (importOriginal) => ({
   updateChannelAccount: vi.fn(),
 }));
 
+vi.mock("../../lib/public/js/lib/channel-create-operation.js", async (importOriginal) => ({
+  ...(await importOriginal()),
+  createChannelAccountWithProgress: vi.fn(),
+}));
+
 vi.mock("../../lib/public/js/components/toast.js", () => ({
   showToast: vi.fn(),
   ToastContainer: () => null,
@@ -69,6 +74,9 @@ import {
 } from "../../lib/public/js/components/channels/index.js";
 import { ChannelAccountStatusBadge } from "../../lib/public/js/components/channel-account-status-badge.js";
 import { ConfirmDialog } from "../../lib/public/js/components/confirm-dialog.js";
+import { CreateChannelModal } from "../../lib/public/js/components/agents-tab/create-channel-modal.js";
+import * as channelCreateStore from "../../lib/public/js/components/channels/create-progress/store.js";
+import { createChannelAccountWithProgress } from "../../lib/public/js/lib/channel-create-operation.js";
 import { InlineErrorChip } from "../../lib/public/js/components/inline-error-chip.js";
 import { useCachedFetch } from "../../lib/public/js/hooks/use-cached-fetch.js";
 import * as api from "../../lib/public/js/lib/api.js";
@@ -79,6 +87,7 @@ const harness = preactHooks.__harness;
 
 // useState call order in Channels (see component source; useCachedFetch and
 // usePolling are module-mocked so they consume no slots).
+const kEditingAccountSlot = 2;
 const kDeletingAccountSlot = 4;
 
 const collectNodes = (vnode, out = []) => {
@@ -275,4 +284,50 @@ describe("frontend/channels component", () => {
     }
   });
 
+});
+
+describe("frontend/channels component: a hidden add's outcome", () => {
+  const closeModalFor = (editingAccount) => {
+    renderChannels();
+    harness.slots[kEditingAccountSlot] = editingAccount;
+    const modal = collectNodes(renderChannels()).find((node) => node.type === CreateChannelModal);
+    modal.props.onClose();
+  };
+
+  beforeEach(async () => {
+    harness.reset();
+    vi.clearAllMocks();
+    channelCreateStore.__resetChannelCreateStoreForTests();
+    useCachedFetch.mockReturnValue({
+      data: kTelegramAccountsPayload,
+      loading: false,
+      refresh: vi.fn().mockResolvedValue(kTelegramAccountsPayload),
+    });
+    createChannelAccountWithProgress.mockRejectedValue(
+      Object.assign(new Error("OpenClaw refused the add"), { rollback: "restored" }),
+    );
+    await channelCreateStore.startChannelCreate({ provider: "whatsapp", name: "WhatsApp" });
+  });
+
+  afterEach(() => {
+    harness.reset();
+    channelCreateStore.__resetChannelCreateStoreForTests();
+  });
+
+  it("retains a hidden add failure after dismissing an unrelated edit dialog", () => {
+    closeModalFor({ id: "default", provider: "telegram", name: "Telegram", ownerAgentId: "main" });
+
+    expect(harness.slots[kEditingAccountSlot]).toBeNull();
+    expect(channelCreateStore.getChannelCreateOperation()).toMatchObject({
+      status: "failed",
+      error: { message: "OpenClaw refused the add", rollback: "restored" },
+    });
+  });
+
+  it("acknowledges the add when its own window is closed", () => {
+    closeModalFor({ id: "default", provider: "whatsapp", name: "WhatsApp", ownerAgentId: "main", mode: "create" });
+
+    expect(harness.slots[kEditingAccountSlot]).toBeNull();
+    expect(channelCreateStore.getChannelCreateOperation()).toBeNull();
+  });
 });

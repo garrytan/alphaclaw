@@ -87,6 +87,37 @@ describe("server/operation-events", () => {
     }
   });
 
+  it("keeps a running operation for a browser that reconnects after a quiet spell longer than the TTL", () => {
+    vi.useFakeTimers();
+    try {
+      const service = createOperationEventsService({ ttlMs: 100 });
+      const { operationId } = service.createOperation({ type: "channel-account-create" });
+      const buildRes = () => {
+        const res = {
+          status: vi.fn(() => res),
+          setHeader: vi.fn(),
+          flushHeaders: vi.fn(),
+          write: vi.fn(),
+        };
+        return res;
+      };
+      const req = createReqMock();
+      expect(service.subscribe({ operationId, req, res: buildRes() })).toBe(true);
+      // Nothing to report for longer than the TTL (queued behind another
+      // gateway operation), then the stream drops.
+      vi.advanceTimersByTime(101);
+      req.emitClose();
+      expect(service.getOperation(operationId)).toBeTruthy();
+
+      expect(service.complete(operationId, { ok: true })).toBe(true);
+      const retryRes = buildRes();
+      expect(service.subscribe({ operationId, req: createReqMock(), res: retryRes })).toBe(true);
+      expect(retryRes.write.mock.calls.map(([chunk]) => chunk).join("")).toContain("event: done");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("returns false when subscribing to unknown operation", () => {
     const service = createOperationEventsService();
     const req = createReqMock();

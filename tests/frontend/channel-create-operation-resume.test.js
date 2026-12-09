@@ -109,6 +109,22 @@ describe("frontend/channel-create-operation resume", () => {
     expect(settled.error).toMatchObject({ code: "stream_lost" });
   });
 
+  it("reports a lost answer to the add request as an unknown outcome, never as a refusal", async () => {
+    const api = await import("../../lib/public/js/lib/api.js");
+    api.createChannelAccountJob.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    const lost = await start();
+    await lost.promise;
+    expect(lost.settled.error).toMatchObject({ message: "Failed to fetch", code: "stream_lost" });
+
+    api.createChannelAccountJob.mockRejectedValueOnce(
+      Object.assign(new Error("A channel account creation is already in progress"), { status: 400 }),
+    );
+    const refused = await start();
+    await refused.promise;
+    expect(refused.settled.error.message).toBe("A channel account creation is already in progress");
+    expect(refused.settled.error.code).toBeUndefined();
+  });
+
   it("carries the server's error code and hint", async () => {
     const { settled, promise } = await start();
     handlers.onMessage({ event: "error", data: { error: "OpenClaw refused the add", code: "channel_add_failed", hint: "Check the plugin allowlist." } });
