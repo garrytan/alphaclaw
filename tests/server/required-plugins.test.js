@@ -276,19 +276,26 @@ describe("judging what the running gateway loaded", () => {
   });
 
   it("parseBlockedHookDiagnosticLine parses OpenClaw 2026.12 gateway plugin log lines and feeds judgeLoadedIds / judgePluginsList", () => {
+    // Exact format emitted by pinned OpenClaw 2026.12.4 server-plugin-bootstrap + subsystem logger
     const promptLine =
-      '[plugins] typed hook "before_prompt_build" blocked by plugins.entries.guard-a.hooks.allowPromptModification=false (plugin=guard-a, source=/data/guard-a/index.js)';
-    const convoLine =
-      '[plugins] typed hook "message_received" blocked because non-bundled plugins need conversation access: declare contracts.conversationAccess ["read"] (plugin=Relay-Guard)';
+      '2026-12-09T17:00:00.000Z [gateway] [plugins] typed hook "before_prompt_build" blocked by plugins.entries.guard-a.hooks.allowPromptModification=false (plugin=guard-a, source=/data/guard-a/index.js)';
+    const ansiConvoLine =
+      '\x1b[33m[gateway] [plugins] typed hook "message_received" blocked because non-bundled plugins need conversation access: declare contracts.conversationAccess ["read"] (plugin=Relay-Guard)\x1b[0m';
     expect(parseBlockedHookDiagnosticLine(promptLine)).toEqual({
       pluginId: "guard-a",
       hookName: "before_prompt_build",
     });
-    expect(parseBlockedHookDiagnosticLine(convoLine)).toEqual({
+    expect(parseBlockedHookDiagnosticLine(ansiConvoLine)).toEqual({
       pluginId: "relay-guard",
       hookName: "message_received",
     });
     expect(parseBlockedHookDiagnosticLine("[plugins] hook x not blocked (plugin=guard-a)")).toBeNull();
+    // Anchored start/end prevents mid-line untrusted text from spoofing a blocked-hook hold.
+    expect(
+      parseBlockedHookDiagnosticLine(
+        'user message: [plugins] typed hook "before_prompt_build" blocked (plugin=guard-a)',
+      ),
+    ).toBeNull();
 
     expect(
       judgeLoadedIds({

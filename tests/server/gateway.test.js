@@ -1076,7 +1076,16 @@ describe("server/gateway restart behavior", () => {
       return "{}";
     });
 
-    const firstChanged = gateway.ensureGatewayProxyConfig("https://setup.example.com");
+    // Boot-time ensure without explicit toggle-off leaves operator-enabled endpoints untouched
+    // even when alphaclaw.json contains normalized openaiCompatApi.enabled=false from another save.
+    const bootChanged = gateway.ensureGatewayProxyConfig("https://setup.example.com");
+    expect(currentConfig.gateway.http.endpoints.chatCompletions.enabled).toBe(true);
+    expect(currentConfig.gateway.http.endpoints.responses.enabled).toBe(true);
+
+    // Explicit toggle-off flips both endpoints to enabled: false while preserving sibling keys.
+    const firstChanged = gateway.ensureGatewayProxyConfig("https://setup.example.com", {
+      disableOpenAiCompat: true,
+    });
     expect(firstChanged).toBe(true);
     expect(currentConfig.gateway.http.endpoints.chatCompletions).toEqual({
       enabled: false,
@@ -1087,8 +1096,11 @@ describe("server/gateway restart behavior", () => {
       maxBodyBytes: 67890,
     });
 
-    const secondChanged = gateway.ensureGatewayProxyConfig("https://setup.example.com");
+    const secondChanged = gateway.ensureGatewayProxyConfig("https://setup.example.com", {
+      disableOpenAiCompat: true,
+    });
     expect(secondChanged).toBe(false);
+    expect(typeof bootChanged).toBe("boolean");
   });
 
   it("preserves operator-configured OpenAI-compatible endpoints when alphaclaw.json is absent or unreadable", () => {

@@ -1358,6 +1358,7 @@ describe("server/routes/system", () => {
     expect(res.body.restartRequired).toBe(true);
     expect(deps.ensureGatewayProxyConfig).toHaveBeenCalledWith(
       "https://setup.example.com",
+      { disableOpenAiCompat: true },
     );
     expect(deps.restartRequiredState.markRequired).toHaveBeenCalledWith(
       "openai_compat_api_disabled",
@@ -2504,6 +2505,7 @@ describe("server/routes/system", () => {
     );
     expect(deps.ensureGatewayProxyConfig).toHaveBeenCalledWith(
       "https://setup.example.com",
+      { disableOpenAiCompat: true },
     );
     expect(deps.restartRequiredState.markRequired).not.toHaveBeenCalled();
   });
