@@ -11,7 +11,6 @@ const createAgentsServiceMock = () => ({
   updateChannelAccount: vi.fn(() => ({ tokenUpdated: false })),
   getChannelAccountToken: vi.fn(() => ({ token: "t" })),
   deleteChannelAccount: vi.fn(async () => ({ ok: true })),
-  runChannelAccountLogin: vi.fn(async () => ({ ok: true })),
   getChannelAccountLoginStatus: vi.fn(() => ({ linked: false })),
   getAgent: vi.fn(() => ({ id: "main" })),
   getAgentWorkspaceSize: vi.fn(() => ({ sizeBytes: 0 })),
@@ -23,7 +22,7 @@ const createAgentsServiceMock = () => ({
   setDefaultAgent: vi.fn(() => ({ id: "ops", default: true })),
 });
 
-const createApp = (agentsService, operationEvents = null) => {
+const createApp = (agentsService, operationEvents = null, whatsAppLogin = null) => {
   const app = express();
   app.use(express.json());
   registerAgentRoutes({
@@ -31,6 +30,7 @@ const createApp = (agentsService, operationEvents = null) => {
     agentsService,
     restartRequiredState: { markRequired: vi.fn() },
     operationEvents,
+    whatsAppLogin,
   });
   return app;
 };
@@ -230,10 +230,11 @@ describe("server/routes/agents coverage", () => {
 
   it("maps login failures without provider hints to 500", async () => {
     const agentsService = createAgentsServiceMock();
-    agentsService.runChannelAccountLogin.mockRejectedValue(
-      new Error("login process crashed"),
-    );
-    const app = createApp(agentsService);
+    const whatsAppLogin = {
+      start: vi.fn().mockRejectedValue(new Error("login process crashed")),
+      wait: vi.fn(),
+    };
+    const app = createApp(agentsService, null, whatsAppLogin);
 
     const res = await request(app)
       .post("/api/channels/accounts/login")
@@ -241,6 +242,13 @@ describe("server/routes/agents coverage", () => {
 
     expect(res.status).toBe(500);
     expect(res.body.ok).toBe(false);
+    // An unexpected failure never leaks its internal message.
+    expect(res.body.error).toBe("WhatsApp login failed.");
+
+    const unwired = await request(createApp(agentsService))
+      .post("/api/channels/accounts/login/wait")
+      .send({ provider: "whatsapp" });
+    expect(unwired.status).toBe(500);
   });
 
   it("maps channel account deletion failures to 404 or 400", async () => {

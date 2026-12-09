@@ -1929,70 +1929,6 @@ describe("server/agents/service", () => {
     ).rejects.toThrow("WhatsApp supports a single channel account");
   });
 
-  it("runs channel account login for whatsapp", async () => {
-    const fsMock = buildFsMock({
-      initialConfig: {},
-    });
-    const clawCmd = vi.fn(async () => ({
-      ok: true,
-      stdout: "QR code displayed",
-      stderr: "",
-    }));
-    const restartGateway = vi.fn(async () => {});
-    const service = createAgentsService({
-      fs: fsMock,
-      OPENCLAW_DIR: "/test/.openclaw",
-      readEnvFile: vi.fn(() => []),
-      writeEnvFile: vi.fn(),
-      reloadEnv: vi.fn(),
-      restartGateway,
-      clawCmd,
-    });
-
-    const result = await service.runChannelAccountLogin({
-      provider: "whatsapp",
-      accountId: "default",
-    });
-
-    expect(result.ok).toBe(true);
-    expect(result.completed).toBe(true);
-    expect(clawCmd).toHaveBeenCalledWith(
-      expect.stringContaining("channels login"),
-      expect.objectContaining({ quiet: true }),
-    );
-    expect(restartGateway).not.toHaveBeenCalled();
-  });
-
-  it("does not restart gateway when whatsapp login is not complete", async () => {
-    const fsMock = buildFsMock({
-      initialConfig: {},
-    });
-    const clawCmd = vi.fn(async () => ({
-      ok: false,
-      stdout: "Waiting for WhatsApp connection...",
-      stderr: "",
-    }));
-    const restartGateway = vi.fn(async () => {});
-    const service = createAgentsService({
-      fs: fsMock,
-      OPENCLAW_DIR: "/test/.openclaw",
-      readEnvFile: vi.fn(() => []),
-      writeEnvFile: vi.fn(),
-      reloadEnv: vi.fn(),
-      restartGateway,
-      clawCmd,
-    });
-
-    const result = await service.runChannelAccountLogin({
-      provider: "whatsapp",
-      accountId: "default",
-    });
-
-    expect(result.ok).toBe(false);
-    expect(result.completed).toBe(false);
-    expect(restartGateway).not.toHaveBeenCalled();
-  });
-
   it("reports whatsapp login linked status when saved creds exist", () => {
     const fsMock = buildFsMock({
       initialConfig: {},
@@ -2038,50 +1974,9 @@ describe("server/agents/service", () => {
     });
   });
 
-  it("rejects channel login for non-whatsapp providers", async () => {
-    const fsMock = buildFsMock({ initialConfig: {} });
-    const service = createAgentsService({
-      fs: fsMock,
-      OPENCLAW_DIR: "/test/.openclaw",
-      readEnvFile: vi.fn(() => []),
-      writeEnvFile: vi.fn(),
-      reloadEnv: vi.fn(),
-      restartGateway: vi.fn(async () => {}),
-      clawCmd: vi.fn(async () => ({ ok: true })),
-    });
-
-    await expect(
-      service.runChannelAccountLogin({
-        provider: "telegram",
-        accountId: "default",
-      }),
-    ).rejects.toThrow("Channel login is currently only supported for WhatsApp");
-  });
-
   // H5: accountId is joined into a credentials path, so a traversal must be
-  // rejected in both login and login-status (the status is a file-exists oracle).
-  it("rejects a traversing accountId on whatsapp login (H5)", async () => {
-    const fsMock = buildFsMock({ initialConfig: {} });
-    const clawCmd = vi.fn(async () => ({ ok: true, stdout: "", stderr: "" }));
-    const service = createAgentsService({
-      fs: fsMock,
-      OPENCLAW_DIR: "/test/.openclaw",
-      readEnvFile: vi.fn(() => []),
-      writeEnvFile: vi.fn(),
-      reloadEnv: vi.fn(),
-      restartGateway: vi.fn(async () => {}),
-      clawCmd,
-    });
-
-    await expect(
-      service.runChannelAccountLogin({
-        provider: "whatsapp",
-        accountId: "../../../../etc/shadow",
-      }),
-    ).rejects.toThrow("Invalid channel accountId");
-    expect(clawCmd).not.toHaveBeenCalled();
-  });
-
+  // rejected on login-status (a file-exists oracle). The QR login's own
+  // checks live in tests/server/whatsapp-login.test.js.
   it("rejects a traversing accountId on whatsapp login-status (H5 oracle)", () => {
     const fsMock = buildFsMock({ initialConfig: {} });
     const service = createAgentsService({
