@@ -674,9 +674,11 @@ describe("admin-manifest stale entries and inline routes (F068, F069, F070, F225
     expect(byId["channels.account-add"].restart).toBe("restarts");
     expect(byId["channels.account-add-job"].restart).toBe("restarts");
     expect(byId["channels.account-remove"].restart).toBe("restarts");
-    // Update/login only mark restart-required; the operator restarts.
+    // Update only marks restart-required; the operator restarts.
     expect(byId["channels.account-update"].restart).toBe("marks");
-    expect(byId["channels.account-login"].restart).toBe("marks");
+    // WhatsApp QR login pairs inside the running gateway: nothing to restart.
+    expect(byId["channels.account-login"].restart).toBe("none");
+    expect(byId["channels.account-login-wait"].restart).toBe("none");
   });
 
   it("no longer advertises the phantom /api/gateway-status route", () => {

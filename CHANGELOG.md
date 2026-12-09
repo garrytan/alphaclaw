@@ -5,6 +5,18 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.385] - 2026-12-09
+
+Fixed WhatsApp "Generate QR": the Setup UI now shows a real, scannable QR code from the running gateway instead of terminal text, and waits for a restarting gateway on its own.
+
+### Fixed
+- **WhatsApp QR linking shows a code you can scan:** "Link WhatsApp via QR" used to run `openclaw channels login` and paste its terminal output into a text box. When the gateway was still starting (right after adding the channel, or after any restart), the only output was OpenClaw's warning "Installed Gateway service state and config paths could not be verified…", so no QR ever appeared. AlphaClaw now asks the running gateway for the pairing code directly (`web.login.start` / `web.login.wait`) and renders it as an image on a white card with the three steps to scan it, a status line, and a countdown to expiry. Rotated codes replace the one on screen without a click, an expired code offers "Refresh QR", and a finished scan shows "Linked" with no gateway restart.
+- **A restarting gateway is waited out, not shown as an error:** `POST /api/channels/accounts/login` answers `503` with a code (`gateway_restarting`, `gateway_starting`, `whatsapp_loading`, `whatsapp_settling`) and a retry delay while the gateway restarts, boots, or loads the WhatsApp plugin. The modal shows "Waiting for the gateway to restart…" and fetches the QR by itself once the gateway is up (up to four minutes). Other failures show one readable sentence plus the gateway's own reason, with "Try again".
+- **Re-linking an already linked account asks first:** signing out the existing WhatsApp session now needs an explicit "Sign out and relink" confirmation (`force: true`, a confirm-tier operation for agents); a plain refresh never signs anything out.
+
+### Added
+- **`POST /api/channels/accounts/login/wait`:** long-polls the pairing (about 20 seconds per call) and answers `linked`, `qr` (a rotated code), `waiting`, or `expired`. Agents see it as `channels.account-login-wait`. Phone numbers and WhatsApp ids are stripped from every message the API returns or logs.
+
 ## [0.10.384] - 2026-12-09
 
 Rewrote the root README into a concise ~140-line quickstart and architecture guide and moved the full operator handbooks, environment-variable reference, and security notes into linked pages under `docs/`.
