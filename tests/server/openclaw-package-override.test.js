@@ -1091,8 +1091,9 @@ describe("a pinned @openclaw/codex next to the pinned OpenClaw", () => {
     });
     expect(verdict1).toMatchObject({ status: "refused", reason: "pre_upgrade_config_failed" });
     expect(override.readPreUpgradeConfigHold({ managedDir: copyFail.managedDir, env: env1 })).toMatchObject({ reason: "pre_upgrade_config_failed" });
-    expect(override.readPreUpgradeConfigHold({ managedDir: copyFail.managedDir, env: {} })).toBeNull();
+    expect(override.readPreUpgradeConfigHold({ managedDir: copyFail.managedDir, env: {} })).toMatchObject({ reason: "pre_upgrade_config_failed" });
     expect(() => launchCheck(copyFail, env1)).toThrow(expect.objectContaining({ reason: "pre_upgrade_config_failed" }));
+    expect(() => launchCheck(copyFail, {})).toThrow(expect.objectContaining({ reason: "pre_upgrade_config_failed" }));
     expect(listSpy1).not.toHaveBeenCalled();
     expect(installSpy1).not.toHaveBeenCalled();
     expect(fs.readFileSync(copyFailConfig, "utf8")).toBe(oldConfig);
@@ -1187,7 +1188,8 @@ describe("a pinned @openclaw/codex next to the pinned OpenClaw", () => {
       toVersion: kVersion,
     });
 
-    // Failure path: snapshot receipt write fails -> runPluginRestore is NOT invoked and openclaw.json stays untouched.
+    // Failure path (setting removed): snapshot receipt write fails -> refuses with pre_upgrade_config_failed,
+    // activates readPreUpgradeConfigHold and blocks launchCheck even with ALPHACLAW_OPENCLAW_PACKAGES unset.
     const failBox = makeInstall();
     const failConfig = path.join(failBox.openclawDir, "openclaw.json");
     write(failConfig, oldConfig);
@@ -1204,12 +1206,97 @@ describe("a pinned @openclaw/codex next to the pinned OpenClaw", () => {
         },
       },
     });
-    expect(verdict).toMatchObject({
-      status: "stock",
-      codexRollback: { ok: false, spec: "@openclaw/codex@2026.11.3" },
-    });
+    expect(verdict).toMatchObject({ status: "refused", reason: "pre_upgrade_config_failed" });
+    expect(override.readPreUpgradeConfigHold({ managedDir: failBox.managedDir, env: {} })).toMatchObject({ reason: "pre_upgrade_config_failed" });
+    expect(() => launchCheck(failBox, {})).toThrow(expect.objectContaining({ reason: "pre_upgrade_config_failed" }));
     expect(restoreBlocked).not.toHaveBeenCalled();
     expect(fs.readFileSync(failConfig, "utf8")).toBe(oldConfig);
+
+    // Failure path (only Codex entry removed while openclaw entry remains): also refuses with pre_upgrade_config_failed.
+    const partialBox = makeInstall();
+    const partialConfig = path.join(partialBox.openclawDir, "openclaw.json");
+    const pkgOnlyEnv = { ALPHACLAW_OPENCLAW_PACKAGES: settingOf(makePackage()) };
+    write(partialConfig, oldConfig);
+    recordDoctorCompletedForPin({ managedDir: partialBox.managedDir, version: "2026.11.3", nowFn: () => 1_788_681_500_000 });
+    writeJson(path.join(partialBox.managedDir, "codex-before.json"), { version: "2026.11.3" });
+    const restorePartialBlocked = vi.fn(() => ({ ok: true }));
+    const partialVerdict = apply(partialBox, pkgOnlyEnv, {
+      runPluginRestore: restorePartialBlocked,
+      fsModule: {
+        ...fs,
+        renameSync: (from, to) => {
+          if (String(to).includes("openclaw.json.pre-")) throw new Error("EROFS: read-only");
+          return fs.renameSync(from, to);
+        },
+      },
+    });
+    expect(partialVerdict).toMatchObject({ status: "refused", reason: "pre_upgrade_config_failed" });
+    expect(override.readPreUpgradeConfigHold({ managedDir: partialBox.managedDir })).toMatchObject({ reason: "pre_upgrade_config_failed" });
+    expect(() => launchCheck(partialBox, pkgOnlyEnv)).toThrow(expect.objectContaining({ reason: "pre_upgrade_config_failed" }));
+    expect(restorePartialBlocked).not.toHaveBeenCalled();
+    expect(fs.readFileSync(partialConfig, "utf8")).toBe(oldConfig);
+
+    // Recovery when managedDir is writable again clears the hold and records stock.
+    expect(apply(failBox, {}, { runPluginRestore: () => ({ ok: true }) })).toMatchObject({
+      status: "stock",
+      codexRollback: { ok: true, spec: "@openclaw/codex@2026.11.3" },
+    });
+    expect(override.readPreUpgradeConfigHold({ managedDir: failBox.managedDir })).toBeNull();
+    expect(launchCheck(failBox, {})).toBeNull();
+  });
+
+  it("latches pre_upgrade_config_failed in memory when managedDir is read-only and verdict write fails over a stale applied verdict", () => {
+    const { recordDoctorCompletedForPin } = require("../../lib/server/openclaw-boot-migration");
+    const roBox = makeInstall();
+    const roConfig = path.join(roBox.openclawDir, "openclaw.json");
+    const oldConfig = '{"meta":{"lastTouchedVersion":"2026.11.3"}}\n';
+    write(roConfig, oldConfig);
+    recordDoctorCompletedForPin({ managedDir: roBox.managedDir, version: "2026.11.3", nowFn: () => 1_788_681_400_000 });
+    const pkg = makePackage();
+    const codex = makeCodex();
+    const pkgOnlyEnv = { ALPHACLAW_OPENCLAW_PACKAGES: settingOf(pkg) };
+    const env = codexSetting(pkg, codex);
+
+    // Earlier boot applied the pinned OpenClaw package cleanly (leaving an "applied" verdict on disk).
+    expect(apply(roBox, pkgOnlyEnv, { nowFn: () => 1_788_681_450_000 })).toMatchObject({ status: "applied" });
+
+    // Simulate read-only .alphaclaw: snapshot write AND verdict write BOTH fail.
+    const roFs = {
+      ...fs,
+      writeFileSync: (filePath, ...rest) => {
+        if (String(filePath).startsWith(roBox.managedDir)) throw new Error("EROFS: read-only .alphaclaw");
+        return fs.writeFileSync(filePath, ...rest);
+      },
+      renameSync: (from, to) => {
+        if (String(to).startsWith(roBox.managedDir)) throw new Error("EROFS: read-only .alphaclaw");
+        return fs.renameSync(from, to);
+      },
+    };
+    const installSpy = vi.fn(fakeInstaller());
+    const verdict = apply(roBox, env, {
+      fsModule: roFs,
+      runPluginInstall: installSpy,
+      readInstalledCodex: () => ({ ok: true, version: null }),
+      nowFn: () => 1_788_681_600_000,
+    });
+    expect(verdict).toMatchObject({ status: "refused", reason: "pre_upgrade_config_failed" });
+    expect(installSpy).not.toHaveBeenCalled();
+
+    // Even though disk still holds the stale "applied" verdict, in-process hold and launch check fail closed.
+    expect(override.readPreUpgradeConfigHold({ managedDir: roBox.managedDir })).toMatchObject({
+      reason: "pre_upgrade_config_failed",
+    });
+    expect(() => launchCheck(roBox, env)).toThrow(expect.objectContaining({ reason: "pre_upgrade_config_failed" }));
+    expect(override.describeOpenclawPackage({ installDir: roBox.installDir, managedDir: roBox.managedDir, env }).verdict)
+      .toMatchObject({ status: "refused", reason: "pre_upgrade_config_failed" });
+
+    // Once a newer verdict is persisted on disk (e.g. after permissions are fixed), the in-memory latch clears.
+    writeJson(path.join(roBox.managedDir, "openclaw-package.json"), {
+      at: new Date(1_788_681_700_000).toISOString(),
+      status: "stock",
+      restored: false,
+    });
+    expect(override.readPreUpgradeConfigHold({ managedDir: roBox.managedDir })).toBeNull();
   });
 });
 

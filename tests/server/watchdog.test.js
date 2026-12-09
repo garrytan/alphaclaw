@@ -93,6 +93,7 @@ const createHarness = ({
   structuralRepair = null,
   readPersistedPause = null,
   writePersistedPause = null,
+  readPreUpgradeConfigHold = null,
   pauseHealthHoldMs = null,
   // The streamed doctor runner (production wiring).
   repairRunner = null,
@@ -169,6 +170,7 @@ const createHarness = ({
     ...(structuralRepair ? { structuralRepair } : {}),
     ...(readPersistedPause ? { readPersistedPause } : {}),
     ...(writePersistedPause ? { writePersistedPause } : {}),
+    ...(readPreUpgradeConfigHold ? { readPreUpgradeConfigHold } : {}),
     ...(pauseHealthHoldMs != null ? { pauseHealthHoldMs } : {}),
     ...(repairRunner ? { repairRunner } : {}),
     ...(resolveDoctorTimeoutMs ? { resolveDoctorTimeoutMs } : {}),
@@ -12666,6 +12668,32 @@ describe("Doctor admission accounting", () => {
       await repair;
       await flushMicrotasks();
       expect(watchdog.getStatus().repairAttempts).toBe(1);
+    } finally { watchdog.stop(); }
+  });
+
+  it("refuses automatic Doctor repair while pre_upgrade_config_failed hold is active while still allowing forced manual repair", async () => {
+    const repairRunner = vi.fn(async () => ({ ok: true }));
+    const { watchdog } = createHarness({
+      autoRepair: true,
+      repairRunner,
+      readPreUpgradeConfigHold: () => ({
+        reason: "pre_upgrade_config_failed",
+        detail: "could not save openclaw.json.pre-2026.12.6",
+      }),
+      fetchImpl: async () => { throw new Error("offline"); },
+    });
+    try {
+      expect(await watchdog.runRepair({ source: "degraded_retry", correlationId: "held-auto" })).toMatchObject({
+        ok: false,
+        skipped: true,
+        reason: "pre_upgrade_config_held",
+      });
+      expect(repairRunner).not.toHaveBeenCalled();
+
+      expect(await watchdog.runRepair({ source: "manual", correlationId: "manual-override", force: true })).toMatchObject({
+        ok: true,
+      });
+      expect(repairRunner).toHaveBeenCalledTimes(1);
     } finally { watchdog.stop(); }
   });
 });
