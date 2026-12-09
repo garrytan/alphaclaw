@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.387] - 2026-12-09
+
+Added a reusable OpenClaw pin-upgrade and rollback preflight rehearsal script with hermetic unit tests.
+
+### Added
+- **Reusable OpenClaw pin-rehearsal script (`scripts/dev/rehearse-openclaw-pin.mjs`):** Accepts a JSON candidate tuple (`priorPin`, `targetPin`, `priorTarballs`, `targetTarballs`, `stateDir`, `mode: "schema-neutral" | "one-way"`), runs deterministic read-only preflight checks (`openclaw-package check`, streaming tarball SHA-256 verification, read-only `node:sqlite` `PRAGMA user_version` and boolean `PRAGMA quick_check`, `openclaw.json` pre-upgrade snapshot and receipt verification, resolved `realpath` + non-mountpoint + same-`st_dev` atomic swap guard, and fresh-directory workspace SHA-256 hashing), and emits a structured JSON receipt (`ok`, `timings`, `checks`, `invariants`, `failures`) with `--dry-run` and `--mock` support.
+
 ## [0.10.386] - 2026-12-09
 
 Added a read-only `GET /api/gateway/activity` endpoint returning aggregate active OpenClaw run and session counts without exposing session keys, titles, or chat text, so operators and pre-restart checks can see whether turns are running before restarting the gateway.
