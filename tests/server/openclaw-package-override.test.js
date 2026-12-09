@@ -857,6 +857,357 @@ describe("a pinned @openclaw/codex next to the pinned OpenClaw", () => {
     expect(apply(install, { ALPHACLAW_OPENCLAW_PACKAGES: settingOf(core) }, { runPluginRestore: restore })).toMatchObject({ status: "applied", codexRollback: { ok: true, spec: null } });
     expect(restore).toHaveBeenCalledWith(expect.objectContaining({ spec: null }));
   });
+
+  it("snapshots openclaw.json.pre-<pin> with a verified receipt before bin-phase Codex CLI runs and Doctor reuses the kept copy", async () => {
+    const {
+      kBootMigrationFileName,
+      readMigrationRecord,
+      recordDoctorCompletedForPin,
+      runBootMigration,
+    } = require("../../lib/server/openclaw-boot-migration");
+    const install = makeInstall();
+    const oldConfig = '{"meta":{"lastTouchedVersion":"2026.11.3"},"gateway":{"mode":"local"}}\n';
+    const stampedConfig = `{"meta":{"lastTouchedVersion":"${kVersion}"},"gateway":{"mode":"local"}}\n`;
+    const configPath = path.join(install.openclawDir, "openclaw.json");
+    const copyPath = path.join(install.managedDir, `openclaw.json.pre-${kVersion}`);
+    write(configPath, oldConfig);
+    recordDoctorCompletedForPin({ managedDir: install.managedDir, version: "2026.11.3", nowFn: () => 1_788_681_500_000 });
+
+    const seenBeforeList = [];
+    const seenBeforeInstall = [];
+    const readInstalledCodex = vi.fn(() => {
+      seenBeforeList.push({
+        exists: fs.existsSync(copyPath),
+        bytes: fs.existsSync(copyPath) ? fs.readFileSync(copyPath, "utf8") : null,
+        record: readMigrationRecord({ managedDir: install.managedDir }).preUpgradeConfig,
+      });
+      return { ok: true, version: "2026.11.3" };
+    });
+    const baseInstaller = fakeInstaller();
+    const runPluginInstall = vi.fn((args) => {
+      seenBeforeInstall.push({
+        exists: fs.existsSync(copyPath),
+        bytes: fs.existsSync(copyPath) ? fs.readFileSync(copyPath, "utf8") : null,
+        record: readMigrationRecord({ managedDir: install.managedDir }).preUpgradeConfig,
+      });
+      write(configPath, stampedConfig);
+      return baseInstaller(args);
+    });
+
+    const env = codexSetting(makePackage(), makeCodex());
+    const verdict = apply(install, env, {
+      runPluginInstall,
+      readInstalledCodex,
+      nowFn: () => 1_788_681_600_000,
+    });
+    expect(verdict).toMatchObject({ status: "applied", codex: { installed: true } });
+    expect(seenBeforeList).toHaveLength(1);
+    expect(seenBeforeList[0].exists).toBe(true);
+    expect(seenBeforeList[0].bytes).toBe(oldConfig);
+    expect(seenBeforeList[0].record).toMatchObject({
+      path: copyPath,
+      fromVersion: "2026.11.3",
+      toVersion: kVersion,
+      bytes: Buffer.byteLength(oldConfig),
+      sha256: crypto.createHash("sha256").update(oldConfig).digest("hex"),
+    });
+    expect(seenBeforeInstall[0].exists).toBe(true);
+    expect(fs.statSync(copyPath).mode & 0o777).toBe(0o600);
+    expect(fs.readFileSync(configPath, "utf8")).toBe(stampedConfig);
+
+    // Later Doctor-phase runBootMigration sees openclaw.json already stamped by kVersion,
+    // trusts the verified bin-phase copy via the kept branch, and never overwrites it.
+    const onDoctorStart = vi.fn();
+    const doctorLogger = { log: vi.fn(), warn: vi.fn() };
+    await runBootMigration({
+      managedDir: install.managedDir,
+      openclawDir: install.openclawDir,
+      installedVersion: kVersion,
+      runDoctorFix: async () => ({ ok: true }),
+      onDoctorStart,
+      nowFn: () => 1_788_681_700_000,
+      logger: doctorLogger,
+    });
+    expect(onDoctorStart).toHaveBeenCalledWith({
+      fromVersion: "2026.11.3",
+      toVersion: kVersion,
+      preUpgradeConfigPath: copyPath,
+    });
+    expect(fs.readFileSync(copyPath, "utf8")).toBe(oldConfig);
+    expect(doctorLogger.log).toHaveBeenCalledWith(
+      `[alphaclaw] openclaw.json from before the upgrade to OpenClaw ${kVersion} is kept at ${copyPath}`,
+    );
+    expect(fs.existsSync(path.join(install.managedDir, kBootMigrationFileName))).toBe(true);
+  });
+
+  it("rewrites torn or mismatched-sha pre-upgrade copies and corrupt preUpgradeConfig metadata while openclaw.json is still unstamped", () => {
+    const {
+      kBootMigrationFileName,
+      readMigrationRecord,
+      recordDoctorCompletedForPin,
+    } = require("../../lib/server/openclaw-boot-migration");
+    const oldConfig = '{"meta":{"lastTouchedVersion":"2026.11.3"}}\n';
+    const expectedSha = crypto.createHash("sha256").update(oldConfig).digest("hex");
+
+    for (const seed of [
+      (copyPath) => write(copyPath, ""),
+      (copyPath, recordPath) => {
+        write(copyPath, '{"truncated":');
+        const rec = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+        writeJson(recordPath, { ...rec, preUpgradeConfig: { path: copyPath, toVersion: kVersion, sha256: "0".repeat(64) } });
+      },
+      (copyPath, recordPath) => {
+        write(copyPath, oldConfig);
+        const rec = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+        writeJson(recordPath, { ...rec, preUpgradeConfig: { path: copyPath, toVersion: "2026.11.1", sha256: expectedSha } });
+      },
+      (copyPath, recordPath) => {
+        write(copyPath, oldConfig);
+        const rec = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+        writeJson(recordPath, { ...rec, preUpgradeConfig: "corrupt-metadata" });
+      },
+    ]) {
+      const install = makeInstall();
+      const copyPath = path.join(install.managedDir, `openclaw.json.pre-${kVersion}`);
+      const recordPath = path.join(install.managedDir, kBootMigrationFileName);
+      write(path.join(install.openclawDir, "openclaw.json"), oldConfig);
+      recordDoctorCompletedForPin({ managedDir: install.managedDir, version: "2026.11.3", nowFn: () => 1_788_681_500_000 });
+      seed(copyPath, recordPath);
+
+      const env = codexSetting(makePackage(), makeCodex());
+      const verdict = apply(install, env, {
+        runPluginInstall: fakeInstaller(),
+        readInstalledCodex: () => ({ ok: true, version: null }),
+      });
+      expect(verdict).toMatchObject({ status: "applied", codex: { installed: true } });
+      expect(fs.readFileSync(copyPath, "utf8")).toBe(oldConfig);
+      expect(fs.statSync(copyPath).mode & 0o777).toBe(0o600);
+      expect(readMigrationRecord({ managedDir: install.managedDir }).preUpgradeConfig).toMatchObject({
+        path: copyPath,
+        fromVersion: "2026.11.3",
+        toVersion: kVersion,
+        sha256: expectedSha,
+      });
+    }
+  });
+
+  it("writes no false verified receipt when openclaw.json is already stamped, and skips snapshot on first install or non-upgrade", async () => {
+    const {
+      kBootMigrationFileName,
+      readMigrationRecord,
+      recordDoctorCompletedForPin,
+      runBootMigration,
+    } = require("../../lib/server/openclaw-boot-migration");
+
+    // Already stamped by kVersion before bin phase ran: leaves unverified file untouched, records no receipt.
+    const stamped = makeInstall();
+    const copyPath = path.join(stamped.managedDir, `openclaw.json.pre-${kVersion}`);
+    write(path.join(stamped.openclawDir, "openclaw.json"), `{"meta":{"lastTouchedVersion":"${kVersion}"}}\n`);
+    write(copyPath, '{"stale":');
+    recordDoctorCompletedForPin({ managedDir: stamped.managedDir, version: "2026.11.3", nowFn: () => 1_788_681_500_000 });
+    expect(
+      apply(stamped, codexSetting(makePackage(), makeCodex()), {
+        runPluginInstall: fakeInstaller(),
+        readInstalledCodex: () => ({ ok: true, version: null }),
+      }),
+    ).toMatchObject({ status: "applied", codex: { installed: true } });
+    expect(fs.readFileSync(copyPath, "utf8")).toBe('{"stale":');
+    expect(readMigrationRecord({ managedDir: stamped.managedDir }).preUpgradeConfig).toBeUndefined();
+    const onDoctorStart = vi.fn();
+    await runBootMigration({
+      managedDir: stamped.managedDir,
+      openclawDir: stamped.openclawDir,
+      installedVersion: kVersion,
+      runDoctorFix: async () => ({ ok: true }),
+      onDoctorStart,
+      logger: { log: vi.fn(), warn: vi.fn() },
+    });
+    expect(onDoctorStart).toHaveBeenCalledWith(expect.objectContaining({ preUpgradeConfigPath: null }));
+
+    // First install (config present, no completedForVersion): no snapshot kept, install succeeds.
+    const first = makeInstall();
+    write(path.join(first.openclawDir, "openclaw.json"), '{"meta":{"lastTouchedVersion":"2026.11.3"}}\n');
+    expect(
+      apply(first, codexSetting(makePackage(), makeCodex()), {
+        runPluginInstall: fakeInstaller(),
+        readInstalledCodex: () => ({ ok: true, version: null }),
+      }),
+    ).toMatchObject({ status: "applied", codex: { installed: true } });
+    expect(fs.readdirSync(first.managedDir).filter((name) => name.startsWith("openclaw.json.pre-"))).toEqual([]);
+
+    // Non-upgrade (downgrade from 2026.11.5 to 2026.11.4): leaves prior preUpgradeConfig untouched, install succeeds.
+    const downgrade = makeInstall();
+    const newerCopy = path.join(downgrade.managedDir, "openclaw.json.pre-2026.11.5");
+    write(newerCopy, '{"meta":{"lastTouchedVersion":"2026.11.4"}}\n');
+    const kept = {
+      path: newerCopy,
+      fromVersion: "2026.11.4",
+      toVersion: "2026.11.5",
+      bytes: 44,
+      sha256: crypto.createHash("sha256").update('{"meta":{"lastTouchedVersion":"2026.11.4"}}\n').digest("hex"),
+      at: 1_788_681_500_000,
+    };
+    write(path.join(downgrade.openclawDir, "openclaw.json"), '{"meta":{"lastTouchedVersion":"2026.11.5"}}\n');
+    writeJson(path.join(downgrade.managedDir, kBootMigrationFileName), {
+      completedForVersion: "2026.11.5",
+      preUpgradeConfig: kept,
+    });
+    expect(
+      apply(downgrade, codexSetting(makePackage(), makeCodex()), {
+        runPluginInstall: fakeInstaller(),
+        readInstalledCodex: () => ({ ok: true, version: null }),
+      }),
+    ).toMatchObject({ status: "applied", codex: { installed: true } });
+    expect(fs.existsSync(path.join(downgrade.managedDir, `openclaw.json.pre-${kVersion}`))).toBe(false);
+    expect(readMigrationRecord({ managedDir: downgrade.managedDir }).preUpgradeConfig).toEqual(kept);
+  });
+
+  it("fails closed before invoking Codex CLI when pre-upgrade copy, migration-record write, or migration-record parse fails", () => {
+    const {
+      kBootMigrationFileName,
+      readMigrationRecord,
+      recordDoctorCompletedForPin,
+    } = require("../../lib/server/openclaw-boot-migration");
+    const oldConfig = '{"meta":{"lastTouchedVersion":"2026.11.3"}}\n';
+
+    // 1. Copy write failure (EROFS on openclaw.json.pre-<pin>)
+    const copyFail = makeInstall();
+    const copyFailConfig = path.join(copyFail.openclawDir, "openclaw.json");
+    write(copyFailConfig, oldConfig);
+    recordDoctorCompletedForPin({ managedDir: copyFail.managedDir, version: "2026.11.3", nowFn: () => 1_788_681_500_000 });
+    const listSpy1 = vi.fn(() => ({ ok: true, version: null }));
+    const installSpy1 = vi.fn(fakeInstaller());
+    const env1 = codexSetting(makePackage(), makeCodex());
+    const verdict1 = apply(copyFail, env1, {
+      runPluginInstall: installSpy1,
+      readInstalledCodex: listSpy1,
+      fsModule: {
+        ...fs,
+        renameSync: (from, to) => {
+          if (String(to).includes("openclaw.json.pre-")) throw new Error("EROFS: read-only file system");
+          return fs.renameSync(from, to);
+        },
+      },
+    });
+    expect(verdict1).toMatchObject({ status: "refused", reason: "pre_upgrade_config_failed" });
+    expect(() => launchCheck(copyFail, env1)).toThrow(expect.objectContaining({ reason: "pre_upgrade_config_failed" }));
+    expect(listSpy1).not.toHaveBeenCalled();
+    expect(installSpy1).not.toHaveBeenCalled();
+    expect(fs.readFileSync(copyFailConfig, "utf8")).toBe(oldConfig);
+    expect(readMigrationRecord({ managedDir: copyFail.managedDir }).preUpgradeConfig).toBeUndefined();
+
+    // 2. Receipt-write failure (copy succeeds, openclaw-boot-migration.json write fails):
+    // copy bytes stay recoverable on disk without a false verified receipt, CLI is never invoked,
+    // openclaw.json stays unstamped, and a subsequent writable boot recovers cleanly.
+    const receiptFail = makeInstall();
+    const receiptFailConfig = path.join(receiptFail.openclawDir, "openclaw.json");
+    const receiptCopyPath = path.join(receiptFail.managedDir, `openclaw.json.pre-${kVersion}`);
+    write(receiptFailConfig, oldConfig);
+    recordDoctorCompletedForPin({ managedDir: receiptFail.managedDir, version: "2026.11.3", nowFn: () => 1_788_681_500_000 });
+    const listSpy2 = vi.fn(() => ({ ok: true, version: null }));
+    const installSpy2 = vi.fn(fakeInstaller());
+    const env2 = codexSetting(makePackage(), makeCodex());
+    const verdict2 = apply(receiptFail, env2, {
+      runPluginInstall: installSpy2,
+      readInstalledCodex: listSpy2,
+      fsModule: {
+        ...fs,
+        renameSync: (from, to) => {
+          if (String(to).endsWith(kBootMigrationFileName)) throw new Error("EROFS: record write failed");
+          return fs.renameSync(from, to);
+        },
+      },
+    });
+    expect(verdict2).toMatchObject({ status: "refused", reason: "pre_upgrade_config_failed" });
+    expect(() => launchCheck(receiptFail, env2)).toThrow(expect.objectContaining({ reason: "pre_upgrade_config_failed" }));
+    expect(listSpy2).not.toHaveBeenCalled();
+    expect(installSpy2).not.toHaveBeenCalled();
+    expect(fs.readFileSync(receiptFailConfig, "utf8")).toBe(oldConfig);
+    expect(fs.readFileSync(receiptCopyPath, "utf8")).toBe(oldConfig);
+    expect(readMigrationRecord({ managedDir: receiptFail.managedDir }).preUpgradeConfig).toBeUndefined();
+
+    // Next boot with writable fs succeeds and persists the verified receipt.
+    expect(
+      apply(receiptFail, env2, {
+        runPluginInstall: fakeInstaller(),
+        readInstalledCodex: () => ({ ok: true, version: null }),
+      }),
+    ).toMatchObject({ status: "applied", codex: { installed: true } });
+    expect(readMigrationRecord({ managedDir: receiptFail.managedDir }).preUpgradeConfig).toMatchObject({
+      path: receiptCopyPath,
+      toVersion: kVersion,
+    });
+
+    // 3. Corrupt openclaw-boot-migration.json fails closed rather than acting like a first install.
+    const corrupt = makeInstall();
+    const corruptConfig = path.join(corrupt.openclawDir, "openclaw.json");
+    write(corruptConfig, oldConfig);
+    write(path.join(corrupt.managedDir, kBootMigrationFileName), "{corrupt");
+    const listSpy3 = vi.fn(() => ({ ok: true, version: null }));
+    const installSpy3 = vi.fn(fakeInstaller());
+    const env3 = codexSetting(makePackage(), makeCodex());
+    const verdict3 = apply(corrupt, env3, { runPluginInstall: installSpy3, readInstalledCodex: listSpy3 });
+    expect(verdict3).toMatchObject({ status: "refused", reason: "pre_upgrade_config_failed" });
+    expect(listSpy3).not.toHaveBeenCalled();
+    expect(installSpy3).not.toHaveBeenCalled();
+    expect(fs.readFileSync(corruptConfig, "utf8")).toBe(oldConfig);
+  });
+
+  it("snapshots openclaw.json.pre-<pin> before bin-phase Codex rollback on an upgrade and aborts restore on snapshot failure", () => {
+    const {
+      kBootMigrationFileName,
+      readMigrationRecord,
+      recordDoctorCompletedForPin,
+    } = require("../../lib/server/openclaw-boot-migration");
+    const oldConfig = '{"meta":{"lastTouchedVersion":"2026.11.3"}}\n';
+
+    // Happy upgrade path when removing Codex entry: snapshot created before runPluginRestore.
+    const okBox = makeInstall();
+    const okConfig = path.join(okBox.openclawDir, "openclaw.json");
+    const okCopy = path.join(okBox.managedDir, `openclaw.json.pre-${kVersion}`);
+    write(okConfig, oldConfig);
+    recordDoctorCompletedForPin({ managedDir: okBox.managedDir, version: "2026.11.3", nowFn: () => 1_788_681_500_000 });
+    writeJson(path.join(okBox.managedDir, "codex-before.json"), { version: "2026.11.3" });
+    let sawCopyBeforeRestore = false;
+    const restoreOk = vi.fn(() => {
+      sawCopyBeforeRestore = fs.existsSync(okCopy) && fs.readFileSync(okCopy, "utf8") === oldConfig;
+      write(okConfig, `{"meta":{"lastTouchedVersion":"${kVersion}"}}\n`);
+      return { ok: true };
+    });
+    expect(apply(okBox, {}, { runPluginRestore: restoreOk })).toMatchObject({
+      status: "stock",
+      codexRollback: { ok: true, spec: "@openclaw/codex@2026.11.3" },
+    });
+    expect(sawCopyBeforeRestore).toBe(true);
+    expect(readMigrationRecord({ managedDir: okBox.managedDir }).preUpgradeConfig).toMatchObject({
+      path: okCopy,
+      toVersion: kVersion,
+    });
+
+    // Failure path: snapshot receipt write fails -> runPluginRestore is NOT invoked and openclaw.json stays untouched.
+    const failBox = makeInstall();
+    const failConfig = path.join(failBox.openclawDir, "openclaw.json");
+    write(failConfig, oldConfig);
+    recordDoctorCompletedForPin({ managedDir: failBox.managedDir, version: "2026.11.3", nowFn: () => 1_788_681_500_000 });
+    writeJson(path.join(failBox.managedDir, "codex-before.json"), { version: "2026.11.3" });
+    const restoreBlocked = vi.fn(() => ({ ok: true }));
+    const verdict = apply(failBox, {}, {
+      runPluginRestore: restoreBlocked,
+      fsModule: {
+        ...fs,
+        renameSync: (from, to) => {
+          if (String(to).endsWith(kBootMigrationFileName)) throw new Error("EROFS: record write failed");
+          return fs.renameSync(from, to);
+        },
+      },
+    });
+    expect(verdict).toMatchObject({
+      status: "stock",
+      codexRollback: { ok: false, spec: "@openclaw/codex@2026.11.3" },
+    });
+    expect(restoreBlocked).not.toHaveBeenCalled();
+    expect(fs.readFileSync(failConfig, "utf8")).toBe(oldConfig);
+  });
 });
 
 describe("a second start, a failed restore and an unreadable package.json", () => {

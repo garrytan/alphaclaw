@@ -8,6 +8,8 @@ const path = require("path");
 const {
   kBootMigrationFileName,
   kRememberedFailureRetryMs,
+  ensureVerifiedPreUpgradeConfig,
+  keepPreUpgradeConfig,
   readCompletedForVersion,
   readMigrationRecord,
   recordDoctorCompletedForPin,
@@ -184,6 +186,59 @@ describe("server/openclaw-boot-migration", () => {
     expect(readMigrationRecord({ managedDir: box.managedDir }).preUpgradeConfig).toBeUndefined();
     expect(runDoctorFix).toHaveBeenCalledTimes(1);
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("[alphaclaw] could not keep a copy of openclaw.json before the upgrade to OpenClaw 2026.11.2"));
+  });
+
+  it("ensureVerifiedPreUpgradeConfig reuses keepPreUpgradeConfig and fails closed on copy, receipt-write, or corrupt-record errors", () => {
+    expect(typeof keepPreUpgradeConfig).toBe("function");
+
+    // Corrupt openclaw-boot-migration.json fails closed instead of looking like a first install.
+    const corrupt = newBox();
+    fs.writeFileSync(path.join(corrupt.openclawDir, "openclaw.json"), '{"meta":{"lastTouchedVersion":"2026.10.9"}}\n');
+    fs.writeFileSync(corrupt.recordPath, "{not-json");
+    expect(
+      ensureVerifiedPreUpgradeConfig({ ...corrupt, installedVersion: "2026.11.2", nowFn: () => kNow, logger: silentLogger() }),
+    ).toMatchObject({ ok: false, status: "failed", reason: "migration_record_unreadable" });
+
+    // Receipt-write failure after writing copy leaves recoverable bytes on disk without claiming verification.
+    const receiptFail = newBox();
+    const oldConfig = '{"meta":{"lastTouchedVersion":"2026.10.9"}}\n';
+    fs.writeFileSync(path.join(receiptFail.openclawDir, "openclaw.json"), oldConfig);
+    recordDoctorCompletedForPin({ managedDir: receiptFail.managedDir, version: "2026.10.9", nowFn: () => kNow - 1 });
+    const failRecordFs = {
+      ...fs,
+      renameSync: (from, to) => {
+        if (String(to).endsWith(kBootMigrationFileName)) throw new Error("EROFS: record write blocked");
+        return fs.renameSync(from, to);
+      },
+    };
+    expect(
+      ensureVerifiedPreUpgradeConfig({
+        ...receiptFail,
+        installedVersion: "2026.11.2",
+        fsModule: failRecordFs,
+        nowFn: () => kNow,
+        logger: silentLogger(),
+      }),
+    ).toMatchObject({ ok: false, status: "failed", reason: "snapshot_unverified" });
+    const copyPath = path.join(receiptFail.managedDir, "openclaw.json.pre-2026.11.2");
+    expect(fs.readFileSync(copyPath, "utf8")).toBe(oldConfig);
+    expect(fs.statSync(copyPath).mode & 0o777).toBe(0o600);
+    expect(readMigrationRecord({ managedDir: receiptFail.managedDir }).preUpgradeConfig).toBeUndefined();
+
+    // Retry with writable fs completes verification cleanly.
+    expect(
+      ensureVerifiedPreUpgradeConfig({
+        ...receiptFail,
+        installedVersion: "2026.11.2",
+        nowFn: () => kNow + 1,
+        logger: silentLogger(),
+      }),
+    ).toEqual({ ok: true, status: "kept", reason: null, path: copyPath });
+    expect(readMigrationRecord({ managedDir: receiptFail.managedDir }).preUpgradeConfig).toMatchObject({
+      path: copyPath,
+      fromVersion: "2026.10.9",
+      toVersion: "2026.11.2",
+    });
   });
 
   it.each([
