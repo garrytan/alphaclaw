@@ -144,6 +144,22 @@ describe("frontend/channel create progress panel", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps Hide off until the channel is saved, and says when it becomes available", () => {
+    const onClose = vi.fn();
+    const view = render({
+      operation: runTo([event("phase", "saving", 100), event("phase", "installing", 1000)]),
+      onClose,
+    });
+    expect(view.steps.slice(0, 3)).toEqual([
+      ["save", "done"],
+      ["register", "active"],
+      ["stop", "pending"],
+    ]);
+    expect(view.buttons.map((button) => [button.idleLabel, button.disabled])).toEqual([["Hide", true]]);
+    expect(view.text).toContain("You can hide this window once the channel is saved.");
+    expect(view.text).not.toContain("the add keeps going and the page shows its progress");
+  });
+
   it("says the stream is reconnecting without stopping the list", () => {
     const operation = applyChannelCreateEvent(
       runTo(kRestarting),

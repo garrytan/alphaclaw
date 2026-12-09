@@ -52,6 +52,9 @@ try {
   await step("save", "done").waitFor();
   await step("register", "active").getByText("downloads the WhatsApp plugin", { exact: false }).waitFor();
   assert.equal(await dialog().getByRole("button", { name: "Create Channel" }).count(), 0, "the form is replaced by the progress panel");
+  assert.ok(await dialog().getByRole("button", { name: "Hide" }).isDisabled(), "the window stays open while the add could still be undone");
+  await page.keyboard.press("Escape");
+  await dialog().getByText("You can hide this window once the channel is saved.").waitFor();
   await shot("02-installing-plugin");
   mark("pressing Create channel swaps the form for a live step list, starting with the plugin install");
 

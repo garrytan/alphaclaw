@@ -25,14 +25,14 @@ const buildFsMock = (initialConfig) => {
   };
 };
 
-const buildService = ({ restartGateway, clawCmd, writeEnvFile = vi.fn(), readEnvFile = vi.fn(() => []) } = {}) => {
+const buildService = ({ restartGateway, clawCmd, writeEnvFile = vi.fn() } = {}) => {
   const fsMock = buildFsMock({ agents: { list: [{ id: "main", default: true }] } });
   const calls = [];
   const cli = clawCmd || vi.fn(async () => ({ ok: true, stdout: "", stderr: "" }));
   const service = createAgentsService({
     fs: fsMock,
     OPENCLAW_DIR: "/test/.openclaw",
-    readEnvFile,
+    readEnvFile: vi.fn(() => []),
     writeEnvFile,
     reloadEnv: vi.fn(),
     restartGateway,
@@ -256,69 +256,6 @@ describe("server/agents channel add undo", () => {
     const error = await service.createChannelAccount(kTelegramInput).catch((caught) => caught);
     expect(error.rollback).toBe("restored");
     expect(fsMock.readConfig().channels?.telegram).toBeUndefined();
-  });
-
-  // The add no longer blocks the page, so other settings can be saved while
-  // its CLI call runs. The undo must leave them alone.
-  it.each([
-    ["WhatsApp", kWhatsAppInput, "WHATSAPP_OWNER_NUMBER"],
-    ["bot channel", kTelegramInput, "TELEGRAM_BOT_TOKEN"],
-  ])("keeps what was saved to the env file while a refused %s add ran", async (_label, input, addedKey) => {
-    let envVars = [
-      { key: "DISCORD_BOT_TOKEN", value: "old-discord-token" },
-      { key: "OPENAI_API_KEY", value: "sk-kept" },
-    ];
-    const readEnvFile = vi.fn(() => envVars.map((entry) => ({ ...entry })));
-    const writeEnvFile = vi.fn((next) => {
-      envVars = next.map((entry) => ({ ...entry }));
-    });
-    const cli = vi.fn(async (command) => {
-      if (!String(command).startsWith("channels add")) return { ok: true, stdout: "", stderr: "" };
-      expect(envVars.map((entry) => entry.key)).toContain(addedKey);
-      // Saved from another page while the add is still running.
-      envVars = [
-        ...envVars.filter((entry) => entry.key !== "DISCORD_BOT_TOKEN"),
-        { key: "DISCORD_BOT_TOKEN", value: "new-discord-token" },
-        { key: "ANTHROPIC_API_KEY", value: "sk-added-meanwhile" },
-      ];
-      return { ok: false, stdout: "", stderr: "OpenClaw refused the add." };
-    });
-    const { service } = buildService({ restartGateway: vi.fn(), clawCmd: cli, readEnvFile, writeEnvFile });
-    const error = await service.createChannelAccount(input).catch((caught) => caught);
-
-    expect(error.rollback).toBe("restored");
-    expect(envVars).toEqual([
-      { key: "DISCORD_BOT_TOKEN", value: "new-discord-token" },
-      { key: "OPENAI_API_KEY", value: "sk-kept" },
-      { key: "ANTHROPIC_API_KEY", value: "sk-added-meanwhile" },
-    ]);
-  });
-
-  it("refuses a channel edit or delete while an add can still be undone, and allows them once it ends", async () => {
-    let releaseAdd;
-    const cli = vi.fn(async (command) => {
-      if (!String(command).startsWith("channels add")) return { ok: true, stdout: "", stderr: "" };
-      await new Promise((resolve) => {
-        releaseAdd = resolve;
-      });
-      return { ok: false, stdout: "", stderr: "OpenClaw refused the add." };
-    });
-    const { service } = buildService({ restartGateway: vi.fn(), clawCmd: cli });
-    const pendingAdd = service.createChannelAccount(kTelegramInput).catch((caught) => caught);
-    await vi.waitFor(() => expect(releaseAdd).toBeTypeOf("function"));
-
-    const edit = { provider: "discord", accountId: "default", name: "Discord", agentId: "main" };
-    expect(() => service.updateChannelAccount(edit)).toThrow("A channel is being added. Try again when it finishes.");
-    await expect(service.deleteChannelAccount({ provider: "discord", accountId: "default" })).rejects.toMatchObject({
-      code: "CHANNEL_CREATE_IN_PROGRESS",
-    });
-
-    releaseAdd();
-    await pendingAdd;
-    const afterwards = await Promise.resolve()
-      .then(() => service.updateChannelAccount(edit))
-      .catch((caught) => caught);
-    expect(afterwards?.code).not.toBe("CHANNEL_CREATE_IN_PROGRESS");
   });
 });
 

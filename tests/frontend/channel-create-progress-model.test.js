@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   applyChannelCreateEvent,
   buildChannelCreateView,
+  canHideChannelCreate,
   createChannelCreateOperation,
   describeChannelCreateSummary,
   describeChannelCreateTitle,
@@ -81,6 +82,22 @@ describe("frontend/channel create progress model", () => {
     expect(view.overdueNote).toBe(
       "OpenClaw gets up to 2 min for this step. If it runs out, AlphaClaw tries to restore your previous settings and tells you why.",
     );
+  });
+
+  it("keeps the window open while a failed add could still be undone, then lets it be hidden", () => {
+    expect(canHideChannelCreate(null)).toBe(false);
+    expect(canHideChannelCreate(run([]))).toBe(false);
+    expect(canHideChannelCreate(run(kThroughInstall))).toBe(false);
+    expect(buildChannelCreateView(run(kThroughInstall), kT0 + 5000).canHide).toBe(false);
+    // Binding is the last step that can be refused and undone.
+    expect(canHideChannelCreate(run([...kThroughInstall, phase("binding", kT0 + 25_200)]))).toBe(false);
+
+    expect(canHideChannelCreate(run(kThroughStop))).toBe(true);
+    expect(buildChannelCreateView(run(kThroughStop), kT0 + 30_000).canHide).toBe(true);
+    // A finished add, however it ended, can always be closed.
+    expect(
+      canHideChannelCreate(settleChannelCreateFailure(run(kThroughInstall), new Error("refused"), kT0 + 9000)),
+    ).toBe(true);
   });
 
   it("moves to the stop row on the restart and reports the installed plugin", () => {

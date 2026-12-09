@@ -253,27 +253,6 @@ describe("server/routes/agents coverage", () => {
     expect(invalid.status).toBe(400);
   });
 
-  it("answers 409 with the reason when a channel edit or delete arrives while an add is running", async () => {
-    const agentsService = createAgentsServiceMock();
-    const app = createApp(agentsService);
-    const busy = () =>
-      Object.assign(new Error("A channel is being added. Try again when it finishes."), {
-        code: "CHANNEL_CREATE_IN_PROGRESS",
-      });
-
-    agentsService.updateChannelAccount.mockImplementation(() => {
-      throw busy();
-    });
-    const edit = await request(app).put("/api/channels/accounts").send({ provider: "telegram" });
-    expect(edit.status).toBe(409);
-    expect(edit.body).toEqual({ ok: false, error: "A channel is being added. Try again when it finishes." });
-
-    agentsService.deleteChannelAccount.mockRejectedValue(busy());
-    const removal = await request(app).delete("/api/channels/accounts").send({ provider: "telegram" });
-    expect(removal.status).toBe(409);
-    expect(removal.body).toEqual({ ok: false, error: "A channel is being added. Try again when it finishes." });
-  });
-
   it("maps login-status failures to 400 or 500", async () => {
     const agentsService = createAgentsServiceMock();
     const app = createApp(agentsService);
