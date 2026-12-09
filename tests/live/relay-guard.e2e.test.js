@@ -353,14 +353,17 @@ describeLive("LIVE relay guard plugin against the " + (kCandidateBinDir ? "candi
       for (const [toolName, args, refusal] of [
         ["message", { action: "send", channel: "telegram", target: "@someone-else", message: "hi" }, "[relay-guard] @someone-else is not a recipient the owner's approval names"],
         ["message", { action: "send", channel: "telegram", targets: ["@live-target"], to: "@stranger", message: "hi" }, "[relay-guard] an approved send takes one target and no targets, to field"],
-        ["gateway", { action: "config.get" }, withheld("gateway")],
+        // OpenClaw 2026.12.6+ may refuse the gateway tool at its own Gateway-owner
+        // policy layer before relay-guard's before_tool_call hook runs.
+        ["gateway", { action: "config.get" }, [withheld("gateway"), "needs the Gateway owner's authority"]],
         ["sessions_send", { sessionKey: "agent:main:main", message: "hi" }, withheld("sessions_send")],
         ["sessions_list", { messageLimit: 20 }, withheld("sessions_list")],
       ]) {
         const answer = await delegateCall(toolName, args);
         console.log("[live] delegate " + toolName + ": " + answer.slice(0, 200));
         if (answer.startsWith("NOT-OFFERED")) continue;
-        expect(answer, toolName).toContain(refusal);
+        const expectedRefusals = Array.isArray(refusal) ? refusal : [refusal];
+        expect(expectedRefusals.some((r) => answer.includes(r)), `${toolName}: ${answer}`).toBe(true);
       }
 
       const automationsList = await delegateCall("automations", { action: "list" });

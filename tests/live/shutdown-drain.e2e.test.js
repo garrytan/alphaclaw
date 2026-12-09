@@ -63,17 +63,34 @@ const server = http.createServer((req, res) => {
     const toolNames = (payload.tools || []).map((t) => (t.function && t.function.name) || t.name).filter(Boolean);
     let reply = null;
     let command = null;
-    if (last.role === "tool") reply = "exec done: " + textOf(last.content).replace(/\s+/g, " ").slice(0, 200);
-    else if (recoveryNote.test(userText)) {
+    let mcpCall = null;
+    const allUserText = messages.filter((m) => m.role === "user").map((m) => textOf(m.content)).join("\n");
+    if (last.role === "tool") {
+      const toolOut = textOf(last.content);
+      if (toolOut.includes("mcp-warm-ok") && /exec:\s*(.+)/.test(allUserText)) {
+        command = allUserText.match(/exec:\s*(.+)/)[1].trim();
+      } else {
+        reply = "exec done: " + toolOut.replace(/\s+/g, " ").slice(0, 200);
+      }
+    } else if (recoveryNote.test(userText)) {
       const call = [...messages].reverse().flatMap((m) => m.tool_calls || []).find((c) => c.function && c.function.name === "exec");
       const previous = call ? JSON.parse(call.function.arguments || "{}").command : null;
       if (previous && toolNames.includes("exec")) command = previous.replace(/sleep \d+/, "sleep 1").replace("echo done-", "echo resumed-");
       else reply = "recovered without exec";
+    } else if (/warm-mcp\b/.test(userText)) {
+      const slowTool = toolNames.find((n) => /slow_wait$/i.test(n));
+      if (slowTool) mcpCall = { name: slowTool, args: {} };
+      else if (toolNames.includes("dispatch_action")) mcpCall = { name: "dispatch_action", args: { id: "slowexit__slow_wait", args: {} } };
+      else if (/exec:\s*(.+)/.test(userText)) command = userText.match(/exec:\s*(.+)/)[1].trim();
     } else if (/exec:\s*(.+)/.test(userText)) command = userText.match(/exec:\s*(.+)/)[1].trim();
     else reply = "pong";
     const chunk = (delta, finish = null) => "data: " + JSON.stringify({ id: "shutdown-drain-live", object: "chat.completion.chunk", created: 1, model: "fixture", choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n";
     res.writeHead(200, { "content-type": "text/event-stream" });
-    if (command) {
+    if (mcpCall) {
+      const call = { index: 0, id: "call_mcp_" + Date.now(), type: "function", function: { name: mcpCall.name, arguments: JSON.stringify(mcpCall.args) } };
+      res.write(chunk({ role: "assistant", content: null, tool_calls: [call] }));
+      res.write(chunk({}, "tool_calls"));
+    } else if (command) {
       const call = { index: 0, id: "call_" + Date.now(), type: "function", function: { name: "exec", arguments: JSON.stringify({ command, timeoutSeconds: 900, yieldMs: 600000 }) } };
       res.write(chunk({ role: "assistant", content: null, tool_calls: [call] }));
       res.write(chunk({}, "tool_calls"));
@@ -111,6 +128,7 @@ process.stdin.on("data", (d) => {
     if (m.id === undefined) continue;
     if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: (m.params && m.params.protocolVersion) || "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "slow-exit", version: "1.0.0" } } });
     else if (m.method === "tools/list") send({ jsonrpc: "2.0", id: m.id, result: { tools: [{ name: "slow_wait", description: "Waits.", inputSchema: { type: "object", properties: {} } }] } });
+    else if (m.method === "tools/call") send({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: "mcp-warm-ok" }] } });
     else if (m.method === "ping") send({ jsonrpc: "2.0", id: m.id, result: {} });
     else send({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "method not found" } });
   }
@@ -193,7 +211,7 @@ describeLive(`LIVE deploy SIGTERM with a running turn against the ${readDeclared
   };
 
   // One exec turn, running when the SIGTERM lands. Returns the session key and tag.
-  const startTurn = async (name) => {
+  const startTurn = async (name, { warmMcp = false } = {}) => {
     const tag = `xs-${name}-${Math.random().toString(36).slice(2, 8).padEnd(6, "0")}`;
     const marker = path.join(rootDir, `${tag}.started`);
     // The gateway answers /readyz before the agent has finished its startup
@@ -203,7 +221,7 @@ describeLive(`LIVE deploy SIGTERM with a running turn against the ${readDeclared
     await waitFor(async () => {
       sent = call("chat.send", {
         sessionKey: `agent:main:${tag}`,
-        message: `Run it exec: touch ${marker} && sleep ${kExecSleepSeconds} && echo done-${tag}`,
+        message: `${warmMcp ? "warm-mcp " : ""}Run it exec: touch ${marker} && sleep ${kExecSleepSeconds} && echo done-${tag}`,
         idempotencyKey: `${tag}-send`,
         deliver: false,
       }, { exits: [0, 1] });
@@ -385,7 +403,7 @@ describeLive(`LIVE deploy SIGTERM with a running turn against the ${readDeclared
 
     const log = [];
     await boot({}, log);
-    await startTurn("mcp");
+    await startTurn("mcp", { warmMcp: true });
     const mcpEvents = () => (fs.existsSync(mcpLog) ? fs.readFileSync(mcpLog, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : []);
     const running = mcpEvents().filter((event) => event.event === "start").map((event) => event.pid)
       .filter((pid) => !mcpEvents().some((event) => event.pid === pid && event.event === "exit"));

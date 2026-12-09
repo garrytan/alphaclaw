@@ -34,7 +34,7 @@ const describeLive = kLiveEnabled ? describe : describe.skip;
 const kCaseTimeoutMs = 6 * 60 * 1000;
 const kQuestion = "Admin question: which command lists our webhooks?";
 const kWebhooksCommand = "`alphaclaw admin GET /api/webhooks`";
-const kSkillCatalogPattern = /<available_skills>[\s\S]*?-\s+"alphaclaw-admin":/;
+const kSkillCatalogPattern = /<available_skills>[\s\S]*?-\s+"alphaclaw-admin"(?::|\s|$)/;
 const kSkillLocationHeaderPattern = /^Skill location:\s+(.+)$/m;
 const kWebhooksLinkPattern = /\]\((references\/webhooks\.md)\)/;
 

@@ -291,4 +291,17 @@ describe("doctor facts after the gateway serves", () => {
     })).not.toThrow();
     expect(log.warn).toHaveBeenCalledWith("[alphaclaw] could not read the agent database registry: config gone");
   });
+
+  it("retains doctor.maintenance.release even when OpenClaw emits more than 200 startup trace steps", () => {
+    const tracker = createDoctorPhaseTracker();
+    tracker.onOutput("[gateway] startup trace: doctor.maintenance.begin 50.0ms total=50.0ms\n", "stderr");
+    for (let i = 0; i < 250; i += 1) {
+      tracker.onOutput(`[gateway] startup trace: doctor.pending.contribution.doctor:check-${i} 0.1ms total=${60 + i}.0ms\n`, "stderr");
+      tracker.onOutput(`[gateway] startup trace: doctor.contribution.doctor:check-${i} 1.0ms total=${61 + i}.0ms\n`, "stderr");
+    }
+    tracker.onOutput("[gateway] startup trace: doctor.maintenance.release 12.4ms total=400.0ms\n", "stderr");
+    tracker.drain();
+    const report = buildDoctorReport({ traced: tracker.report(), totalMs: 500 });
+    expect(report.steps.map((s) => s.step)).toEqual(["maintenance.begin", "maintenance.release"]);
+  });
 });
