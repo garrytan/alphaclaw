@@ -649,7 +649,7 @@ describe("server/routes/browse/sqlite hardening", () => {
     const rootDir = createTempRoot();
     const ghomeDir = path.join(rootDir, "ghome");
     fs.mkdirSync(ghomeDir, { recursive: true });
-    fs.writeFileSync(path.join(ghomeDir, "AuthKey_ABC123DEF4.p8"), "-----BEGIN PRIVATE KEY-----\nFAKE\n-----END PRIVATE KEY-----");
+    fs.writeFileSync(path.join(ghomeDir, "AuthKey_ABC123DEF4.p8"), "apns-p8-fixture-placeholder\n");
     seedSqliteDb(
       path.join(ghomeDir, "ghome.sqlite"),
       "CREATE TABLE tokens (k TEXT, v TEXT); INSERT INTO tokens VALUES ('apns', 'secret-token');",
