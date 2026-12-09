@@ -169,11 +169,12 @@ describe("server/webhook-middleware", () => {
       });
 
       expect(loggedRequests).toHaveLength(1);
-      expect(JSON.parse(loggedRequests[0].payload)).toEqual({
-        code: "[REDACTED]",
-        session: "SESSION_ID",
-        refresh_token: "[REDACTED]",
-      });
+      expect(loggedRequests[0].payload).toBe("");
+      expect(loggedRequests[0].payloadTruncated).toBe(false);
+      expect(loggedRequests[0].payloadSize).toBeGreaterThan(0);
+      expect(JSON.stringify(loggedRequests[0])).not.toContain("AUTH_CODE");
+      expect(JSON.stringify(loggedRequests[0])).not.toContain("REFRESH_TOKEN");
+      expect(JSON.stringify(loggedRequests[0])).not.toContain("SESSION_ID");
     } finally {
       await new Promise((resolve) => server.close(resolve));
     }
@@ -198,7 +199,8 @@ describe("server/webhook-middleware", () => {
 
       expect(loggedRequests).toHaveLength(1);
       expect(loggedRequests[0].headers.authorization).toBeUndefined();
-      expect(loggedRequests[0].payload).toBe("{}");
+      expect(loggedRequests[0].payload).toBe("");
+      expect(loggedRequests[0].payloadSize).toBe(2);
     } finally {
       await new Promise((resolve) => server.close(resolve));
     }
@@ -227,9 +229,9 @@ describe("server/webhook-middleware", () => {
 
       expect(loggedRequests).toHaveLength(1);
       expect(loggedRequests[0].headers.authorization).toBe("[REDACTED]");
-      expect(JSON.parse(loggedRequests[0].payload)).toEqual({
-        session: "SESSION_ID",
-      });
+      expect(loggedRequests[0].payload).toBe("");
+      expect(loggedRequests[0].payloadSize).toBeGreaterThan(0);
+      expect(JSON.stringify(loggedRequests[0])).not.toContain("SESSION_ID");
     } finally {
       await new Promise((resolve) => server.close(resolve));
     }

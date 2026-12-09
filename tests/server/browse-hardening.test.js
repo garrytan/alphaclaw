@@ -644,4 +644,70 @@ describe("server/routes/browse/sqlite hardening", () => {
     expect(humanDeleteRes.status).toBe(200);
     expect(fs.existsSync(path.join(rootDir, "extensions", "existing", "index.js"))).toBe(false);
   });
+
+  it("denies agent reads, sqlite dumps, symlinks, and mutations of ghome APNs keys and SQLite files", async () => {
+    const rootDir = createTempRoot();
+    const ghomeDir = path.join(rootDir, "ghome");
+    fs.mkdirSync(ghomeDir, { recursive: true });
+    fs.writeFileSync(path.join(ghomeDir, "AuthKey_ABC123DEF4.p8"), "-----BEGIN PRIVATE KEY-----\nFAKE\n-----END PRIVATE KEY-----");
+    seedSqliteDb(
+      path.join(ghomeDir, "ghome.sqlite"),
+      "CREATE TABLE tokens (k TEXT, v TEXT); INSERT INTO tokens VALUES ('apns', 'secret-token');",
+    );
+    fs.writeFileSync(path.join(ghomeDir, "ghome.sqlite-wal"), "wal-bytes");
+    fs.writeFileSync(path.join(ghomeDir, "ghome.sqlite-shm"), "shm-bytes");
+    fs.mkdirSync(path.join(rootDir, "workspace"), { recursive: true });
+    fs.symlinkSync(
+      path.join(ghomeDir, "AuthKey_ABC123DEF4.p8"),
+      path.join(rootDir, "workspace", "apns-link.p8"),
+    );
+
+    const ghomePaths = [
+      "ghome/AuthKey_ABC123DEF4.p8",
+      "ghome/ghome.sqlite",
+      "ghome/ghome.sqlite-wal",
+      "ghome/ghome.sqlite-shm",
+    ];
+    for (const relPath of ghomePaths) {
+      expect(isSecretBearingBrowsePath(relPath), relPath).toBe(true);
+      expect(isDeniedBrowseMutationPath(relPath), relPath).toBe(true);
+    }
+
+    const app = createAgentComposedApp(rootDir);
+    for (const relPath of [...ghomePaths, "workspace/apns-link.p8"]) {
+      const readRes = await withAgent(request(app).get("/api/browse/read").query({ path: relPath }));
+      expect(readRes.status, `read ${relPath}`).toBe(403);
+      const dlRes = await withAgent(request(app).get("/api/browse/download").query({ path: relPath }));
+      expect(dlRes.status, `download ${relPath}`).toBe(403);
+      const diffRes = await withAgent(request(app).get("/api/browse/git-diff").query({ path: relPath }));
+      expect(diffRes.status, `git-diff ${relPath}`).toBe(403);
+    }
+
+    const sqlRes = await withAgent(
+      request(app).get("/api/browse/sqlite-table").query({ path: "ghome/ghome.sqlite", table: "tokens" }),
+    );
+    expect(sqlRes.status).toBe(403);
+
+    const writeRes = await withAgent(request(app).put("/api/browse/write")).send({
+      path: "ghome/AuthKey_ABC123DEF4.p8",
+      content: "tampered",
+    });
+    expect(writeRes.status).toBe(403);
+
+    const delRes = await withAgent(request(app).delete("/api/browse/delete")).send({
+      path: "ghome/ghome.sqlite",
+    });
+    expect(delRes.status).toBe(403);
+
+    const humanApp = createDirectBrowseApp(rootDir);
+    const humanMoveGhome = await request(humanApp).post("/api/browse/move").send({
+      from: "ghome",
+      to: "ghome-moved",
+    });
+    expect(humanMoveGhome.status).toBe(403);
+    const humanDeleteGhome = await request(humanApp).delete("/api/browse/delete").send({
+      path: "ghome/ghome.sqlite",
+    });
+    expect(humanDeleteGhome.status).toBe(403);
+  });
 });

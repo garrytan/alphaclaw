@@ -642,14 +642,26 @@ describe("server/routes/webhooks coverage", () => {
     });
 
     it("returns the stored request", async () => {
-      const getRequestById = vi.fn(() => ({ id: 12, payload: "{}" }));
+      const getRequestById = vi.fn(() => ({
+        id: 12,
+        hookName: "some-hook",
+        payload: '{"private":"must-not-leak"}',
+        gatewayBody: "private-response",
+        payloadSize: 28,
+        gatewayStatus: 200,
+      }));
       const app = createApp({
         fs: createConfigFs(),
         webhooksDb: { getRequestById },
       });
       const res = await request(app).get("/api/webhooks/some-hook/requests/12");
       expect(res.status).toBe(200);
-      expect(res.body).toEqual({ ok: true, request: { id: 12, payload: "{}" } });
+      expect(res.body).toEqual({
+        ok: true,
+        request: { id: 12, hookName: "some-hook", payloadSize: 28, gatewayStatus: 200 },
+      });
+      expect(res.body.request.payload).toBeUndefined();
+      expect(res.body.request.gatewayBody).toBeUndefined();
       expect(getRequestById).toHaveBeenCalledWith("some-hook", 12);
     });
   });

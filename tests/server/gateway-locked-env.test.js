@@ -93,21 +93,63 @@ it("always sends a filtered managed list and blank systemd hints when keys are l
     }
   });
 
-  it("passes the systemd hints and managed list through unchanged when nothing is locked", () => {
-    const { policy } = loadWithDeploymentEnv(undefined);
+  it("blanks systemd hints and scrubs blanked keys from OPENCLAW_SERVICE_MANAGED_ENV_KEYS even when nothing is locked", () => {
+    const { policy, deploymentOnly } = loadWithDeploymentEnv(undefined);
+    expect(deploymentOnly.kGatewayLockedEnvKeys).toEqual([]);
     const source = {
       OPENCLAW_SYSTEMD_UNIT: "openclaw.service",
       INVOCATION_ID: "abc123",
       SYSTEMD_EXEC_PID: "42",
       JOURNAL_STREAM: "8:1234",
-      OPENCLAW_SERVICE_MANAGED_ENV_KEYS: "WM_GUARDS_DISABLE",
+      OPENCLAW_SERVICE_MANAGED_ENV_KEYS: "setup_password, RENDER_API_KEY, OTHER_KEY",
     };
     const filtered = policy.filterGatewayChildEnv(source, { logger: quietLogger(), hatch: noHatch });
-    const child = policy.blankDeniedGatewayEnvKeys(filtered);
-    for (const key of Object.keys(source)) expect(child[key]).toBe(filtered[key]);
-    expect(child.OPENCLAW_SYSTEMD_UNIT).toBe("openclaw.service");
-    expect(child.OPENCLAW_SERVICE_MANAGED_ENV_KEYS).toBe("WM_GUARDS_DISABLE");
-    expect(child).not.toHaveProperty("openclaw_service_managed_env_keys");
+    const child = policy.blankDeniedGatewayEnvKeys(filtered, { lockedKeys: [] });
+    expect(child.OPENCLAW_SERVICE_MANAGED_ENV_KEYS).toBe("OTHER_KEY");
+    expect(child.openclaw_service_managed_env_keys).toBe("");
+    for (const key of ["OPENCLAW_SYSTEMD_UNIT", "INVOCATION_ID", "SYSTEMD_EXEC_PID", "JOURNAL_STREAM"]) {
+      expect(child).toHaveProperty(key, "");
+    }
+    expect(child.SETUP_PASSWORD).toBe("");
+    expect(child.RENDER_API_KEY).toBe("");
+  });
+
+  it("scrubs both locked keys and blanked gateway keys from OPENCLAW_SERVICE_MANAGED_ENV_KEYS", () => {
+    const { policy } = loadWithDeploymentEnv("WM_GUARDS_DISABLE");
+    const child = policy.blankDeniedGatewayEnvKeys(
+      policy.filterGatewayChildEnv(
+        {
+          WM_GUARDS_DISABLE: "0",
+          OPENCLAW_SYSTEMD_UNIT: "openclaw.service",
+          INVOCATION_ID: "inv-1",
+          OPENCLAW_SERVICE_MANAGED_ENV_KEYS: "WM_GUARDS_DISABLE, setup_password, RENDER_API_KEY, SAFE_KEY",
+        },
+        { logger: quietLogger(), hatch: noHatch },
+      ),
+    );
+    expect(child.WM_GUARDS_DISABLE).toBe("0");
+    expect(child.OPENCLAW_SERVICE_MANAGED_ENV_KEYS).toBe("SAFE_KEY");
+    expect(child.openclaw_service_managed_env_keys).toBe("");
+    for (const key of ["OPENCLAW_SYSTEMD_UNIT", "INVOCATION_ID", "SYSTEMD_EXEC_PID", "JOURNAL_STREAM"]) {
+      expect(child).toHaveProperty(key, "");
+    }
+  });
+
+  it("treats OPENCLAW_SERVICE_MANAGED_ENV_KEYS and systemd supervisor hints as deployment-only", () => {
+    const { deploymentOnly } = loadWithDeploymentEnv(undefined);
+    const guarded = [
+      "OPENCLAW_SERVICE_MANAGED_ENV_KEYS",
+      "OPENCLAW_SYSTEMD_UNIT",
+      "INVOCATION_ID",
+      "SYSTEMD_EXEC_PID",
+      "JOURNAL_STREAM",
+    ];
+    expect(deploymentOnly.kDeploymentOnlyEnvKeys).toEqual(expect.arrayContaining(guarded));
+    const overlay = deploymentOnly.resolveEnvFileOverlay([
+      ...guarded.map((key) => ({ key, value: "injected" })),
+      { key: "SAFE_KEY", value: "ok" },
+    ]);
+    expect([...overlay.keys()]).toEqual(["SAFE_KEY"]);
   });
 
   it("never passes the list itself to the gateway child", () => {

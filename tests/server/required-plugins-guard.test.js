@@ -854,5 +854,55 @@ describe("hardening: the hold and the webhook gate under repeated failures and r
     expect(guard.getStatus().override).toBeNull();
     expect(guard.isHeld()).toBe(true);
   });
+
+  it("holds the gateway when an active required plugin has blocked hooks and emits a boot notice for unhealthy allowlisted plugins", async () => {
+    const { guard, world } = setup({
+      raw: "guard-a",
+      cfg: { plugins: { allow: ["guard-a", "other-guard"] } },
+      pluginsList: async () => ({
+        plugins: [
+          { id: "guard-a", state: "enabled", runtime: { state: "active" } },
+          { id: "other-guard", state: "error", error: "token=do-not-leak", runtime: { state: "active" } },
+        ],
+        diagnostics: [
+          {
+            level: "warn",
+            pluginId: "other-guard",
+            message: 'typed hook "before_prompt_build" blocked by plugins.entries.other-guard.hooks.allowPromptModification=false',
+          },
+        ],
+      }),
+    });
+    guard.start();
+    guard.onListening({ generation: 1, line: kLoaded });
+    await world.advance(5000);
+    expect(guard.isHeld()).toBe(false);
+    const bootNotices = world.notices.filter((n) => n.message.includes("Allowlisted plugin issue detected"));
+    expect(bootNotices).toHaveLength(1);
+    expect(bootNotices[0].message).toContain("`other-guard` (`hooks_blocked`)");
+    expect(bootNotices[0].message).not.toContain("do-not-leak");
+
+    // Repeated poll in the same generation does not duplicate the notice.
+    await world.advance(60_000);
+    expect(world.notices.filter((n) => n.message.includes("Allowlisted plugin issue detected"))).toHaveLength(1);
+
+    // Now the required plugin itself reports a blocked hook -> two checks 30s apart hold & stop the gateway.
+    world.pluginsList = async () => ({
+      plugins: [{ id: "guard-a", state: "enabled", runtime: { state: "active" } }],
+      diagnostics: [
+        {
+          level: "warn",
+          pluginId: "guard-a",
+          message: 'typed hook "before_agent_run" blocked because non-bundled plugins need conversation access',
+        },
+      ],
+    });
+    await world.advance(60_000);
+    expect(guard.isHeld()).toBe(false);
+    await world.advance(60_000);
+    expect(guard.isHeld()).toBe(true);
+    expect(guard.getStatus().hold.missing).toEqual([{ id: "guard-a", state: "hooks_blocked" }]);
+    expect(world.stops).toHaveLength(1);
+  });
 });
 

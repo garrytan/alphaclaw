@@ -1034,6 +1034,63 @@ describe("server/gateway restart behavior", () => {
     });
   });
 
+  it("disables gateway OpenAI-compatible endpoints cleanly when openaiCompatApi is toggled off", () => {
+    let currentConfig = {
+      gateway: {
+        trustedProxies: ["127.0.0.1"],
+        http: {
+          endpoints: {
+            chatCompletions: {
+              enabled: true,
+              maxBodyBytes: 12345,
+            },
+            responses: {
+              enabled: true,
+              maxBodyBytes: 67890,
+            },
+          },
+        },
+        controlUi: {
+          basePath: "/openclaw",
+          allowedOrigins: ["https://setup.example.com"],
+        },
+      },
+    };
+    fs.existsSync = vi.fn((targetPath) => targetPath === kOnboardingMarkerPath);
+    mockAtomicConfigWrites((targetPath, contents) => {
+      if (targetPath === `${OPENCLAW_DIR}/openclaw.json`) {
+        currentConfig = JSON.parse(contents);
+      }
+    });
+    delete require.cache[modulePath];
+    const gateway = require(modulePath);
+    fs.readFileSync = vi.fn((targetPath) => {
+      if (targetPath === `${OPENCLAW_DIR}/openclaw.json`) {
+        return JSON.stringify(currentConfig);
+      }
+      if (targetPath === kAlphaclawConfigPath) {
+        return JSON.stringify({
+          features: { openaiCompatApi: { enabled: false } },
+        });
+      }
+      return "{}";
+    });
+
+    const firstChanged = gateway.ensureGatewayProxyConfig("https://setup.example.com");
+    expect(firstChanged).toBe(true);
+    expect(currentConfig.gateway.http.endpoints.chatCompletions).toEqual({
+      enabled: false,
+      maxBodyBytes: 12345,
+    });
+    expect(currentConfig.gateway.http.endpoints.responses).toEqual({
+      enabled: false,
+      maxBodyBytes: 67890,
+    });
+
+    const secondChanged = gateway.ensureGatewayProxyConfig("https://setup.example.com");
+    expect(secondChanged).toBe(false);
+  });
+
   describe("Managed remote MCP server config", () => {
     const kRemoteMcpEnvKeys = [
       "REMOTE_MCP_URL",

@@ -5,6 +5,17 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.383] - 2026-12-09
+
+Hardened file-browser and relay credential boundaries, removed raw webhook body retention, closed gateway environment-scrubbing and plugin-health validation gaps, and fixed OpenAI-compatible endpoint toggling and SQLite file modes.
+
+### Fixed
+- **Protect `ghome/` keys and SQLite files in browse and relay guards:** Added `ghome` to secret and protected browse directory roots (`lib/server/routes/browse/path-utils.js`) and to `relay-guard` credential stores and trust anchors (`lib/plugin/relay-guard/confirm.js`) so `ghome/AuthKey_*.p8` APNs signing keys and `ghome.sqlite*` (`-wal`, `-shm`, `-journal`) are denied to agent reads, SQLite dumps, symlinks, and browse/relay mutations.
+- **Metadata-only webhook request inspection and zero body retention:** Stopped persisting raw inbound webhook payloads and upstream gateway response bodies in `lib/server/webhook-middleware.js` and `lib/server/db/webhooks/index.js` (scrubbing legacy body rows on DB open while preserving schema compatibility and fixed operational diagnostics), projected metadata-only fields on `safe` `webhooks.requests` / `webhooks.request-detail` reads (`lib/server/admin-manifest/domains/webhooks.js`, `lib/server/routes/webhooks.js`), and updated the Setup UI request history view.
+- **Always scrub `OPENCLAW_SERVICE_MANAGED_ENV_KEYS` and systemd hints:** Removed the early return in `blankDeniedGatewayEnvKeys` (`lib/server/gateway-env-policy.js`) so systemd supervisor hint keys are always blanked and both `kBlankedGatewayEnvKeys` and locked keys are stripped from `OPENCLAW_SERVICE_MANAGED_ENV_KEYS` even when `ALPHACLAW_GATEWAY_LOCKED_ENV` is unset, and registered `OPENCLAW_SERVICE_MANAGED_ENV_KEYS` plus the systemd hint keys as deployment-only (`lib/server/deployment-only-env.js`).
+- **Fail closed on blocked plugin hooks and error diagnostics:** Extended `judgePluginsList` (`lib/server/required-plugins.js`) and relay-guard health checks to reject active plugins that report blocked typed hooks or error diagnostics, and added a deduplicated boot notice in `lib/server/required-plugins-guard.js` when allowlisted plugins hit errors or blocked hooks.
+- **OpenAI-compatible endpoint toggle-off, SQLite `0600` modes, wildcard relay exposure warning, and CLI stdout flush:** Added the symmetric disable branch in `ensureGatewayProxyConfig` (`lib/server/gateway.js`) when `openaiCompatApi` is turned off, enforced `0600` permissions on `relaycast.db`/`usage.db` (plus `-wal`/`-shm`), expanded non-loopback relay exposure checks to include global IPv6 addresses with an explicit firewall warning for the pinned `relaycast-engine` binary, and flushed stdout before `process.exit` in `alphaclaw admin`.
+
 ## [0.10.381] - 2026-12-08
 
 Added the host-local read-only `alphaclaw transcript-delta` CLI so downstream archivers can stream incremental OpenClaw session transcripts, reasoning blocks, tool calls, and runtime trajectories as redacted NDJSON without maintaining custom OpenClaw patches.

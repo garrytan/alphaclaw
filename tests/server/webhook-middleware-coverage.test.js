@@ -412,8 +412,8 @@ describe("server/webhook-middleware coverage", { retry: 1 }, () => {
           .send(bigBody);
         expect(res.status).toBe(200);
         await vi.waitFor(() => expect(logged).toHaveLength(1));
-        expect(logged[0].payload).toBe("z".repeat(16));
-        expect(logged[0].payloadTruncated).toBe(true);
+        expect(logged[0].payload).toBe("");
+        expect(logged[0].payloadTruncated).toBe(false);
         expect(logged[0].payloadSize).toBe(64);
       } finally {
         await closeServer(server);
@@ -442,9 +442,7 @@ describe("server/webhook-middleware coverage", { retry: 1 }, () => {
         expect(res.status).toBe(200);
         expect(res.text).toBe("0123456789" + "A".repeat(40) + "tail-chunk");
         await vi.waitFor(() => expect(logged).toHaveLength(1));
-        expect(logged[0].gatewayBody).toBe(
-          "0123456789" + "A".repeat(6) + "\n[TRUNCATED]",
-        );
+        expect(logged[0].gatewayBody).toBe("");
         expect(logged[0].gatewayStatus).toBe(200);
       } finally {
         await closeServer(server);

@@ -185,7 +185,9 @@ describe("server/webhooks-db", () => {
     const byId = getRequestById("filter-hook", insertedIds[0]);
     expect(byId).toBeTruthy();
     expect(byId.headers).toEqual({ "x-index": "0" });
-    expect(byId.payloadTruncated).toBe(true);
+    expect(byId.payload).toBeUndefined();
+    expect(byId.gatewayBody).toBeUndefined();
+    expect(byId.payloadSize).toBe(12);
     expect(byId.method).toBe("POST");
     expect(byId.sourceIp).toBe("10.0.0.1");
     expect(getRequestById("filter-hook", 999999)).toBeNull();
@@ -212,7 +214,7 @@ describe("server/webhooks-db", () => {
     expect(rows).toHaveLength(2);
     expect(rows[0].headers).toEqual({});
     expect(rows[1].headers).toEqual({});
-    expect(rows.every((row) => row.payload === "")).toBe(true);
+    expect(rows.every((row) => row.payload === undefined && row.gatewayBody === undefined)).toBe(true);
   });
 
   it("deletes all requests for a hook", () => {
@@ -301,7 +303,7 @@ describe("server/webhooks-db", () => {
         headers: {},
         payload: `{"index":${index}}`,
         payloadTruncated: false,
-        payloadSize: 12,
+        payloadSize: 1000 + index,
         sourceIp: "127.0.0.1",
         gatewayStatus: 200,
         gatewayBody: "",
@@ -314,7 +316,7 @@ describe("server/webhooks-db", () => {
         headers: {},
         payload: `{"index":${index}}`,
         payloadTruncated: false,
-        payloadSize: 12,
+        payloadSize: 1000 + index,
         sourceIp: "127.0.0.1",
         gatewayStatus: 200,
         gatewayBody: "",
@@ -324,17 +326,14 @@ describe("server/webhooks-db", () => {
     expect(summaries.find((item) => item.hookName === "chatty").totalCount).toBe(kMaxRequestsPerHook);
     // Another hook's retention is independent.
     expect(summaries.find((item) => item.hookName === "quiet").totalCount).toBe(3);
-    // The NEWEST rows survive.
+    // The NEWEST rows survive, and raw payload bodies are never persisted.
     const database = new DatabaseSync(currentDbPath, { readOnly: true });
-    const oldest = database
-      .prepare("SELECT MIN(payload) AS p FROM webhook_requests WHERE hook_name = 'chatty' AND payload LIKE '{\"index\":%'")
-      .get();
     const kept = database
-      .prepare("SELECT payload FROM webhook_requests WHERE hook_name = 'chatty' ORDER BY id ASC LIMIT 1")
+      .prepare("SELECT payload, payload_size FROM webhook_requests WHERE hook_name = 'chatty' ORDER BY id ASC LIMIT 1")
       .get();
     database.close();
-    expect(JSON.parse(kept.payload).index).toBe(20);
-    expect(oldest.p).toBeTruthy();
+    expect(kept.payload).toBe("");
+    expect(kept.payload_size).toBe(1020);
   });
 
   it("keeps only the newest kMaxRequestsTotal rows across all hook names (GST-1743)", () => {
@@ -348,7 +347,7 @@ describe("server/webhooks-db", () => {
         headers: {},
         payload: `{"index":${index}}`,
         payloadTruncated: false,
-        payloadSize: 12,
+        payloadSize: 1000 + index,
         sourceIp: "127.0.0.1",
         gatewayStatus: 401,
         gatewayBody: "",
@@ -357,11 +356,12 @@ describe("server/webhooks-db", () => {
     const database = new DatabaseSync(currentDbPath, { readOnly: true });
     const { count } = database.prepare("SELECT COUNT(*) AS count FROM webhook_requests").get();
     const kept = database
-      .prepare("SELECT payload FROM webhook_requests ORDER BY id ASC LIMIT 1")
+      .prepare("SELECT payload, payload_size FROM webhook_requests ORDER BY id ASC LIMIT 1")
       .get();
     database.close();
     expect(count).toBe(kMaxRequestsTotal);
-    expect(JSON.parse(kept.payload).index).toBe(30);
+    expect(kept.payload).toBe("");
+    expect(kept.payload_size).toBe(1030);
   });
 
   const insertRow = (insertRequest, hookName, index) =>
@@ -371,7 +371,7 @@ describe("server/webhooks-db", () => {
       headers: {},
       payload: `{"index":${index}}`,
       payloadTruncated: false,
-      payloadSize: 12,
+      payloadSize: 1000 + index,
       sourceIp: "127.0.0.1",
       gatewayStatus: 200,
       gatewayBody: "",
@@ -386,7 +386,7 @@ describe("server/webhooks-db", () => {
       insertRow(insertRequest, `busy-${index % busyHooks}`, index);
     }
     const quiet = getRequests("quiet", { limit: 200 });
-    const keptIndexes = quiet.map((row) => JSON.parse(row.payload).index).sort((a, b) => a - b);
+    const keptIndexes = quiet.map((row) => row.payloadSize - 1000).sort((a, b) => a - b);
     expect(keptIndexes).toEqual(Array.from({ length: 25 }, (_, index) => index + 5));
     const database = new DatabaseSync(currentDbPath, { readOnly: true });
     const { count } = database.prepare("SELECT COUNT(*) AS count FROM webhook_requests").get();
@@ -433,5 +433,95 @@ describe("server/webhooks-db", () => {
     currentWebhooksDb.insertRequest({ hookName: "phone", method: "POST", payload: "{}", gatewayStatus: 200, authMethod: "signed", authKey: "x" });
     const rows = currentWebhooksDb.getRequests("phone", { limit: 10 });
     expect(rows.map((row) => row.authKey).sort()).toEqual([3, null, null].sort());
+  });
+
+  it("never stores private inbound or outbound webhook bodies and scrubs legacy DB rows on open", () => {
+    const { insertRequest, getRequests, getRequestById, closeWebhooksDb } =
+      createWebhooksDbContext("webhooks-db-no-bodies-");
+    const rowId = insertRequest({
+      hookName: "health-sync",
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      payload: JSON.stringify({ heartRate: 58, gps: "37.77,-122.41", transcript: "private-note" }),
+      payloadTruncated: true,
+      payloadSize: 92,
+      sourceIp: "198.51.100.10",
+      gatewayStatus: 200,
+      gatewayBody: '{"echo":"private-gateway-response"}',
+      authMethod: "signed",
+      gatewayMs: 42,
+    });
+    const durableWarnId = insertRequest({
+      hookName: "health-sync",
+      method: "POST",
+      headers: {},
+      payload: '{"secret":"drop-me"}',
+      payloadSize: 20,
+      sourceIp: "198.51.100.10",
+      gatewayStatus: 200,
+      gatewayBody: "[NOT DURABLY ACCEPTED] private-upstream-echo",
+    });
+
+    const rawDb = new DatabaseSync(currentDbPath, { readOnly: true });
+    const rawRow = rawDb
+      .prepare("SELECT payload, payload_truncated, payload_size, gateway_body FROM webhook_requests WHERE id = ?")
+      .get(rowId);
+    const rawWarn = rawDb
+      .prepare("SELECT payload, gateway_body FROM webhook_requests WHERE id = ?")
+      .get(durableWarnId);
+    rawDb.close();
+    expect(rawRow).toEqual({
+      payload: "",
+      payload_truncated: 0,
+      payload_size: 92,
+      gateway_body: "",
+    });
+    expect(rawWarn).toEqual({
+      payload: "",
+      gateway_body: "[NOT DURABLY ACCEPTED]",
+    });
+
+    const readOne = getRequestById("health-sync", rowId);
+    expect(readOne).toMatchObject({
+      id: rowId,
+      hookName: "health-sync",
+      payloadSize: 92,
+      gatewayStatus: 200,
+      authMethod: "signed",
+      gatewayMs: 42,
+      notDurablyAccepted: false,
+      diagnosticNote: "",
+    });
+    expect(readOne.payload).toBeUndefined();
+    expect(readOne.gatewayBody).toBeUndefined();
+    expect(JSON.stringify(getRequests("health-sync"))).not.toContain("private-note");
+    expect(JSON.stringify(getRequests("health-sync"))).not.toContain("private-gateway-response");
+    expect(JSON.stringify(getRequests("health-sync"))).not.toContain("private-upstream-echo");
+
+    // Seed a legacy row directly on disk, then reopen and verify it is scrubbed.
+    closeWebhooksDb();
+    const legacy = new DatabaseSync(currentDbPath);
+    legacy
+      .prepare(
+        "INSERT INTO webhook_requests (hook_name, method, payload, payload_truncated, payload_size, gateway_status, gateway_body) VALUES (?, 'POST', ?, 1, 44, 200, ?)",
+      )
+      .run("health-sync", '{"legacy":"private-body"}', "[NOT DURABLY ACCEPTED] legacy-secret-reply");
+    legacy.close();
+
+    currentWebhooksDb = loadWebhooksDb();
+    currentWebhooksDb.initWebhooksDb({ rootDir: currentRootDir });
+    const afterReopen = new DatabaseSync(currentDbPath, { readOnly: true });
+    const scrubbed = afterReopen
+      .prepare("SELECT payload, payload_truncated, gateway_body FROM webhook_requests ORDER BY id DESC LIMIT 1")
+      .get();
+    afterReopen.close();
+    expect(scrubbed).toEqual({
+      payload: "",
+      payload_truncated: 0,
+      gateway_body: "[NOT DURABLY ACCEPTED]",
+    });
+    const listAfterReopen = currentWebhooksDb.getRequests("health-sync");
+    expect(JSON.stringify(listAfterReopen)).not.toContain("private-body");
+    expect(JSON.stringify(listAfterReopen)).not.toContain("legacy-secret-reply");
   });
 });

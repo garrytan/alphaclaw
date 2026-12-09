@@ -11,6 +11,7 @@ const {
   parseListeningLine,
   judgeLoadedIds,
   judgePluginsList,
+  findUnhealthyAllowlistedPlugins,
   computeInputHash,
   describeMissing,
 } = require("../../lib/server/required-plugins");
@@ -180,6 +181,119 @@ describe("judging what the running gateway loaded", () => {
     expect(judgePluginsList({ body: { plugins: [{ id: "guard-a", runtime: { state: "active" } }] }, list: list("guard-a") }).verdict).toBe("active");
     expect(judgePluginsList({ body: null, list: required })).toEqual({ verdict: "unverified", missing: [] });
     expect(judgePluginsList({ body: { error: "nope" }, list: required })).toEqual({ verdict: "unverified", missing: [] });
+  });
+
+  it("judgePluginsList: fails closed when an active plugin has blocked hooks (OpenClaw 2026.12 diagnostic or structured field)", () => {
+    const bodyWarnDiag = {
+      plugins: [{ id: "guard-a", state: "enabled", runtime: { state: "active" } }],
+      diagnostics: [
+        {
+          level: "warn",
+          pluginId: "guard-a",
+          message:
+            'typed hook "before_agent_run" blocked because non-bundled plugins need conversation access: declare contracts.conversationAccess ["read"] and approve the plugin\'s capabilities, or set plugins.entries.guard-a.hooks.allowConversationAccess=true',
+        },
+      ],
+    };
+    expect(judgePluginsList({ body: bodyWarnDiag, list: list("guard-a") })).toEqual({
+      verdict: "missing",
+      missing: [{ id: "guard-a", state: "hooks_blocked" }],
+    });
+
+    const bodyPromptBlock = {
+      plugins: [{ id: "guard-a", runtime: { state: "active" } }],
+      registry: {
+        diagnostics: [
+          {
+            level: "warn",
+            pluginId: "GUARD-A",
+            message: 'typed hook "before_prompt_build" blocked by plugins.entries.guard-a.hooks.allowPromptModification=false',
+          },
+        ],
+      },
+    };
+    expect(judgePluginsList({ body: bodyPromptBlock, list: list("guard-a") })).toEqual({
+      verdict: "missing",
+      missing: [{ id: "guard-a", state: "hooks_blocked" }],
+    });
+
+    const bodyStructured = {
+      plugins: [{ id: "guard-a", runtime: { state: "active" }, blockedHooks: ["before_prompt_build"] }],
+    };
+    expect(judgePluginsList({ body: bodyStructured, list: list("guard-a") })).toEqual({
+      verdict: "missing",
+      missing: [{ id: "guard-a", state: "hooks_blocked" }],
+    });
+  });
+
+  it("judgePluginsList: fails closed when an active plugin has error diagnostics or an error state", () => {
+    const bodyDiagError = {
+      plugins: [{ id: "guard-a", state: "enabled", runtime: { state: "active" } }],
+      diagnostics: [
+        { level: "error", pluginId: "guard-a", message: "plugin config invalid" },
+      ],
+    };
+    expect(judgePluginsList({ body: bodyDiagError, list: list("guard-a") })).toEqual({
+      verdict: "missing",
+      missing: [{ id: "guard-a", state: "diagnostic_error" }],
+    });
+
+    const bodyStateError = {
+      plugins: [{ id: "guard-a", state: "error", error: "broken manifest", runtime: { state: "active" } }],
+    };
+    expect(judgePluginsList({ body: bodyStateError, list: list("guard-a") })).toEqual({
+      verdict: "missing",
+      missing: [{ id: "guard-a", state: "diagnostic_error" }],
+    });
+
+    const bodyRuntimeError = {
+      plugins: [{ id: "guard-a", runtime: { state: "active", error: "init failed" } }],
+    };
+    expect(judgePluginsList({ body: bodyRuntimeError, list: list("guard-a") })).toEqual({
+      verdict: "missing",
+      missing: [{ id: "guard-a", state: "diagnostic_error" }],
+    });
+  });
+
+  it("judgePluginsList: passes a healthy active plugin with zero blocked hooks and zero errors", () => {
+    const bodyHealthy = {
+      plugins: [
+        { id: "guard-a", state: "enabled", runtime: { state: "active" }, blockedHooks: [] },
+        { id: "other-plugin", state: "error", runtime: { state: "active" } },
+      ],
+      diagnostics: [
+        { level: "info", pluginId: "guard-a", message: "loaded cleanly" },
+        { level: "warn", pluginId: "guard-a", message: "minor deprecation notice" },
+        { level: "error", pluginId: "other-plugin", message: "unrelated failure" },
+      ],
+    };
+    expect(judgePluginsList({ body: bodyHealthy, list: list("guard-a") })).toEqual({
+      verdict: "active",
+      missing: [],
+    });
+  });
+
+  it("findUnhealthyAllowlistedPlugins reports allowlisted plugins in error or with blocked hooks", () => {
+    const body = {
+      plugins: [
+        { id: "healthy-p", state: "enabled", runtime: { state: "active" } },
+        { id: "blocked-p", state: "enabled", runtime: { state: "active" } },
+        { id: "broken-p", state: "error", error: "secret=xyz", runtime: { state: "active" } },
+        { id: "unlisted-p", state: "error", runtime: { state: "active" } },
+      ],
+      diagnostics: [
+        { level: "warn", pluginId: "blocked-p", message: 'typed hook "before_prompt_build" blocked by policy' },
+      ],
+    };
+    expect(
+      findUnhealthyAllowlistedPlugins({
+        body,
+        cfg: { plugins: { allow: ["healthy-p", "blocked-p", "broken-p"] } },
+      }),
+    ).toEqual([
+      { id: "blocked-p", state: "hooks_blocked" },
+      { id: "broken-p", state: "diagnostic_error" },
+    ]);
   });
 });
 
