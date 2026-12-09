@@ -861,4 +861,119 @@ describe("scripts/dev/rehearse-openclaw-pin.mjs", () => {
     expect(rOpenParent.ok).toBe(false);
     expect(rOpenParent.checks.rollback_backup.reason).toBe("parent_mode_unsafe");
   });
+
+  it("reads uncheckpointed WAL frames without mutating live dir, fails closed on unreadable/symlinked -wal, preserves verified snapshots on --ensure-snapshot, and rejects unknown tuple keys or secret exposure", () => {
+    const fx = buildFixture({ mode: "one-way", createSnapshot: true, symlinkStateDir: true });
+    tempDirs.push(fx.root);
+
+    // 1. Keep WAL uncheckpointed with bumped user_version = 42 while reading read-only
+    const stateDbPath = path.join(fx.realStateDir, "state", "openclaw.sqlite");
+    const walDb = new DatabaseSync(stateDbPath);
+    try {
+      walDb.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; PRAGMA user_version = 42; INSERT INTO sentinel (label) VALUES ('live-wal');");
+      const rWal = mod.checkSqliteIntegrity({
+        stateDir: fx.stateDir,
+        expectedSchemas: { prior: { state: 42, agent: 43 }, target: { state: 42, agent: 45 } },
+        mode: "one-way",
+      });
+      expect(rWal.stateDb.ok).toBe(true);
+      expect(rWal.stateDb.userVersion).toBe(42);
+    } finally {
+      walDb.close();
+    }
+
+    // Symlinked -wal sidecar fails closed instead of silently reading stale base file
+    const walPath = `${stateDbPath}-wal`;
+    const decoyWal = path.join(fx.root, "decoy-wal");
+    fs.writeFileSync(decoyWal, "decoy");
+    if (fs.existsSync(walPath)) fs.rmSync(walPath);
+    fs.symlinkSync(decoyWal, walPath);
+    const rSymWal = mod.checkSqliteIntegrity({ stateDir: fx.stateDir, mode: "one-way" });
+    expect(rSymWal.stateDb.ok).toBe(false);
+    expect(rSymWal.stateDb.errorCode).toBe("sqlite_read_failed");
+    fs.rmSync(walPath);
+
+    // 2. --ensure-snapshot preserves an existing verified snapshot on symlinked stateDir even if live openclaw.json changed or was stamped
+    const origSnapPath = path.join(fx.realStateDir, ".alphaclaw", "openclaw.json.pre-2026.12.6");
+    const origSnapBytes = fs.readFileSync(origSnapPath, "utf8");
+    fs.writeFileSync(
+      path.join(fx.realStateDir, "openclaw.json"),
+      JSON.stringify({
+        meta: { lastTouchedVersion: "2026.12.6" },
+        channels: { telegram: { botToken: "top-secret-bot-token-never-export" } },
+        agents: { defaults: { workspace: fx.workspaceDir } },
+      }),
+      { mode: 0o600 },
+    );
+    const snapCheck = mod.checkPreUpgradeConfigSnapshot({
+      ...fx.tuple,
+      dryRun: false,
+      ensureSnapshot: true,
+    });
+    expect(snapCheck.ok).toBe(true);
+    expect(snapCheck.status).toBe("verified");
+    expect(fs.readFileSync(origSnapPath, "utf8")).toBe(origSnapBytes);
+    expect(JSON.stringify(snapCheck)).not.toContain("top-secret-bot-token-never-export");
+
+    // 3. Unverified snapshot file + live config stamped > targetPin fails closed without overwriting snapshot
+    const fxUnver = buildFixture({ mode: "one-way", createSnapshot: false });
+    tempDirs.push(fxUnver.root);
+    const orphanSnap = path.join(fxUnver.realStateDir, ".alphaclaw", "openclaw.json.pre-2026.12.6");
+    fs.writeFileSync(orphanSnap, '{"original":true}', { mode: 0o600 });
+    fs.writeFileSync(
+      path.join(fxUnver.realStateDir, "openclaw.json"),
+      JSON.stringify({ meta: { lastTouchedVersion: "2026.12.9" }, agents: { defaults: { workspace: fxUnver.workspaceDir } } }),
+      { mode: 0o600 },
+    );
+    const rOverwriteGuard = mod.checkPreUpgradeConfigSnapshot({ ...fxUnver.tuple, dryRun: false, ensureSnapshot: true });
+    expect(rOverwriteGuard.ok).toBe(false);
+    expect(rOverwriteGuard.status).toBe("unverified_after_stamp");
+    expect(fs.readFileSync(orphanSnap, "utf8")).toBe('{"original":true}');
+
+    // 4. Dry-run rejects completedForVersion mismatch with priorPin, unknown tuple keys, and multi-agent explicit defaults.workspace ambiguity
+    const fxMismatch = buildFixture({ mode: "one-way", createSnapshot: false });
+    tempDirs.push(fxMismatch.root);
+    fs.writeFileSync(
+      path.join(fxMismatch.realStateDir, ".alphaclaw", "openclaw-boot-migration.json"),
+      JSON.stringify({ completedForVersion: "2026.12.2", at: Date.now() - 5000 }),
+      { mode: 0o600 },
+    );
+    const rMismatch = mod.rehearseOpenclawPin(fxMismatch.tuple, { dryRun: true, mock: true });
+    expect(rMismatch.ok).toBe(false);
+    expect(rMismatch.checks.pre_upgrade_config_snapshot.status).toBe("completed_version_mismatch");
+
+    const rTypo = mod.validateTuple({ ...fx.tuple, requireRollBackBackup: true });
+    expect(rTypo.ok).toBe(false);
+    expect(rTypo.errors.some((e) => e.includes("unknown tuple key: requireRollBackBackup"))).toBe(true);
+
+    const fxExpWs = buildFixture({ mode: "one-way", createSnapshot: false });
+    tempDirs.push(fxExpWs.root);
+    delete fxExpWs.tuple.workspaceDir;
+    fs.writeFileSync(
+      path.join(fxExpWs.realStateDir, "openclaw.json"),
+      JSON.stringify({
+        meta: { lastTouchedVersion: "2026.12.4" },
+        agents: {
+          ownership: "explicit",
+          defaults: { workspace: fxExpWs.workspaceDir },
+          entries: { main: {}, ops: {} },
+        },
+      }),
+      { mode: 0o600 },
+    );
+    const rExpWs = mod.rehearseOpenclawPin(fxExpWs.tuple, { dryRun: true, mock: true });
+    expect(rExpWs.ok).toBe(false);
+    expect(rExpWs.checks.workspace_hash.reason).toBe("ambiguous_multiple_workspaces");
+
+    // 5. Extra schema family (e.g. workboard) advancing fails schema-neutral mode
+    const rExtraFamily = mod.checkSqliteIntegrity({
+      stateDir: fx.stateDir,
+      priorDeclaredSchemas: { state: 41, agent: 43, workboard: 1 },
+      targetDeclaredSchemas: { state: 41, agent: 43, workboard: 2 },
+      mode: "schema-neutral",
+    });
+    expect(rExtraFamily.ok).toBe(false);
+    expect(rExtraFamily.schemaAdvances).toBe(true);
+    expect(rExtraFamily.schemaErrors).toContain("schema_advance_in_schema_neutral_mode");
+  });
 });
