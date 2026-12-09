@@ -34,14 +34,19 @@ describe("guard: OpenClaw pin stays synced across package.json, fixtures, and RE
     const pkg = JSON.parse(readFileSync(path.join(kRepoRoot, "package.json"), "utf8"));
     const pin = pkg.dependencies?.openclaw;
     const readme = readFileSync(path.join(kRepoRoot, "README.md"), "utf8");
+    const opsDoc = readFileSync(path.join(kRepoRoot, "docs", "operations.md"), "utf8");
 
     expect(
       readme,
-      `README.md upgrade guidance should name OpenClaw ${pin} as (the current pin)`,
+      `README.md should name OpenClaw ${pin} as (the current pin)`,
     ).toContain(`**OpenClaw ${pin} (the current pin)`);
     expect(
-      readme,
-      `README.md post-relaunch lost-turn row should name (the current pin is ${pin})`,
+      opsDoc,
+      `docs/operations.md upgrade guidance should name OpenClaw ${pin} as (the current pin)`,
+    ).toContain(`**OpenClaw ${pin} (the current pin)`);
+    expect(
+      opsDoc,
+      `docs/operations.md post-relaunch lost-turn row should name (the current pin is ${pin})`,
     ).toContain(`(the current pin is ${pin})`);
   });
 });

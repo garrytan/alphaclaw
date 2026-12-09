@@ -5,12 +5,19 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.384] - 2026-12-09
+## [0.10.385] - 2026-12-09
 
 Added a reusable OpenClaw pin-upgrade and rollback preflight rehearsal script with hermetic unit tests.
 
 ### Added
 - **Reusable OpenClaw pin-rehearsal script (`scripts/dev/rehearse-openclaw-pin.mjs`):** Accepts a JSON candidate tuple (`priorPin`, `targetPin`, `priorTarballs`, `targetTarballs`, `stateDir`, `mode: "schema-neutral" | "one-way"`), runs deterministic read-only preflight checks (`openclaw-package check`, streaming tarball SHA-256 verification, read-only `node:sqlite` `PRAGMA user_version` and boolean `PRAGMA quick_check`, `openclaw.json` pre-upgrade snapshot and receipt verification, resolved `realpath` + non-mountpoint + same-`st_dev` atomic swap guard, and fresh-directory workspace SHA-256 hashing), and emits a structured JSON receipt (`ok`, `timings`, `checks`, `invariants`, `failures`) with `--dry-run` and `--mock` support.
+
+## [0.10.384] - 2026-12-09
+
+Rewrote the root README into a concise ~140-line quickstart and architecture guide and moved the full operator handbooks, environment-variable reference, and security notes into linked pages under `docs/`.
+
+### Changed
+- **Root README and `docs/` handbook split:** Moved deployment recipes, Setup UI pages, CLI reference, OpenClaw pin/watchdog/local-rescue runbooks, integrations/relay/proxy guides, the environment-variable table, and security notes into `docs/setup-and-deployment.md`, `docs/operations.md`, `docs/integrations.md`, `docs/environment-variables.md`, and `docs/security.md`. Fixed stale upstream CI/npm badges to target `garrytan/alphaclaw` and updated doc coverage tests to guard the moved pages.
 
 ## [0.10.383] - 2026-12-09
 

@@ -2,17 +2,22 @@ const { readFileSync } = require("node:fs");
 const path = require("node:path");
 const { kDeploymentOnlyEnvKeys } = require("../../lib/server/deployment-only-env");
 
-// Docs-lint (fix wave PR 13): the README "Environment Variables" table is the
-// operator's only inventory of knobs. Two drift classes the audit found:
-// rows for knobs the code stopped reading, and knobs the code reads with no
-// row. This pins the mechanical half of both; prose accuracy stays a review job.
+// Docs-lint (fix wave PR 13): the "Environment Variables" table (moved from
+// README.md to docs/environment-variables.md in GST-6006) is the operator's
+// inventory of knobs. Two drift classes the audit found: rows for knobs the
+// code stopped reading, and knobs the code reads with no row. This pins the
+// mechanical half of both; prose accuracy stays a review job.
 const kRepoRoot = path.join(__dirname, "..", "..");
 const readme = readFileSync(path.join(kRepoRoot, "README.md"), "utf8");
+const envDoc = readFileSync(path.join(kRepoRoot, "docs", "environment-variables.md"), "utf8");
 
 const envTableSection = () => {
-  const start = readme.indexOf("## Environment Variables");
+  expect(readme, "README.md should link to docs/environment-variables.md").toContain(
+    "docs/environment-variables.md",
+  );
+  const start = envDoc.indexOf("## Environment Variables");
   expect(start).toBeGreaterThan(-1);
-  const rest = readme.slice(start);
+  const rest = envDoc.slice(start);
   const next = rest.indexOf("\n## ", 4);
   return next === -1 ? rest : rest.slice(0, next);
 };
