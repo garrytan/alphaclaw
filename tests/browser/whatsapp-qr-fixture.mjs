@@ -37,7 +37,7 @@ export const createWhatsAppQrFixture = async ({ scenario = "qr", port = 0 } = {}
   const qrCodes = await Promise.all(
     [1, 2, 3].map((n) => renderQrPngDataUrl(`https://example.com/alphaclaw-fixture/not-a-whatsapp-pairing-code/${n}-${"x".repeat(160)}`)),
   );
-  const state = { scenario, qrIndex: 0, signal: null, active: false, linked: false, held: [] };
+  const state = { scenario, qrIndex: 0, signal: null, active: false, linked: scenario === "already-linked", held: [] };
   const requests = [];
   const gatewayError = (message, code) => Object.assign(new Error(message), { gatewayResponded: true, gatewayCode: code });
 
@@ -128,7 +128,7 @@ export const createWhatsAppQrFixture = async ({ scenario = "qr", port = 0 } = {}
   app.get("/__fixture/:scenario", (req, res) => {
     if (!kScenarios.includes(req.params.scenario)) return res.status(404).json({ ok: false, scenarios: kScenarios });
     state.scenario = req.params.scenario;
-    state.linked = false;
+    state.linked = state.scenario === "already-linked";
     state.active = false;
     for (const release of state.held.splice(0)) release();
     res.json({ ok: true, scenario: state.scenario });

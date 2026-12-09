@@ -207,7 +207,7 @@ Use these before writing new markup. The ones marked "planned" land in the PR na
 | InfoTooltip | `components/info-tooltip.js` | Extra explanation behind a focusable "?". Renders nothing without text. Never put it inside another control; make the row's action a sibling button. |
 | WizardShell | `components/wizard-shell.js` | Multi-step flows share one shell (dialog semantics, focus trap, footer). |
 | WizardProgress | `components/wizard-progress.js` | The one step indicator for the setup, Gmail and Telegram wizards: "Step n of m", the step title as an h2, and a segmented bar with `role="progressbar"` and `aria-valuetext`. |
-| Pairing QR | `components/channel-login-modal.js` | A code a phone has to scan sits on a white card in both themes (`bg-white`, a 12 px quiet zone, the image at 264 px) because phone cameras need the light margin; text laid over it uses `.ac-qr-stale-ink`. The stage keeps one size in every state (code, spinner, linked, failed) so the dialog never jumps, and the status is a Badge with `aria-live`. |
+| Pairing QR | `components/channel-login-modal.js` | A code a phone has to scan sits on a white card in both themes (`bg-white`, a 12 px quiet zone, the image at 264 px) because phone cameras need the light margin. Nothing is laid over a code, and a code that no longer works is removed, never dimmed. The stage keeps one size in every state (code, spinner, linked, expired, failed) so the dialog never jumps. The status Badge is the live region; a ticking countdown stays outside it. |
 
 ## Keyboard and focus
 

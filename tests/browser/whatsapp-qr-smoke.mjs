@@ -24,7 +24,8 @@ await context.route("**/*", (route) => {
   return url.origin === fixture.url ? route.continue() : route.abort("blockedbyclient");
 });
 
-const dialog = page.getByRole("dialog");
+const dialog = page.getByRole("dialog", { name: "Link WhatsApp via QR" });
+const relinkDialog = page.getByRole("dialog", { name: "Sign AlphaClaw out of WhatsApp?" });
 const shot = async (name) => {
   await page.evaluate(() => document.fonts.ready);
   await page.screenshot({ path: path.join(artifacts, `${name}.png`) });
@@ -52,6 +53,7 @@ try {
   await openModal();
   await see("Generating QR…");
   assert.equal(await qrImage.count(), 0);
+  assert.equal(await dialog.getByText("Linked devices").count(), 0, "no scan steps before there is a code");
   assert.equal(await dialog.locator("textarea").count(), 0, "the terminal-capture textarea is gone");
   await shot("a-generating-qr");
   mark("opening the modal asks for a QR straight away and shows a generating state, no terminal textarea");
@@ -59,7 +61,7 @@ try {
   await scenario("qr");
   await qrImage.waitFor();
   await see("Waiting for scan…");
-  await see("Open WhatsApp on your phone.");
+  await see("Linked devices");
   const qr = await qrImage.evaluate((img) => ({
     src: img.currentSrc || img.src,
     natural: img.naturalWidth,
@@ -70,7 +72,7 @@ try {
   assert.ok(qr.natural > 0, "the QR image decoded");
   assert.ok(qr.box >= 240, `the QR renders at a scannable size (got ${qr.box}px)`);
   assert.equal(qr.cardBackground, "rgb(255, 255, 255)", "the QR sits on a white quiet-zone card in the dark theme");
-  assert.match(await dialog.innerText(), /Expires in [0-3]:\d\d/);
+  assert.match(await dialog.innerText(), /Time left [0-3]:\d\d/);
   await shot("b-qr-waiting-for-scan");
   mark("a scannable PNG QR renders on a white card with scan steps, waiting status and a live countdown");
 
@@ -83,6 +85,8 @@ try {
 
   await signal("expire");
   await see("QR expired");
+  assert.equal(await qrImage.count(), 0, "a code that no longer works is taken off screen");
+  assert.equal(await dialog.getByText("Linked devices").count(), 0, "no scan steps without a code");
   await shot("e-qr-expired");
   await dialog.getByRole("button", { name: "Refresh QR", exact: true }).click();
   await see("Waiting for scan…");
@@ -101,6 +105,7 @@ try {
   await openModal();
   await see("Waiting for the gateway to restart…");
   assert.equal(await dialog.getByText("could not be verified", { exact: false }).count(), 0);
+  assert.equal(await dialog.getByText("Linked devices").count(), 0, "no scan steps while there is no code");
   await shot("d-gateway-restarting");
   const startsWhileDown = startCalls();
   await scenario("qr");
@@ -122,8 +127,9 @@ try {
   await scenario("failed");
   await openModal();
   await see("Login failed");
-  await see("WhatsApp login failed.");
-  await see("The gateway reported: Failed to start WhatsApp login");
+  await see("Couldn't get a QR code");
+  await see("This server could not reach WhatsApp.");
+  await see("Check its internet connection and DNS, then try again.");
   await shot("d2-login-failed-retry");
   await scenario("qr");
   await dialog.getByRole("button", { name: "Try again", exact: true }).click();
@@ -134,12 +140,14 @@ try {
   await scenario("already-linked");
   await openModal();
   await see("Already linked");
-  await see("already has a working WhatsApp session");
+  await see("already linked to a phone");
+  await page.getByText("Pairing incomplete").waitFor({ state: "detached" });
   await dialog.getByRole("button", { name: "Link a different phone…", exact: true }).click();
-  await see("Sign this box out of WhatsApp?");
+  await relinkDialog.waitFor();
   await shot("f-already-linked-confirm-relink");
-  await dialog.getByRole("button", { name: "Keep current phone", exact: true }).click();
-  assert.equal(await dialog.getByText("Sign this box out of WhatsApp?").count(), 0);
+  await relinkDialog.getByRole("button", { name: "Keep current phone", exact: true }).click();
+  await relinkDialog.waitFor({ state: "detached" });
+  await dialog.waitFor();
   assert.equal(fixture.requests.some((r) => r.params?.force === true), false, "nothing was forced without confirmation");
   mark("an already-linked account needs an explicit confirmation before its session is signed out");
   await closeModal();
@@ -151,6 +159,7 @@ try {
   await qrImage.waitFor();
   const phoneBox = await dialog.boundingBox();
   assert.ok(phoneBox && phoneBox.x >= 0 && phoneBox.x + phoneBox.width <= 390, "the modal fits a 390px viewport");
+  await see("On the phone you want to link?");
   await shot("g-qr-phone-390");
   await closeModal();
 

@@ -234,7 +234,7 @@ describe("frontend/useChannelLogin", () => {
     api.runChannelAccountLogin.mockResolvedValue({ state: "qr", qrDataUrl: kQr, expiresInMs: 180000 });
     api.waitChannelAccountLogin.mockResolvedValueOnce({ state: "expired" });
     render().openLogin(kAccount);
-    expect((await step()).login).toMatchObject({ phase: kLoginPhase.expired, qrDataUrl: kQr });
+    expect((await step()).login).toMatchObject({ phase: kLoginPhase.expired, qrDataUrl: "" });
 
     vi.useFakeTimers({ toFake: ["Date"] });
     render().loginActions.refresh();
@@ -244,7 +244,7 @@ describe("frontend/useChannelLogin", () => {
     expect(render().login.phase).toBe(kLoginPhase.qr);
     vi.setSystemTime(Date.now() + 180_001);
     expiryTick().callback();
-    expect(render().login.phase).toBe(kLoginPhase.expired);
+    expect(render().login).toMatchObject({ phase: kLoginPhase.expired, qrDataUrl: "" });
   });
 
   it("only signs a linked session out after an explicit confirmation", async () => {
@@ -252,6 +252,9 @@ describe("frontend/useChannelLogin", () => {
     render().openLogin(kAccount);
     let { login, loginActions } = await step();
     expect(login.phase).toBe(kLoginPhase.alreadyLinked);
+    expect(props.loadChannelAccounts).toHaveBeenCalledTimes(1);
+    expect(props.onRefreshStatuses).toHaveBeenCalledTimes(1);
+    expect(showToast).not.toHaveBeenCalled();
 
     loginActions.askRelink();
     ({ login, loginActions } = render());
@@ -265,6 +268,23 @@ describe("frontend/useChannelLogin", () => {
     ({ login } = await step());
     expect(api.runChannelAccountLogin).toHaveBeenLastCalledWith({ provider: "whatsapp", accountId: "default", force: true });
     expect(login.phase).toBe(kLoginPhase.qr);
+  });
+
+  it("keeps a confirmed relink through a gateway restart instead of quietly dropping it", async () => {
+    api.runChannelAccountLogin
+      .mockResolvedValueOnce({ state: "already_linked" })
+      .mockRejectedValueOnce(coded("gateway_restarting"))
+      .mockResolvedValueOnce({ state: "qr", qrDataUrl: kQr, expiresInMs: 180000 });
+    render().openLogin(kAccount);
+    await step();
+
+    render().loginActions.confirmRelink();
+    expect((await step()).login).toMatchObject({ phase: kLoginPhase.waitingForGateway, force: true });
+    gatewayRetry().callback();
+    const { login } = await step();
+
+    expect(api.runChannelAccountLogin).toHaveBeenLastCalledWith({ provider: "whatsapp", accountId: "default", force: true });
+    expect(login).toMatchObject({ phase: kLoginPhase.qr, force: false });
   });
 
   it("drops a late answer after the modal was closed, and aborts the long-poll", async () => {

@@ -21,10 +21,11 @@ describe("frontend/channel login model", () => {
   it("shows the QR with a waiting pill and a live countdown", () => {
     const view = buildLoginView({ phase: kLoginPhase.qr, expiresAtMs: 200_000, nowMs: 39_000 });
     expect(view.showQr).toBe(true);
+    expect(view.showSteps).toBe(true);
     expect(view.pill).toEqual({ tone: "accent", label: "Waiting for scan…", busy: true });
-    expect(view.countdown).toEqual({ label: "Expires in 2:41", urgent: false });
+    expect(view.countdown).toEqual({ label: "Time left 2:41", urgent: false });
     expect(buildLoginView({ phase: kLoginPhase.qr, expiresAtMs: 200_000, nowMs: 175_000 }).countdown).toEqual({
-      label: "Expires in 0:25",
+      label: "Time left 0:25",
       urgent: true,
     });
   });
@@ -51,13 +52,17 @@ describe("frontend/channel login model", () => {
       const view = buildLoginView({ phase: kLoginPhase.waitingForGateway, error: { code } });
       expect(view.stage.title).toBe(title);
       expect(view.stage.busy).toBe(true);
-      expect(view.pill).toEqual({ tone: "accent", label: "Waiting for gateway…", busy: true });
+      expect(view.pill).toEqual({ tone: "accent", label: "Waiting for gateway…", busy: false });
+      expect(view.body).toMatch(/appears here on its own/);
       expect(view.primary).toBeUndefined();
     }
   });
 
   it("offers one clear next step per settled state", () => {
-    expect(buildLoginView({ phase: kLoginPhase.starting }).pill.label).toBe("Generating QR…");
+    expect(buildLoginView({ phase: kLoginPhase.starting })).toMatchObject({
+      pill: { label: "Generating QR…" },
+      stage: { busy: true },
+    });
     expect(buildLoginView({ phase: kLoginPhase.linked })).toMatchObject({
       pill: { tone: "ok", label: "Linked" },
       primary: { action: "close", label: "Done" },
@@ -69,21 +74,41 @@ describe("frontend/channel login model", () => {
     });
     expect(buildLoginView({ phase: kLoginPhase.expired })).toMatchObject({
       pill: { tone: "warn", label: "QR expired" },
-      showQr: true,
-      qrStale: true,
+      stage: { tone: "warn", title: "QR code expired" },
       primary: { action: "refresh", label: "Refresh QR" },
     });
     expect(buildLoginView({ phase: kLoginPhase.failed })).toMatchObject({
       pill: { tone: "bad", label: "Login failed" },
+      stage: { tone: "bad", title: "Couldn't get a QR code" },
       primary: { action: "refresh", label: "Try again" },
     });
     expect(buildLoginView({ phase: kLoginPhase.idle })).toEqual({ pill: null });
   });
 
+  it("shows the scan steps and the code only while there is a code to scan", () => {
+    for (const phase of [
+      kLoginPhase.starting,
+      kLoginPhase.waitingForGateway,
+      kLoginPhase.expired,
+      kLoginPhase.failed,
+      kLoginPhase.linked,
+      kLoginPhase.alreadyLinked,
+    ]) {
+      const view = buildLoginView({ phase });
+      expect(view.showSteps).toBeUndefined();
+      expect(view.showQr).toBeUndefined();
+    }
+  });
+
   it("walks the operator through WhatsApp's Linked devices flow", () => {
     expect(kScanSteps).toHaveLength(3);
-    expect(kScanSteps.join(" ")).toMatch(/Linked devices/);
-    expect(kScanSteps.join(" ")).toMatch(/Link a device/);
+    const labels = kScanSteps.flat().filter(Array.isArray).flat();
+    expect(labels).toEqual(["WhatsApp", "Settings", "⋮", "Linked devices", "Link a device"]);
+    expect(kScanSteps.map((step) => step.flat().join(""))).toEqual([
+      "Open WhatsApp on your phone.",
+      "Go to Settings on iPhone, or the ⋮ menu on Android, then Linked devices.",
+      "Tap Link a device and point your phone at this code.",
+    ]);
   });
 
   it("formats the countdown as a clock that only reads 0:00 at zero", () => {

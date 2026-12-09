@@ -66,6 +66,7 @@ describe("server/whatsapp-login outcomes", () => {
     expect(codeOf({ code: "WHATSAPP_AUTH_UNSTABLE", message: "WhatsApp auth state is still stabilizing. Retry login in a moment." })).toBe("whatsapp_settling");
     expect(codeOf({ message: "Failed to get QR: Error: Timed out waiting for WhatsApp QR" })).toBe("qr_timeout");
     expect(codeOf({ message: "Failed to start WhatsApp login: Error: boom" })).toBe("login_failed");
+    expect(codeOf({ message: "Failed to start WhatsApp login: Error: getaddrinfo ENOTFOUND web.whatsapp.com" })).toBe("whatsapp_unreachable");
     expect(codeOf(null)).toBe("login_failed");
     expect(codeOf({ qrDataUrl: "javascript:alert(1)", message: "x" })).toBe("login_failed");
   });
@@ -285,7 +286,7 @@ describe("server/whatsapp-login service", () => {
         ok: false,
         code: "login_failed",
         error: "WhatsApp login failed.",
-        hint: "The gateway reported: Failed to start WhatsApp login: Error: socket closed for [number]",
+        hint: "The gateway reported: socket closed for [number]",
         retryable: false,
       },
     });

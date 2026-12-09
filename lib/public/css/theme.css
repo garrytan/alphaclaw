@@ -305,12 +305,6 @@ body::before {
   background: rgba(0, 0, 0, 0.12);
 }
 
-/* WhatsApp pairing QR: a white card in both themes (phone cameras need the
-   light quiet zone), so text laid over it is dark ink in both themes too. */
-.ac-qr-stale-ink {
-  color: #1f2328;
-}
-
 .ac-history-summary {
   cursor: pointer;
   list-style: none;
