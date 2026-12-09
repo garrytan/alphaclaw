@@ -1200,6 +1200,27 @@ describe("stop ladder + cold restart (v0.10.0)", () => {
       expect(console.log.mock.calls.some(([msg]) => /asking status=close_line_ignored reason=still_listening/.test(msg))).toBe(true);
     });
 
+    it("a port check that fails keeps the full grace and still reaches SIGTERM", async () => {
+      const { child, launcherPid, workerPid } = await bootManaged(gateway, world);
+      world.restartCli = "ignored";
+      const askAt = Date.now();
+      setTimeout(() => {
+        world.procs.get(workerPid).listens = false;
+        child.stdout.emit("data", Buffer.from(`${supervisorLine}\n`));
+        gatewayIdentity.findPortListenerPids.mockImplementation(() => {
+          throw Object.assign(new RangeError("Port should be >= 0 and < 65536"), { code: "ERR_SOCKET_BAD_PORT" });
+        });
+      }, 500);
+      setTimeout(() => gatewayIdentity.findPortListenerPids.mockImplementation(() => world.listeners()), 2000);
+      const { value, error } = await runRestart({ ladder: { ...ladder, askOverheadMs: 1000, askPostCloseSettleMs: 500 } }, 6000);
+      expect(error).toBeNull();
+      expect(value.how).toBe("sigterm");
+      expect(value.stopEvidence.askExit).toBe("did_not_settle");
+      const term = world.signalLog.find(({ pid, sig }) => pid === -launcherPid && sig === "SIGTERM");
+      expect(term.at - askAt).toBeGreaterThanOrEqual(4000);
+      expect(console.log.mock.calls.some(([msg]) => /asking status=close_line_ignored reason=still_listening/.test(msg))).toBe(true);
+    });
+
     it("does not shorten an adopted gateway's drain just because its port closed", async () => {
       const pid = nextPid++;
       world.add(pid, { ppid: 1, listens: true });
