@@ -5,7 +5,7 @@
 
 AlphaClaw wraps [OpenClaw](https://github.com/openclaw/openclaw) with a browser Setup UI, self-healing gateway watchdog, and Git-backed state sync for Linux and Docker hosts. Run one or more OpenClaw agents from a web dashboard with automatic crash and memory-leak recovery instead of editing config files or rescuing boxes over SSH.
 
-This repository (`garrytan/alphaclaw`) is a maintained fork of [chrysb/alphaclaw](https://github.com/chrysb/alphaclaw) pinning **OpenClaw 2026.12.4 (the current pin)**. Install from source or Docker; this fork is not published to npm.
+This repository (`garrytan/alphaclaw`) is a maintained fork of [chrysb/alphaclaw](https://github.com/chrysb/alphaclaw) pinning **OpenClaw 2026.12.4**. Install from source or Docker; this fork is not published to npm.
 
 ## Quickstart
 
@@ -17,13 +17,13 @@ This repository (`garrytan/alphaclaw`) is a maintained fork of [chrysb/alphaclaw
 - `ALPHACLAW_ROOT_DIR` (optional, default `~/.alphaclaw`): persistent state root for `.openclaw/`, `.env`, logs, and SQLite databases.
 - **To finish onboarding and start the gateway:** add an AI provider key (Anthropic, OpenAI, Gemini, Particle, or others) plus GitHub workspace sync credentials (`GITHUB_TOKEN` and `GITHUB_WORKSPACE_REPO`) in the Setup UI wizard at `http://localhost:3000`. No provider or GitHub token is needed just to boot the Setup UI or run diagnostics.
 
-Clone, install dependencies (`npm ci` builds the Setup UI bundle via its `prepare` hook), and boot against a local state root:
+Clone, install dependencies (`npm ci` builds the Setup UI bundle via its `prepare` hook), and boot against a local state root (`alphaclaw start` binds `0.0.0.0`, so choose a strong password and set `TRUST_PROXY_HOPS=0` when running without a reverse proxy):
 
 ```bash
 git clone https://github.com/garrytan/alphaclaw.git
 cd alphaclaw
 npm ci
-SETUP_PASSWORD='<your-password>' node bin/alphaclaw.js start --root-dir ~/alphaclaw-demo --port 3000
+SETUP_PASSWORD='<your-password>' TRUST_PROXY_HOPS=0 node bin/alphaclaw.js start --root-dir ~/alphaclaw-demo --port 3000
 ```
 
 ### Worked example (verify health and diagnostics)
@@ -59,10 +59,10 @@ npm pack --pack-destination "$ctx" >/dev/null
 mv "$ctx"/alphaclaw-*.tgz "$ctx/alphaclaw.tgz"
 docker build -t alphaclaw "$ctx"
 rm -rf "$ctx"
-docker run -d -p 127.0.0.1:3000:3000 -e SETUP_PASSWORD='<your-password>' -e TRUST_PROXY_HOPS=0 -v alphaclaw-data:/data alphaclaw
+docker run -d --restart=unless-stopped -p 127.0.0.1:3000:3000 -e SETUP_PASSWORD='<your-password>' -e TRUST_PROXY_HOPS=0 -v alphaclaw-data:/data alphaclaw
 ```
 
-The reference [`Dockerfile`](Dockerfile) builds on `node:24-slim` with `tini`, `tmux`, `lsof`, and the pinned Claude Code CLI for local rescue. Keep `TRUST_PROXY_HOPS=0` when connecting directly without a reverse proxy (default `1` assumes one proxy writing `X-Forwarded-For`). See [Setup, Deployment, UI, and CLI](docs/setup-and-deployment.md) for Render, Railway, normal-user installs, and resource autotuning.
+The reference [`Dockerfile`](Dockerfile) builds on `node:24-slim` with `tini`, `tmux`, `lsof`, and the pinned Claude Code CLI for local rescue. Keep `--restart=unless-stopped` (or `--restart=always`) because container self-updates exit and rely on Docker to respawn the process, and keep `TRUST_PROXY_HOPS=0` without a reverse proxy (default `1` assumes one proxy writing `X-Forwarded-For`). See [Setup, Deployment, UI, and CLI](docs/setup-and-deployment.md) for Render, Railway, normal-user installs, and resource autotuning.
 
 ## What AlphaClaw Manages
 
@@ -70,7 +70,7 @@ The reference [`Dockerfile`](Dockerfile) builds on `node:24-slim` with `tini`, `
 | --- | --- |
 | **Setup UI and Chat** | Password-protected Preact dashboard for onboarding, multi-agent switching, durable browser chat, file browsing, schedules, usage, and beta Team Access. |
 | **Watchdog and Recovery** | Monitors gateway liveness and `/readyz`, runs crash-loop and memory-leak restarts, auto-tunes heap/DB limits to host RAM, runs Drift Doctor checks, and alerts via Telegram or Slack. |
-| **Git-Backed State** | Commits and pushes `.openclaw/` workspace changes on an hourly cron or on demand via `git-sync`, with per-checkout GitHub credential routing and push checks. |
+| **Git-Backed State** | Commits and pushes `.openclaw/` workspace changes on demand via `git-sync` (and on an hourly cron in root/Docker installs where `alphaclaw` is installed on `PATH`), with per-checkout GitHub credential routing and push checks. |
 | **Integrations and Proxies** | Manages Telegram forum topics, Discord, WhatsApp QR linking, Slack read-only OAuth, Google Workspace via GBrain broker, webhooks, Agent Relay MCP, OpenAI-compatible `/v1` proxy, A2A peers, and Agent Administration. |
 | **Local Rescue** | Launches a detached `tmux` `claude remote-control` session behind revocable `/rescue/<token>` links for admins. |
 | **No Lock-In** | Stores standard OpenClaw files under `ALPHACLAW_ROOT_DIR/.openclaw`. Remove AlphaClaw and run OpenClaw directly with zero migration. |
@@ -138,5 +138,9 @@ CI (`.github/workflows/ci.yml` and `.github/workflows/container-e2e.yml`) requir
 | [Upgrade Troubleshooting](docs/upgrade-troubleshooting.md) | Recovery runbooks for boot holds, schema checks, readiness failures, and lost-turn investigations. |
 | [Architecture Subsystems](docs/architecture/subsystems.md) | Subsystem contracts, boot lifecycle, and [OpenClaw Pin History](docs/architecture/openclaw-pin-history.md). |
 | [Design Docs](docs/designs/) | Deep specs for gateway state, memory, Agent Relay, Agent Admin, required plugins, chat, and [Doctor Plugin Compatibility](docs/openclaw-doctor-plugin-compatibility.md). |
+
+### OpenClaw Version
+
+AlphaClaw runs **OpenClaw 2026.12.4 (the current pin)** with no in-UI version switching. For SQLite schema compatibility, migration guidance, and rollback steps, see [OpenClaw Version](docs/operations.md#openclaw-version) and [Upgrade Troubleshooting](docs/upgrade-troubleshooting.md).
 
 See [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md), [LICENSE](LICENSE) (MIT), and upstream project site [alphaclaw.md](https://alphaclaw.md).

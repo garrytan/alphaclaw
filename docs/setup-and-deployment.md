@@ -28,30 +28,41 @@ Set `SETUP_PASSWORD` at deploy time and visit your deployment URL. The welcome w
 
 ### Local / Docker
 
-This repository (`garrytan/alphaclaw`) is a maintained fork of upstream [chrysb/alphaclaw](https://github.com/chrysb/alphaclaw) and is not published to npm. Install and run from source:
+This repository (`garrytan/alphaclaw`) is a maintained fork of upstream [chrysb/alphaclaw](https://github.com/chrysb/alphaclaw) and is not published to npm. Install and run from source (`alphaclaw start` binds `0.0.0.0`, so choose a strong password and set `TRUST_PROXY_HOPS=0` when running without a reverse proxy):
 
 ```bash
 git clone https://github.com/garrytan/alphaclaw.git
 cd alphaclaw
-npm ci && npm run build:ui
-SETUP_PASSWORD=change-me node bin/alphaclaw.js start
+npm ci
+SETUP_PASSWORD='<your-password>' TRUST_PROXY_HOPS=0 node bin/alphaclaw.js start
 ```
 
-On a Debian/Ubuntu host also run `command -v lsof || apt-get install -y lsof`: the pinned OpenClaw CLI finds the running gateway through `lsof`, and without it the graceful restart ask (`openclaw gateway restart --wait`) refuses with "No verified gateway process is listening" and every restart goes straight to SIGTERM (AlphaClaw ships a `/proc`-backed shim for the ask when `lsof` is missing, see `ALPHACLAW_LSOF_SHIM` below).
+On a Debian/Ubuntu host also run `command -v lsof || apt-get install -y lsof`: the pinned OpenClaw CLI finds the running gateway through `lsof`, and without it the graceful restart ask (`openclaw gateway restart --wait`) refuses with "No verified gateway process is listening" and every restart goes straight to SIGTERM (AlphaClaw ships a `/proc`-backed shim for the ask when `lsof` is missing; see [`ALPHACLAW_LSOF_SHIM`](environment-variables.md#environment-variables)).
 
-Or with Docker:
+Or build and run with Docker using the reference [`Dockerfile`](../Dockerfile) (run `npm ci` first so `npm pack` can run its `prepack` UI build, then stage the tarball outside the repo root because `.dockerignore` excludes `*.tgz`):
+
+```bash
+ctx="$(mktemp -d)"
+cp Dockerfile "$ctx/Dockerfile"
+npm pack --pack-destination "$ctx" >/dev/null
+mv "$ctx"/alphaclaw-*.tgz "$ctx/alphaclaw.tgz"
+docker build -t alphaclaw "$ctx"
+rm -rf "$ctx"
+docker run -d --restart=unless-stopped -p 127.0.0.1:3000:3000 -e SETUP_PASSWORD='<your-password>' -e TRUST_PROXY_HOPS=0 -v alphaclaw-data:/data alphaclaw
+```
+
+Reference [`Dockerfile`](../Dockerfile) layout (keep `--restart=unless-stopped` or `--restart=always` because container self-updates exit and rely on the orchestrator restart policy):
 
 ```dockerfile
 FROM node:24-slim
 RUN apt-get update && apt-get install -y --no-install-recommends git curl procps cron tini tmux lsof ca-certificates && rm -rf /var/lib/apt/lists/*
-# Optional but recommended: the local Claude Code rescue session needs tmux
-# (above) and the claude CLI. Keep this pin in step with the reference
-# Dockerfile; without this layer the launcher reports not_installed and
-# falls back to the cloud routine.
+# Optional: the local Claude Code rescue session needs tmux (above) and the
+# pinned claude CLI. Drop this line to degrade to not_installed + cloud fallback.
 RUN npm install -g @anthropic-ai/claude-code@2.1.251
 WORKDIR /app
-COPY package.json ./
-RUN npm install --omit=dev
+ARG ALPHACLAW_PKG=alphaclaw.tgz
+COPY ${ALPHACLAW_PKG} /tmp/alphaclaw.tgz
+RUN npm install --omit=dev /tmp/alphaclaw.tgz && rm /tmp/alphaclaw.tgz
 # Fail the build, not the first boot, if the floating base tag resolved to a
 # Node below AlphaClaw's floor (>=24.22.1 since v0.10.48, the OpenClaw 2026.10.6 pin).
 RUN node -e "require('/app/node_modules/alphaclaw/lib/node-runtime').assertSupportedNodeVersion()"
@@ -62,14 +73,7 @@ ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["alphaclaw", "start"]
 ```
 
-The reference [`Dockerfile`](../Dockerfile) is this recipe with two additions:
-it installs AlphaClaw from an `npm pack` tarball of the checkout (so
-`npm run test:container` can build and boot the local tree) instead of from a
-`package.json` pin, and it bakes in the toolchain for the
-[local rescue session](operations.md#local-rescue-session-preferred-when-set-up) — tmux plus
-a pinned `@anthropic-ai/claude-code`. Everything else — tini as PID 1,
-`ALPHACLAW_ROOT_DIR=/data`, port 3000, `alphaclaw start` — is identical, and
-the container E2E runs against an image built from it (docker required).
+The container E2E suite (`npm run test:container`) builds and boots this exact [`Dockerfile`](../Dockerfile) from a packed checkout, including the toolchain for the [local rescue session](operations.md#local-rescue-session-preferred-when-set-up).
 
 If the container's port is published straight to the internet or your LAN
 (`docker run -p 3000:3000` with no reverse proxy in front), set
@@ -234,7 +238,7 @@ The scheduled sync (`/etc/cron.d/openclaw-hourly-sync` → `alphaclaw git-sync -
 - **Nested git repositories are never staged and always reported.** OpenClaw `git init`s every new agent workspace, so a folder with its own `.git` is common. An untracked one (`?? workspace-x/`) is a separate repository: none of its content or history is backed up. A gitlink (mode 160000) backs up a pointer only, and the sync never stages a changed pointer. Both are reported the same way as held-back files (code `nested_repo`, a warning: one notification, a watchdog event, a Doctor card, a daily reminder, and a line when they are gone). The sync never touches a nested `.git`. Files the outer repository already tracks under a folder that later got its own `.git` are ordinary paths to git and keep syncing without a warning.
 - **Busy git lock files** (`index.lock`, ref locks) are retried with backoff for up to 60 s.
 - **Off the top of the hour.** New installs schedule the sync at a per-install minute (derived from the repo and the managed path; never `:00` or another quarter hour), so it does not collide with the box's other cron jobs. The Auto-sync select in Home's This box card offers Every 30 min, Hourly and Daily at that minute; an existing schedule is never rewritten (a legacy `:00` choice shows as `Hourly · :00`, anything else as `Custom · <expr>`).
-- **Turning it off.** When something else owns the repository, set `ALPHACLAW_GIT_SYNC=off` in the Environment page: every AlphaClaw caller stops touching git (see the env table). To keep AlphaClaw's backup but stay clear of the other writer's files, limit it with `ALPHACLAW_GIT_SYNC_PATHS` instead.
+- **Turning it off.** When something else owns the repository, set `ALPHACLAW_GIT_SYNC=off` in the Environment page: every AlphaClaw caller stops touching git (see [Environment Variables](environment-variables.md#environment-variables)). To keep AlphaClaw's backup but stay clear of the other writer's files, limit it with `ALPHACLAW_GIT_SYNC_PATHS` instead.
 - **What the agent is told.** The injected agent prompt (`hooks/bootstrap/AGENTS.md`) allows only `git pull --ff-only` before work and forbids a plain or rebasing `git pull`, a hand `git merge` or `git rebase`, and force pushes. When the fast-forward or a push is refused because histories diverged, the agent stops and tells the user instead of merging. Set `ALPHACLAW_GIT_WRITER_COMMAND` to name a sanctioned writer: the git rules then become one writer rule set (fast-forward pulls only, commit and push only through the writer, run the writer when the fast-forward fails, stop if it refuses, never merge, rebase or force push) instead of the plain rules with an exception.
 - **One engine for every caller.** The Sync button in the Browse sidebar and the models, Telegram and webhook saves all run `alphaclaw git-sync --json`, so they share the lock, the scoped commit and the status file. A busy lock defers the push to the next scheduled run instead of failing the save.
 - **Loud refusals.** Every run writes `.openclaw/.alphaclaw/git-sync-status.json`, and Home's This box card shows the last run ("Last synced 5 minutes ago", or the blocking reason and how long it has lasted). A blocked sync (a stranded rebase or merge, a detached HEAD, a lock file that never clears) or a hold against a second writer's conflicting pushes (a warning, not a failure: its Doctor card is P2 and tells the agent not to merge) sends one notification per episode and opens a Doctor card naming the stale state's age and whether a git process still owns it; transient failures (lock busy, push or network errors) notify after 3 runs in a row, and any failure that has lasted a day notifies even if the count is lower (a Daily schedule). While the episode lasts, a reminder and another event follow every 24 hours. The notification, the `git_sync_refused` watchdog event, the Doctor card and the Home page name git's error in one plain sentence (for example `Git could not match "workspace/a.md", a path the sync asked it to commit.`). A recovery line and a `git_sync_recovered` event follow the first successful run.
