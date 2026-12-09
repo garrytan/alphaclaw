@@ -5,7 +5,7 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.387] - 2026-12-09
+## [0.10.388] - 2026-12-09
 
 Fixed WhatsApp "Generate QR": the Setup UI now shows a real, scannable QR code from the running gateway instead of terminal text, and waits for a restarting gateway on its own.
 
@@ -17,6 +17,13 @@ Fixed WhatsApp "Generate QR": the Setup UI now shows a real, scannable QR code f
 
 ### Added
 - **`POST /api/channels/accounts/login/wait`:** long-polls the pairing (about 15 seconds per call) and answers `linked`, `qr` (a rotated code), `waiting`, or `expired` (with `reason: "no_active_login"` when the pairing ended without this caller hearing how). Agents see it as `channels.account-login-wait`. Phone numbers and WhatsApp ids are stripped from every message the API returns or logs.
+
+## [0.10.387] - 2026-12-09
+
+Added a reusable OpenClaw pin-upgrade and rollback preflight rehearsal script with hermetic unit tests.
+
+### Added
+- **Reusable OpenClaw pin-rehearsal script (`scripts/dev/rehearse-openclaw-pin.mjs`):** Accepts a JSON candidate tuple (`priorPin`, `targetPin`, `priorTarballs`, `targetTarballs`, `stateDir`, `mode: "schema-neutral" | "one-way"`), runs deterministic read-only preflight checks (`openclaw-package check`, streaming tarball SHA-256 verification, read-only `node:sqlite` `PRAGMA user_version` and boolean `PRAGMA quick_check`, `openclaw.json` pre-upgrade snapshot and receipt verification, resolved `realpath` + non-mountpoint + same-`st_dev` atomic swap guard, and fresh-directory workspace SHA-256 hashing), and emits a structured JSON receipt (`ok`, `timings`, `checks`, `invariants`, `failures`) with `--dry-run` and `--mock` support.
 
 ## [0.10.386] - 2026-12-09
 
