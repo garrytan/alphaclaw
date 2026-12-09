@@ -5,7 +5,7 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.387] - 2026-12-09
+## [0.10.388] - 2026-12-09
 
 Adding a channel now shows what the server is doing, step by step, instead of a button that reads "Adding channel..." and then "Rebooting..." for minutes, and a gateway that closes its port but does not exit no longer holds the restart for the full three-minute grace period.
 
@@ -18,6 +18,14 @@ Adding a channel now shows what the server is doing, step by step, instead of a 
 - **Stop ladder waits 8 s, not 180 s, once OpenClaw has closed its listener:** When the managed gateway logs that it is doing a full process restart after closing its port but stays alive, AlphaClaw now sends SIGTERM after `kGatewayStopAskPostCloseSettleMs` (8 s) instead of waiting out the whole ask grace. The verified PID contract is unchanged, and an adopted gateway keeps the full grace.
 - **A failed restart no longer deletes a WhatsApp or ClickClack channel that was just saved:** The add returns `gatewayRestartFailed` with the failure's sentence and hint, as other channels already did, instead of rolling the channel back.
 - **A refused add says whether the undo finished:** The error carries `rollback: "restored" | "incomplete"`, and the window only claims the previous settings were restored when they were.
+
+## [0.10.387] - 2026-12-09
+
+Added a reusable OpenClaw pin-upgrade and rollback preflight rehearsal script with hermetic unit tests.
+
+### Added
+- **Reusable OpenClaw pin-rehearsal script (`scripts/dev/rehearse-openclaw-pin.mjs`):** Accepts a JSON candidate tuple (`priorPin`, `targetPin`, `priorTarballs`, `targetTarballs`, `stateDir`, `mode: "schema-neutral" | "one-way"`), runs deterministic read-only preflight checks (`openclaw-package check`, streaming tarball SHA-256 verification, read-only `node:sqlite` `PRAGMA user_version` and boolean `PRAGMA quick_check`, `openclaw.json` pre-upgrade snapshot and receipt verification, resolved `realpath` + non-mountpoint + same-`st_dev` atomic swap guard, and fresh-directory workspace SHA-256 hashing), and emits a structured JSON receipt (`ok`, `timings`, `checks`, `invariants`, `failures`) with `--dry-run` and `--mock` support.
+
 ## [0.10.386] - 2026-12-09
 
 Added a read-only `GET /api/gateway/activity` endpoint returning aggregate active OpenClaw run and session counts without exposing session keys, titles, or chat text, so operators and pre-restart checks can see whether turns are running before restarting the gateway.
