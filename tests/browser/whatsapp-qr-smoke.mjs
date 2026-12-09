@@ -106,6 +106,16 @@ try {
   await dialog.waitFor({ state: "detached" });
   mark("a completed scan shows the linked state with no gateway restart, and Done closes the modal");
 
+  await scenario("qr");
+  await page.reload();
+  await openModal();
+  await qrImage.waitFor();
+  await signal("link-unheard");
+  await see("WhatsApp linked");
+  assert.equal(await dialog.getByText("QR expired").count(), 0, "a finished scan is never shown as an expired code");
+  await closeModal();
+  mark("a scan whose answer went missing still ends as linked, not as an expired code");
+
   await scenario("gateway-restarting");
   await page.reload();
   await openModal();

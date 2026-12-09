@@ -12,6 +12,7 @@ const {
   createGatewayRequester,
   toLoginErrorBody,
   kLoginTtlMs,
+  kLoginCallBudget,
   kLoginScopes,
 } = require("../../lib/server/whatsapp-login");
 
@@ -132,8 +133,8 @@ describe("server/whatsapp-login service", () => {
     expect(requestGateway).toHaveBeenCalledTimes(1);
     expect(requestGateway).toHaveBeenCalledWith(
       "web.login.start",
-      { channel: "whatsapp", accountId: "default", force: false, timeoutMs: 20000 },
-      25000,
+      { channel: "whatsapp", force: false, timeoutMs: 15000 },
+      18000,
     );
     expect(result).toEqual({
       state: "qr",
@@ -222,8 +223,8 @@ describe("server/whatsapp-login service", () => {
 
     expect(requestGateway).toHaveBeenCalledWith(
       "web.login.wait",
-      { channel: "whatsapp", accountId: "default", timeoutMs: 20000, sessionKey: "s1", currentQrDataUrl: kQr },
-      25000,
+      { channel: "whatsapp", timeoutMs: 15000, sessionKey: "s1", currentQrDataUrl: kQr },
+      18000,
     );
     expect(result).toMatchObject({ state: "qr", qrDataUrl: kQr2 });
   });
@@ -233,7 +234,7 @@ describe("server/whatsapp-login service", () => {
     await service.wait({ provider: "whatsapp", currentQrDataUrl: "not-a-data-url", sessionKey: 42 });
     await service.wait({ provider: "whatsapp", currentQrDataUrl: `data:image/png;base64,${"A".repeat(kQrDataUrlMaxLength)}` });
     for (const call of requestGateway.mock.calls) {
-      expect(call[1]).toEqual({ channel: "whatsapp", accountId: "default", timeoutMs: 20000 });
+      expect(call[1]).toEqual({ channel: "whatsapp", timeoutMs: 15000 });
     }
   });
 
@@ -248,12 +249,23 @@ describe("server/whatsapp-login service", () => {
 
   it("reads 'no active login' as expired, never as linked", async () => {
     const { service } = buildService({ answers: [{ connected: false, message: "No active WhatsApp login in progress." }] });
-    expect(await service.wait({ provider: "whatsapp" })).toEqual({ state: "expired", provider: "whatsapp", accountId: "default" });
+    expect(await service.wait({ provider: "whatsapp" })).toEqual({ state: "expired", provider: "whatsapp", accountId: "default", reason: "no_active_login" });
+  });
+
+  it("tells a code that ran out from a pairing that ended unheard", async () => {
+    const { service } = buildService({
+      answers: [
+        { connected: false, message: "The login QR expired. Ask me to generate a new one." },
+        { connected: false, message: "No active WhatsApp login in progress." },
+      ],
+    });
+    expect((await service.wait({ provider: "whatsapp" })).reason).toBe("expired");
+    expect((await service.wait({ provider: "whatsapp" })).reason).toBe("no_active_login");
   });
 
   it("believes an expired or failed answer even when it arrives at the end of a full-length poll", async () => {
     const atFullLength = (message) => ({ advance }) => {
-      advance(20_000);
+      advance(15_000);
       return { connected: false, message };
     };
     const { service } = buildService({
@@ -272,14 +284,36 @@ describe("server/whatsapp-login service", () => {
     await expect(service.wait({ provider: "whatsapp" })).rejects.toMatchObject({ code: "login_failed" });
   });
 
+  it("keeps waiting on a full-length poll whose wording only mentions an error in passing", async () => {
+    const { service } = buildService({
+      answers: [({ advance }) => {
+        advance(15_000);
+        return { connected: false, message: "No error so far; the phone has not scanned yet." };
+      }],
+    });
+    expect(await service.wait({ provider: "whatsapp" })).toMatchObject({ state: "waiting" });
+  });
+
   it("refuses a malformed or blank accountId instead of falling back to the default account", async () => {
     const { service, requestGateway } = buildService({ answers: [kStartQr] });
-    for (const accountId of [[], ["work"], {}, 7, true, "", "   "]) {
+    for (const accountId of [null, [], ["work"], {}, 7, true, "", "   "]) {
       await expect(service.start({ provider: "whatsapp", accountId, force: true })).rejects.toMatchObject({ code: "invalid_account", status: 400 });
       await expect(service.wait({ provider: "whatsapp", accountId })).rejects.toMatchObject({ code: "invalid_account" });
     }
     expect(requestGateway).not.toHaveBeenCalled();
-    expect(await service.start({ provider: "whatsapp", accountId: null })).toMatchObject({ state: "qr", accountId: "default" });
+  });
+
+  it("lets the gateway pick its default WhatsApp account, and names any other account", async () => {
+    const { service, requestGateway } = buildService({ answers: [kStartQr, kStartQr, kStartQr, { connected: false, message: "Still waiting for the QR scan." }] });
+    expect(await service.start({ provider: "whatsapp" })).toMatchObject({ state: "qr", accountId: "default" });
+    expect(await service.start({ provider: "whatsapp", accountId: "default" })).toMatchObject({ accountId: "default" });
+    expect(await service.start({ provider: "whatsapp", accountId: "work" })).toMatchObject({ accountId: "work" });
+    await service.wait({ provider: "whatsapp", accountId: "work" });
+    const sent = requestGateway.mock.calls.map((call) => call[1]);
+    expect("accountId" in sent[0]).toBe(false);
+    expect("accountId" in sent[1]).toBe(false);
+    expect(sent[2].accountId).toBe("work");
+    expect(sent[3].accountId).toBe("work");
   });
 
   it("keeps every gateway call inside the 30 seconds the admin CLI allows a request", async () => {
@@ -287,16 +321,38 @@ describe("server/whatsapp-login service", () => {
     await service.start({ provider: "whatsapp" });
     await service.wait({ provider: "whatsapp" });
     const [startCall, waitCall] = requestGateway.mock.calls;
-    expect(startCall[1].timeoutMs).toBeLessThan(startCall[2]);
-    expect(waitCall[1].timeoutMs).toBeLessThan(waitCall[2]);
-    expect(startCall[2]).toBeLessThan(30_000);
-    expect(waitCall[2]).toBeLessThan(30_000);
+    // Worst case: the status check, the gateway socket handshake, then the RPC.
+    const { statusMs, handshakeMs, requestMs } = kLoginCallBudget;
+    expect(statusMs + handshakeMs + requestMs).toBeLessThan(30_000);
+    for (const call of [startCall, waitCall]) {
+      expect(call[2]).toBe(requestMs);
+      expect(call[1].timeoutMs).toBeLessThan(requestMs);
+    }
+    // The handshake allowance is the gateway client's own connect timeout.
+    const clientSource = require("fs").readFileSync(require.resolve("../../lib/server/chat/gateway-client.js"), "utf8");
+    expect(clientSource).toContain(`const kConnectTimeoutMs = ${handshakeMs};`);
+  });
+
+  it("does not wait on a status check that hangs: the gateway call goes out after two seconds", async () => {
+    vi.useFakeTimers();
+    try {
+      const requestGateway = vi.fn(async () => kStartQr);
+      const service = createWhatsAppLoginService({ requestGateway, getGatewayStatus: () => new Promise(() => {}), log: () => {} });
+      const pending = service.start({ provider: "whatsapp" });
+      await vi.advanceTimersByTimeAsync(kLoginCallBudget.statusMs - 1);
+      expect(requestGateway).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await pending).toMatchObject({ state: "qr" });
+      expect(requestGateway).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("treats a full-length poll with unfamiliar prose as still waiting", async () => {
     const { service } = buildService({
       answers: [({ advance }) => {
-        advance(20_000);
+        advance(15_000);
         return { connected: false, message: "Nothing yet." };
       }],
     });

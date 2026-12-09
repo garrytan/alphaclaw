@@ -7,8 +7,9 @@
 //
 // Scenarios: qr (default), loading, gateway-starting, gateway-restarting,
 // whatsapp-loading, failed, already-linked. GET /__fixture/<scenario> switches
-// a running fixture; GET /__fixture/signal/<rotate|link|expire> answers the
-// pending wait; GET /__fixture/clock/<ms> moves the server's clock forward.
+// a running fixture; GET /__fixture/signal/<rotate|link|expire|link-unheard>
+// answers the pending wait (link-unheard: the scan completed but its answer
+// went to another caller); GET /__fixture/clock/<ms> moves the server's clock forward.
 // Add ?theme=light for the light theme. The QR encodes a
 // placeholder URL, never a WhatsApp pairing code.
 import fs from "node:fs";
@@ -50,7 +51,7 @@ export const createWhatsAppQrFixture = async ({ scenario = "qr", port = 0 } = {}
       }
       if (state.scenario === "whatsapp-loading") throw gatewayError("web login provider is not available", "INVALID_REQUEST");
       if (state.scenario === "failed") return { message: "Failed to start WhatsApp login: Error: getaddrinfo ENOTFOUND web.whatsapp.com" };
-      if (state.scenario === "already-linked" && !params.force) {
+      if ((state.scenario === "already-linked" || state.linked) && !params.force) {
         return { message: "WhatsApp is already linked (unknown). Say “relink” if you want a fresh QR." };
       }
       state.qrIndex = 0;
@@ -61,10 +62,15 @@ export const createWhatsAppQrFixture = async ({ scenario = "qr", port = 0 } = {}
     // Like the real plugin: a wait holds the login it started on. Every wait
     // already listening hears how that login ended; one that starts after it
     // is gone hears "no active login".
+    if (state.login && state.signal === "link-unheard") {
+      state.signal = null;
+      state.login = null;
+      state.linked = true;
+    }
     const login = state.login;
     if (!login) return { connected: false, message: "No active WhatsApp login in progress." };
     await new Promise((resolve) => setTimeout(resolve, kWaitPollMs));
-    const signal = state.login === login ? state.signal : null;
+    const signal = state.login === login && state.signal !== "link-unheard" ? state.signal : null;
     if (signal) state.signal = null;
     if (signal === "link" || signal === "expire") {
       login.ended = signal;

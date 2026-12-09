@@ -108,6 +108,9 @@ const expiryTick = () => intervals.find((entry) => entry.intervalMs === 1000);
 describe("frontend/useChannelLogin", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    // Drop answers an earlier test queued but never used.
+    api.runChannelAccountLogin.mockReset();
+    api.waitChannelAccountLogin.mockReset();
     globalThis.window = { addEventListener: vi.fn(), removeEventListener: vi.fn() };
     harness.reset();
     // Park the long-poll by default so a test only sees the answers it sets up.
@@ -233,13 +236,48 @@ describe("frontend/useChannelLogin", () => {
 
   it("expires the code when the gateway says so, and a plain refresh forces nothing", async () => {
     api.runChannelAccountLogin.mockResolvedValue({ state: "qr", qrDataUrl: kQr, expiresInMs: 180000 });
-    api.waitChannelAccountLogin.mockResolvedValueOnce({ state: "expired" });
+    api.waitChannelAccountLogin.mockResolvedValueOnce({ state: "expired", reason: "expired" });
     render().openLogin(kAccount);
     expect((await step()).login).toMatchObject({ phase: kLoginPhase.expired, qrDataUrl: "" });
+    expect(api.runChannelAccountLogin).toHaveBeenCalledTimes(1);
 
     render().loginActions.refresh();
     expect((await step()).login.phase).toBe(kLoginPhase.qr);
     expect(api.runChannelAccountLogin.mock.calls.every(([payload]) => payload.force === undefined)).toBe(true);
+  });
+
+  it("asks the gateway whether the scan went through when the pairing ended unheard, and reports it linked", async () => {
+    const check = deferred();
+    api.runChannelAccountLogin
+      .mockResolvedValueOnce({ state: "qr", qrDataUrl: kQr, expiresInMs: 180000 })
+      .mockReturnValueOnce(check.promise);
+    api.waitChannelAccountLogin.mockResolvedValueOnce({ state: "expired", reason: "no_active_login" });
+    render().openLogin(kAccount);
+    expect((await step()).login).toMatchObject({ phase: kLoginPhase.starting, reconciling: true, qrDataUrl: "" });
+
+    check.resolve({ state: "already_linked" });
+    expect((await step()).login.phase).toBe(kLoginPhase.linked);
+    expect(showToast).toHaveBeenCalledWith("WhatsApp linked", "success");
+    expect(props.loadChannelAccounts).toHaveBeenCalledTimes(1);
+    expect(api.runChannelAccountLogin).toHaveBeenCalledTimes(2);
+    expect(api.runChannelAccountLogin.mock.calls.every(([payload]) => payload.force === undefined)).toBe(true);
+  });
+
+  it("shows a new code when that check finds the account unlinked, and calls a second silent ending expired", async () => {
+    api.runChannelAccountLogin
+      .mockResolvedValueOnce({ state: "qr", qrDataUrl: kQr, expiresInMs: 180000 })
+      .mockResolvedValueOnce({ state: "qr", qrDataUrl: kQr2, expiresInMs: 180000 });
+    const second = deferred();
+    api.waitChannelAccountLogin
+      .mockResolvedValueOnce({ state: "expired", reason: "no_active_login" })
+      .mockReturnValueOnce(second.promise);
+    render().openLogin(kAccount);
+    await step();
+    expect((await step()).login).toMatchObject({ phase: kLoginPhase.qr, qrDataUrl: kQr2, reconciled: true });
+
+    second.resolve({ state: "expired", reason: "no_active_login" });
+    expect((await step()).login.phase).toBe(kLoginPhase.expired);
+    expect(api.runChannelAccountLogin).toHaveBeenCalledTimes(2);
   });
 
   it("keeps listening when the countdown reaches zero, so a last-second scan still links", async () => {

@@ -41,6 +41,13 @@ describe("frontend/channel login model", () => {
     expect(buildLoginView({ phase: kLoginPhase.qr, expiresAtMs: 200_000, nowMs: 199_999 }).showQr).toBe(true);
   });
 
+  it("says it is checking, not generating, while it finds out how an unheard pairing ended", () => {
+    const view = buildLoginView({ phase: kLoginPhase.starting, reconciling: true });
+    expect(view.stage).toEqual({ tone: "accent", busy: true, title: "Checking whether the code was scanned…" });
+    expect(view.primary).toBeUndefined();
+    expect(buildLoginView({ phase: kLoginPhase.starting }).stage.title).toBe("Generating QR code…");
+  });
+
   it("shows no countdown when the server does not know when the code expires", () => {
     expect(buildLoginView({ phase: kLoginPhase.qr, expiresAtMs: null, nowMs: 1 }).countdown).toBeNull();
   });

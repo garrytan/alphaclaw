@@ -80,6 +80,7 @@ describe("frontend/ChannelLoginModal", () => {
   it("takes the code and the scan steps off screen whenever there is nothing to scan", () => {
     const cases = [
       [{ phase: kLoginPhase.starting }, "Asking WhatsApp for a fresh code."],
+      [{ phase: kLoginPhase.starting, reconciling: true }, "Otherwise a new code appears."],
       [{ phase: kLoginPhase.waitingForGateway, error: { code: "gateway_restarting" } }, "Waiting for the gateway to restart…"],
       [{ phase: kLoginPhase.qr, qrDataUrl: kQr, expiresAtMs: 1 }, "Checking whether the code was scanned…"],
       [{ phase: kLoginPhase.expired, qrDataUrl: kQr }, "QR code expired"],
