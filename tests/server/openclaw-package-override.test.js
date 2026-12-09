@@ -1807,6 +1807,30 @@ describe("checkOpenclawPackageSetting (alphaclaw openclaw-package check)", () =>
     expect(check(codexOf({ extensions: ["./index.ts"], runtimeExtensions: ["./dist/index.js"] }, "dist/index.js"))).toMatchObject({ ok: true, plugin: { name: "@openclaw/codex" } });
     expectStockIntact(install);
   });
+
+  it("readVerifiedPackage streams to destPath with 0600 permissions and unlinks destPath on sha_mismatch", () => {
+    const install = makeInstall();
+    const pkg = makePackage({ files: { "dist/payload.txt": "x".repeat(200 * 1024) } });
+    const destOk = path.join(tmp("stream-dest-"), "verified.tgz");
+    const ok = override.readVerifiedPackage({
+      entry: { file: pkg.file, sha256: pkg.sha256 },
+      openclawDir: install.openclawDir,
+      destPath: destOk,
+    });
+    expect(ok).toEqual({ size: fs.statSync(pkg.file).size, sha256: pkg.sha256 });
+    expect(fs.statSync(destOk).mode & 0o777).toBe(0o600);
+    expect(fs.readFileSync(destOk).equals(fs.readFileSync(pkg.file))).toBe(true);
+
+    const destBad = path.join(tmp("stream-dest-bad-"), "bad.tgz");
+    expect(() =>
+      override.readVerifiedPackage({
+        entry: { file: pkg.file, sha256: "f".repeat(64) },
+        openclawDir: install.openclawDir,
+        destPath: destBad,
+      }),
+    ).toThrow(/expected .* file /i);
+    expect(fs.existsSync(destBad)).toBe(false);
+  });
 });
 
 describe("the launch, watchdog and notification paths", () => {
