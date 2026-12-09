@@ -9,6 +9,7 @@ const {
   parseRequiredPlugins,
   staticPreflight,
   parseListeningLine,
+  parseBlockedHookDiagnosticLine,
   judgeLoadedIds,
   judgePluginsList,
   findUnhealthyAllowlistedPlugins,
@@ -264,6 +265,7 @@ describe("judging what the running gateway loaded", () => {
       diagnostics: [
         { level: "info", pluginId: "guard-a", message: "loaded cleanly" },
         { level: "warn", pluginId: "guard-a", message: "minor deprecation notice" },
+        { level: "warn", pluginId: "guard-a", message: "hook x not blocked" },
         { level: "error", pluginId: "other-plugin", message: "unrelated failure" },
       ],
     };
@@ -271,6 +273,54 @@ describe("judging what the running gateway loaded", () => {
       verdict: "active",
       missing: [],
     });
+  });
+
+  it("parseBlockedHookDiagnosticLine parses OpenClaw 2026.12 gateway plugin log lines and feeds judgeLoadedIds / judgePluginsList", () => {
+    const promptLine =
+      '[plugins] typed hook "before_prompt_build" blocked by plugins.entries.guard-a.hooks.allowPromptModification=false (plugin=guard-a, source=/data/guard-a/index.js)';
+    const convoLine =
+      '[plugins] typed hook "message_received" blocked because non-bundled plugins need conversation access: declare contracts.conversationAccess ["read"] (plugin=Relay-Guard)';
+    expect(parseBlockedHookDiagnosticLine(promptLine)).toEqual({
+      pluginId: "guard-a",
+      hookName: "before_prompt_build",
+    });
+    expect(parseBlockedHookDiagnosticLine(convoLine)).toEqual({
+      pluginId: "relay-guard",
+      hookName: "message_received",
+    });
+    expect(parseBlockedHookDiagnosticLine("[plugins] hook x not blocked (plugin=guard-a)")).toBeNull();
+
+    expect(
+      judgeLoadedIds({
+        loadedIds: ["guard-a", "telegram"],
+        blockedHookIds: ["guard-a"],
+        list: list("guard-a"),
+      }),
+    ).toEqual({
+      verdict: "missing",
+      missing: [{ id: "guard-a", state: "hooks_blocked" }],
+    });
+
+    // Even when plugins.list omits live registry diagnostics (OpenClaw 2026.12.4 contract),
+    // passing blockedHookIds captured from gateway logs fails closed.
+    expect(
+      judgePluginsList({
+        body: { plugins: [{ id: "guard-a", state: "enabled", runtime: { state: "active" } }] },
+        blockedHookIds: ["guard-a"],
+        list: list("guard-a"),
+      }),
+    ).toEqual({
+      verdict: "missing",
+      missing: [{ id: "guard-a", state: "hooks_blocked" }],
+    });
+
+    expect(
+      findUnhealthyAllowlistedPlugins({
+        body: null,
+        cfg: { plugins: { allow: ["guard-a", "telegram"] } },
+        blockedHookIds: ["guard-a"],
+      }),
+    ).toEqual([{ id: "guard-a", state: "hooks_blocked" }]);
   });
 
   it("findUnhealthyAllowlistedPlugins reports allowlisted plugins in error or with blocked hooks", () => {

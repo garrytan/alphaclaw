@@ -523,5 +523,16 @@ describe("server/webhooks-db", () => {
     const listAfterReopen = currentWebhooksDb.getRequests("health-sync");
     expect(JSON.stringify(listAfterReopen)).not.toContain("private-body");
     expect(JSON.stringify(listAfterReopen)).not.toContain("legacy-secret-reply");
+
+    // Verify freed SQLite pages were wiped and vacuumed on disk (not recoverable via raw bytes).
+    closeWebhooksDb();
+    const rawMain = fs.readFileSync(currentDbPath);
+    expect(rawMain.includes(Buffer.from("private-body"))).toBe(false);
+    expect(rawMain.includes(Buffer.from("legacy-secret-reply"))).toBe(false);
+    if (fs.existsSync(`${currentDbPath}-wal`)) {
+      const rawWal = fs.readFileSync(`${currentDbPath}-wal`);
+      expect(rawWal.includes(Buffer.from("private-body"))).toBe(false);
+      expect(rawWal.includes(Buffer.from("legacy-secret-reply"))).toBe(false);
+    }
   });
 });

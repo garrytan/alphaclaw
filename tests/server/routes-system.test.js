@@ -1339,6 +1339,31 @@ describe("server/routes/system", () => {
     );
   });
 
+  it("reconciles gateway config and marks restart required when disabling OpenAI-compatible API", async () => {
+    const deps = createSystemDeps();
+    deps.ensureGatewayProxyConfig.mockReturnValue(true);
+    deps.restartRequiredState.getSnapshot.mockResolvedValueOnce({
+      restartRequired: true,
+      restartInProgress: false,
+      gatewayRunning: true,
+    });
+    const app = createApp(deps);
+
+    const res = await request(app)
+      .put("/api/alphaclaw/config/features/openai-compat-api")
+      .send({ enabled: false });
+
+    expect(res.status).toBe(200);
+    expect(res.body.gatewayConfigChanged).toBe(true);
+    expect(res.body.restartRequired).toBe(true);
+    expect(deps.ensureGatewayProxyConfig).toHaveBeenCalledWith(
+      "https://setup.example.com",
+    );
+    expect(deps.restartRequiredState.markRequired).toHaveBeenCalledWith(
+      "openai_compat_api_disabled",
+    );
+  });
+
   it("rejects non-boolean OpenAI-compatible API feature updates", async () => {
     const deps = createSystemDeps();
     const app = createApp(deps);
@@ -2460,7 +2485,7 @@ describe("server/routes/system", () => {
     expect(res.body).toEqual({ ok: false, error: "disk full" });
   });
 
-  it("disables the OpenAI-compatible API without touching gateway config", async () => {
+  it("disables the OpenAI-compatible API and reconciles gateway config when onboarded", async () => {
     const deps = createSystemDeps();
     deps.restartRequiredState = { markRequired: vi.fn() };
     const app = createApp(deps);
@@ -2477,7 +2502,10 @@ describe("server/routes/system", () => {
         restartRequired: false,
       }),
     );
-    expect(deps.ensureGatewayProxyConfig).not.toHaveBeenCalled();
+    expect(deps.ensureGatewayProxyConfig).toHaveBeenCalledWith(
+      "https://setup.example.com",
+    );
+    expect(deps.restartRequiredState.markRequired).not.toHaveBeenCalled();
   });
 
   it("rejects invalid release tags", async () => {

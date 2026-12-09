@@ -904,5 +904,70 @@ describe("hardening: the hold and the webhook gate under repeated failures and r
     expect(guard.getStatus().hold.missing).toEqual([{ id: "guard-a", state: "hooks_blocked" }]);
     expect(world.stops).toHaveLength(1);
   });
+
+  it("holds immediately on live boot-log blocked hooks and keeps hold if probe boot still logs blocked hooks", async () => {
+    const { guard, world } = setup({
+      raw: "guard-a",
+      probe: async () => ({ ok: true, line: kLoaded, blockedHookIds: ["guard-a"] }),
+    });
+    guard.start();
+    guard.onListening({ generation: 1, line: kLoaded, blockedHookIds: ["guard-a"] });
+    await flush();
+    expect(guard.isHeld()).toBe(true);
+    expect(guard.getStatus().hold).toMatchObject({
+      source: "after_start",
+      missing: [{ id: "guard-a", state: "hooks_blocked" }],
+    });
+    expect(world.stops).toHaveLength(1);
+
+    // Retry probe still logs blocked hook -> hold stays in place.
+    const retryBlocked = await guard.retry();
+    expect(retryBlocked).toMatchObject({ ok: false, reason: "probe_missing" });
+    expect(guard.isHeld()).toBe(true);
+
+    // Once probe succeeds without blocked hooks, hold clears and relaunches.
+    world.probe = async () => ({ ok: true, line: kLoaded, blockedHookIds: [] });
+    expect(await guard.retry()).toMatchObject({ ok: true });
+    expect(guard.isHeld()).toBe(false);
+    guard.stop();
+  });
+
+  it("emits deduplicated allowlist notices for service-failed and boot-log blocked hooks even when ALPHACLAW_REQUIRED_PLUGINS is unset", async () => {
+    const { guard, world } = setup({
+      raw: "",
+      cfg: { plugins: { allow: ["allow-a", "allow-b"] } },
+      pluginsList: async () => ({
+        plugins: [
+          { id: "allow-a", state: "enabled", runtime: { state: "active" } },
+          { id: "allow-b", state: "enabled", runtime: { state: "service-failed" } },
+        ],
+      }),
+    });
+    expect(guard.configured).toBe(false);
+    guard.start();
+
+    // Boot log blocked hook triggers immediate notice without holding or stopping the gateway.
+    guard.onListening({ generation: 1, line: kLoaded, blockedHookIds: ["allow-a"] });
+    await flush();
+    expect(guard.isHeld()).toBe(false);
+    expect(world.stops).toHaveLength(0);
+    expect(guard.getStatus().state).toBe("off");
+    expect(world.notices.filter((n) => n.message.includes("Allowlisted plugin issue detected"))).toHaveLength(1);
+    expect(world.notices[0].message).toContain("`allow-a` (`hooks_blocked`)");
+
+    // Scheduled plugins.list check surfaces allow-b service-failed too without entering a hold.
+    await world.advance(5000);
+    expect(guard.isHeld()).toBe(false);
+    expect(world.stops).toHaveLength(0);
+    const notices = world.notices.filter((n) => n.message.includes("Allowlisted plugin issue detected"));
+    expect(notices).toHaveLength(2);
+    expect(notices[1].message).toContain("`allow-a` (`hooks_blocked`)");
+    expect(notices[1].message).toContain("`allow-b` (`service-failed`)");
+
+    // Subsequent poll with the same issue set in the same generation does not duplicate.
+    await world.advance(60_000);
+    expect(world.notices.filter((n) => n.message.includes("Allowlisted plugin issue detected"))).toHaveLength(2);
+    guard.stop();
+  });
 });
 

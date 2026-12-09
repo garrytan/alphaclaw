@@ -83,6 +83,9 @@ describe("server/restart-required-state (reasons)", () => {
     expect(restartReasonLabelFor("openai_compat_api_enabled")).toBe(
       "OpenAI-compatible API toggled",
     );
+    expect(restartReasonLabelFor("openai_compat_api_disabled")).toBe(
+      "OpenAI-compatible API toggled",
+    );
   });
 
   it("persists reasons across store instances (round-trip)", async () => {

@@ -373,4 +373,36 @@ describe("relay service: brain archive (ALPH-68 PR3)", () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("logs concrete relay-guard failure state when live blocked hooks make relay-guard unhealthy", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-svc-guard-blocked-"));
+    const warnings = [];
+    const service = createRelayService({
+      env: {},
+      rootDir: root,
+      getSupervisor: () => ({ start: vi.fn(), getStatus: () => ({ status: "running", pid: 42, starts: 1 }) }),
+      fetchImpl: createEngineFetch(),
+      ensureBinary: async () => ({ downloaded: false }),
+      listAddresses: () => [],
+      createGatewayClient: () => ({
+        requestGateway: async () => ({
+          plugins: [{ id: "relay-guard", state: "enabled", runtime: { state: "active" } }],
+        }),
+        close: () => {},
+      }),
+      getBlockedHookIds: () => ["relay-guard"],
+      setTimer: () => ({ unref() {} }),
+      clearTimer: () => {},
+      logger: { log: () => {}, warn: (line) => warnings.push(line) },
+    });
+    try {
+      await service._internal.run();
+      const healthy = await service._internal.state.checkGuard();
+      expect(healthy).toBe(false);
+      expect(warnings.some((line) => line.includes("relay-guard (hooks_blocked)"))).toBe(true);
+    } finally {
+      service.stop();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
