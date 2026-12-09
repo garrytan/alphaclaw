@@ -10,6 +10,7 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
@@ -18,6 +19,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
+const tar = require("tar");
 const {
   kOpenclawPackagesEnvKey,
   kCodexPackageName,
@@ -28,7 +30,7 @@ const {
   kBootMigrationFileName,
   ensureVerifiedPreUpgradeConfig,
 } = require("../../lib/server/openclaw-boot-migration");
-const { readOpenclawConfig } = require("../../lib/server/openclaw-config");
+const { writeFileAtomic } = require("../../lib/server/utils/safe-file");
 const { timingSafeStringEqual } = require("../../lib/server/utils/timing-safe");
 const { compareVersionParts } = require("../../lib/server/helpers");
 
@@ -42,18 +44,148 @@ export const kExactVersionPattern = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/;
 export const kSha256Pattern = /^[0-9a-f]{64}$/i;
 
 const kHashChunkBytes = 1024 * 1024;
+const kMaxPackageBytes = 1024 * 1024 * 1024;
 const kSqliteBusyTimeoutMs = 2000;
+const kCliCheckTimeoutMs = 60 * 1000;
 const kIgnoredWorkspaceDirs = new Set([".git", "node_modules"]);
 const kTarballRoles = new Set(["core", "codex"]);
+const kForbiddenPathChars = /[,\r\n\0]/;
 
 const isPlainObject = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
 const sha256Text = (v) => crypto.createHash("sha256").update(String(v), "utf8").digest("hex");
 const sha256Buffer = (buf) => crypto.createHash("sha256").update(buf).digest("hex");
 const roundMs = (start) => Math.round((performance.now() - start) * 100) / 100;
+const compareCodeUnits = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const isPathInside = (candidate, parentDir) =>
   Boolean(candidate && parentDir) && (candidate === parentDir || candidate.startsWith(parentDir + path.sep));
 
-const hashFileStreamSync = (filePath, { noFollow = false } = {}) => {
+const expandHomePath = (rawPath) => {
+  if (typeof rawPath !== "string") return "";
+  const trimmed = rawPath.trim();
+  if (trimmed === "~") return os.homedir();
+  if (trimmed.startsWith("~/")) return path.join(os.homedir(), trimmed.slice(2));
+  return trimmed;
+};
+
+// Minimal JSON5-to-JSON normalizer (// and /* */ comments, trailing commas, unquoted keys)
+// so openclaw.json files edited with JSON5 syntax parse cleanly without falling back to null.
+export const parseOpenclawJson5 = (rawText) => {
+  const text = String(rawText ?? "");
+  try {
+    const parsed = JSON.parse(text);
+    return isPlainObject(parsed) ? { ok: true, value: parsed } : { ok: false, value: null };
+  } catch {}
+
+  // Pass 1: strip comments outside string literals
+  let stripped = "";
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      let str = '"';
+      i += 1;
+      while (i < text.length) {
+        const c = text[i];
+        if (c === "\\" && i + 1 < text.length) {
+          const next = text[i + 1];
+          if (quote === "'" && next === "'") str += "'";
+          else str += c + next;
+          i += 2;
+          continue;
+        }
+        if (c === quote) {
+          i += 1;
+          break;
+        }
+        if (quote === "'" && c === '"') str += '\\"';
+        else str += c;
+        i += 1;
+      }
+      str += '"';
+      stripped += str;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      i += 2;
+      while (i < text.length && text[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2);
+      if (end < 0) return { ok: false, value: null };
+      i = end + 2;
+      continue;
+    }
+    stripped += ch;
+    i += 1;
+  }
+
+  // Pass 2: quote unquoted object keys & drop trailing commas outside strings
+  let out = "";
+  let prevToken = "";
+  let idx = 0;
+  while (idx < stripped.length) {
+    const ch = stripped[idx];
+    if (ch === '"') {
+      let j = idx + 1;
+      while (j < stripped.length) {
+        if (stripped[j] === "\\") { j += 2; continue; }
+        if (stripped[j] === '"') { j += 1; break; }
+        j += 1;
+      }
+      out += stripped.slice(idx, j);
+      prevToken = '"';
+      idx = j;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      out += ch;
+      idx += 1;
+      continue;
+    }
+    if (ch === ",") {
+      let k = idx + 1;
+      while (k < stripped.length && /\s/.test(stripped[k])) k += 1;
+      if (stripped[k] === "}" || stripped[k] === "]") {
+        idx += 1;
+        continue;
+      }
+      out += ch;
+      prevToken = ",";
+      idx += 1;
+      continue;
+    }
+    if ((prevToken === "{" || prevToken === ",") && /[A-Za-z_$]/.test(ch)) {
+      let j = idx + 1;
+      while (j < stripped.length && /[A-Za-z0-9_$]/.test(stripped[j])) j += 1;
+      let k = j;
+      while (k < stripped.length && /\s/.test(stripped[k])) k += 1;
+      const ident = stripped.slice(idx, j);
+      if (stripped[k] === ":") {
+        out += JSON.stringify(ident);
+        prevToken = '"';
+      } else {
+        out += ident;
+        prevToken = "v";
+      }
+      idx = j;
+      continue;
+    }
+    out += ch;
+    prevToken = ch;
+    idx += 1;
+  }
+
+  try {
+    const parsed = JSON.parse(out);
+    return isPlainObject(parsed) ? { ok: true, value: parsed } : { ok: false, value: null };
+  } catch {
+    return { ok: false, value: null };
+  }
+};
+
+const hashFileStreamSync = (filePath, { noFollow = false, maxBytes = Infinity } = {}) => {
   const flags = fs.constants.O_RDONLY | (noFollow && fs.constants.O_NOFOLLOW ? fs.constants.O_NOFOLLOW : 0);
   const fd = fs.openSync(filePath, flags);
   try {
@@ -63,14 +195,24 @@ const hashFileStreamSync = (filePath, { noFollow = false } = {}) => {
       err.code = "NOT_REGULAR_FILE";
       throw err;
     }
+    if (stat.size > maxBytes) {
+      const err = new Error("too_large");
+      err.code = "TOO_LARGE";
+      throw err;
+    }
     const hash = crypto.createHash("sha256");
     const chunk = Buffer.allocUnsafe(Math.min(kHashChunkBytes, Math.max(stat.size, 1)));
     let bytes = 0;
     while (true) {
       const n = fs.readSync(fd, chunk, 0, chunk.length, null);
       if (n <= 0) break;
-      hash.update(chunk.subarray(0, n));
       bytes += n;
+      if (bytes > maxBytes) {
+        const err = new Error("too_large");
+        err.code = "TOO_LARGE";
+        throw err;
+      }
+      hash.update(chunk.subarray(0, n));
     }
     return { sha256: hash.digest("hex"), bytes, stat };
   } finally {
@@ -82,7 +224,7 @@ const canonicalizeJson = (value) => {
   if (Array.isArray(value)) return value.map(canonicalizeJson);
   if (!isPlainObject(value)) return value;
   const sorted = {};
-  for (const key of Object.keys(value).sort()) {
+  for (const key of Object.keys(value).sort(compareCodeUnits)) {
     if (value[key] !== undefined) sorted[key] = canonicalizeJson(value[key]);
   }
   return sorted;
@@ -128,8 +270,13 @@ const normalizeTarballList = (raw, fieldName, errors) => {
     seenRoles.add(role);
 
     const filePath = typeof item.path === "string" ? item.path.trim() : "";
-    if (!filePath || !path.isAbsolute(filePath)) {
-      errors.push(`${label}.path must be an absolute path`);
+    if (
+      !filePath ||
+      !path.isAbsolute(filePath) ||
+      kForbiddenPathChars.test(filePath) ||
+      path.posix.normalize(filePath) !== filePath
+    ) {
+      errors.push(`${label}.path must be a normalized absolute path without commas or newlines`);
       continue;
     }
     const sha = typeof item.sha256 === "string" ? item.sha256.trim().toLowerCase() : "";
@@ -143,7 +290,7 @@ const normalizeTarballList = (raw, fieldName, errors) => {
   if (seenRoles.has("codex") && !seenRoles.has("core")) {
     errors.push(`${fieldName} includes "codex" without a matching "core" openclaw tarball`);
   }
-  return normalized.sort((a, b) => a.role.localeCompare(b.role));
+  return normalized.sort((a, b) => compareCodeUnits(a.role, b.role));
 };
 
 const validateExpectedSchemas = (raw, errors) => {
@@ -199,19 +346,25 @@ export const validateTuple = (rawTuple) => {
     }
     return val;
   };
+  const optionalSha256 = (field) => {
+    if (rawTuple[field] == null) return null;
+    const val = typeof rawTuple[field] === "string" ? rawTuple[field].trim().toLowerCase() : "";
+    if (!kSha256Pattern.test(val)) {
+      errors.push(`${field} must be a 64-character hex digest when provided`);
+      return null;
+    }
+    return val;
+  };
 
   const installDir = optionalAbsPath("installDir") || kDefaultRepoRoot;
-  const managedDir = optionalAbsPath("managedDir") || (stateDir ? path.join(path.dirname(stateDir), ".alphaclaw") : null);
+  // Matches AlphaClaw's kOpenclawManagedDir = path.join(OPENCLAW_DIR, ".alphaclaw")
+  const managedDir = optionalAbsPath("managedDir") || (stateDir ? path.join(stateDir, ".alphaclaw") : null);
   const stagingParentDir = optionalAbsPath("stagingParentDir");
   const workspaceDir = optionalAbsPath("workspaceDir");
   const compareWorkspaceDir = optionalAbsPath("compareWorkspaceDir");
-
-  let expectedWorkspaceSha256 = null;
-  if (rawTuple.expectedWorkspaceSha256 != null) {
-    const val = typeof rawTuple.expectedWorkspaceSha256 === "string" ? rawTuple.expectedWorkspaceSha256.trim().toLowerCase() : "";
-    if (!kSha256Pattern.test(val)) errors.push("expectedWorkspaceSha256 must be a 64-character hex digest when provided");
-    else expectedWorkspaceSha256 = val;
-  }
+  const rollbackBackupPath = optionalAbsPath("rollbackBackupPath");
+  const rollbackBackupSha256 = optionalSha256("rollbackBackupSha256");
+  const expectedWorkspaceSha256 = optionalSha256("expectedWorkspaceSha256");
 
   if (errors.length > 0) return { ok: false, errors, tuple: null, tupleSha256: null };
 
@@ -227,9 +380,12 @@ export const validateTuple = (rawTuple) => {
     stagingParentDir,
     workspaceDir,
     compareWorkspaceDir,
+    rollbackBackupPath,
+    rollbackBackupSha256,
     expectedWorkspaceSha256,
     expectedSchemas,
     requireExistingSnapshot: Boolean(rawTuple.requireExistingSnapshot),
+    requireRollbackBackup: Boolean(rawTuple.requireRollbackBackup),
     allowEmptyWorkspace: Boolean(rawTuple.allowEmptyWorkspace),
   };
   return { ok: true, errors: [], tuple, tupleSha256: sha256Text(JSON.stringify(canonicalizeJson(tuple))) };
@@ -269,11 +425,14 @@ export const verifyTarballsSha256 = ({ priorPin, targetPin, priorTarballs, targe
       return { ...base, ok: false, reason: "inside_state_dir" };
     }
     try {
-      const { sha256: actualSha256, bytes } = hashFileStreamSync(entry.path, { noFollow: true });
+      const { sha256: actualSha256, bytes, stat } = hashFileStreamSync(entry.path, { noFollow: true, maxBytes: kMaxPackageBytes });
+      if ((stat.mode & 0o022) !== 0) return { ...base, ok: false, reason: "unsafe_mode" };
       const matched = timingSafeStringEqual(actualSha256, entry.sha256);
       return { ...base, ok: matched, bytes, actualSha256, ...(matched ? {} : { reason: "sha256_mismatch" }) };
     } catch (error) {
-      return { ...base, ok: false, reason: error?.code === "NOT_REGULAR_FILE" ? "not_regular_file" : "read_failed" };
+      const code = error?.code;
+      const reason = code === "NOT_REGULAR_FILE" ? "not_regular_file" : code === "TOO_LARGE" ? "too_large" : "read_failed";
+      return { ...base, ok: false, reason };
     }
   });
 
@@ -285,27 +444,58 @@ export const verifyTarballsSha256 = ({ priorPin, targetPin, priorTarballs, targe
   };
 };
 
-const runSinglePackageCheck = ({ pin, tarballs, installDir, stateDir, mock, useCli, alphaclawBin, runners, sideEntries }) => {
+const readTarballSchemaVersions = (tarballPath) => {
+  let scratch = null;
+  try {
+    scratch = fs.mkdtempSync(path.join(os.tmpdir(), "alphaclaw-rehearse-schema-"));
+    tar.extract({
+      sync: true,
+      file: tarballPath,
+      cwd: scratch,
+      filter: (entryPath) => entryPath === "package/package.json" || entryPath === "./package/package.json",
+    });
+    const pkgPath = path.join(scratch, "package", "package.json");
+    if (!fs.existsSync(pkgPath)) return null;
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+    const sv = pkg?.openclaw?.schemaVersions;
+    if (!isPlainObject(sv)) return null;
+    const out = {};
+    if (Number.isInteger(sv.state)) out.state = sv.state;
+    if (Number.isInteger(sv.agent)) out.agent = sv.agent;
+    return Object.keys(out).length ? out : null;
+  } catch {
+    return null;
+  } finally {
+    if (scratch) fs.rmSync(scratch, { recursive: true, force: true });
+  }
+};
+
+const readInstalledStockSchemaVersions = (installDir, pin) => {
+  try {
+    const pkgPath = path.join(installDir, "node_modules", "openclaw", "package.json");
+    if (!fs.existsSync(pkgPath)) return null;
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+    if (pkg?.version !== pin) return null;
+    const sv = pkg?.openclaw?.schemaVersions;
+    if (!isPlainObject(sv)) return null;
+    const out = {};
+    if (Number.isInteger(sv.state)) out.state = sv.state;
+    if (Number.isInteger(sv.agent)) out.agent = sv.agent;
+    return Object.keys(out).length ? out : null;
+  } catch {
+    return null;
+  }
+};
+
+const runSinglePackageCheck = ({ pin, tarballs, installDir, stateDir, mock, useCli, alphaclawBin, sideEntries }) => {
   const envValue = buildPackagesEnvValue(pin, tarballs);
   const envSha256 = envValue ? sha256Text(envValue) : null;
-
-  if (typeof runners?.openclawPackageCheck === "function") {
-    const res = runners.openclawPackageCheck({ pin, installDir, openclawDir: stateDir, tarballs, envValue });
-    return {
-      ok: Boolean(res?.ok),
-      set: Boolean(tarballs.length),
-      pin,
-      mode: "custom-runner",
-      envSha256,
-      ...(res?.reason ? { reason: String(res.reason) } : {}),
-      ...(Array.isArray(res?.notChecked) ? { notChecked: res.notChecked } : {}),
-    };
-  }
+  const coreEntry = tarballs.find((t) => t.role === "core") || null;
 
   if (mock) {
-    if (!envValue) return { ok: true, set: false, pin, mode: "mock", envSha256: null };
+    if (!envValue) return { ok: true, set: false, pin, mode: "mock", envSha256: null, declaredSchemaVersions: null };
     const parsed = parseOpenclawPackagesSetting(envValue);
-    const shaAllOk = sideEntries.every((e) => e.ok);
+    const shaAllOk = sideEntries.length === tarballs.length && sideEntries.every((e) => e.ok);
     const ok = parsed.set && parsed.errors.length === 0 && shaAllOk;
     return {
       ok,
@@ -313,27 +503,45 @@ const runSinglePackageCheck = ({ pin, tarballs, installDir, stateDir, mock, useC
       pin,
       mode: "mock",
       envSha256,
+      declaredSchemaVersions: null,
       ...(!ok ? { reason: parsed.errors.length ? "invalid_setting" : "tarball_verification_failed" } : {}),
     };
   }
 
   if (useCli) {
+    if (path.basename(stateDir) !== ".openclaw" || path.resolve(installDir) !== path.resolve(kDefaultRepoRoot)) {
+      return {
+        ok: false,
+        set: Boolean(envValue),
+        pin,
+        mode: "cli",
+        envSha256,
+        declaredSchemaVersions: null,
+        reason: "cli_incompatible_roots",
+      };
+    }
     const childEnv = { ...process.env };
+    delete childEnv.PORT;
     if (envValue) childEnv[kOpenclawPackagesEnvKey] = envValue;
     else delete childEnv[kOpenclawPackagesEnvKey];
     try {
       const stdout = execFileSync(
         process.execPath,
         [alphaclawBin, "--root-dir", path.dirname(stateDir), "openclaw-package", "check", "--pin", pin, "--json"],
-        { encoding: "utf8", env: childEnv, stdio: ["ignore", "pipe", "pipe"] },
+        { encoding: "utf8", env: childEnv, timeout: kCliCheckTimeoutMs, stdio: ["ignore", "pipe", "pipe"] },
       );
       const parsed = JSON.parse(stdout);
+      const ok = Boolean(parsed.ok);
+      const declaredSchemaVersions = ok
+        ? (coreEntry ? readTarballSchemaVersions(coreEntry.path) : readInstalledStockSchemaVersions(installDir, pin))
+        : null;
       return {
-        ok: Boolean(parsed.ok),
+        ok,
         set: Boolean(parsed.set),
         pin,
         mode: "cli",
         envSha256,
+        declaredSchemaVersions,
         ...(parsed.reason ? { reason: parsed.reason } : {}),
         ...(Array.isArray(parsed.notChecked) ? { notChecked: parsed.notChecked } : {}),
       };
@@ -344,24 +552,37 @@ const runSinglePackageCheck = ({ pin, tarballs, installDir, stateDir, mock, useC
           parsed = JSON.parse(String(error.stdout));
         } catch {}
       }
-      return { ok: false, set: Boolean(envValue), pin, mode: "cli", envSha256, reason: parsed?.reason || "cli_check_failed" };
+      return {
+        ok: false,
+        set: Boolean(envValue),
+        pin,
+        mode: "cli",
+        envSha256,
+        declaredSchemaVersions: null,
+        reason: parsed?.reason || "cli_check_failed",
+      };
     }
   }
 
   const syntheticEnv = envValue ? { [kOpenclawPackagesEnvKey]: envValue } : {};
   const result = checkOpenclawPackageSetting({ installDir, openclawDir: stateDir, env: syntheticEnv, pin });
+  const ok = Boolean(result.ok);
+  const declaredSchemaVersions = ok
+    ? (coreEntry ? readTarballSchemaVersions(coreEntry.path) : readInstalledStockSchemaVersions(installDir, pin))
+    : null;
   return {
-    ok: Boolean(result.ok),
+    ok,
     set: Boolean(result.set),
     pin,
     mode: "in-process",
     envSha256,
+    declaredSchemaVersions,
     ...(result.reason ? { reason: result.reason } : {}),
     ...(Array.isArray(result.notChecked) ? { notChecked: result.notChecked } : {}),
   };
 };
 
-export const checkOpenclawPackages = ({ tuple, mock = false, useCli = false, alphaclawBin = kDefaultAlphaclawBin, runners = null, tarballCheck = null }) => {
+export const checkOpenclawPackages = ({ tuple, mock = false, useCli = false, alphaclawBin = kDefaultAlphaclawBin, tarballCheck = null }) => {
   const entries = tarballCheck?.entries || [];
   const prior = runSinglePackageCheck({
     pin: tuple.priorPin,
@@ -371,7 +592,6 @@ export const checkOpenclawPackages = ({ tuple, mock = false, useCli = false, alp
     mock,
     useCli,
     alphaclawBin,
-    runners,
     sideEntries: entries.filter((e) => e.side === "prior"),
   });
   const target = runSinglePackageCheck({
@@ -382,15 +602,24 @@ export const checkOpenclawPackages = ({ tuple, mock = false, useCli = false, alp
     mock,
     useCli,
     alphaclawBin,
-    runners,
     sideEntries: entries.filter((e) => e.side === "target"),
   });
   return { ok: prior.ok && target.ok, prior, target };
 };
 
 const inspectSqliteReadOnly = (dbPath, role, extra = {}) => {
-  if (!fs.existsSync(dbPath)) {
-    return { ...extra, role, exists: false, userVersion: null, quickCheckOk: false, ok: false, errorCode: "missing" };
+  try {
+    fs.lstatSync(dbPath);
+  } catch (error) {
+    return {
+      ...extra,
+      role,
+      exists: false,
+      userVersion: null,
+      quickCheckOk: false,
+      ok: false,
+      errorCode: error?.code === "ENOENT" ? "missing" : "stat_failed",
+    };
   }
   let db = null;
   try {
@@ -398,7 +627,10 @@ const inspectSqliteReadOnly = (dbPath, role, extra = {}) => {
     db.exec(`PRAGMA busy_timeout = ${kSqliteBusyTimeoutMs}; PRAGMA query_only = ON;`);
     const uvRow = db.prepare("PRAGMA user_version").get();
     const rawVersion = uvRow ? Object.values(uvRow)[0] : null;
-    const userVersion = Number.isInteger(Number(rawVersion)) ? Number(rawVersion) : null;
+    const userVersion =
+      rawVersion !== null && rawVersion !== undefined && rawVersion !== "" && Number.isInteger(Number(rawVersion))
+        ? Number(rawVersion)
+        : null;
     const qcRows = db.prepare("PRAGMA quick_check").all();
     const quickCheckOk = Array.isArray(qcRows) && qcRows.length === 1 && Object.values(qcRows[0] || {})[0] === "ok";
     const ok = quickCheckOk && userVersion !== null && userVersion >= 0;
@@ -415,28 +647,116 @@ const inspectSqliteReadOnly = (dbPath, role, extra = {}) => {
   }
 };
 
-export const checkSqliteIntegrity = ({ stateDir, expectedSchemas = null, mode }) => {
-  const stateDb = inspectSqliteReadOnly(path.join(stateDir, "state", "openclaw.sqlite"), "state", { relativePath: "state/openclaw.sqlite" });
+const readConfiguredAgentIds = (parsedConfig) => {
+  const ids = new Set();
+  if (!isPlainObject(parsedConfig?.agents)) return ids;
+  if (isPlainObject(parsedConfig.agents.entries)) {
+    for (const id of Object.keys(parsedConfig.agents.entries)) {
+      if (id && id !== "__proto__" && id !== "constructor" && id !== "prototype") ids.add(id);
+    }
+  }
+  if (Array.isArray(parsedConfig.agents.list)) {
+    for (const entry of parsedConfig.agents.list) {
+      if (typeof entry?.id === "string" && entry.id.trim()) ids.add(entry.id.trim());
+    }
+  }
+  return ids;
+};
+
+export const checkSqliteIntegrity = ({
+  stateDir,
+  expectedSchemas = null,
+  targetDeclaredSchemas = null,
+  parsedConfig = null,
+  mode,
+}) => {
+  const stateDb = inspectSqliteReadOnly(path.join(stateDir, "state", "openclaw.sqlite"), "state", {
+    relativePath: "state/openclaw.sqlite",
+  });
+
   const agentDbs = [];
+  const schemaErrors = [];
   const agentsRoot = path.join(stateDir, "agents");
-  if (fs.existsSync(agentsRoot)) {
-    let dirEntries = [];
+  const discoveredAgentIds = new Set();
+
+  let agentsRootExists = false;
+  try {
+    fs.lstatSync(agentsRoot);
+    agentsRootExists = true;
+  } catch (error) {
+    if (error?.code !== "ENOENT") schemaErrors.push("agents_dir_unreadable");
+  }
+
+  if (agentsRootExists) {
+    let names = null;
     try {
-      dirEntries = fs.readdirSync(agentsRoot, { withFileTypes: true });
-    } catch {}
-    for (const agentId of dirEntries.filter((e) => e.isDirectory()).map((e) => e.name).sort((a, b) => a.localeCompare(b))) {
-      const candidate = path.join(agentsRoot, agentId, "agent", "openclaw-agent.sqlite");
-      if (fs.existsSync(candidate)) {
-        agentDbs.push(inspectSqliteReadOnly(candidate, "agent", { agentId, relativePath: `agents/${agentId}/agent/openclaw-agent.sqlite` }));
+      names = fs.readdirSync(agentsRoot).sort(compareCodeUnits);
+    } catch {
+      schemaErrors.push("agents_dir_unreadable");
+    }
+    if (names) {
+      for (const agentId of names) {
+        const agentDir = path.join(agentsRoot, agentId);
+        let st;
+        try {
+          st = fs.statSync(agentDir);
+        } catch {
+          schemaErrors.push(`agent_dir_unreadable:${agentId}`);
+          continue;
+        }
+        if (!st.isDirectory()) continue;
+        discoveredAgentIds.add(agentId);
+        const agentSubdir = path.join(agentDir, "agent");
+        const candidate = path.join(agentSubdir, "openclaw-agent.sqlite");
+        let candidateExists = false;
+        try {
+          fs.lstatSync(candidate);
+          candidateExists = true;
+        } catch (error) {
+          if (error?.code !== "ENOENT") {
+            agentDbs.push({ agentId, role: "agent", relativePath: `agents/${agentId}/agent/openclaw-agent.sqlite`, exists: false, userVersion: null, quickCheckOk: false, ok: false, errorCode: "stat_failed" });
+            continue;
+          }
+          // If agents/<id>/agent directory exists without its sqlite file, fail closed
+          if (fs.existsSync(agentSubdir)) {
+            agentDbs.push({ agentId, role: "agent", relativePath: `agents/${agentId}/agent/openclaw-agent.sqlite`, exists: false, userVersion: null, quickCheckOk: false, ok: false, errorCode: "missing" });
+          }
+          continue;
+        }
+        if (candidateExists) {
+          agentDbs.push(
+            inspectSqliteReadOnly(candidate, "agent", {
+              agentId,
+              relativePath: `agents/${agentId}/agent/openclaw-agent.sqlite`,
+            }),
+          );
+        }
       }
     }
   }
 
-  const schemaErrors = [];
+  // Reconcile against configured agents in openclaw.json when agents/ exists
+  if (agentsRootExists) {
+    for (const configuredId of [...readConfiguredAgentIds(parsedConfig)].sort(compareCodeUnits)) {
+      if (!discoveredAgentIds.has(configuredId)) {
+        agentDbs.push({
+          agentId: configuredId,
+          role: "agent",
+          relativePath: `agents/${configuredId}/agent/openclaw-agent.sqlite`,
+          exists: false,
+          userVersion: null,
+          quickCheckOk: false,
+          ok: false,
+          errorCode: "configured_agent_db_missing",
+        });
+      }
+    }
+  }
+
   const priorState = expectedSchemas?.prior?.state;
   const priorAgent = expectedSchemas?.prior?.agent;
-  const targetState = expectedSchemas?.target?.state;
-  const targetAgent = expectedSchemas?.target?.agent;
+  const targetState = expectedSchemas?.target?.state ?? targetDeclaredSchemas?.state ?? null;
+  const targetAgent = expectedSchemas?.target?.agent ?? targetDeclaredSchemas?.agent ?? null;
 
   if (priorState != null && stateDb.userVersion !== priorState) {
     schemaErrors.push(`state_user_version_mismatch:expected=${priorState},actual=${stateDb.userVersion}`);
@@ -444,16 +764,36 @@ export const checkSqliteIntegrity = ({ stateDir, expectedSchemas = null, mode })
   if (priorAgent != null) {
     if (agentDbs.length === 0) schemaErrors.push("no_agent_databases_found");
     for (const db of agentDbs) {
-      if (db.userVersion !== priorAgent) schemaErrors.push(`agent_user_version_mismatch:${db.agentId}:expected=${priorAgent},actual=${db.userVersion}`);
+      if (db.userVersion !== priorAgent) {
+        schemaErrors.push(`agent_user_version_mismatch:${db.agentId}:expected=${priorAgent},actual=${db.userVersion}`);
+      }
     }
   }
-  if (priorState != null && targetState != null && targetState < priorState) schemaErrors.push("target_state_schema_below_prior");
-  if (priorAgent != null && targetAgent != null && targetAgent < priorAgent) schemaErrors.push("target_agent_schema_below_prior");
+
+  // Compare target schemas against declared prior OR live on-disk user_version
+  const effectivePriorState = priorState ?? stateDb.userVersion;
+  const effectiveAgentVersions = priorAgent != null
+    ? [priorAgent]
+    : agentDbs.map((db) => db.userVersion).filter((v) => v != null);
+
+  if (targetState != null && effectivePriorState != null && targetState < effectivePriorState) {
+    schemaErrors.push("target_state_schema_below_prior");
+  }
+  if (targetAgent != null && effectiveAgentVersions.some((v) => targetAgent < v)) {
+    schemaErrors.push("target_agent_schema_below_prior");
+  }
 
   const schemaAdvances =
-    (priorState != null && targetState != null && targetState > priorState) ||
-    (priorAgent != null && targetAgent != null && targetAgent > priorAgent);
-  if (mode === "schema-neutral" && schemaAdvances) schemaErrors.push("schema_advance_in_schema_neutral_mode");
+    (targetState != null && effectivePriorState != null && targetState > effectivePriorState) ||
+    (targetAgent != null && effectiveAgentVersions.some((v) => targetAgent > v));
+
+  if (mode === "schema-neutral") {
+    if (targetState == null || (effectiveAgentVersions.length > 0 && targetAgent == null)) {
+      schemaErrors.push("schema_neutral_target_schema_unknown");
+    } else if (schemaAdvances) {
+      schemaErrors.push("schema_advance_in_schema_neutral_mode");
+    }
+  }
 
   const allQuickCheckOk = stateDb.quickCheckOk && agentDbs.every((db) => db.quickCheckOk);
   const allUserVersionsValid = stateDb.ok && agentDbs.every((db) => db.ok) && schemaErrors.length === 0;
@@ -461,6 +801,7 @@ export const checkSqliteIntegrity = ({ stateDir, expectedSchemas = null, mode })
     ok: allQuickCheckOk && allUserVersionsValid,
     stateDb,
     agentDbs,
+    targetSchemaEvidence: { state: targetState, agent: targetAgent, source: expectedSchemas?.target ? "tuple" : targetDeclaredSchemas ? "package" : "none" },
     allQuickCheckOk,
     allUserVersionsValid,
     oneWayRollbackRequiresSnapshot: mode === "one-way",
@@ -474,7 +815,7 @@ const isTargetOrAncestorWritable = (dirPath) => {
   while (true) {
     if (fs.existsSync(current)) {
       try {
-        fs.accessSync(current, fs.constants.W_OK);
+        fs.accessSync(current, fs.constants.W_OK | fs.constants.X_OK);
         return true;
       } catch {
         return false;
@@ -501,6 +842,7 @@ export const checkPreUpgradeConfigSnapshot = ({
   let liveConfigSha256 = null;
   let liveLastTouchedVersion = null;
   let completedForVersion = null;
+  let parsedLiveConfig = null;
 
   const fail = (status, reason) => ({
     ok: false,
@@ -510,6 +852,7 @@ export const checkPreUpgradeConfigSnapshot = ({
     liveLastTouchedVersion,
     completedForVersion,
     snapshotPath,
+    parsedLiveConfig,
   });
 
   if (!fs.existsSync(configPath)) return fail("missing_live_config", "openclaw.json does not exist in stateDir");
@@ -522,9 +865,13 @@ export const checkPreUpgradeConfigSnapshot = ({
   if (!liveBytes.length) return fail("live_config_empty", "openclaw.json is empty");
 
   liveConfigSha256 = sha256Buffer(liveBytes);
-  const parsedLive = readOpenclawConfig({ openclawDir: stateDir, fallback: null });
+  const parsedRes = parseOpenclawJson5(liveBytes.toString("utf8"));
+  if (!parsedRes.ok) return fail("live_config_unparseable", "openclaw.json is not valid JSON/JSON5");
+  parsedLiveConfig = parsedRes.value;
   liveLastTouchedVersion =
-    typeof parsedLive?.meta?.lastTouchedVersion === "string" ? parsedLive.meta.lastTouchedVersion.trim() : null;
+    typeof parsedLiveConfig?.meta?.lastTouchedVersion === "string"
+      ? parsedLiveConfig.meta.lastTouchedVersion.trim()
+      : null;
 
   if (!dryRun && ensureSnapshot) {
     const ensured = ensureVerifiedPreUpgradeConfig({
@@ -533,7 +880,12 @@ export const checkPreUpgradeConfigSnapshot = ({
       installedVersion: targetPin,
       logger: { log() {}, warn() {} },
     });
-    if (!ensured.ok) return fail("ensure_snapshot_failed", ensured.reason || "snapshot_unverified");
+    if (!ensured.ok || ensured.status !== "kept") {
+      return fail(
+        "ensure_snapshot_failed",
+        ensured.reason || (ensured.status ? `snapshot_${ensured.status}` : "snapshot_unverified"),
+      );
+    }
   }
 
   let record = {};
@@ -552,28 +904,42 @@ export const checkPreUpgradeConfigSnapshot = ({
       ? record.completedForVersion.trim()
       : null;
   const kept = isPlainObject(record.preUpgradeConfig) ? record.preUpgradeConfig : null;
-  const snapshotExists = fs.existsSync(snapshotPath);
+
+  // Use lstatSync (not existsSync) so dangling symlinks are caught and rejected.
+  let snapshotLstat = null;
+  let snapshotEntryPresent = false;
+  try {
+    snapshotLstat = fs.lstatSync(snapshotPath);
+    snapshotEntryPresent = true;
+  } catch (error) {
+    if (error?.code !== "ENOENT") return fail("snapshot_invalid", "snapshot_stat_failed");
+  }
   const receiptTargetsPin = kept?.toVersion === targetPin || kept?.path === snapshotPath;
 
-  if (snapshotExists || receiptTargetsPin) {
-    if (!kept || !snapshotExists) return fail("snapshot_invalid", snapshotExists ? "receipt_missing" : "snapshot_file_missing");
-    let lst;
-    try {
-      lst = fs.lstatSync(snapshotPath);
-    } catch {
-      return fail("snapshot_invalid", "snapshot_stat_failed");
+  if (snapshotEntryPresent || receiptTargetsPin) {
+    if (snapshotEntryPresent && (snapshotLstat.isSymbolicLink() || !snapshotLstat.isFile())) {
+      return fail("snapshot_invalid", "symlink_rejected");
     }
-    if (lst.isSymbolicLink() || !lst.isFile()) return fail("snapshot_invalid", "symlink_rejected");
-    if ((lst.mode & 0o077) !== 0) return fail("snapshot_invalid", "mode_unsafe");
+    if (!kept || !snapshotEntryPresent) {
+      return fail("snapshot_invalid", snapshotEntryPresent ? "receipt_missing" : "snapshot_file_missing");
+    }
+    if ((snapshotLstat.mode & 0o077) !== 0) return fail("snapshot_invalid", "mode_unsafe");
     if (kept.path !== snapshotPath) return fail("snapshot_invalid", "path_mismatch");
     if (kept.toVersion && kept.toVersion !== targetPin) return fail("snapshot_invalid", "version_mismatch");
     if (kept.fromVersion && priorPin && kept.fromVersion !== priorPin) return fail("snapshot_invalid", "from_version_mismatch");
-    if (typeof record.at === "number" && typeof kept.at === "number" && kept.at < record.at) return fail("snapshot_invalid", "snapshot_stale");
+    if (typeof record.at === "number" && typeof kept.at === "number" && kept.at < record.at) {
+      return fail("snapshot_invalid", "snapshot_stale");
+    }
 
-    const snapBytes = fs.readFileSync(snapshotPath);
-    const snapSha = sha256Buffer(snapBytes);
+    let snapHash;
+    try {
+      snapHash = hashFileStreamSync(snapshotPath, { noFollow: true });
+    } catch (error) {
+      return fail("snapshot_invalid", error?.code === "NOT_REGULAR_FILE" ? "symlink_rejected" : "snapshot_read_failed");
+    }
+    if ((snapHash.stat.mode & 0o077) !== 0) return fail("snapshot_invalid", "mode_unsafe");
     const receiptSha = typeof kept.sha256 === "string" ? kept.sha256.toLowerCase() : "";
-    if (!snapBytes.length || !kSha256Pattern.test(receiptSha) || !timingSafeStringEqual(snapSha, receiptSha)) {
+    if (!snapHash.bytes || !kSha256Pattern.test(receiptSha) || !timingSafeStringEqual(snapHash.sha256, receiptSha)) {
       return fail("snapshot_invalid", "sha256_mismatch");
     }
     return {
@@ -583,8 +949,9 @@ export const checkPreUpgradeConfigSnapshot = ({
       liveLastTouchedVersion,
       completedForVersion,
       snapshotPath,
-      snapshotSha256: snapSha,
-      snapshotBytes: snapBytes.length,
+      snapshotSha256: snapHash.sha256,
+      snapshotBytes: snapHash.bytes,
+      parsedLiveConfig,
     };
   }
 
@@ -601,7 +968,80 @@ export const checkPreUpgradeConfigSnapshot = ({
     liveLastTouchedVersion,
     completedForVersion,
     snapshotPath,
+    parsedLiveConfig,
   };
+};
+
+export const checkRollbackBackup = ({ rollbackBackupPath = null, rollbackBackupSha256 = null, requireRollbackBackup = false, stateDir }) => {
+  if (!rollbackBackupPath) {
+    if (requireRollbackBackup) {
+      return { ok: false, verified: false, status: "missing_required_backup", reason: "rollbackBackupPath is required" };
+    }
+    return { ok: true, verified: false, status: "not_provided_preflight_only" };
+  }
+
+  let resolvedStateDir = path.resolve(stateDir);
+  try {
+    resolvedStateDir = fs.realpathSync(stateDir);
+  } catch {}
+
+  let lst;
+  try {
+    lst = fs.lstatSync(rollbackBackupPath);
+  } catch {
+    return { ok: false, verified: false, status: "backup_missing", reason: "missing", path: rollbackBackupPath };
+  }
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    return { ok: false, verified: false, status: "backup_invalid", reason: "not_regular_file", path: rollbackBackupPath };
+  }
+  if ((lst.mode & 0o077) !== 0) {
+    return { ok: false, verified: false, status: "backup_invalid", reason: "mode_unsafe", path: rollbackBackupPath };
+  }
+  const parentStat = fs.statSync(path.dirname(rollbackBackupPath));
+  if ((parentStat.mode & 0o077) !== 0) {
+    return { ok: false, verified: false, status: "backup_invalid", reason: "parent_mode_unsafe", path: rollbackBackupPath };
+  }
+  let resolvedBackup = rollbackBackupPath;
+  try {
+    resolvedBackup = fs.realpathSync(rollbackBackupPath);
+  } catch {}
+  if (isPathInside(resolvedBackup, resolvedStateDir) || isPathInside(path.resolve(rollbackBackupPath), path.resolve(stateDir))) {
+    return { ok: false, verified: false, status: "backup_invalid", reason: "inside_state_dir", path: rollbackBackupPath };
+  }
+  let hashed;
+  try {
+    hashed = hashFileStreamSync(rollbackBackupPath, { noFollow: true });
+  } catch {
+    return { ok: false, verified: false, status: "backup_invalid", reason: "read_failed", path: rollbackBackupPath };
+  }
+  if (!hashed.bytes) {
+    return { ok: false, verified: false, status: "backup_invalid", reason: "empty_backup", path: rollbackBackupPath };
+  }
+  if (rollbackBackupSha256 && !timingSafeStringEqual(hashed.sha256, rollbackBackupSha256)) {
+    return { ok: false, verified: false, status: "backup_invalid", reason: "sha256_mismatch", path: rollbackBackupPath, actualSha256: hashed.sha256 };
+  }
+  return { ok: true, verified: true, status: "verified", path: rollbackBackupPath, bytes: hashed.bytes, sha256: hashed.sha256 };
+};
+
+export const parseLinuxMountPoints = (mountinfoText) => {
+  const points = new Set();
+  for (const line of String(mountinfoText || "").split("\n")) {
+    if (!line.trim()) continue;
+    const fields = line.split(" ");
+    if (fields.length < 5) continue;
+    const unescaped = fields[4].replace(/\\([0-7]{3})/g, (_, oct) => String.fromCharCode(parseInt(oct, 8)));
+    points.add(unescaped);
+  }
+  return points;
+};
+
+const readSystemMountPoints = (fsModule = fs) => {
+  try {
+    if (typeof fsModule.readFileSync === "function" && fsModule.existsSync?.("/proc/self/mountinfo")) {
+      return parseLinuxMountPoints(fsModule.readFileSync("/proc/self/mountinfo", "utf8"));
+    }
+  } catch {}
+  return null;
 };
 
 export class SwapGuardError extends Error {
@@ -612,7 +1052,7 @@ export class SwapGuardError extends Error {
   }
 }
 
-export const assertSwapTargetSafe = ({ targetPath, stagingParentDir = null, fsModule = fs }) => {
+export const assertSwapTargetSafe = ({ targetPath, stagingParentDir = null, fsModule = fs, mountPoints = null }) => {
   if (!targetPath || !path.isAbsolute(targetPath)) {
     throw new SwapGuardError("INVALID_SWAP_TARGET", "targetPath must be an absolute path");
   }
@@ -635,46 +1075,73 @@ export const assertSwapTargetSafe = ({ targetPath, stagingParentDir = null, fsMo
 
   const targetParent = path.dirname(resolvedTarget);
   if (targetParent === resolvedTarget) throw new SwapGuardError("MOUNTPOINT_SWAP_FORBIDDEN", "cannot swap filesystem root");
-  if (targetStat.dev !== fsModule.statSync(targetParent).dev) {
-    throw new SwapGuardError("MOUNTPOINT_SWAP_FORBIDDEN", "swap target is a mountpoint (st_dev differs from parent directory)");
+
+  const mounts = mountPoints instanceof Set ? mountPoints : readSystemMountPoints(fsModule);
+  if (targetStat.dev !== fsModule.statSync(targetParent).dev || (mounts && mounts.has(resolvedTarget))) {
+    throw new SwapGuardError("MOUNTPOINT_SWAP_FORBIDDEN", "swap target is a mountpoint or bind mount (rename(2) would fail EBUSY/EXDEV)");
   }
 
-  const resolvedStagingParent = fsModule.realpathSync(stagingParentDir || targetParent);
-  const stagingStat = fsModule.statSync(resolvedStagingParent);
+  let resolvedStagingParent;
+  try {
+    resolvedStagingParent = fsModule.realpathSync(stagingParentDir || targetParent);
+  } catch {
+    throw new SwapGuardError("STAGING_PARENT_MISSING", "stagingParentDir does not exist or cannot be resolved");
+  }
+  if (isPathInside(resolvedStagingParent, resolvedTarget)) {
+    throw new SwapGuardError("STAGING_INSIDE_TARGET_FORBIDDEN", "stagingParentDir cannot be inside or equal to swap target");
+  }
+  let stagingStat;
+  try {
+    stagingStat = fsModule.statSync(resolvedStagingParent);
+  } catch {
+    throw new SwapGuardError("STAGING_PARENT_MISSING", "stagingParentDir cannot be statted");
+  }
   if (!stagingStat.isDirectory()) throw new SwapGuardError("STAGING_PARENT_NOT_DIRECTORY", "stagingParentDir is not a directory");
   if (stagingStat.dev !== targetStat.dev) {
     throw new SwapGuardError("CROSS_DEVICE_SWAP_FORBIDDEN", "stagingParentDir is on a different device (st_dev mismatch; rename(2) would fail EXDEV)");
   }
-  try {
-    fsModule.accessSync(resolvedStagingParent, fs.constants.W_OK);
-  } catch {
-    throw new SwapGuardError("STAGING_PARENT_NOT_WRITABLE", "stagingParentDir is not writable");
+  if (mounts && mounts.has(resolvedStagingParent) && resolvedStagingParent !== targetParent) {
+    // Same-st_dev bind mount at stagingParentDir is fine only if its children share the same mount;
+    // renaming across two distinct bind mounts on the same filesystem fails with EXDEV on Linux!
+    throw new SwapGuardError("CROSS_MOUNT_SWAP_FORBIDDEN", "stagingParentDir is a separate bind mount from target parent (rename(2) would fail EXDEV)");
   }
 
-  return { resolvedTarget, resolvedStagingParent, stDev: String(targetStat.dev) };
+  const rwDirMask = fs.constants.W_OK | fs.constants.X_OK;
+  try {
+    fsModule.accessSync(targetParent, rwDirMask);
+  } catch {
+    throw new SwapGuardError("TARGET_PARENT_NOT_WRITABLE", "target parent directory is not writable/searchable for atomic rename");
+  }
+  try {
+    fsModule.accessSync(resolvedStagingParent, rwDirMask);
+  } catch {
+    throw new SwapGuardError("STAGING_PARENT_NOT_WRITABLE", "stagingParentDir is not writable/searchable");
+  }
+
+  return { resolvedTarget, targetParent, resolvedStagingParent, stDev: String(targetStat.dev) };
 };
 
-export const checkSwapGuard = ({ stateDir, stagingParentDir = null, targetPin, fsModule = fs }) => {
+export const checkSwapGuard = ({ stateDir, stagingParentDir = null, targetPin, fsModule = fs, mountPoints = null }) => {
   const lexicalPath = path.resolve(stateDir);
   let lexicalLstat;
   try {
     lexicalLstat = fsModule.lstatSync(lexicalPath);
   } catch {
-    return { ok: false, reason: "state_dir_missing", lexicalPath, resolvedPath: null, isSymlink: false, isMountpoint: false, sameStDev: false, stagingParentWritable: false, lexicalPathSwapRejected: false };
+    return { ok: false, reason: "state_dir_missing", lexicalPath, resolvedPath: null, isSymlink: false, isMountpoint: false, nonMountpointVerified: false, sameStDev: false, stagingParentWritable: false, targetParentWritable: false, lexicalPathSwapRejected: false };
   }
   const isSymlink = lexicalLstat.isSymbolicLink();
   let resolvedPath;
   try {
     resolvedPath = fsModule.realpathSync(lexicalPath);
   } catch {
-    return { ok: false, reason: "realpath_failed", lexicalPath, resolvedPath: null, isSymlink, isMountpoint: false, sameStDev: false, stagingParentWritable: false, lexicalPathSwapRejected: false };
+    return { ok: false, reason: "realpath_failed", lexicalPath, resolvedPath: null, isSymlink, isMountpoint: false, nonMountpointVerified: false, sameStDev: false, stagingParentWritable: false, targetParentWritable: false, lexicalPathSwapRejected: false };
   }
 
   const isAliased = isSymlink || resolvedPath !== lexicalPath;
   let lexicalPathSwapRejected = true;
   if (isAliased) {
     try {
-      assertSwapTargetSafe({ targetPath: lexicalPath, stagingParentDir, fsModule });
+      assertSwapTargetSafe({ targetPath: lexicalPath, stagingParentDir, fsModule, mountPoints });
       lexicalPathSwapRejected = false;
     } catch (error) {
       lexicalPathSwapRejected = error?.code === "LEXICAL_SYMLINK_SWAP_FORBIDDEN";
@@ -682,23 +1149,27 @@ export const checkSwapGuard = ({ stateDir, stagingParentDir = null, targetPin, f
   }
 
   try {
-    const safe = assertSwapTargetSafe({ targetPath: resolvedPath, stagingParentDir, fsModule });
+    const safe = assertSwapTargetSafe({ targetPath: resolvedPath, stagingParentDir, fsModule, mountPoints });
     return {
       ok: lexicalPathSwapRejected,
       lexicalPath,
       resolvedPath: safe.resolvedTarget,
+      targetParent: safe.targetParent,
       stagingParent: safe.resolvedStagingParent,
       stDev: safe.stDev,
       isSymlink,
       isAliased,
       isMountpoint: false,
+      nonMountpointVerified: true,
       sameStDev: true,
+      targetParentWritable: true,
       stagingParentWritable: true,
       lexicalPathSwapRejected,
       plannedFailedAsidePrefix: `.failed-${targetPin}-`,
     };
   } catch (error) {
     const code = error?.code || "SWAP_GUARD_FAILED";
+    // Default every unverified sub-check to false on error (never fabricate true invariants).
     return {
       ok: false,
       reason: code,
@@ -707,8 +1178,10 @@ export const checkSwapGuard = ({ stateDir, stagingParentDir = null, targetPin, f
       isSymlink,
       isAliased,
       isMountpoint: code === "MOUNTPOINT_SWAP_FORBIDDEN",
-      sameStDev: code !== "CROSS_DEVICE_SWAP_FORBIDDEN" && code !== "MOUNTPOINT_SWAP_FORBIDDEN",
-      stagingParentWritable: code !== "STAGING_PARENT_NOT_WRITABLE",
+      nonMountpointVerified: false,
+      sameStDev: false,
+      targetParentWritable: false,
+      stagingParentWritable: false,
       lexicalPathSwapRejected,
     };
   }
@@ -725,7 +1198,7 @@ export const hashDirectoryFresh = (rootDir) => {
 
   while (stack.length > 0) {
     const current = stack.pop();
-    const names = fs.readdirSync(current).sort((a, b) => a.localeCompare(b));
+    const names = fs.readdirSync(current).sort(compareCodeUnits);
     const subdirs = [];
     for (const name of names) {
       if (kIgnoredWorkspaceDirs.has(name)) continue;
@@ -734,11 +1207,12 @@ export const hashDirectoryFresh = (rootDir) => {
       const lst = fs.lstatSync(abs);
       if (lst.isDirectory()) subdirs.push(abs);
       else if (lst.isSymbolicLink()) {
-        entries.push(`L:${rel}:${fs.readlinkSync(abs)}`);
+        const target = fs.readlinkSync(abs);
+        entries.push(`L\0${Buffer.byteLength(rel)}\0${rel}\0${Buffer.byteLength(target)}\0${target}`);
         fileCount += 1;
       } else if (lst.isFile()) {
         const { sha256, bytes } = hashFileStreamSync(abs, { noFollow: true });
-        entries.push(`F:${rel}:${bytes}:${sha256}`);
+        entries.push(`F\0${Buffer.byteLength(rel)}\0${rel}\0${bytes}\0${sha256}`);
         fileCount += 1;
         totalBytes += bytes;
       }
@@ -746,13 +1220,32 @@ export const hashDirectoryFresh = (rootDir) => {
     for (let i = subdirs.length - 1; i >= 0; i -= 1) stack.push(subdirs[i]);
   }
 
-  entries.sort((a, b) => a.localeCompare(b));
+  entries.sort(compareCodeUnits);
   const treeHash = crypto.createHash("sha256");
-  for (const line of entries) {
-    treeHash.update(line);
-    treeHash.update("\n");
+  for (const record of entries) {
+    treeHash.update(record);
+    treeHash.update("\0\n");
   }
   return { resolvedDir: resolvedRoot, fileCount, totalBytes, sha256: treeHash.digest("hex") };
+};
+
+const collectConfiguredWorkspaces = (parsedConfig) => {
+  const found = new Set();
+  const addIfString = (v) => {
+    if (typeof v === "string" && v.trim()) found.add(expandHomePath(v));
+  };
+  addIfString(parsedConfig?.agents?.defaults?.workspace);
+  if (isPlainObject(parsedConfig?.agents?.entries)) {
+    for (const entry of Object.values(parsedConfig.agents.entries)) {
+      addIfString(entry?.workspace);
+    }
+  }
+  if (Array.isArray(parsedConfig?.agents?.list)) {
+    for (const entry of parsedConfig.agents.list) {
+      addIfString(entry?.workspace);
+    }
+  }
+  return [...found].sort(compareCodeUnits);
 };
 
 export const checkWorkspaceHash = ({
@@ -761,18 +1254,44 @@ export const checkWorkspaceHash = ({
   compareWorkspaceDir = null,
   expectedWorkspaceSha256 = null,
   allowEmptyWorkspace = false,
+  parsedConfig = undefined,
 }) => {
-  let targetWorkspace = workspaceDir;
-  if (!targetWorkspace) {
-    const cfg = readOpenclawConfig({ openclawDir: stateDir, fallback: null });
-    const configured = cfg?.agents?.defaults?.workspace;
-    targetWorkspace = typeof configured === "string" && path.isAbsolute(configured.trim()) ? configured.trim() : path.join(stateDir, "workspace");
-  }
-
   let resolvedStateDir = path.resolve(stateDir);
   try {
     resolvedStateDir = fs.realpathSync(stateDir);
   } catch {}
+
+  let targetWorkspace = workspaceDir ? expandHomePath(workspaceDir) : null;
+  if (!targetWorkspace) {
+    let cfg = parsedConfig;
+    if (cfg === undefined) {
+      const cfgPath = path.join(stateDir, "openclaw.json");
+      if (fs.existsSync(cfgPath)) {
+        const parsed = parseOpenclawJson5(fs.readFileSync(cfgPath, "utf8"));
+        if (!parsed.ok) {
+          return { ok: false, reason: "config_unparseable", workspaceDir: null, resolvedWorkspaceDir: null, isExternal: false, fileCount: 0, totalBytes: 0, sha256: null, nonEmpty: false, hashMatched: false };
+        }
+        cfg = parsed.value;
+      } else {
+        cfg = null;
+      }
+    } else if (cfg === null && fs.existsSync(path.join(stateDir, "openclaw.json"))) {
+      return { ok: false, reason: "config_unparseable", workspaceDir: null, resolvedWorkspaceDir: null, isExternal: false, fileCount: 0, totalBytes: 0, sha256: null, nonEmpty: false, hashMatched: false };
+    }
+
+    const configured = collectConfiguredWorkspaces(cfg);
+    if (configured.length > 1) {
+      return { ok: false, reason: "ambiguous_multiple_workspaces", configuredWorkspaces: configured, workspaceDir: null, resolvedWorkspaceDir: null, isExternal: false, fileCount: 0, totalBytes: 0, sha256: null, nonEmpty: false, hashMatched: false };
+    }
+    if (configured.length === 1) {
+      if (!path.isAbsolute(configured[0])) {
+        return { ok: false, reason: "workspace_path_not_absolute", workspaceDir: configured[0], resolvedWorkspaceDir: null, isExternal: false, fileCount: 0, totalBytes: 0, sha256: null, nonEmpty: false, hashMatched: false };
+      }
+      targetWorkspace = configured[0];
+    } else {
+      targetWorkspace = path.join(stateDir, "workspace");
+    }
+  }
 
   if (!fs.existsSync(targetWorkspace)) {
     return { ok: false, reason: "workspace_missing", workspaceDir: targetWorkspace, resolvedWorkspaceDir: null, isExternal: !isPathInside(path.resolve(targetWorkspace), resolvedStateDir), fileCount: 0, totalBytes: 0, sha256: null, nonEmpty: false, hashMatched: false };
@@ -836,7 +1355,7 @@ const measureSync = (fn) => {
 };
 
 export const rehearseOpenclawPin = (rawTuple, options = {}) => {
-  const { dryRun = false, mock = false, useCli = false, ensureSnapshot = false, alphaclawBin = kDefaultAlphaclawBin, runners = null, fsModule = fs } = options;
+  const { dryRun = false, mock = false, useCli = false, ensureSnapshot = false, alphaclawBin = kDefaultAlphaclawBin, fsModule = fs, mountPoints = null } = options;
   const totalStart = performance.now();
   const startedAt = new Date().toISOString();
 
@@ -853,6 +1372,7 @@ export const rehearseOpenclawPin = (rawTuple, options = {}) => {
         target: typeof rawTuple?.targetPin === "string" ? rawTuple.targetPin : null,
       },
       tupleSha256: null,
+      rollbackBackupVerified: false,
       startedAt,
       finishedAt: new Date().toISOString(),
       timings: { totalMs: roundMs(totalStart) },
@@ -864,13 +1384,14 @@ export const rehearseOpenclawPin = (rawTuple, options = {}) => {
         sqlite_quick_check_passed: false,
         sqlite_user_versions_valid: false,
         pre_upgrade_snapshot_safe: false,
+        rollback_backup_ready: false,
         swap_realpath_resolved: false,
         swap_same_st_dev: false,
         swap_non_mountpoint: false,
         swap_rejects_lexical_symlink: false,
         workspace_non_empty: false,
         workspace_hash_matched: false,
-        one_way_rollback_guard_ready: false,
+        one_way_preflight_ready: false,
       },
       failures: validation.errors.map((e) => `tuple:${e}`),
     };
@@ -878,18 +1399,29 @@ export const rehearseOpenclawPin = (rawTuple, options = {}) => {
 
   const { tuple, tupleSha256 } = validation;
   const tarballStep = measureSync(() => verifyTarballsSha256(tuple));
-  const packageStep = measureSync(() => checkOpenclawPackages({ tuple, mock, useCli, alphaclawBin, runners, tarballCheck: tarballStep.value }));
-  const sqliteStep = measureSync(() => checkSqliteIntegrity(tuple));
+  const packageStep = measureSync(() => checkOpenclawPackages({ tuple, mock, useCli, alphaclawBin, tarballCheck: tarballStep.value }));
   const snapshotStep = measureSync(() => checkPreUpgradeConfigSnapshot({ ...tuple, dryRun, ensureSnapshot }));
-  const swapStep = measureSync(() => checkSwapGuard({ ...tuple, fsModule }));
-  const workspaceStep = measureSync(() => checkWorkspaceHash(tuple));
+  const { parsedLiveConfig, ...snapshotPublic } = snapshotStep.value;
+  const sqliteStep = measureSync(() =>
+    checkSqliteIntegrity({
+      stateDir: tuple.stateDir,
+      expectedSchemas: tuple.expectedSchemas,
+      targetDeclaredSchemas: packageStep.value.target.declaredSchemaVersions,
+      parsedConfig: parsedLiveConfig,
+      mode: tuple.mode,
+    }),
+  );
+  const backupStep = measureSync(() => checkRollbackBackup(tuple));
+  const swapStep = measureSync(() => checkSwapGuard({ ...tuple, fsModule, mountPoints }));
+  const workspaceStep = measureSync(() => checkWorkspaceHash({ ...tuple, parsedConfig: parsedLiveConfig }));
 
   const checks = {
     tuple: { ok: true, mode: tuple.mode, priorPin: tuple.priorPin, targetPin: tuple.targetPin },
     tarball_sha256: tarballStep.value,
     openclaw_package_check: packageStep.value,
     sqlite_integrity: sqliteStep.value,
-    pre_upgrade_config_snapshot: snapshotStep.value,
+    pre_upgrade_config_snapshot: snapshotPublic,
+    rollback_backup: backupStep.value,
     swap_guard: swapStep.value,
     workspace_hash: workspaceStep.value,
   };
@@ -900,16 +1432,17 @@ export const rehearseOpenclawPin = (rawTuple, options = {}) => {
     package_check_passed: packageStep.value.ok,
     sqlite_quick_check_passed: sqliteStep.value.allQuickCheckOk,
     sqlite_user_versions_valid: sqliteStep.value.allUserVersionsValid,
-    pre_upgrade_snapshot_safe: snapshotStep.value.ok,
+    pre_upgrade_snapshot_safe: snapshotPublic.ok,
+    rollback_backup_ready: backupStep.value.ok,
     swap_realpath_resolved: Boolean(swapStep.value.resolvedPath),
     swap_same_st_dev: Boolean(swapStep.value.sameStDev),
-    swap_non_mountpoint: !swapStep.value.isMountpoint,
+    swap_non_mountpoint: Boolean(swapStep.value.nonMountpointVerified),
     swap_rejects_lexical_symlink: Boolean(swapStep.value.lexicalPathSwapRejected),
     workspace_non_empty: Boolean(workspaceStep.value.nonEmpty),
     workspace_hash_matched: Boolean(workspaceStep.value.hashMatched),
-    one_way_rollback_guard_ready:
+    one_way_preflight_ready:
       tuple.mode === "one-way"
-        ? Boolean(swapStep.value.ok && snapshotStep.value.ok && sqliteStep.value.ok && packageStep.value.prior.ok)
+        ? Boolean(swapStep.value.ok && snapshotPublic.ok && sqliteStep.value.ok && packageStep.value.prior.ok && backupStep.value.ok)
         : true,
   };
 
@@ -925,6 +1458,7 @@ export const rehearseOpenclawPin = (rawTuple, options = {}) => {
     mode: tuple.mode,
     pins: { prior: tuple.priorPin, target: tuple.targetPin },
     tupleSha256,
+    rollbackBackupVerified: Boolean(backupStep.value.verified),
     startedAt,
     finishedAt: new Date().toISOString(),
     timings: {
@@ -933,6 +1467,7 @@ export const rehearseOpenclawPin = (rawTuple, options = {}) => {
       openclawPackageCheckMs: packageStep.durationMs,
       sqliteIntegrityMs: sqliteStep.durationMs,
       preUpgradeConfigSnapshotMs: snapshotStep.durationMs,
+      rollbackBackupMs: backupStep.durationMs,
       swapGuardMs: swapStep.durationMs,
       workspaceHashMs: workspaceStep.durationMs,
     },
@@ -940,6 +1475,14 @@ export const rehearseOpenclawPin = (rawTuple, options = {}) => {
     invariants,
     failures,
   };
+};
+
+const readFlagValue = (argv, index, flagName, { allowDash = false } = {}) => {
+  const next = argv[index + 1];
+  if (!next || (!allowDash && next.startsWith("-")) || (allowDash && next !== "-" && next.startsWith("-"))) {
+    return { error: `Missing value for ${flagName}` };
+  }
+  return { value: next };
 };
 
 export const parseCliArgs = (argv) => {
@@ -951,11 +1494,27 @@ export const parseCliArgs = (argv) => {
     else if (token === "--mock") args.mock = true;
     else if (token === "--use-cli") args.useCli = true;
     else if (token === "--ensure-snapshot") args.ensureSnapshot = true;
-    else if (token === "--tuple") { args.tuplePath = argv[i + 1] || null; i += 1; }
-    else if (token.startsWith("--tuple=")) args.tuplePath = token.slice("--tuple=".length) || null;
-    else if (token === "--out") { args.outPath = argv[i + 1] || null; i += 1; }
-    else if (token.startsWith("--out=")) args.outPath = token.slice("--out=".length) || null;
-    else return { error: `Unknown argument: ${token}` };
+    else if (token === "--tuple") {
+      const r = readFlagValue(argv, i, "--tuple", { allowDash: true });
+      if (r.error) return r;
+      args.tuplePath = r.value;
+      i += 1;
+    } else if (token.startsWith("--tuple=")) {
+      const val = token.slice("--tuple=".length);
+      if (!val || (val !== "-" && val.startsWith("-"))) return { error: "Missing value for --tuple" };
+      args.tuplePath = val;
+    } else if (token === "--out") {
+      const r = readFlagValue(argv, i, "--out");
+      if (r.error) return r;
+      args.outPath = r.value;
+      i += 1;
+    } else if (token.startsWith("--out=")) {
+      const val = token.slice("--out=".length);
+      if (!val || val.startsWith("-")) return { error: "Missing value for --out" };
+      args.outPath = val;
+    } else {
+      return { error: `Unknown argument: ${token}` };
+    }
   }
   return args;
 };
@@ -1007,16 +1566,19 @@ export const main = (argv = process.argv.slice(2)) => {
   const receipt = rehearseOpenclawPin(rawTuple, parsed);
   const serialized = `${JSON.stringify(receipt, null, 2)}\n`;
   if (parsed.outPath) {
-    const outDir = path.dirname(path.resolve(parsed.outPath));
-    fs.mkdirSync(outDir, { recursive: true });
-    const tmpOut = `${parsed.outPath}.tmp-${process.pid}-${Date.now()}`;
-    fs.writeFileSync(tmpOut, serialized, { mode: 0o600 });
-    fs.renameSync(tmpOut, parsed.outPath);
+    try {
+      const outDir = path.dirname(path.resolve(parsed.outPath));
+      fs.mkdirSync(outDir, { recursive: true });
+      writeFileAtomic(parsed.outPath, serialized, { mode: 0o600 });
+    } catch (error) {
+      process.stderr.write(`Could not write receipt to ${parsed.outPath}: ${error?.message || "write_error"}\n`);
+      return 2;
+    }
   }
   process.stdout.write(serialized);
   return receipt.ok ? 0 : 1;
 };
 
 if (process.argv[1] && path.resolve(process.argv[1]) === kScriptFile) {
-  process.exit(main());
+  process.exitCode = main();
 }
