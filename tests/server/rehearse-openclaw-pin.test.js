@@ -628,7 +628,7 @@ describe("scripts/dev/rehearse-openclaw-pin.mjs", () => {
         meta: { lastTouchedVersion: "2026.12.4" },
         agents: {
           defaults: { workspace: fxMulti.workspaceDir },
-          entries: { ops: { workspace: otherWorkspace } },
+          entries: { main: {}, ops: { workspace: otherWorkspace } },
         },
       }),
       { mode: 0o600 },
