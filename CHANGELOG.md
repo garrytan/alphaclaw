@@ -5,6 +5,20 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.387] - 2026-12-09
+
+Adding a channel now shows what the server is doing, step by step, instead of a button that reads "Adding channel..." and then "Rebooting..." for minutes, and a gateway that closes its port but does not exit no longer holds the restart for the full three-minute grace period.
+
+### Changed
+- **Live progress for Add channel:** The Add channel window shows five rows of real work (save settings, add the channel to OpenClaw, stop, start and verify the gateway), driven by the server's own events, with a timer on each row and a total. It names the WhatsApp plugin download that makes the first add slow, says what happens if a step stalls, and ends in a plain state: ready with Link WhatsApp as the next step, channel saved but restart not finished, or add refused and undone.
+- **The add survives hiding the window:** Hide, or opening another page, keeps the add running and visible as a one-line notice on the page with Show progress. An outcome that arrives while the window is hidden stays on the page until it has been opened.
+- **Channel add stream:** `POST /api/channels/accounts/jobs` now streams the gateway cold start's own steps (`step` events in the restart stream's shape) next to its `phase` events, every event carries the server's timestamp, a quiet stream sends a comment line every 15 s, and a reconnect with `Last-Event-ID` replays only what was missed.
+
+### Fixed
+- **Stop ladder waits 8 s, not 180 s, once OpenClaw has closed its listener:** When the managed gateway logs that it is doing a full process restart after closing its port but stays alive, AlphaClaw now sends SIGTERM after `kGatewayStopAskPostCloseSettleMs` (8 s) instead of waiting out the whole ask grace. The verified PID contract is unchanged, and an adopted gateway keeps the full grace.
+- **A failed restart no longer deletes a WhatsApp or ClickClack channel that was just saved:** The add returns `gatewayRestartFailed` with the failure's sentence and hint, as other channels already did, instead of rolling the channel back.
+- **A refused add says whether the undo finished:** The error carries `rollback: "restored" | "incomplete"`, and the window only claims the previous settings were restored when they were.
+
 ## [0.10.384] - 2026-12-09
 
 Rewrote the root README into a concise ~140-line quickstart and architecture guide and moved the full operator handbooks, environment-variable reference, and security notes into linked pages under `docs/`.
