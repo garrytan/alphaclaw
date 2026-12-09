@@ -268,6 +268,34 @@ describe("server/agents clickclack channel (5.1)", () => {
     // A failed setup never claims a successful restart.
     expect(restartGateway).not.toHaveBeenCalled();
   });
+
+  it("says the undo is incomplete only when the just-created account could not be removed", async () => {
+    const failAfterAdd = async ({ removeOk }) => {
+      const service = createAgentsService({
+        fs: buildFsMock(kBaseConfig),
+        OPENCLAW_DIR: "/tmp/openclaw",
+        readEnvFile: () => [],
+        writeEnvFile: () => {},
+        reloadEnv: () => true,
+        restartGateway: vi.fn(async () => {}),
+        clawCmd: vi.fn(async (cmd) => {
+          if (cmd.includes("agents bind")) return { ok: false, stdout: "", stderr: "gateway refused the bind" };
+          if (cmd.startsWith("channels remove")) return { ok: removeOk, stdout: "", stderr: removeOk ? "" : "config is locked" };
+          return { ok: true, stdout: "", stderr: "" };
+        }),
+        gatewayEnv: () => ({}),
+        runStream: {
+          runStreamed: vi.fn(async () => ({ ok: true, code: 0, tail: "", timedOut: false })),
+        },
+      });
+      return service
+        .createChannelAccount({ provider: "clickclack", setupValue: "single-use-code", agentId: "main", name: "ClickClack" })
+        .catch((caught) => caught);
+    };
+
+    expect((await failAfterAdd({ removeOk: false })).rollback).toBe("incomplete");
+    expect((await failAfterAdd({ removeOk: true })).rollback).toBeUndefined();
+  });
 });
 
 describe("server/agents clickclack beta toggles (5.1)", () => {

@@ -5,6 +5,23 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.389] - 2026-12-09
+
+Adding a channel now shows what the server is doing, step by step, instead of a button that reads "Adding channel..." and then "Rebooting..." for minutes, and a gateway that closes its port but does not exit no longer holds the restart for the full three-minute grace period.
+
+### Changed
+- **Live progress for Add channel:** The Add channel window shows five rows of real work (save settings, add the channel to OpenClaw, stop, start and verify the gateway), driven by the server's own events, with a timer on each row and a total. It names the WhatsApp plugin download that makes the first add slow, says what happens if a step stalls, and ends in one of three plain states. The channel is ready with Link WhatsApp as the next step, or it is saved but the restart did not finish, or the add was refused and undone.
+- **The add survives hiding the window:** Once the channel is saved and the gateway restart begins, Hide, or opening another page, keeps the add running and visible as a one-line notice on the page with Show progress. An outcome that arrives while the window is hidden stays on the page until it has been opened. Before that point the window stays open, as it did before, because a refused add is undone by putting the earlier channel settings and env file back, and anything saved elsewhere in between would be reverted with it.
+- **Channel add stream:** `POST /api/channels/accounts/jobs` now streams the gateway cold start's own steps (`step` events in the restart stream's shape) next to its `phase` events, every event carries the server's timestamp, a quiet stream sends a comment line every 15 s, and a reconnect with `Last-Event-ID` replays only what was missed.
+
+### Fixed
+- **Stop ladder waits 8 s, not 180 s, once OpenClaw has closed its listener:** When the managed gateway logs that it is doing a full process restart after closing its port but stays alive, AlphaClaw now sends SIGTERM after `kGatewayStopAskPostCloseSettleMs` (8 s) instead of waiting out the whole ask grace. The log line is only trusted when the port is also closed at that moment, so a gateway that is still listening, or whose port cannot be checked, keeps its full grace. The verified PID contract is unchanged, and an adopted gateway keeps the full grace. The Watchdog evidence for such a stop reads "closed its port but did not exit", not "OpenClaw refused".
+- **A failed restart no longer deletes a WhatsApp or ClickClack channel that was just saved:** The add returns `gatewayRestartFailed` with the failure's sentence and hint, as other channels already did, instead of rolling the channel back.
+- **A refused add says whether the undo finished:** The error carries `rollback: "restored" | "incomplete"`, and the window only claims the previous settings were restored when they were.
+- **A running add is still there when the browser reconnects:** A quiet step longer than five minutes followed by a dropped stream no longer drops the operation, so the reconnect gets the result instead of a 404.
+- **The channel list is fresh after an add, whichever page you are on:** The cached list is marked stale when an add ends, so going back to Channels reads it again and shows the new channel (the rows already on screen stay if that read fails), and a successful add that finished while the window was hidden stays on the page with its Link WhatsApp step until you open it.
+- **Closing an Edit channel window no longer dismisses a hidden add's result,** a restart another operator's box lock refused reads as "saved, restart blocked" with the lock's own reason, and a lost answer to the add request reads as an unknown outcome to refresh instead of a failed save.
+
 ## [0.10.388] - 2026-12-09
 
 Fixed WhatsApp "Generate QR": the Setup UI now shows a real, scannable QR code from the running gateway instead of terminal text, and waits for a restarting gateway on its own.

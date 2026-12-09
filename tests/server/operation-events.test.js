@@ -87,6 +87,37 @@ describe("server/operation-events", () => {
     }
   });
 
+  it("keeps a running operation for a browser that reconnects after a quiet spell longer than the TTL", () => {
+    vi.useFakeTimers();
+    try {
+      const service = createOperationEventsService({ ttlMs: 100 });
+      const { operationId } = service.createOperation({ type: "channel-account-create" });
+      const buildRes = () => {
+        const res = {
+          status: vi.fn(() => res),
+          setHeader: vi.fn(),
+          flushHeaders: vi.fn(),
+          write: vi.fn(),
+        };
+        return res;
+      };
+      const req = createReqMock();
+      expect(service.subscribe({ operationId, req, res: buildRes() })).toBe(true);
+      // Nothing to report for longer than the TTL (queued behind another
+      // gateway operation), then the stream drops.
+      vi.advanceTimersByTime(101);
+      req.emitClose();
+      expect(service.getOperation(operationId)).toBeTruthy();
+
+      expect(service.complete(operationId, { ok: true })).toBe(true);
+      const retryRes = buildRes();
+      expect(service.subscribe({ operationId, req: createReqMock(), res: retryRes })).toBe(true);
+      expect(retryRes.write.mock.calls.map(([chunk]) => chunk).join("")).toContain("event: done");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("returns false when subscribing to unknown operation", () => {
     const service = createOperationEventsService();
     const req = createReqMock();
@@ -254,6 +285,16 @@ describe("server/operation-events", () => {
     });
   });
 
+  it("tells the stream whether a failed operation's undo finished", () => {
+    const service = createOperationEventsService();
+    const { operationId } = service.createOperation();
+    service.fail(operationId, Object.assign(new Error("refused"), { rollback: "incomplete" }));
+    expect(service.getOperation(operationId).events[0].data).toEqual({
+      error: "refused",
+      rollback: "incomplete",
+    });
+  });
+
   it("streams safe backup-risk eligibility and deferred-restart fields without credentials", () => {
     const service = createOperationEventsService();
     const { operationId } = service.createOperation({ type: "apply" });
@@ -345,5 +386,47 @@ describe("server/operation-events", () => {
     const numeric = service.createOperation({ operationId: 42 });
     expect(blank.operationId).toMatch(uuidPattern);
     expect(numeric.operationId).toMatch(uuidPattern);
+  });
+
+  it("keeps a quiet stream open with a comment line until the subscriber leaves", () => {
+    vi.useFakeTimers();
+    try {
+      const service = createOperationEventsService({ heartbeatMs: 1000 });
+      const { operationId } = service.createOperation({ type: "channel-account-create" });
+      const req = createReqMock();
+      const res = { status: vi.fn(() => res), setHeader: vi.fn(), flushHeaders: vi.fn(), write: vi.fn() };
+      service.subscribe({ operationId, req, res });
+
+      vi.advanceTimersByTime(3500);
+      const pings = () => res.write.mock.calls.filter(([chunk]) => chunk === ": ping\n\n").length;
+      expect(pings()).toBe(3);
+
+      req.emitClose();
+      vi.advanceTimersByTime(5000);
+      expect(pings()).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("resumes a reconnecting subscriber after the last event it saw", () => {
+    const service = createOperationEventsService();
+    const { operationId } = service.createOperation({ type: "channel-account-create" });
+    for (const phase of ["saving", "installing", "restarting"]) {
+      service.publish(operationId, { event: "phase", data: { phase } });
+    }
+    const subscribeWith = (headers) => {
+      const req = { ...createReqMock(), headers };
+      const res = { status: vi.fn(() => res), setHeader: vi.fn(), flushHeaders: vi.fn(), write: vi.fn() };
+      service.subscribe({ operationId, req, res });
+      req.emitClose();
+      return res.write.mock.calls.map(([chunk]) => chunk).filter((chunk) => chunk.startsWith("id: "));
+    };
+
+    const resumed = subscribeWith({ "last-event-id": "2" });
+    expect(resumed).toHaveLength(1);
+    expect(resumed[0]).toContain('"phase":"restarting"');
+    expect(subscribeWith({})).toHaveLength(3);
+    expect(subscribeWith({ "last-event-id": "not-a-number" })).toHaveLength(3);
   });
 });

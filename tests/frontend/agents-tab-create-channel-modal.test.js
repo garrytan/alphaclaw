@@ -65,6 +65,12 @@ vi.mock("../../lib/public/js/components/channels/index.js", () => ({
 import * as preactHooks from "preact/hooks";
 import { fetchChannelAccountToken } from "../../lib/public/js/lib/api.js";
 import { CreateChannelModal } from "../../lib/public/js/components/agents-tab/create-channel-modal.js";
+import { ModalShell } from "../../lib/public/js/components/modal-shell.js";
+import { PageHeader } from "../../lib/public/js/components/page-header.js";
+import {
+  applyChannelCreateEvent,
+  createChannelCreateOperation,
+} from "../../lib/public/js/components/channels/create-progress/model.js";
 
 const harness = preactHooks.__harness;
 
@@ -180,6 +186,35 @@ describe("frontend/agents-tab create channel modal", () => {
     runEffects();
     tree = renderModal(refreshedProps);
     expect(findNameInput(tree).props.value).toBe("My Bot");
+  });
+
+  it("cannot be closed while a running add could still be undone, and can once the channel is saved", () => {
+    const operationAt = (phases) =>
+      phases.reduce(
+        (operation, phase) => applyChannelCreateEvent(operation, { event: "phase", data: { phase, at: 1000 } }, 1000),
+        createChannelCreateOperation({ provider: "whatsapp", startedAt: 1000 }),
+      );
+    const renderProgress = (phases) => {
+      harness.beginRender();
+      const shell = CreateChannelModal({
+        visible: true,
+        agents: [{ id: "a1", name: "Main" }],
+        existingChannels: [],
+        initialAgentId: "a1",
+        initialProvider: "whatsapp",
+        createOperation: operationAt(phases),
+      });
+      return { shell, header: collectNodes(shell).find((node) => node.type === PageHeader) };
+    };
+
+    const locked = renderProgress(["saving", "installing"]);
+    expect(locked.shell.type).toBe(ModalShell);
+    expect(locked.shell.props).toMatchObject({ closeOnEscape: false, closeOnOverlayClick: false });
+    expect(locked.header.props.actions).toBeNull();
+
+    const saved = renderProgress(["saving", "installing", "restarting"]);
+    expect(saved.shell.props).toMatchObject({ closeOnEscape: true, closeOnOverlayClick: true });
+    expect(saved.header.props.actions).toBeTruthy();
   });
 
   it("re-initializes when the modal closes and reopens", () => {

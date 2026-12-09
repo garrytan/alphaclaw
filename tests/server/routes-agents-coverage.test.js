@@ -108,6 +108,54 @@ describe("server/routes/agents coverage", () => {
     expect(events.body).toEqual({ ok: false, error: "Operation events unavailable" });
   });
 
+  it("streams the gateway restart's steps on the channel job in the restart stream's shape", async () => {
+    const agentsService = createAgentsServiceMock();
+    agentsService.createChannelAccount.mockImplementation(
+      async (body, { onProgress, onRestartStep } = {}) => {
+        onProgress({ phase: "configuring", label: "Writing channel config…", pluginInstalled: true });
+        onRestartStep({ step: "stopping", status: "running", detail: { phase: "asking", graceSeconds: 180, stderrTail: ["x"] } });
+        onRestartStep({ step: "not a step", status: "running" });
+        return { channel: "whatsapp", restart: { durationMs: 84000 } };
+      },
+    );
+    const operationEvents = {
+      createOperation: vi.fn(() => ({ operationId: "op-steps" })),
+      publish: vi.fn(),
+      complete: vi.fn(),
+      fail: vi.fn(),
+      subscribe: vi.fn(() => true),
+    };
+    const app = createApp(agentsService, operationEvents);
+
+    const res = await request(app)
+      .post("/api/channels/accounts/jobs")
+      .send({ provider: "whatsapp", agentId: "main" });
+
+    expect(res.status).toBe(202);
+    await vi.waitFor(() => expect(operationEvents.complete).toHaveBeenCalled());
+    expect(operationEvents.publish.mock.calls).toEqual([
+      ["op-steps", {
+        event: "phase",
+        data: { phase: "configuring", label: "Writing channel config…", at: expect.any(Number), pluginInstalled: true },
+      }],
+      ["op-steps", {
+        event: "step",
+        data: {
+          name: "stopping",
+          label: "Stopping gateway",
+          status: "running",
+          at: expect.any(Number),
+          detail: { phase: "asking", graceSeconds: 180 },
+        },
+      }],
+    ]);
+    expect(operationEvents.complete).toHaveBeenCalledWith("op-steps", {
+      ok: true,
+      channel: "whatsapp",
+      restart: { durationMs: 84000 },
+    });
+  });
+
   it("publishes progress phases and completes channel account jobs", async () => {
     const agentsService = createAgentsServiceMock();
     agentsService.createChannelAccount.mockImplementation(
@@ -134,11 +182,11 @@ describe("server/routes/agents coverage", () => {
     await vi.waitFor(() => expect(operationEvents.complete).toHaveBeenCalled());
     expect(operationEvents.publish).toHaveBeenCalledWith("op-2", {
       event: "phase",
-      data: { phase: "configuring", label: "Configuring..." },
+      data: { phase: "configuring", label: "Configuring...", at: expect.any(Number) },
     });
     expect(operationEvents.publish).toHaveBeenCalledWith("op-2", {
       event: "phase",
-      data: { phase: "", label: "" },
+      data: { phase: "", label: "", at: expect.any(Number) },
     });
     expect(operationEvents.complete).toHaveBeenCalledWith("op-2", {
       ok: true,

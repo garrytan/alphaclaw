@@ -78,20 +78,28 @@ describe("operator-added mcp.servers survive AlphaClaw's openclaw.json writers",
     });
     const clawCmd = vi.fn(async () => ({ ok: true, stdout: "", stderr: "" }));
 
-    await expect(
-      buildService({ clawCmd, restartGateway }).createChannelAccount({
-        provider: "whatsapp",
-        agentId: "main",
-        accountId: "default",
-        token: "+15551234567",
-      }),
-    ).rejects.toThrow("gateway did not come back ready");
+    // A failed restart is not a failed add (F086, now for WhatsApp too): the
+    // saved account stays, and nothing is written back over the edit.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const result = await buildService({ clawCmd, restartGateway }).createChannelAccount({
+      provider: "whatsapp",
+      agentId: "main",
+      accountId: "default",
+      token: "+15550100001",
+    });
+    warn.mockRestore();
 
+    expect(result).toMatchObject({
+      channel: "whatsapp",
+      gatewayRestartFailed: true,
+      restartFailure: { code: "restart_failed", error: "Restart failed." },
+    });
     const cfg = readConfig();
     expect(cfg.mcp.servers).toEqual(kOperatorServers);
-    expect(cfg.channels?.whatsapp).toBeUndefined();
-    expect(cfg.bindings || []).toEqual([]);
-    expect(cfg.plugins?.allow || []).not.toContain("whatsapp");
+    expect(cfg.channels.whatsapp.accounts.default).toMatchObject({ dmPolicy: "allowlist" });
+    expect(cfg.bindings).toEqual([
+      { agentId: "main", match: { channel: "whatsapp", accountId: "default" } },
+    ]);
   });
 
   it("a rollback keeps channels and bindings that existed before the create", async () => {
