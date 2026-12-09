@@ -276,18 +276,40 @@ describe("judging what the running gateway loaded", () => {
   });
 
   it("parseBlockedHookDiagnosticLine parses OpenClaw 2026.12 gateway plugin log lines and feeds judgeLoadedIds / judgePluginsList", () => {
-    // Exact format emitted by pinned OpenClaw 2026.12.4 server-plugin-bootstrap + subsystem logger
-    const promptLine =
-      '2026-12-09T17:00:00.000Z [gateway] [plugins] typed hook "before_prompt_build" blocked by plugins.entries.guard-a.hooks.allowPromptModification=false (plugin=guard-a, source=/data/guard-a/index.js)';
+    // Exact formats emitted by pinned OpenClaw 2026.12.4 server-plugin-bootstrap + subsystem logger
+    // including compact ISO numeric offsets (+00:00 / -07:00), pretty HH:MM:SS, ANSI, and JSON console styles.
+    const compactOffsetLine =
+      '2026-12-09T17:21:47.123+00:00 [gateway] [plugins] typed hook "before_prompt_build" blocked by plugins.entries.guard-a.hooks.allowPromptModification=false (plugin=guard-a, source=/data/guard-a/index.js)';
+    const negativeOffsetLine =
+      '2026-12-09T09:21:47.123-08:00 [gateway] [plugins] typed hook "before_prompt_build" blocked by plugins.entries.guard-a.hooks.allowPromptModification=false (plugin=guard-a, source=/data/guard-a/index.js)';
+    const prettyTimeLine =
+      '17:21:47 [gateway] [plugins] typed hook "before_agent_run" blocked by plugins.entries.guard-a.hooks.allowConversationAccess=false (plugin=guard-a)';
     const ansiConvoLine =
-      '\x1b[33m[gateway] [plugins] typed hook "message_received" blocked because non-bundled plugins need conversation access: declare contracts.conversationAccess ["read"] (plugin=Relay-Guard)\x1b[0m';
-    expect(parseBlockedHookDiagnosticLine(promptLine)).toEqual({
+      '\x1b[90m2026-12-09T17:21:47.123+00:00\x1b[39m \x1b[36m[gateway]\x1b[39m [plugins] typed hook "message_received" blocked because non-bundled plugins need conversation access: declare contracts.conversationAccess ["read"] (plugin=Relay-Guard)';
+    const jsonLine = JSON.stringify({
+      time: "2026-12-09T17:21:47.123Z",
+      level: "warn",
+      message: '[plugins] typed hook "before_prompt_build" blocked by plugins.entries.guard-a.hooks.allowPromptModification=false (plugin=guard-a, source=/data/guard-a/index.js)',
+    });
+    expect(parseBlockedHookDiagnosticLine(compactOffsetLine)).toEqual({
       pluginId: "guard-a",
       hookName: "before_prompt_build",
+    });
+    expect(parseBlockedHookDiagnosticLine(negativeOffsetLine)).toEqual({
+      pluginId: "guard-a",
+      hookName: "before_prompt_build",
+    });
+    expect(parseBlockedHookDiagnosticLine(prettyTimeLine)).toEqual({
+      pluginId: "guard-a",
+      hookName: "before_agent_run",
     });
     expect(parseBlockedHookDiagnosticLine(ansiConvoLine)).toEqual({
       pluginId: "relay-guard",
       hookName: "message_received",
+    });
+    expect(parseBlockedHookDiagnosticLine(jsonLine)).toEqual({
+      pluginId: "guard-a",
+      hookName: "before_prompt_build",
     });
     expect(parseBlockedHookDiagnosticLine("[plugins] hook x not blocked (plugin=guard-a)")).toBeNull();
     // Anchored start/end prevents mid-line untrusted text from spoofing a blocked-hook hold.

@@ -1188,19 +1188,23 @@ describe("server/gateway restart behavior", () => {
     });
     const probePromise = gateway.runGatewayPluginProbe({
       timeoutMs: 2000,
+      stderrDrainMs: 60,
       spawnImpl: () => {
+        setTimeout(() => {
+          fakeChild.stdout.emit(
+            "data",
+            Buffer.from("2026-12-09T17:21:47.123+00:00 [gateway] http server listening (2 plugins: guard-a, telegram; 0.3s)\n"),
+          );
+        }, 10);
+        // Simulate stderr arriving on its separate pipe slightly after stdout listening.
         setTimeout(() => {
           fakeChild.stderr.emit(
             "data",
             Buffer.from(
-              '[plugins] typed hook "before_prompt_build" blocked by plugins.entries.guard-a.hooks.allowPromptModification=false (plugin=guard-a, source=/data/guard-a/index.js)\n',
+              '2026-12-09T17:21:47.124+00:00 [gateway] [plugins] typed hook "before_prompt_build" blocked by plugins.entries.guard-a.hooks.allowPromptModification=false (plugin=guard-a, source=/data/guard-a/index.js)\n',
             ),
           );
-          fakeChild.stdout.emit(
-            "data",
-            Buffer.from("http server listening (2 plugins: guard-a, telegram; 0.3s)\n"),
-          );
-        }, 10);
+        }, 25);
         return fakeChild;
       },
     });

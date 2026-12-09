@@ -84,4 +84,18 @@ describe("required plugins on the Health page", () => {
     expect(narrative.detail).not.toContain("PRELAUNCH_HOOK");
     expect(describeDegradedReason(status)).toBe("A required plugin is not loaded (guard-a), so the gateway is held and no Telegram or webhook turn runs without it.");
   });
+
+  it("renders human-readable guidance for hooks_blocked and diagnostic_error reasons", async () => {
+    const { buildRequiredPluginsBannerModel } = await loadHelpers();
+    const status = heldStatus();
+    status.hold.missing = [
+      { id: "guard-a", state: "loaded", reason: "hooks_blocked" },
+      { id: "guard-b", state: "loaded", reason: "diagnostic_error" },
+    ];
+    const model = buildRequiredPluginsBannerModel(status);
+    expect(model.body).toContain("guard-a loaded but OpenClaw blocked its hooks");
+    expect(model.body).toContain("conversation-access");
+    expect(model.body).toContain("guard-b loaded but reported an error");
+    expect(model.body).not.toMatch(/hooks_blocked|diagnostic_error/);
+  });
 });

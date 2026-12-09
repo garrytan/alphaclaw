@@ -501,15 +501,24 @@ describe("server/webhooks-db", () => {
     // Seed a legacy row directly on disk, then reopen and verify it is scrubbed.
     closeWebhooksDb();
     const legacy = new DatabaseSync(currentDbPath);
-    legacy
-      .prepare(
-        "INSERT INTO webhook_requests (hook_name, method, payload, payload_truncated, payload_size, gateway_status, gateway_body) VALUES (?, 'POST', ?, 1, 44, 200, ?)",
-      )
-      .run("health-sync", '{"legacy":"private-body"}', "[NOT DURABLY ACCEPTED] legacy-secret-reply");
+    const legacyInsert = legacy.prepare(
+      "INSERT INTO webhook_requests (hook_name, method, payload, payload_truncated, payload_size, gateway_status, gateway_body) VALUES (?, 'POST', ?, 1, 44, 200, ?)",
+    );
+    legacyInsert.run("health-sync", '{"legacy":"private-body"}', "[UPSTREAM ERROR] private-upstream-secret");
+    legacyInsert.run("health-sync", '{"legacy":"private-body"}', "[NOT DURABLY ACCEPTED] legacy-secret-reply");
     legacy.close();
 
-    currentWebhooksDb = loadWebhooksDb();
-    currentWebhooksDb.initWebhooksDb({ rootDir: currentRootDir });
+    const execSpy = vi.spyOn(DatabaseSync.prototype, "exec");
+    try {
+      currentWebhooksDb = loadWebhooksDb();
+      currentWebhooksDb.initWebhooksDb({ rootDir: currentRootDir });
+      const execCalls = execSpy.mock.calls.map(([sql]) => String(sql));
+      expect(execCalls).toContain("PRAGMA secure_delete = ON");
+      expect(execCalls).toContain("PRAGMA secure_delete = OFF");
+      expect(execCalls).toContain("PRAGMA wal_checkpoint(TRUNCATE)");
+    } finally {
+      execSpy.mockRestore();
+    }
     const afterReopen = new DatabaseSync(currentDbPath, { readOnly: true });
     const scrubbed = afterReopen
       .prepare("SELECT payload, payload_truncated, gateway_body FROM webhook_requests ORDER BY id DESC LIMIT 1")
@@ -523,12 +532,15 @@ describe("server/webhooks-db", () => {
     const listAfterReopen = currentWebhooksDb.getRequests("health-sync");
     expect(JSON.stringify(listAfterReopen)).not.toContain("private-body");
     expect(JSON.stringify(listAfterReopen)).not.toContain("legacy-secret-reply");
+    expect(JSON.stringify(listAfterReopen)).not.toContain("private-upstream-secret");
+    expect(listAfterReopen.some((r) => r.diagnosticNote === "[UPSTREAM ERROR]")).toBe(true);
 
     // Verify freed SQLite pages were wiped and vacuumed on disk (not recoverable via raw bytes).
     closeWebhooksDb();
     const rawMain = fs.readFileSync(currentDbPath);
     expect(rawMain.includes(Buffer.from("private-body"))).toBe(false);
     expect(rawMain.includes(Buffer.from("legacy-secret-reply"))).toBe(false);
+    expect(rawMain.includes(Buffer.from("private-upstream-secret"))).toBe(false);
     if (fs.existsSync(`${currentDbPath}-wal`)) {
       const rawWal = fs.readFileSync(`${currentDbPath}-wal`);
       expect(rawWal.includes(Buffer.from("private-body"))).toBe(false);
