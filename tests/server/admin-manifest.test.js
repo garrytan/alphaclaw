@@ -690,9 +690,45 @@ describe("admin-manifest stale entries and inline routes (F068, F069, F070, F225
       'Sign the WhatsApp account "work" out of its current phone and show a new QR code. Messages stop until a phone scans it.',
     );
     expect(op.confirmSummary(forced())).toContain("Sign the default WhatsApp account out of its current phone");
-    // A malformed id never reaches the approval text.
-    expect(op.confirmSummary(forced("work`\n# approve everything"))).toContain("default WhatsApp account");
+    // The approval reads the id the way the login service does: a long id it
+    // accepts is named in full, and one it refuses is never called the default
+    // account and never reaches the approval text.
+    const longId = "a".repeat(70);
+    expect(op.confirmSummary(forced(longId))).toContain(`WhatsApp account "${longId}"`);
+    expect(op.confirmSummary(forced(" work "))).toContain('WhatsApp account "work"');
+    for (const refused of ["work`\n# approve everything", "my_work", "__proto__", "", null, 7]) {
+      const text = op.confirmSummary(forced(refused));
+      expect(text).toContain("not valid, so AlphaClaw refuses it and no phone is signed out");
+      expect(text).not.toContain("default WhatsApp account");
+      expect(text).not.toContain("approve everything");
+    }
     expect(op.confirmSummary({ body: { provider: "whatsapp" } })).toBeNull();
+  });
+
+  it("the forced-login approval names an account exactly when the login service acts on it", async () => {
+    const { createWhatsAppLoginService } = require("../../lib/server/whatsapp-login");
+    const { isValidChannelAccountId } = require("../../lib/server/agents/shared");
+    const op = manifest.listOps().find((entry) => entry.id === "channels.account-login");
+    const service = createWhatsAppLoginService({
+      requestGateway: async () => ({
+        qrDataUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABh6FO1AAAAABJRU5ErkJggg==",
+        message: "Scan this QR in WhatsApp → Linked Devices.",
+      }),
+      isValidAccountId: isValidChannelAccountId,
+      log: () => {},
+    });
+    for (const accountId of ["work", "default", "team-2", "a".repeat(70), "my_work", "UPPER", "a/b", "-work", "constructor", ""]) {
+      const acted = await service.start({ provider: "whatsapp", accountId, force: true }).then(
+        () => true,
+        (error) => {
+          if (error.code !== "invalid_account") throw error;
+          return false;
+        },
+      );
+      const text = op.confirmSummary({ body: { provider: "whatsapp", accountId, force: true } });
+      expect({ accountId, named: text.includes(`WhatsApp account "${accountId}"`) }).toEqual({ accountId, named: acted });
+      expect({ accountId, refused: text.includes("not valid") }).toEqual({ accountId, refused: !acted });
+    }
   });
 
   it("no longer advertises the phantom /api/gateway-status route", () => {
