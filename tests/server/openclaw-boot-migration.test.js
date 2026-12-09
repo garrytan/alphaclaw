@@ -8,6 +8,8 @@ const path = require("path");
 const {
   kBootMigrationFileName,
   kRememberedFailureRetryMs,
+  ensureVerifiedPreUpgradeConfig,
+  keepPreUpgradeConfig,
   readCompletedForVersion,
   readMigrationRecord,
   recordDoctorCompletedForPin,
@@ -184,6 +186,285 @@ describe("server/openclaw-boot-migration", () => {
     expect(readMigrationRecord({ managedDir: box.managedDir }).preUpgradeConfig).toBeUndefined();
     expect(runDoctorFix).toHaveBeenCalledTimes(1);
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("[alphaclaw] could not keep a copy of openclaw.json before the upgrade to OpenClaw 2026.11.2"));
+  });
+
+  it("ensureVerifiedPreUpgradeConfig reuses keepPreUpgradeConfig and fails closed on copy, receipt-write, or corrupt-record errors", () => {
+    expect(typeof keepPreUpgradeConfig).toBe("function");
+
+    // Corrupt openclaw-boot-migration.json fails closed instead of looking like a first install.
+    const corrupt = newBox();
+    fs.writeFileSync(path.join(corrupt.openclawDir, "openclaw.json"), '{"meta":{"lastTouchedVersion":"2026.10.9"}}\n');
+    fs.writeFileSync(corrupt.recordPath, "{not-json");
+    expect(
+      ensureVerifiedPreUpgradeConfig({ ...corrupt, installedVersion: "2026.11.2", nowFn: () => kNow, logger: silentLogger() }),
+    ).toMatchObject({ ok: false, status: "failed", reason: "migration_record_unreadable" });
+
+    // Receipt-write failure after writing copy leaves recoverable bytes on disk without claiming verification.
+    const receiptFail = newBox();
+    const oldConfig = '{"meta":{"lastTouchedVersion":"2026.10.9"}}\n';
+    fs.writeFileSync(path.join(receiptFail.openclawDir, "openclaw.json"), oldConfig);
+    recordDoctorCompletedForPin({ managedDir: receiptFail.managedDir, version: "2026.10.9", nowFn: () => kNow - 1 });
+    const failRecordFs = {
+      ...fs,
+      renameSync: (from, to) => {
+        if (String(to).endsWith(kBootMigrationFileName)) throw new Error("EROFS: record write blocked");
+        return fs.renameSync(from, to);
+      },
+    };
+    expect(
+      ensureVerifiedPreUpgradeConfig({
+        ...receiptFail,
+        installedVersion: "2026.11.2",
+        fsModule: failRecordFs,
+        nowFn: () => kNow,
+        logger: silentLogger(),
+      }),
+    ).toMatchObject({ ok: false, status: "failed", reason: "snapshot_unverified" });
+    const copyPath = path.join(receiptFail.managedDir, "openclaw.json.pre-2026.11.2");
+    expect(fs.readFileSync(copyPath, "utf8")).toBe(oldConfig);
+    expect(fs.statSync(copyPath).mode & 0o777).toBe(0o600);
+    expect(readMigrationRecord({ managedDir: receiptFail.managedDir }).preUpgradeConfig).toBeUndefined();
+
+    // Retry with writable fs completes verification cleanly.
+    expect(
+      ensureVerifiedPreUpgradeConfig({
+        ...receiptFail,
+        installedVersion: "2026.11.2",
+        nowFn: () => kNow + 1,
+        logger: silentLogger(),
+      }),
+    ).toEqual({ ok: true, status: "kept", reason: null, path: copyPath });
+    expect(readMigrationRecord({ managedDir: receiptFail.managedDir }).preUpgradeConfig).toMatchObject({
+      path: copyPath,
+      fromVersion: "2026.10.9",
+      toVersion: "2026.11.2",
+    });
+  });
+
+  it("refreshes openclaw.json.pre-<pin> on a second upgrade after rollback and config edits while still reusing retries of the same upgrade", async () => {
+    const box = newBox();
+    const configPath = path.join(box.openclawDir, "openclaw.json");
+    const copyPath = path.join(box.managedDir, "openclaw.json.pre-2026.11.2");
+    const initialConfig = '{"meta":{"lastTouchedVersion":"2026.10.9"},"edited":false}\n';
+    const editedConfig = '{"meta":{"lastTouchedVersion":"2026.10.9"},"edited":true}\n';
+    const stampedConfig = '{"meta":{"lastTouchedVersion":"2026.11.2"},"edited":true}\n';
+
+    // Upgrade 1: 2026.10.9 -> 2026.11.2
+    fs.writeFileSync(configPath, initialConfig);
+    recordDoctorCompletedForPin({ managedDir: box.managedDir, version: "2026.10.9", nowFn: () => kNow - 10 });
+    expect(
+      ensureVerifiedPreUpgradeConfig({ ...box, installedVersion: "2026.11.2", nowFn: () => kNow, logger: silentLogger() }),
+    ).toEqual({ ok: true, status: "kept", reason: null, path: copyPath });
+    expect(fs.readFileSync(copyPath, "utf8")).toBe(initialConfig);
+
+    // Same-boot config normalization before Doctor mutates unstamped openclaw.json:
+    // Doctor's keepPreUpgradeConfig MUST preserve the original bin-phase snapshot, not overwrite it with normalized bytes.
+    const normalizedConfig = '{"meta":{"lastTouchedVersion":"2026.10.9"},"normalized":true}\n';
+    fs.writeFileSync(configPath, normalizedConfig);
+    expect(
+      keepPreUpgradeConfig({ ...box, installedVersion: "2026.11.2", completedForVersion: "2026.10.9", nowFn: () => kNow + 20, logger: silentLogger() }),
+    ).toBe(copyPath);
+    expect(fs.readFileSync(copyPath, "utf8")).toBe(initialConfig);
+
+    // Roll back to 2026.10.9 (B's Doctor never completed, so A's Doctor skips without running,
+    // but runBootMigration records the return to A by advancing record.at past preUpgradeConfig.at).
+    fs.writeFileSync(configPath, initialConfig);
+    const doctorOnRollback = vi.fn(async () => ({ ok: true }));
+    await expect(
+      runBootMigration({
+        ...box,
+        installedVersion: "2026.10.9",
+        runDoctorFix: doctorOnRollback,
+        nowFn: () => kNow + 100,
+        logger: silentLogger(),
+      }),
+    ).resolves.toMatchObject({ status: "ok", ran: false });
+    expect(doctorOnRollback).not.toHaveBeenCalled();
+
+    // Operator edits openclaw.json while back on A.
+    fs.writeFileSync(configPath, editedConfig);
+
+    // If .alphaclaw is unwritable on retry after rollback, fail closed instead of certifying the stale T1 snapshot.
+    const blockedRefreshFs = {
+      ...fs,
+      renameSync: (from, to) => {
+        if (String(to).includes("openclaw.json.pre-")) throw new Error("EROFS: read-only file system");
+        return fs.renameSync(from, to);
+      },
+    };
+    expect(
+      ensureVerifiedPreUpgradeConfig({
+        ...box,
+        installedVersion: "2026.11.2",
+        fsModule: blockedRefreshFs,
+        nowFn: () => kNow + 150,
+        logger: silentLogger(),
+      }),
+    ).toMatchObject({ ok: false, status: "failed", reason: "snapshot_unverified" });
+
+    // Upgrade 2 to the same 2026.11.2 target with writable fs captures the edited config, not the stale first-upgrade copy.
+    expect(
+      ensureVerifiedPreUpgradeConfig({ ...box, installedVersion: "2026.11.2", nowFn: () => kNow + 200, logger: silentLogger() }),
+    ).toEqual({ ok: true, status: "kept", reason: null, path: copyPath });
+    expect(fs.readFileSync(copyPath, "utf8")).toBe(editedConfig);
+
+    // A retry or Doctor phase for Upgrade 2 (even after openclaw.json is stamped) reuses Upgrade 2's refreshed copy.
+    fs.writeFileSync(configPath, stampedConfig);
+    const onDoctorStart = vi.fn();
+    await runBootMigration({
+      ...box,
+      installedVersion: "2026.11.2",
+      runDoctorFix: async () => ({ ok: true }),
+      onDoctorStart,
+      nowFn: () => kNow + 300,
+      logger: silentLogger(),
+    });
+    expect(onDoctorStart).toHaveBeenCalledWith({
+      fromVersion: "2026.10.9",
+      toVersion: "2026.11.2",
+      preUpgradeConfigPath: copyPath,
+    });
+    expect(fs.readFileSync(copyPath, "utf8")).toBe(editedConfig);
+  });
+
+  it("resolves legacy openclaw-channel-state.json completion before classifying a boot as a first install and fails closed if corrupt", async () => {
+    const { retireReleaseChannelAtBoot } = require("../../lib/server/openclaw-channel-retirement");
+    const box = newBox();
+    const configPath = path.join(box.openclawDir, "openclaw.json");
+    const copyPath = path.join(box.managedDir, "openclaw.json.pre-2026.11.2");
+    const oldConfig = '{"meta":{"lastTouchedVersion":"2026.10.9"}}\n';
+    fs.writeFileSync(configPath, oldConfig);
+    fs.writeFileSync(
+      path.join(box.managedDir, "openclaw-channel-state.json"),
+      JSON.stringify({ applied: { channel: "stable", version: "2026.10.9" }, configMigration: { completedForVersion: "2026.10.9" } }),
+    );
+
+    // Bin-phase package apply runs before retireReleaseChannelAtBoot: must recognize 2026.10.9 and snapshot.
+    expect(
+      ensureVerifiedPreUpgradeConfig({ ...box, installedVersion: "2026.11.2", nowFn: () => kNow, logger: silentLogger() }),
+    ).toEqual({ ok: true, status: "kept", reason: null, path: copyPath });
+    expect(fs.readFileSync(copyPath, "utf8")).toBe(oldConfig);
+
+    // Subsequent Codex stamp + retireReleaseChannelAtBoot + Doctor still reuse the verified bin-phase copy.
+    fs.writeFileSync(configPath, '{"meta":{"lastTouchedVersion":"2026.11.2"}}\n');
+    retireReleaseChannelAtBoot({ managedDir: box.managedDir, rootDir: box.rootDir, pinVersion: "2026.11.2", nowFn: () => kNow + 50, logger: silentLogger() });
+    const onDoctorStart = vi.fn();
+    await runBootMigration({
+      ...box,
+      installedVersion: "2026.11.2",
+      runDoctorFix: async () => ({ ok: true }),
+      onDoctorStart,
+      nowFn: () => kNow + 100,
+      logger: silentLogger(),
+    });
+    expect(onDoctorStart).toHaveBeenCalledWith({
+      fromVersion: "2026.10.9",
+      toVersion: "2026.11.2",
+      preUpgradeConfigPath: copyPath,
+    });
+    expect(fs.readFileSync(copyPath, "utf8")).toBe(oldConfig);
+
+    // Corrupt legacy openclaw-channel-state.json fails closed instead of looking like a first install.
+    const corrupt = newBox();
+    fs.writeFileSync(path.join(corrupt.openclawDir, "openclaw.json"), oldConfig);
+    fs.writeFileSync(path.join(corrupt.managedDir, "openclaw-channel-state.json"), "{broken");
+    expect(
+      ensureVerifiedPreUpgradeConfig({ ...corrupt, installedVersion: "2026.11.2", nowFn: () => kNow, logger: silentLogger() }),
+    ).toMatchObject({ ok: false, status: "failed", reason: "migration_record_unreadable" });
+  });
+
+  it("does not misclassify a JSON5 config whose comment mentions the target version as already stamped", () => {
+    const box = newBox();
+    const configPath = path.join(box.openclawDir, "openclaw.json");
+    const copyPath = path.join(box.managedDir, "openclaw.json.pre-2026.11.4");
+    const json5Old = [
+      "{",
+      "  // upgrade note: lastTouchedVersion: '2026.11.4'",
+      '  /* meta: { "lastTouchedVersion": "2026.11.4" } */',
+      "  meta: {",
+      "    lastTouchedVersion: '2026.11.3',",
+      "  },",
+      "  gateway: { url: 'https://example.com//not-a-comment', },",
+      "}",
+      "",
+    ].join("\n");
+    fs.writeFileSync(configPath, json5Old);
+    recordDoctorCompletedForPin({ managedDir: box.managedDir, version: "2026.11.3", nowFn: () => kNow - 10 });
+
+    // If snapshot write fails, must fail closed instead of returning already_stamped.
+    const failCopyFs = {
+      ...fs,
+      renameSync: (from, to) => {
+        if (String(to).includes("openclaw.json.pre-")) throw new Error("EROFS: read-only");
+        return fs.renameSync(from, to);
+      },
+    };
+    expect(
+      ensureVerifiedPreUpgradeConfig({
+        ...box,
+        installedVersion: "2026.11.4",
+        fsModule: failCopyFs,
+        nowFn: () => kNow,
+        logger: silentLogger(),
+      }),
+    ).toMatchObject({ ok: false, status: "failed", reason: "snapshot_unverified" });
+
+    // With writable fs, snapshots the exact JSON5 bytes verbatim.
+    expect(
+      ensureVerifiedPreUpgradeConfig({ ...box, installedVersion: "2026.11.4", nowFn: () => kNow + 1, logger: silentLogger() }),
+    ).toEqual({ ok: true, status: "kept", reason: null, path: copyPath });
+    expect(fs.readFileSync(copyPath, "utf8")).toBe(json5Old);
+
+    // When the real JSON5 meta.lastTouchedVersion IS 2026.11.4, recognizes it as stamped and keeps the earlier snapshot.
+    const json5Stamped = "{\n  // old note\n  meta: { lastTouchedVersion: '2026.11.4', },\n}\n";
+    fs.writeFileSync(configPath, json5Stamped);
+    expect(
+      ensureVerifiedPreUpgradeConfig({ ...box, installedVersion: "2026.11.4", nowFn: () => kNow + 2, logger: silentLogger() }),
+    ).toEqual({ ok: true, status: "kept", reason: null, path: copyPath });
+    expect(fs.readFileSync(copyPath, "utf8")).toBe(json5Old);
+
+    // Unparseable JSON5 without a verified copy fails closed rather than claiming already_stamped.
+    const unparseable = newBox();
+    fs.writeFileSync(path.join(unparseable.openclawDir, "openclaw.json"), "{ meta: { lastTouchedVersion: '2026.11.4' } /* unclosed");
+    recordDoctorCompletedForPin({ managedDir: unparseable.managedDir, version: "2026.11.3", nowFn: () => kNow - 10 });
+    expect(
+      ensureVerifiedPreUpgradeConfig({
+        ...unparseable,
+        installedVersion: "2026.11.4",
+        fsModule: failCopyFs,
+        nowFn: () => kNow + 3,
+        logger: silentLogger(),
+      }),
+    ).toMatchObject({ ok: false, status: "failed", reason: "snapshot_unverified" });
+  });
+
+  it("rejects symlinked or world-readable pre-upgrade copies and rewrites them as private regular 0600 files", () => {
+    const box = newBox();
+    const configPath = path.join(box.openclawDir, "openclaw.json");
+    const copyPath = path.join(box.managedDir, "openclaw.json.pre-2026.11.4");
+    const oldConfig = '{"meta":{"lastTouchedVersion":"2026.11.3"}}\n';
+    fs.writeFileSync(configPath, oldConfig);
+    recordDoctorCompletedForPin({ managedDir: box.managedDir, version: "2026.11.3", nowFn: () => kNow - 10 });
+    expect(
+      ensureVerifiedPreUpgradeConfig({ ...box, installedVersion: "2026.11.4", nowFn: () => kNow, logger: silentLogger() }),
+    ).toEqual({ ok: true, status: "kept", reason: null, path: copyPath });
+
+    // Relax permissions to 0644 -> must not trust as verified; rewrites with 0600.
+    fs.chmodSync(copyPath, 0o644);
+    expect(
+      ensureVerifiedPreUpgradeConfig({ ...box, installedVersion: "2026.11.4", nowFn: () => kNow + 1, logger: silentLogger() }),
+    ).toEqual({ ok: true, status: "kept", reason: null, path: copyPath });
+    expect(fs.statSync(copyPath).mode & 0o777).toBe(0o600);
+
+    // Replace copy with a symlink pointing at live openclaw.json -> must not trust as verified; replaces with regular 0600 file.
+    fs.unlinkSync(copyPath);
+    fs.symlinkSync(configPath, copyPath);
+    expect(
+      ensureVerifiedPreUpgradeConfig({ ...box, installedVersion: "2026.11.4", nowFn: () => kNow + 2, logger: silentLogger() }),
+    ).toEqual({ ok: true, status: "kept", reason: null, path: copyPath });
+    expect(fs.lstatSync(copyPath).isSymbolicLink()).toBe(false);
+    expect(fs.lstatSync(copyPath).isFile()).toBe(true);
+    expect(fs.lstatSync(copyPath).mode & 0o777).toBe(0o600);
   });
 
   it.each([

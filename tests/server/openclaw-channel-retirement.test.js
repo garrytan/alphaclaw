@@ -134,6 +134,19 @@ describe("server/openclaw-channel-retirement", () => {
       expect(fs.existsSync(box.statePath)).toBe(true);
       expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("could not retire the OpenClaw release-channel state"));
     });
+
+    it("leaves an unreadable legacy state file in place when pre_upgrade_config_failed hold is active so restarts keep refusing", () => {
+      const box = newBox({ state: "{ torn" });
+      fs.writeFileSync(
+        path.join(box.managedDir, "openclaw-package.json"),
+        JSON.stringify({ status: "refused", reason: "pre_upgrade_config_failed", detail: "openclaw-channel-state.json is unreadable" }),
+      );
+      const logger = silentLogger();
+      expect(retire(box, { logger })).toBeNull();
+      expect(fs.existsSync(box.statePath)).toBe(true);
+      expect(fs.existsSync(box.recordPath)).toBe(false);
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("while the pre-upgrade config hold is active"));
+    });
   });
 
   describe("deliverRetirementNotice (server phase)", () => {

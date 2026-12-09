@@ -640,4 +640,39 @@ describe("server/startup", () => {
     expect(deps.watchdog.start).toHaveBeenCalled();
     expect(deps.gmailWatchService.start).toHaveBeenCalled();
   });
+
+  it("holds config normalization, Doctor, post-Doctor convergence, and gateway launch when bin-phase pre-upgrade config snapshot failed", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const finalizeBootReport = vi.fn();
+    const normalizeBootConfig = vi.fn();
+    const runBootMigration = vi.fn();
+    const runBootNativeMaintenance = vi.fn();
+    const deps = createBootDeps({
+      readPreUpgradeConfigHold: vi.fn(() => ({
+        reason: "pre_upgrade_config_failed",
+        detail: "openclaw-boot-migration.json is unreadable",
+        message: "could not save and verify a pre-upgrade copy of openclaw.json",
+      })),
+      normalizeBootConfig,
+      runBootMigration,
+      runBootNativeMaintenance,
+      finalizeBootReport,
+    });
+
+    await runOnboardedBootSequence(deps);
+
+    expect(normalizeBootConfig).not.toHaveBeenCalled();
+    expect(deps.runBootMigration).not.toHaveBeenCalled();
+    expect(runBootNativeMaintenance).not.toHaveBeenCalled();
+    expect(deps.ensureManagedExecDefaults).not.toHaveBeenCalled();
+    expect(deps.syncChannelConfig).not.toHaveBeenCalled();
+    expect(deps.ensureGatewayProxyConfig).not.toHaveBeenCalled();
+    expect(deps.startGateway).not.toHaveBeenCalled();
+    expect(finalizeBootReport).toHaveBeenCalledWith({
+      migration: { status: "held", ran: false, reason: "pre_upgrade_config_failed" },
+      gatewayHeld: true,
+    });
+    expect(getBootPhase()).toMatchObject({ phase: "failed" });
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("Boot config mutations and gateway launch held"));
+  });
 });
