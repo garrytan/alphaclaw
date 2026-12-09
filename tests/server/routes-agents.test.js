@@ -2,6 +2,26 @@ const express = require("express");
 const request = require("supertest");
 
 const { registerAgentRoutes } = require("../../lib/server/routes/agents");
+const { WhatsAppLoginError } = require("../../lib/server/whatsapp-login/outcomes");
+
+const kQrDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABh6FO1AAAAABJRU5ErkJggg==";
+
+const createWhatsAppLoginMock = () => ({
+  start: vi.fn(async (input) => ({
+    state: "qr",
+    provider: "whatsapp",
+    accountId: input.accountId || "default",
+    qrDataUrl: kQrDataUrl,
+    sessionKey: "",
+    expiresInMs: 180000,
+  })),
+  wait: vi.fn(async (input) => ({
+    state: "waiting",
+    provider: "whatsapp",
+    accountId: input.accountId || "default",
+    expiresInMs: 160000,
+  })),
+});
 
 const createAgentsServiceMock = () => ({
   listAgents: vi.fn(() => [{ id: "main", name: "Main Agent", default: true }]),
@@ -50,13 +70,6 @@ const createAgentsServiceMock = () => ({
     token: "123:abc",
   })),
   deleteChannelAccount: vi.fn(() => ({ ok: true })),
-  runChannelAccountLogin: vi.fn(() => ({
-    ok: true,
-    stdout: "QR code displayed",
-    stderr: "",
-    code: 0,
-    completed: true,
-  })),
   getChannelAccountLoginStatus: vi.fn((input) => ({
     provider: input.provider,
     accountId: input.accountId || "default",
@@ -88,6 +101,7 @@ const createApp = (
   agentsService,
   restartRequiredState = { markRequired: vi.fn() },
   operationEvents = null,
+  whatsAppLogin = null,
 ) => {
   const app = express();
   app.use(express.json());
@@ -96,6 +110,7 @@ const createApp = (
     agentsService,
     restartRequiredState,
     operationEvents,
+    whatsAppLogin,
   });
   return app;
 };
@@ -295,48 +310,99 @@ describe("server/routes/agents", () => {
 
   it("runs channel login on POST /api/channels/accounts/login", async () => {
     const agentsService = createAgentsServiceMock();
-    const app = createApp(agentsService);
+    const whatsAppLogin = createWhatsAppLoginMock();
+    const app = createApp(agentsService, undefined, null, whatsAppLogin);
 
     const response = await request(app)
       .post("/api/channels/accounts/login")
       .send({ provider: "whatsapp", accountId: "default" });
 
     expect(response.status).toBe(200);
-    expect(response.body.ok).toBe(true);
-    expect(response.body.completed).toBe(true);
-    expect(response.body.code).toBe(0);
-    expect(agentsService.runChannelAccountLogin).toHaveBeenCalledWith({
+    expect(response.body).toEqual({
+      ok: true,
+      state: "qr",
+      provider: "whatsapp",
+      accountId: "default",
+      qrDataUrl: kQrDataUrl,
+      sessionKey: "",
+      expiresInMs: 180000,
+    });
+    expect(whatsAppLogin.start).toHaveBeenCalledWith({
       provider: "whatsapp",
       accountId: "default",
     });
+    // The gateway does the pairing: no CLI output rides the response.
+    expect(response.body).not.toHaveProperty("stdout");
+    expect(response.body).not.toHaveProperty("stderr");
   });
 
-  it("returns login output with completed=false when CLI login is not complete", async () => {
+  it("answers 503 with a retryable code while the gateway is restarting or still starting", async () => {
     const agentsService = createAgentsServiceMock();
-    agentsService.runChannelAccountLogin.mockReturnValue({
-      ok: false,
-      stdout: "Waiting for WhatsApp connection...",
-      stderr: "",
-      code: 1,
+    const whatsAppLogin = createWhatsAppLoginMock();
+    const app = createApp(agentsService, undefined, null, whatsAppLogin);
+
+    for (const code of ["gateway_restarting", "gateway_starting", "whatsapp_loading"]) {
+      whatsAppLogin.start.mockRejectedValueOnce(new WhatsAppLoginError(code));
+      const response = await request(app)
+        .post("/api/channels/accounts/login")
+        .send({ provider: "whatsapp", accountId: "default" });
+
+      expect(response.status, code).toBe(503);
+      expect(response.body).toMatchObject({ ok: false, code, retryable: true, retryAfterMs: 3000 });
+      expect(response.body.error).not.toMatch(/could not be verified|openclaw gateway status/);
+      expect(response.body.hint).toMatch(/QR code appears on its own/);
+    }
+  });
+
+  it("long-polls the scan on POST /api/channels/accounts/login/wait", async () => {
+    const agentsService = createAgentsServiceMock();
+    const whatsAppLogin = createWhatsAppLoginMock();
+    const app = createApp(agentsService, undefined, null, whatsAppLogin);
+
+    const waiting = await request(app)
+      .post("/api/channels/accounts/login/wait")
+      .send({ provider: "whatsapp", accountId: "default", currentQrDataUrl: kQrDataUrl });
+    expect(waiting.status).toBe(200);
+    expect(waiting.body).toEqual({
+      ok: true,
+      state: "waiting",
+      provider: "whatsapp",
+      accountId: "default",
+      expiresInMs: 160000,
     });
-    const app = createApp(agentsService);
+    expect(whatsAppLogin.wait).toHaveBeenCalledWith({
+      provider: "whatsapp",
+      accountId: "default",
+      currentQrDataUrl: kQrDataUrl,
+    });
+
+    whatsAppLogin.wait.mockResolvedValueOnce({ state: "linked", provider: "whatsapp", accountId: "default" });
+    const linked = await request(app)
+      .post("/api/channels/accounts/login/wait")
+      .send({ provider: "whatsapp" });
+    expect(linked.body).toEqual({ ok: true, state: "linked", provider: "whatsapp", accountId: "default" });
+  });
+
+  it("treats a non-object login body as empty instead of crashing", async () => {
+    const agentsService = createAgentsServiceMock();
+    const whatsAppLogin = createWhatsAppLoginMock();
+    whatsAppLogin.start.mockRejectedValueOnce(new WhatsAppLoginError("unsupported_provider"));
+    const app = createApp(agentsService, undefined, null, whatsAppLogin);
 
     const response = await request(app)
       .post("/api/channels/accounts/login")
-      .send({ provider: "whatsapp", accountId: "default" });
+      .set("Content-Type", "application/json")
+      .send("[1,2]");
 
-    expect(response.status).toBe(200);
-    expect(response.body.ok).toBe(true);
-    expect(response.body.completed).toBe(false);
-    expect(response.body.stdout).toContain("Waiting for WhatsApp connection");
+    expect(response.status).toBe(400);
+    expect(whatsAppLogin.start).toHaveBeenCalledWith({});
   });
 
   it("returns 400 for unsupported channel login provider", async () => {
     const agentsService = createAgentsServiceMock();
-    agentsService.runChannelAccountLogin.mockImplementation(() => {
-      throw new Error("Channel login is currently only supported for WhatsApp");
-    });
-    const app = createApp(agentsService);
+    const whatsAppLogin = createWhatsAppLoginMock();
+    whatsAppLogin.start.mockRejectedValue(new WhatsAppLoginError("unsupported_provider"));
+    const app = createApp(agentsService, undefined, null, whatsAppLogin);
 
     const response = await request(app)
       .post("/api/channels/accounts/login")
@@ -344,6 +410,7 @@ describe("server/routes/agents", () => {
 
     expect(response.status).toBe(400);
     expect(response.body.ok).toBe(false);
+    expect(response.body.code).toBe("unsupported_provider");
   });
 
   it("returns whatsapp login status on GET /api/channels/accounts/login-status", async () => {

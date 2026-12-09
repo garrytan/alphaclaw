@@ -1263,6 +1263,7 @@ describe("frontend/api endpoint wrapper coverage", () => {
     ],
     ["createChannelAccountJob", [{ provider: "telegram" }], "/api/channels/accounts/jobs", "POST"],
     ["runChannelAccountLogin", [{ provider: "whatsapp" }], "/api/channels/accounts/login", "POST"],
+    ["waitChannelAccountLogin", [{ provider: "whatsapp" }], "/api/channels/accounts/login/wait", "POST"],
     [
       "fetchChannelAccountLoginStatus",
       [{ provider: "whatsapp" }],

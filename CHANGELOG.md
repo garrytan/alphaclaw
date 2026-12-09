@@ -5,7 +5,7 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.386] - 2026-12-09
+## [0.10.389] - 2026-12-09
 
 Updated the pinned OpenClaw runtime to `2026.12.6` (SQLite state schema 42, agent schema 45), reported OpenClaw's declared agent schema dynamically in `transcript-delta`, and held boot Doctor migration when a pinned OpenClaw package is refused at boot.
 
@@ -15,6 +15,33 @@ Updated the pinned OpenClaw runtime to `2026.12.6` (SQLite state schema 42, agen
 - **Hold boot Doctor migration on refused `ALPHACLAW_OPENCLAW_PACKAGES`:** Added `readOpenclawPackageBootHold` and wired it into startup and watchdog repair admission so a non-deferred pinned-package refusal holds `openclaw doctor --fix` as well as gateway launch, preventing stock OpenClaw from running a one-way database migration before the pinned package is fixed.
 - **Doctor progress trace cap for 2026.12.6:** Raised `lib/server/doctor-progress.js`'s `kMaxTraceSteps` cap from `200` to `1000` so `doctor.maintenance.release` and late contribution timings are retained when OpenClaw `2026.12.6` emits over 200 `startup trace:` lines.
 - **Live migration test & rollback docs:** Added `tests/live/openclaw-pin-migration.e2e.test.js` covering real `2026.12.4 -> 2026.12.6` two-agent migration, `2026.12.4` refusal on migrated state, and stock `openclaw backup verify` / `backup restore --target` recovery; documented 2026.12.6 migration and old-version-first restore steps in `README.md` and `docs/upgrade-troubleshooting.md`.
+
+## [0.10.388] - 2026-12-09
+
+Fixed WhatsApp "Generate QR": the Setup UI now shows a real, scannable QR code from the running gateway instead of terminal text, and waits for a restarting gateway on its own.
+
+### Fixed
+- **WhatsApp QR linking shows a code you can scan:** "Link WhatsApp via QR" used to run `openclaw channels login` and paste its terminal output into a text box. When the gateway was still starting (right after adding the channel, or after any restart), the only output was OpenClaw's warning "Installed Gateway service state and config paths could not be verified…", so no QR ever appeared. AlphaClaw now asks the running gateway for the pairing code directly (`web.login.start` / `web.login.wait`) and renders it as an image on a white card with the three steps to scan it, a status line, and a countdown to expiry. Rotated codes replace the one on screen without a click, an expired code offers "Refresh QR", and a finished scan shows "Linked" with no gateway restart.
+- **A restarting gateway is waited out, not shown as an error:** `POST /api/channels/accounts/login` answers `503` with a code (`gateway_restarting`, `gateway_starting`, `whatsapp_loading`, `whatsapp_settling`) and a retry delay while the gateway restarts, boots, or loads the WhatsApp plugin. The modal shows "Waiting for the gateway to restart…" and fetches the QR by itself once the gateway is up (up to four minutes). Other failures show one readable sentence (for example "This server could not reach WhatsApp. Check its internet connection and DNS, then try again.") with "Try again". The scan steps and the code are on screen only while there is a code to scan.
+- **Re-linking an already linked account asks first:** signing out the existing WhatsApp session now needs an explicit "Sign out and show QR" confirmation (`force: true`, a confirm-tier operation for agents). The sign-out is asked for once, on that click: a retry after a gateway restart never repeats it, and asks again if the account is still linked. A plain refresh never signs anything out. An agent's approval request for it names the account and says its phone is signed out. A malformed or `null` `accountId` is refused instead of falling back to the default account; a named account is passed to the gateway as given, and leaving `accountId` out lets the gateway pick its own default WhatsApp account (with several accounts configured it asks for one by name).
+- **The gateway decides when a code is over:** the countdown is a hint. When it reaches zero the modal shows "Checking whether the code was scanned…" and keeps listening, so a scan in the last second still links. If the gateway stops waiting on a code without the modal hearing how it ended (the answer went to another tab or was lost), the modal asks once whether the account is linked and shows "WhatsApp linked" or a new code, never a false "QR expired". Each login call is bounded end to end (status check, gateway handshake, then the request) to stay inside the 30 seconds `alphaclaw admin` allows a request.
+
+### Added
+- **`POST /api/channels/accounts/login/wait`:** long-polls the pairing (about 15 seconds per call) and answers `linked`, `qr` (a rotated code), `waiting`, or `expired` (with `reason: "no_active_login"` when the pairing ended without this caller hearing how). `POST /api/channels/accounts/login` now answers `state` and `qrDataUrl` instead of `completed`/`stdout`/`stderr`, so reload any Setup tab that was left open across the upgrade. Agents see it as `channels.account-login-wait`. Phone numbers and WhatsApp ids are stripped from every message the API returns or logs.
+
+## [0.10.387] - 2026-12-09
+
+Added a reusable OpenClaw pin-upgrade and rollback preflight rehearsal script with hermetic unit tests.
+
+### Added
+- **Reusable OpenClaw pin-rehearsal script (`scripts/dev/rehearse-openclaw-pin.mjs`):** Accepts a JSON candidate tuple (`priorPin`, `targetPin`, `priorTarballs`, `targetTarballs`, `stateDir`, `mode: "schema-neutral" | "one-way"`), runs deterministic read-only preflight checks (`openclaw-package check`, streaming tarball SHA-256 verification, read-only `node:sqlite` `PRAGMA user_version` and boolean `PRAGMA quick_check`, `openclaw.json` pre-upgrade snapshot and receipt verification, resolved `realpath` + non-mountpoint + same-`st_dev` atomic swap guard, and fresh-directory workspace SHA-256 hashing), and emits a structured JSON receipt (`ok`, `timings`, `checks`, `invariants`, `failures`) with `--dry-run` and `--mock` support.
+
+## [0.10.386] - 2026-12-09
+
+Added a read-only `GET /api/gateway/activity` endpoint returning aggregate active OpenClaw run and session counts without exposing session keys, titles, or chat text, so operators and pre-restart checks can see whether turns are running before restarting the gateway.
+
+### Added
+- **Read-only gateway active-run summary (`GET /api/gateway/activity`):** Queries OpenClaw's `sessions.list` RPC (`activeOnly: true`, `includeGlobal: true`, `includeUnknown: true`, `limit: 200`, `rowMode: "compact"`) with single-flight request coalescing, returning aggregate `activeRuns`, `activeSessions`, `runCountExact`, `oldestActiveAgeMs`, coarse `byKind` / `byChannel` buckets, and `truncated`, failing honestly with `available: false` and `null` counts when unreachable, and classified as safe manifest operation `system.gateway-activity`.
 
 ## [0.10.385] - 2026-12-09
 
