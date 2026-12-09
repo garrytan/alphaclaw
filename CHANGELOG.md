@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.382] - 2026-12-09
+
+Preserve a verified pre-upgrade copy of `openclaw.json` before bin-phase pinned `@openclaw/codex` package commands run so rollbacks keep the pre-upgrade config even when the plugin installer stamps the new OpenClaw version before Doctor runs.
+
+### Fixed
+- **Verified pre-upgrade config snapshot before bin-phase `@openclaw/codex` commands (`lib/server/openclaw-boot-migration.js`, `lib/server/openclaw-package-override.js`, `lib/server/openclaw-channel-retirement.js`, `lib/server/startup.js`, `lib/server/watchdog.js`):** Exported `keepPreUpgradeConfig` and added `ensureVerifiedPreUpgradeConfig` so bin-phase `@openclaw/codex` install and rollback commands reuse the single existing pre-upgrade config writer (`.alphaclaw/openclaw.json.pre-<version>`, mode `0600`, plus SHA-256 receipt in `openclaw-boot-migration.json`) before invoking `openclaw plugins`. Parses JSON5 `meta.lastTouchedVersion` without matching comments, resolves legacy `openclaw-channel-state.json` completion records (and leaves corrupt legacy state in place while held), refreshes unstamped pre-upgrade snapshots on rollback-edit-reupgrade even without a prior Doctor completion, fails closed (`pre_upgrade_config_failed`, including in-memory when `.alphaclaw` is read-only and on Codex rollback when the setting is removed) while holding boot config normalization, Doctor, watchdog auto-repair, and gateway launch, and lets subsequent Doctor-phase runs reuse the verified copy without overwriting it.
+
 ## [0.10.381] - 2026-12-08
 
 Added the host-local read-only `alphaclaw transcript-delta` CLI so downstream archivers can stream incremental OpenClaw session transcripts, reasoning blocks, tool calls, and runtime trajectories as redacted NDJSON without maintaining custom OpenClaw patches.
