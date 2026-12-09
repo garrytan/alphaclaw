@@ -5,12 +5,27 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.385] - 2026-12-09
+## [0.10.387] - 2026-12-09
 
 Added a reusable OpenClaw pin-upgrade and rollback preflight rehearsal script with hermetic unit tests.
 
 ### Added
 - **Reusable OpenClaw pin-rehearsal script (`scripts/dev/rehearse-openclaw-pin.mjs`):** Accepts a JSON candidate tuple (`priorPin`, `targetPin`, `priorTarballs`, `targetTarballs`, `stateDir`, `mode: "schema-neutral" | "one-way"`), runs deterministic read-only preflight checks (`openclaw-package check`, streaming tarball SHA-256 verification, read-only `node:sqlite` `PRAGMA user_version` and boolean `PRAGMA quick_check`, `openclaw.json` pre-upgrade snapshot and receipt verification, resolved `realpath` + non-mountpoint + same-`st_dev` atomic swap guard, and fresh-directory workspace SHA-256 hashing), and emits a structured JSON receipt (`ok`, `timings`, `checks`, `invariants`, `failures`) with `--dry-run` and `--mock` support.
+
+## [0.10.386] - 2026-12-09
+
+Added a read-only `GET /api/gateway/activity` endpoint returning aggregate active OpenClaw run and session counts without exposing session keys, titles, or chat text, so operators and pre-restart checks can see whether turns are running before restarting the gateway.
+
+### Added
+- **Read-only gateway active-run summary (`GET /api/gateway/activity`):** Queries OpenClaw's `sessions.list` RPC (`activeOnly: true`, `includeGlobal: true`, `includeUnknown: true`, `limit: 200`, `rowMode: "compact"`) with single-flight request coalescing, returning aggregate `activeRuns`, `activeSessions`, `runCountExact`, `oldestActiveAgeMs`, coarse `byKind` / `byChannel` buckets, and `truncated`, failing honestly with `available: false` and `null` counts when unreachable, and classified as safe manifest operation `system.gateway-activity`.
+
+## [0.10.385] - 2026-12-09
+
+Upgraded AlphaClaw's root `tar` dependency to `8.0.5` to remediate CVE-2026-140252 and scrubbed inherited `NODE_OPTIONS` in the live Agent Relay bridge suite so OpenClaw worker threads start reliably on hosts with process-only diagnostic flags.
+
+### Fixed
+- **Upgrade root `tar` from `7.5.22` to `8.0.5` (CVE-2026-140252):** Updated `package.json` and `package-lock.json` to `tar@8.0.5` (keeping root `express` on `4.x` and dropping obsolete `tar@7` transitive dependencies), streamed SHA-256 package verification in 64 KiB chunks in `lib/server/openclaw-package-override.js`, and ported archive validation/extraction to `tar@8`'s streaming async APIs (`tar.list`/`tar.extract` with `strict: true` in `lib/server/openclaw-package-tar-worker.js`, avoiding `tar@8`'s `gunzipSync` ~1 GiB RSS spike on full OpenClaw archives) alongside updating test fixtures to `tar.createSync`/`tar.extractSync`.
+- **Scrub inherited `NODE_OPTIONS` in `tests/live/relay-bridge.e2e.test.js`:** Cleared `process.env.NODE_OPTIONS` at suite startup and passed `scratchBrain.env` through `liveHelpers.scrubTestRunnerEnv()` so process-only host flags such as `--report-directory=` never reach OpenClaw's `worker_threads` and trigger `ERR_WORKER_INVALID_EXEC_ARGV`.
 
 ## [0.10.384] - 2026-12-09
 
