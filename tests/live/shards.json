@@ -31,7 +31,7 @@
     },
     "leg2": {
       "browser": false,
-      "budgetSeconds": 1473,
+      "budgetSeconds": 1713,
       "files": [
         "tests/live/agent-delete.e2e.test.js",
         "tests/live/boot-native-maintenance-once.e2e.test.js",
@@ -44,6 +44,7 @@
         "tests/live/openclaw-live-agents-roster.e2e.test.js",
         "tests/live/openclaw-live-backup.e2e.test.js",
         "tests/live/openclaw-live-memory.e2e.test.js",
+        "tests/live/openclaw-pin-migration.e2e.test.js",
         "tests/live/particle-provider.e2e.test.js",
         "tests/live/particle-real-api.e2e.test.js",
         "tests/live/proxy-a2a.e2e.test.js",

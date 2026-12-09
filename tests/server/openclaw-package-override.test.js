@@ -1954,4 +1954,52 @@ describe("the launch, watchdog and notification paths", () => {
       else process.env.ALPHACLAW_OPENCLAW_PACKAGES = original;
     }
   });
+
+  it("readOpenclawPackageBootHold gates boot Doctor on non-deferred package refusals when ALPHACLAW_OPENCLAW_PACKAGES is set", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "opo-boot-hold-"));
+    try {
+      const verdictFile = path.join(dir, "openclaw-package.json");
+      const settingEnv = {
+        [override.kOpenclawPackagesEnvKey]: "2026.12.6:/tmp/carry.tgz:sha256:" + "a".repeat(64),
+      };
+
+      // Non-deferred refusal with ALPHACLAW_OPENCLAW_PACKAGES set -> held!
+      fs.writeFileSync(
+        verdictFile,
+        JSON.stringify({ status: "refused", reason: "no_entry_for_pin", detail: "pin 2026.12.6 has no entry" }),
+      );
+      expect(override.readOpenclawPackageBootHold({ managedDir: dir, env: settingEnv })).toMatchObject({
+        reason: "no_entry_for_pin",
+        detail: "pin 2026.12.6 has no entry",
+      });
+
+      // Same refusal with ALPHACLAW_OPENCLAW_PACKAGES unset -> NOT held (stale prior refusal doesn't block stock boot).
+      expect(override.readOpenclawPackageBootHold({ managedDir: dir, env: {} })).toBeNull();
+
+      // Deferred refusal with ALPHACLAW_OPENCLAW_PACKAGES set -> NOT held.
+      fs.writeFileSync(
+        verdictFile,
+        JSON.stringify({ status: "refused", reason: "deferred", detail: "gateway running" }),
+      );
+      expect(override.readOpenclawPackageBootHold({ managedDir: dir, env: settingEnv })).toBeNull();
+
+      // Applied verdict (even with codex.pending === "doctor") -> NOT held (Doctor must run!).
+      fs.writeFileSync(
+        verdictFile,
+        JSON.stringify({ status: "applied", version: "2026.12.6", codex: { pending: "doctor" } }),
+      );
+      expect(override.readOpenclawPackageBootHold({ managedDir: dir, env: settingEnv })).toBeNull();
+
+      // pre_upgrade_config_failed holds even with ALPHACLAW_OPENCLAW_PACKAGES unset.
+      fs.writeFileSync(
+        verdictFile,
+        JSON.stringify({ status: "refused", reason: "pre_upgrade_config_failed", detail: "copy failed" }),
+      );
+      expect(override.readOpenclawPackageBootHold({ managedDir: dir, env: {} })).toMatchObject({
+        reason: "pre_upgrade_config_failed",
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

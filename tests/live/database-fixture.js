@@ -7,6 +7,10 @@ const { runCliJson, scrubTestRunnerEnv } = require("./live-helpers");
 // Independent observations of immutable releases, not production's schema
 // oracle. Schema ordering is deliberately non-monotonic across these lines.
 const kObservedSchemas = Object.freeze({
+  // 2026.12.6: declared by its package.json `openclaw.schemaVersions`.
+  // One-way migration from 2026.12.3/2026.12.4 (state 41 -> 42, agent 43 -> 45):
+  // older pins refuse the migrated databases.
+  "2026.12.6": Object.freeze({ state: 42, agent: 45 }),
   // 2026.12.4: declared by its package.json `openclaw.schemaVersions`,
   // unchanged from 2026.12.3 (state 41, agent 43; no DB migration from
   // 2026.12.3; one-way migration from 2026.11.x).
@@ -96,9 +100,9 @@ const kObservedSchemas = Object.freeze({
   "2026.8.2": Object.freeze({ state: 15, agent: 19 }),
   "2026.9.1-beta.1": Object.freeze({ state: 12, agent: 17 }),
 });
-const databasePaths = (stateDir) => ({
+const databasePaths = (stateDir, { agentId = "main" } = {}) => ({
   state: path.join(stateDir, "state", "openclaw.sqlite"),
-  agent: path.join(stateDir, "agents", "main", "agent", "openclaw-agent.sqlite"),
+  agent: path.join(stateDir, "agents", agentId, "agent", "openclaw-agent.sqlite"),
 });
 const readDatabaseSchema = (file) => {
   const db = new DatabaseSync(file, { readOnly: true });
@@ -120,17 +124,17 @@ const readDatabaseSchema = (file) => {
     }
   }
 };
-const assertMaterializedSchemas = ({ stateDir, version, agentDb = true }) => {
+const assertMaterializedSchemas = ({ stateDir, version, agentDb = true, agentId = "main" }) => {
   const expected = kObservedSchemas[version];
   if (!expected) throw new Error(`Record independent schema expectations for immutable OpenClaw ${version}`);
-  const paths = databasePaths(stateDir);
+  const paths = databasePaths(stateDir, { agentId });
   for (const kind of agentDb ? ["state", "agent"] : ["state"]) {
     const observed = readDatabaseSchema(paths[kind]);
     if (observed.version !== expected[kind] || observed.integrity !== "ok") {
       throw new Error(`${version} ${kind} database contract changed: ${JSON.stringify(observed)}; expected schema ${expected[kind]}`);
     }
-    if (kind === "agent" && (observed.owner?.role !== "agent" || observed.owner?.agent_id !== "main" || observed.owner?.schema_version !== expected.agent)) {
-      throw new Error(`${version} did not write valid main-agent ownership: ${JSON.stringify(observed.owner)}`);
+    if (kind === "agent" && (observed.owner?.role !== "agent" || observed.owner?.agent_id !== agentId || observed.owner?.schema_version !== expected.agent)) {
+      throw new Error(`${version} did not write valid ${agentId}-agent ownership: ${JSON.stringify(observed.owner)}`);
     }
   }
   return paths;

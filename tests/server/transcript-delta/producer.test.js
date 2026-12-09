@@ -2276,4 +2276,128 @@ describe("alphaclaw transcript-delta producer (OpenClaw 2026.12.4 v43)", () => {
     });
     expect(rArchResumeCh.frames.some((f) => f.type === "event" && f.event.text === "Late untagged line")).toBe(true);
   });
+
+  it("reports OpenClaw's declared agent schema version from package.json across v45/v43/empty/missing-manifest cases", async () => {
+    const installedPkg = JSON.parse(
+      fs.readFileSync(path.resolve(__dirname, "../../../node_modules/openclaw/package.json"), "utf8"),
+    );
+    const installedAgentSchema = installedPkg?.openclaw?.schemaVersions?.agent;
+    expect(installedAgentSchema).toBeGreaterThanOrEqual(45);
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "td-schema-ver-"));
+    try {
+      const keyPath = writeEchoKeyFile(path.join(tmp, "keys"), "schema-ver-test-echo-key-0123456789");
+      const v45Manifest = path.join(tmp, "openclaw-v45.package.json");
+      fs.writeFileSync(
+        v45Manifest,
+        JSON.stringify({ name: "openclaw", version: "2026.12.6", openclaw: { schemaVersions: { state: 42, agent: 45 } } }),
+      );
+
+      // (a) Default runtime call with no override emits the installed OpenClaw's declared agent schema (45 on 2026.12.6).
+      const emptyStateDir = path.join(tmp, "state-empty");
+      fs.mkdirSync(emptyStateDir, { recursive: true });
+      const resDefault = await collectRun({
+        openclawStateDir: emptyStateDir,
+        echoHmacKeyFile: keyPath,
+      });
+      expect(resDefault.res.ok).toBe(true);
+      expect(resDefault.frames[0]).toMatchObject({
+        type: "producer_hello",
+        openclaw_schema_version: installedAgentSchema,
+      });
+
+      // (b) Manifest v45 + DB v45: reads real v45 agent SQLite cleanly and reports 45.
+      const v45StateDir = path.join(tmp, "state-v45");
+      const db45 = createAgentSqliteV43(
+        path.join(v45StateDir, "agents", "main", "agent", "openclaw-agent.sqlite"),
+        { userVersion: 45 },
+      );
+      try {
+        const now45 = Date.parse("2026-12-09T12:00:00.000Z");
+        db45
+          .prepare("INSERT INTO session_windows (session_id, session_key, created_at, updated_at, channel) VALUES (?, ?, ?, ?, ?)")
+          .run("sess-v45", "agent:main:telegram:direct:5001", now45, now45, "telegram");
+        db45
+          .prepare("INSERT INTO transcript_events (session_id, seq, event_json, created_at) VALUES (?, 1, ?, ?)")
+          .run(
+            "sess-v45",
+            JSON.stringify({
+              id: "ev-v45-1",
+              type: "message",
+              timestamp: "2026-12-09T12:00:00.000Z",
+              message: { role: "user", content: "Schema v45 hello" },
+            }),
+            now45,
+          );
+      } finally {
+        db45.close();
+      }
+      const resV45 = await collectRun({
+        openclawStateDir: v45StateDir,
+        echoHmacKeyFile: keyPath,
+        openclawPackageJsonPath: v45Manifest,
+      });
+      expect(resV45.res.ok).toBe(true);
+      expect(resV45.frames[0].openclaw_schema_version).toBe(45);
+      expect(resV45.frames.some((f) => f.type === "event" && f.event.text === "Schema v45 hello")).toBe(true);
+
+      // (c) Manifest v45 + DB v43 mismatch: reports binary's declared 45 without running PRAGMA user_version and reads v43 DB cleanly.
+      const v43StateDir = path.join(tmp, "state-v43");
+      const db43 = createAgentSqliteV43(
+        path.join(v43StateDir, "agents", "main", "agent", "openclaw-agent.sqlite"),
+        { userVersion: 43 },
+      );
+      try {
+        const now43 = Date.parse("2026-12-09T12:01:00.000Z");
+        db43
+          .prepare("INSERT INTO session_windows (session_id, session_key, created_at, updated_at, channel) VALUES (?, ?, ?, ?, ?)")
+          .run("sess-v43", "agent:main:telegram:direct:5002", now43, now43, "telegram");
+        db43
+          .prepare("INSERT INTO transcript_events (session_id, seq, event_json, created_at) VALUES (?, 1, ?, ?)")
+          .run(
+            "sess-v43",
+            JSON.stringify({
+              id: "ev-v43-1",
+              type: "message",
+              timestamp: "2026-12-09T12:01:00.000Z",
+              message: { role: "user", content: "Schema v43 compat" },
+            }),
+            now43,
+          );
+      } finally {
+        db43.close();
+      }
+      const resMismatch = await collectRun({
+        openclawStateDir: v43StateDir,
+        echoHmacKeyFile: keyPath,
+        openclawPackageJsonPath: v45Manifest,
+      });
+      expect(resMismatch.res.ok).toBe(true);
+      expect(resMismatch.frames[0].openclaw_schema_version).toBe(45);
+      expect(resMismatch.frames.some((f) => f.type === "event" && f.event.text === "Schema v43 compat")).toBe(true);
+
+      // (d) Empty agent selection (no matching agent / empty state dir) still emits 45 from manifest without opening any DB.
+      const resEmptyAgents = await collectRun({
+        openclawStateDir: v45StateDir,
+        echoHmacKeyFile: keyPath,
+        openclawPackageJsonPath: v45Manifest,
+        agents: ["nonexistent-agent"],
+      });
+      expect(resEmptyAgents.res.ok).toBe(true);
+      expect(resEmptyAgents.res.agentsScanned).toBe(0);
+      expect(resEmptyAgents.frames[0].openclaw_schema_version).toBe(45);
+      expect(resEmptyAgents.frames.filter((f) => f.type === "event")).toHaveLength(0);
+
+      // (e) Missing/unreadable manifest falls back cleanly to kExpectedOpenclawAgentSchemaVersion (43).
+      const resMissingManifest = await collectRun({
+        openclawStateDir: emptyStateDir,
+        echoHmacKeyFile: keyPath,
+        openclawPackageJsonPath: path.join(tmp, "does-not-exist.json"),
+      });
+      expect(resMissingManifest.res.ok).toBe(true);
+      expect(resMissingManifest.frames[0].openclaw_schema_version).toBe(43);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

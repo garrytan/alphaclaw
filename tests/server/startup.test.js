@@ -675,4 +675,40 @@ describe("server/startup", () => {
     expect(getBootPhase()).toMatchObject({ phase: "failed" });
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("Boot config mutations and gateway launch held"));
   });
+
+  it("holds boot Doctor migration and gateway launch when readOpenclawPackageBootHold reports a refused pinned package", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const finalizeBootReport = vi.fn();
+    const normalizeBootConfig = vi.fn();
+    const runBootMigration = vi.fn();
+    const runBootNativeMaintenance = vi.fn();
+    const deps = createBootDeps({
+      readPreUpgradeConfigHold: vi.fn(() => null),
+      readOpenclawPackageBootHold: vi.fn(() => ({
+        reason: "no_entry_for_pin",
+        detail: "2026.12.6 has no entry in ALPHACLAW_OPENCLAW_PACKAGES",
+        message: "no package entry matches the pinned OpenClaw version",
+      })),
+      normalizeBootConfig,
+      runBootMigration,
+      runBootNativeMaintenance,
+      finalizeBootReport,
+    });
+
+    await runOnboardedBootSequence(deps);
+
+    expect(normalizeBootConfig).not.toHaveBeenCalled();
+    expect(runBootMigration).not.toHaveBeenCalled();
+    expect(runBootNativeMaintenance).not.toHaveBeenCalled();
+    expect(deps.ensureManagedExecDefaults).not.toHaveBeenCalled();
+    expect(deps.syncChannelConfig).not.toHaveBeenCalled();
+    expect(deps.ensureGatewayProxyConfig).not.toHaveBeenCalled();
+    expect(deps.startGateway).not.toHaveBeenCalled();
+    expect(finalizeBootReport).toHaveBeenCalledWith({
+      migration: { status: "held", ran: false, reason: "no_entry_for_pin" },
+      gatewayHeld: true,
+    });
+    expect(getBootPhase()).toMatchObject({ phase: "failed" });
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("Pinned OpenClaw package refused"));
+  });
 });

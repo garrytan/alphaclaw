@@ -18,6 +18,7 @@ const {
 const kGoldenEchoKey = "trace-producer-v1-golden-echo-key-0123456789abcdef";
 const kGoldenNowMs = 1796742000000; // 2026-12-08T15:00:00.000Z
 const kGoldenProducerVersion = "0.10.381";
+const kGoldenOpenclawSchemaVersion = 43;
 
 const buildGoldenScenario = async (scratchDir) => {
   const stateDir = path.join(scratchDir, ".openclaw");
@@ -284,6 +285,7 @@ const buildGoldenScenario = async (scratchDir) => {
     includeArchives: true,
     hostId: "host-example-1",
     producerVersion: kGoldenProducerVersion,
+    openclawSchemaVersion: kGoldenOpenclawSchemaVersion,
     now: () => kGoldenNowMs,
     onFrame: (line) => {
       ndjsonLines.push(line);

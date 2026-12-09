@@ -6,12 +6,12 @@ const path = require("node:path");
 const zlib = require("node:zlib");
 const { DatabaseSync } = require("node:sqlite");
 
-const createAgentSqliteV43 = (dbPath) => {
+const createAgentSqliteV43 = (dbPath, { userVersion = 43 } = {}) => {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   db.exec(`
     PRAGMA foreign_keys = ON;
-    PRAGMA user_version = 43;
+    PRAGMA user_version = ${Number.isInteger(userVersion) ? userVersion : 43};
 
     CREATE TABLE auth_profile_store (
       profile_id TEXT PRIMARY KEY,

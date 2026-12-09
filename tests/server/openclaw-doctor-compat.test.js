@@ -1108,6 +1108,24 @@ describe("server/openclaw-doctor-compat", () => {
     expect(silentLogger.log).not.toHaveBeenCalled();
   });
 
+  it("leaves OpenClaw 2026.12.6 unarmed under the default production compat table", () => {
+    expect(Object.keys(kDoctorCompatEntries)).toEqual([]);
+    expect(getDoctorCompatEntry("2026.12.6")).toBeNull();
+
+    const silentLogger = { log: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const result = resolveDoctorCompatEnv({
+      env: { OPENCLAW_HOME: "/data/.openclaw" },
+      openclawPackage: { packageDir: kPinnedPackageDir, version: "2026.12.6" },
+      logger: silentLogger,
+    });
+    expect(result).toEqual({
+      env: { OPENCLAW_HOME: "/data/.openclaw" },
+      armed: false,
+      reason: "version_not_targeted",
+    });
+    expect(silentLogger.log).not.toHaveBeenCalled();
+  });
+
   it("points kDoctorHooksPath at lib/server/openclaw-doctor-hooks.mjs on disk", () => {
     expect(path.resolve(kDoctorHooksPath)).toBe(kExpectedHooksFile);
     expect(fs.existsSync(kExpectedHooksFile)).toBe(true);

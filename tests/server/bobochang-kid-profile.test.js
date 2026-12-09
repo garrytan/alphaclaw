@@ -187,14 +187,23 @@ describe("bobochang-kid non-owner profile & provisioning", () => {
     const pkgRoot = findOpenclawPackageRoot(__dirname);
     expect(pkgRoot).toBeTruthy();
     const distDir = path.join(pkgRoot, "dist");
-    const scopeFile = fs
+    const scopeFiles = fs
       .readdirSync(distDir)
-      .find((f) => /^agent-scope-config-.*\.mjs$/.test(f));
-    expect(scopeFile).toBeTruthy();
+      .filter((f) => /^agent-scope-config-.*\.mjs$/.test(f));
+    expect(scopeFiles.length).toBeGreaterThan(0);
     const { pathToFileURL } = require("url");
-    const ocScopeUrl = pathToFileURL(path.join(distDir, scopeFile)).href;
-    const ocScope = await import(/* @vite-ignore */ ocScopeUrl);
-    const resolveOcWorkspace = ocScope.p;
+    let resolveOcWorkspace = null;
+    for (const scopeFile of scopeFiles) {
+      const ocScopeUrl = pathToFileURL(path.join(distDir, scopeFile)).href;
+      const ocScope = await import(/* @vite-ignore */ ocScopeUrl);
+      resolveOcWorkspace =
+        typeof ocScope.resolveAgentWorkspaceDir === "function"
+          ? ocScope.resolveAgentWorkspaceDir
+          : Object.values(ocScope).find(
+              (v) => typeof v === "function" && v.name === "resolveAgentWorkspaceDir",
+            ) || null;
+      if (resolveOcWorkspace) break;
+    }
     expect(typeof resolveOcWorkspace).toBe("function");
 
     const topologies = [

@@ -94,6 +94,7 @@ const createHarness = ({
   readPersistedPause = null,
   writePersistedPause = null,
   readPreUpgradeConfigHold = null,
+  readOpenclawPackageBootHold = null,
   pauseHealthHoldMs = null,
   // The streamed doctor runner (production wiring).
   repairRunner = null,
@@ -171,6 +172,7 @@ const createHarness = ({
     ...(readPersistedPause ? { readPersistedPause } : {}),
     ...(writePersistedPause ? { writePersistedPause } : {}),
     ...(readPreUpgradeConfigHold ? { readPreUpgradeConfigHold } : {}),
+    ...(readOpenclawPackageBootHold ? { readOpenclawPackageBootHold } : {}),
     ...(pauseHealthHoldMs != null ? { pauseHealthHoldMs } : {}),
     ...(repairRunner ? { repairRunner } : {}),
     ...(resolveDoctorTimeoutMs ? { resolveDoctorTimeoutMs } : {}),
@@ -12716,6 +12718,52 @@ describe("Doctor admission accounting", () => {
     expect(callbacks.length).toBeGreaterThanOrEqual(2);
     for (const match of callbacks) {
       expect(match[1]).toContain('require("./server/openclaw-package-override").readPreUpgradeConfigHold');
+    }
+  });
+
+  it("refuses automatic Doctor repair while readOpenclawPackageBootHold reports a refused pinned package", async () => {
+    const repairRunner = vi.fn(async () => ({ ok: true }));
+    const { watchdog, insertWatchdogEvent } = createHarness({
+      autoRepair: true,
+      repairRunner,
+      readOpenclawPackageBootHold: () => ({
+        reason: "sha_mismatch",
+        detail: "carry tarball hash mismatch",
+      }),
+      fetchImpl: async () => { throw new Error("offline"); },
+    });
+    try {
+      expect(await watchdog.runRepair({ source: "degraded_retry", correlationId: "pkg-held-auto" })).toMatchObject({
+        ok: false,
+        skipped: true,
+        reason: "openclaw_package_refused",
+      });
+      expect(repairRunner).not.toHaveBeenCalled();
+      expect(insertWatchdogEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          eventType: "repair",
+          source: "degraded_retry",
+          status: "skipped",
+          details: expect.objectContaining({
+            reason: "openclaw_package_refused",
+            holdReason: "sha_mismatch",
+          }),
+        }),
+      );
+
+      expect(await watchdog.runRepair({ source: "manual", correlationId: "pkg-manual-override", force: true })).toMatchObject({
+        ok: true,
+      });
+      expect(repairRunner).toHaveBeenCalledTimes(1);
+    } finally { watchdog.stop(); }
+
+    const fsModule = require("fs");
+    const pathModule = require("path");
+    const serverSource = fsModule.readFileSync(pathModule.join(__dirname, "../../lib/server.js"), "utf8");
+    const pkgCallbacks = [...serverSource.matchAll(/readOpenclawPackageBootHold:\s*\(\)\s*=>\s*([\s\S]{0,160})/g)];
+    expect(pkgCallbacks.length).toBeGreaterThanOrEqual(2);
+    for (const match of pkgCallbacks) {
+      expect(match[1]).toContain('require("./server/openclaw-package-override").readOpenclawPackageBootHold');
     }
   });
 });

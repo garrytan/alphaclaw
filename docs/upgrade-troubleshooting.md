@@ -33,6 +33,38 @@ state still retries once every 24 hours. Timeouts, cancellations, a full disk
 and a busy state are never remembered. `alphaclaw diagnose` shows all of it
 under OpenClaw.
 
+## Rolling back a one-way pin migration (e.g. 2026.12.6 → 2026.12.4)
+
+When an OpenClaw pin advances SQLite schemas (such as 2026.12.4 → 2026.12.6,
+state 41 → 42 and agent 43 → 45), older OpenClaw binaries refuse the migrated
+databases. Always capture a verified archive before upgrading (**Back up now**
+or `openclaw backup create --verify`).
+
+To roll back cleanly:
+
+1. Stop the entire AlphaClaw deployment/container so the watchdog cannot
+   relaunch the newer binary mid-restore.
+2. Stage or deploy the older AlphaClaw release first so the older `openclaw`
+   binary performs the restore.
+3. Move the failed state directory aside intact (never delete it, and do not
+   leave `OPENCLAW_STATE_DIR` pointing at the migrated schema-42/45 directory,
+   since `2026.12.4` refuses to run even `backup restore` while its configured
+   state directory holds newer schemas), then restore the pre-upgrade archive
+   into a fresh staging directory with the older binary:
+   `openclaw backup verify <archive>` followed by
+   `openclaw backup restore <archive> --target <fresh-dir>`.
+4. Keep the restored archive's own `openclaw.json` (do not overwrite it with a
+   newer `.alphaclaw/openclaw.json.pre-<version>` file), confirm every
+   restored database matches the target release's schema, swap it into place,
+   and start the older release. Never restore a partial `*.scoped.bak` copy in
+   place of a full database.
+
+If a deployment uses `ALPHACLAW_OPENCLAW_PACKAGES` and the bin-phase package
+check refuses the pinned package (for example `no_entry_for_pin` or
+`sha_mismatch`), AlphaClaw holds both `openclaw doctor --fix` and gateway
+launch so the stock binary never performs a one-way schema migration before the
+pinned package is fixed.
+
 ## Symlinked state directory (`Atomic replace parent must be a real directory`)
 
 OpenClaw 2026.10's file writer refuses to replace a file whose parent

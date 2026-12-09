@@ -5,6 +5,16 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.384] - 2026-12-09
+
+Updated the pinned OpenClaw runtime to `2026.12.6` (SQLite state schema 42, agent schema 45), reported OpenClaw's declared agent schema dynamically in `transcript-delta`, and held boot Doctor migration when a pinned OpenClaw package is refused at boot.
+
+### Changed
+- **Pin OpenClaw to `2026.12.6` & support schema 42 shared auth store:** Updated `package.json` and `package-lock.json` from `openclaw@2026.12.4` to `openclaw@2026.12.6` (one-way SQLite schema migration: state 41 → 42, agent 43 → 45; bundled plugins 79 → 80 with opt-in `llama-cpp`; upstream multi-agent compaction ownership fixes) and extended `lib/server/auth-store.js`'s supported shared auth schema range to `12–42`.
+- **Dynamic agent schema reporting in `transcript-delta`:** `producer_hello.openclaw_schema_version` now reads OpenClaw's declared `openclaw.schemaVersions.agent` from the installed `openclaw/package.json` (45 on `2026.12.6`, falling back to the schema-43 floor if unreadable) while keeping the pinned v1 cross-repo golden fixture unchanged.
+- **Hold boot Doctor migration on refused `ALPHACLAW_OPENCLAW_PACKAGES`:** Added `readOpenclawPackageBootHold` and wired it into startup and watchdog repair admission so a non-deferred pinned-package refusal holds `openclaw doctor --fix` as well as gateway launch, preventing stock OpenClaw from running a one-way database migration before the pinned package is fixed.
+- **Live migration test & rollback docs:** Added `tests/live/openclaw-pin-migration.e2e.test.js` covering real `2026.12.4 -> 2026.12.6` two-agent migration, `2026.12.4` refusal on migrated state, and stock `openclaw backup verify` / `backup restore --target` recovery; documented 2026.12.6 migration and old-version-first restore steps in `README.md` and `docs/upgrade-troubleshooting.md`.
+
 ## [0.10.383] - 2026-12-09
 
 Hardened file-browser and relay credential boundaries, removed raw webhook body retention, closed gateway environment-scrubbing and plugin-health validation gaps, and fixed OpenAI-compatible endpoint toggling and SQLite file modes.
