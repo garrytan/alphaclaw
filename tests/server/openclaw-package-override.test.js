@@ -1090,6 +1090,8 @@ describe("a pinned @openclaw/codex next to the pinned OpenClaw", () => {
       },
     });
     expect(verdict1).toMatchObject({ status: "refused", reason: "pre_upgrade_config_failed" });
+    expect(override.readPreUpgradeConfigHold({ managedDir: copyFail.managedDir, env: env1 })).toMatchObject({ reason: "pre_upgrade_config_failed" });
+    expect(override.readPreUpgradeConfigHold({ managedDir: copyFail.managedDir, env: {} })).toBeNull();
     expect(() => launchCheck(copyFail, env1)).toThrow(expect.objectContaining({ reason: "pre_upgrade_config_failed" }));
     expect(listSpy1).not.toHaveBeenCalled();
     expect(installSpy1).not.toHaveBeenCalled();
@@ -1133,6 +1135,7 @@ describe("a pinned @openclaw/codex next to the pinned OpenClaw", () => {
         readInstalledCodex: () => ({ ok: true, version: null }),
       }),
     ).toMatchObject({ status: "applied", codex: { installed: true } });
+    expect(override.readPreUpgradeConfigHold({ managedDir: receiptFail.managedDir, env: env2 })).toBeNull();
     expect(readMigrationRecord({ managedDir: receiptFail.managedDir }).preUpgradeConfig).toMatchObject({
       path: receiptCopyPath,
       toVersion: kVersion,
