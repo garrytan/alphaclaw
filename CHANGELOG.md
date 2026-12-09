@@ -5,7 +5,7 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.384] - 2026-12-09
+## [0.10.386] - 2026-12-09
 
 Updated the pinned OpenClaw runtime to `2026.12.6` (SQLite state schema 42, agent schema 45), reported OpenClaw's declared agent schema dynamically in `transcript-delta`, and held boot Doctor migration when a pinned OpenClaw package is refused at boot.
 
@@ -15,6 +15,21 @@ Updated the pinned OpenClaw runtime to `2026.12.6` (SQLite state schema 42, agen
 - **Hold boot Doctor migration on refused `ALPHACLAW_OPENCLAW_PACKAGES`:** Added `readOpenclawPackageBootHold` and wired it into startup and watchdog repair admission so a non-deferred pinned-package refusal holds `openclaw doctor --fix` as well as gateway launch, preventing stock OpenClaw from running a one-way database migration before the pinned package is fixed.
 - **Doctor progress trace cap for 2026.12.6:** Raised `lib/server/doctor-progress.js`'s `kMaxTraceSteps` cap from `200` to `1000` so `doctor.maintenance.release` and late contribution timings are retained when OpenClaw `2026.12.6` emits over 200 `startup trace:` lines.
 - **Live migration test & rollback docs:** Added `tests/live/openclaw-pin-migration.e2e.test.js` covering real `2026.12.4 -> 2026.12.6` two-agent migration, `2026.12.4` refusal on migrated state, and stock `openclaw backup verify` / `backup restore --target` recovery; documented 2026.12.6 migration and old-version-first restore steps in `README.md` and `docs/upgrade-troubleshooting.md`.
+
+## [0.10.385] - 2026-12-09
+
+Upgraded AlphaClaw's root `tar` dependency to `8.0.5` to remediate CVE-2026-140252 and scrubbed inherited `NODE_OPTIONS` in the live Agent Relay bridge suite so OpenClaw worker threads start reliably on hosts with process-only diagnostic flags.
+
+### Fixed
+- **Upgrade root `tar` from `7.5.22` to `8.0.5` (CVE-2026-140252):** Updated `package.json` and `package-lock.json` to `tar@8.0.5` (keeping root `express` on `4.x` and dropping obsolete `tar@7` transitive dependencies), streamed SHA-256 package verification in 64 KiB chunks in `lib/server/openclaw-package-override.js`, and ported archive validation/extraction to `tar@8`'s streaming async APIs (`tar.list`/`tar.extract` with `strict: true` in `lib/server/openclaw-package-tar-worker.js`, avoiding `tar@8`'s `gunzipSync` ~1 GiB RSS spike on full OpenClaw archives) alongside updating test fixtures to `tar.createSync`/`tar.extractSync`.
+- **Scrub inherited `NODE_OPTIONS` in `tests/live/relay-bridge.e2e.test.js`:** Cleared `process.env.NODE_OPTIONS` at suite startup and passed `scratchBrain.env` through `liveHelpers.scrubTestRunnerEnv()` so process-only host flags such as `--report-directory=` never reach OpenClaw's `worker_threads` and trigger `ERR_WORKER_INVALID_EXEC_ARGV`.
+
+## [0.10.384] - 2026-12-09
+
+Rewrote the root README into a concise ~140-line quickstart and architecture guide and moved the full operator handbooks, environment-variable reference, and security notes into linked pages under `docs/`.
+
+### Changed
+- **Root README and `docs/` handbook split:** Moved deployment recipes, Setup UI pages, CLI reference, OpenClaw pin/watchdog/local-rescue runbooks, integrations/relay/proxy guides, the environment-variable table, and security notes into `docs/setup-and-deployment.md`, `docs/operations.md`, `docs/integrations.md`, `docs/environment-variables.md`, and `docs/security.md`. Fixed stale upstream CI/npm badges to target `garrytan/alphaclaw` and updated doc coverage tests to guard the moved pages.
 
 ## [0.10.383] - 2026-12-09
 

@@ -1,6 +1,6 @@
 {
   "name": "alphaclaw",
-  "version": "0.10.384",
+  "version": "0.10.386",
   "publishConfig": {
     "access": "public"
   },
@@ -47,7 +47,7 @@
     "http-proxy-3": "1.20.10",
     "lil-http-terminator": "1.2.3",
     "openclaw": "2026.12.6",
-    "tar": "7.5.22",
+    "tar": "8.0.5",
     "ws": "^8.19.0"
   },
   "devDependencies": {

@@ -558,7 +558,7 @@ row and notice. While the timeline says "up, readiness probe unavailable" or
 AlphaClaw (auth, port, TLS) — the hold releases the moment one `/readyz` is
 read, whatever it says. Event-loop pressure rows alone ("event loop under
 pressure: event loop delay") are a load signal, not a readiness failure:
-check recent gateway restarts and workspace size (README "Health checks" ops
+check recent gateway restarts and workspace size ([Setup and Deployment](setup-and-deployment.md#deploy-on-render-recommended) "Health checks" ops
 note).
 
 ## Control UI shows "Styles failed to load"
@@ -742,7 +742,7 @@ the realpath is re-checked against the inspected inode) with a minimal env
 fix the file (`chown 0:0`, `chmod 0755`, move it out of the tree) or the
 script, then restart the gateway from the Health page. Unset the variable
 to turn the hook off — there is no in-tree fallback path. Full reference:
-README "Gateway prelaunch hook".
+[Operations — Gateway prelaunch hook](operations.md#gateway-prelaunch-hook).
 
 ## OpenClaw from a pinned package
 
@@ -934,7 +934,7 @@ facts:
   `installed_not_expected` in the boot verdict. Redeploy the AlphaClaw image
   (or rerun its `npm install`) so the pinned build is installed.
 - `heldVersion` — the exact `overrides.openclaw` in the app's own
-  `package.json` (see the README's "Holding an older OpenClaw on purpose"), or
+  `package.json` (see [Operations — OpenClaw Version](operations.md#openclaw-version), "Holding an older OpenClaw on purpose"), or
   `null`. When `installedVersion` is that hold, older than the pin and no older
   than 2026.10.9, the install is held: `installedDiverged` stays `true`, but the
   boot verdict is `consistent`, no incident opens and nobody is notified, and

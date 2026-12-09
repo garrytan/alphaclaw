@@ -11,7 +11,7 @@ const { createWatchdog, createGatewayPrelaunchHookHandler } = require("../../lib
 
 const kVersion = "2026.11.4";
 const kSchemas = { state: 22, agent: 27 };
-const kDeps = { express: "^5.0.0", tar: "7.5.22", "@scope/lib": "1.2.3" };
+const kDeps = { express: "^5.0.0", tar: "8.0.5", "@scope/lib": "1.2.3" };
 const kOptional = { sharp: "0.34.0" };
 const kPostinstall = [
   'import { rmSync, writeFileSync } from "node:fs";',
@@ -91,7 +91,7 @@ const makePackage = ({ dir, pkg = packageJson(), files = {}, extraBundled = {}, 
   if (symlink) fs.symlinkSync("/etc/passwd", path.join(root, "dist", "escape"));
   const outDir = dir || tmp("pkg-out-");
   const file = path.join(outDir, "openclaw-patched.tgz");
-  tar.c({ gzip: true, file, cwd: src, sync: true, portable: true }, ["package"]);
+  tar.createSync({ gzip: true, file, cwd: src, portable: true }, ["package"]);
   fs.chmodSync(file, mode);
   const sha256 = crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
   return { file, sha256 };
@@ -251,6 +251,25 @@ describe("applyOpenclawPackageAtBoot", () => {
         return { file: link, sha256: real.sha256 };
       }],
       ["unsafe_archive", () => makePackage({ symlink: true })],
+      ["unsafe_archive", () => {
+        const file = path.join(tmp("pkg-out-"), "setuid.tar");
+        const hdr = new tar.Header({ path: "package/bin", mode: 0o4755, type: "File", size: 0 });
+        hdr.encode();
+        fs.writeFileSync(file, Buffer.concat([hdr.block, Buffer.alloc(1024)]), { mode: 0o600 });
+        return { file, sha256: crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex") };
+      }],
+      ["unsafe_archive", () => {
+        const file = path.join(tmp("pkg-out-"), "traversal.tar");
+        const hdr = new tar.Header({ path: "package/../escape.txt", mode: 0o644, type: "File", size: 0 });
+        hdr.encode();
+        fs.writeFileSync(file, Buffer.concat([hdr.block, Buffer.alloc(1024)]), { mode: 0o600 });
+        return { file, sha256: crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex") };
+      }],
+      ["unpack_failed", () => {
+        const file = path.join(tmp("pkg-out-"), "corrupt.tgz");
+        fs.writeFileSync(file, "not a tar archive", { mode: 0o600 });
+        return { file, sha256: crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex") };
+      }],
       ["version_mismatch", () => makePackage({ pkg: packageJson({ version: "2026.11.3" }) })],
       ["dependencies_differ", () => makePackage({ pkg: packageJson({ dependencies: { ...kDeps, express: "^4.0.0" } }) })],
       ["schema_differs", () => makePackage({ pkg: packageJson({ openclaw: { schemaVersions: { state: 23, agent: 27 } } }) })],
@@ -564,7 +583,7 @@ describe("a pinned @openclaw/codex next to the pinned OpenClaw", () => {
     for (const [dep, text] of Object.entries(bundled)) write(path.join(src, "package", "node_modules", dep, "index.js"), text);
     write(path.join(src, "package", "openclaw.plugin.json"), "{}\n");
     const file = path.join(tmp("codex-out-"), "openclaw-codex-patched.tgz");
-    tar.c({ gzip: true, file, cwd: src, sync: true, portable: true }, ["package"]);
+    tar.createSync({ gzip: true, file, cwd: src, portable: true }, ["package"]);
     fs.chmodSync(file, 0o600);
     return { file, sha256: crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex") };
   };
@@ -574,7 +593,7 @@ describe("a pinned @openclaw/codex next to the pinned OpenClaw", () => {
       const dir = path.join(openclawDir, "extensions", "codex");
       fs.rmSync(dir, { recursive: true, force: true });
       fs.mkdirSync(dir, { recursive: true });
-      tar.x({ file: archivePath, cwd: dir, sync: true, strip: 1 });
+      tar.extractSync({ file: archivePath, cwd: dir, strip: 1 });
       write(path.join(dir, "node_modules", "ws", "index.js"), "runtime dependency\n");
       return { ok: true };
     });
@@ -1546,7 +1565,7 @@ describe("a launch after something edited the applied files (GST-3061)", () => {
     writeJson(path.join(src, "package", "package.json"), { name: "@openclaw/codex", version: kVersion, openclaw: { extensions: ["./dist/index.js"] } });
     write(path.join(src, "package", "dist", "index.js"), "export {};\n");
     const codexFile = path.join(tmp("codex-out-"), "openclaw-codex.tgz");
-    tar.c({ gzip: true, file: codexFile, cwd: src, sync: true, portable: true }, ["package"]);
+    tar.createSync({ gzip: true, file: codexFile, cwd: src, portable: true }, ["package"]);
     fs.chmodSync(codexFile, 0o600);
     const codexSha = crypto.createHash("sha256").update(fs.readFileSync(codexFile)).digest("hex");
     const env = { ALPHACLAW_OPENCLAW_PACKAGES: `${settingOf(pkg)}\n@openclaw/codex@${kVersion}:${codexFile}:${codexSha}` };
@@ -1777,7 +1796,7 @@ describe("checkOpenclawPackageSetting (alphaclaw openclaw-package check)", () =>
       writeJson(path.join(src, "package", "package.json"), { name: "@openclaw/codex", version: kVersion, openclaw });
       write(path.join(src, "package", entryFile), "export {};\n");
       const file = path.join(tmp("codex-out-"), "openclaw-codex.tgz");
-      tar.c({ gzip: true, file, cwd: src, sync: true, portable: true }, ["package"]);
+      tar.createSync({ gzip: true, file, cwd: src, portable: true }, ["package"]);
       fs.chmodSync(file, 0o600);
       const sha = crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
       return { ALPHACLAW_OPENCLAW_PACKAGES: `${settingOf(core)}\n@openclaw/codex@${kVersion}:${file}:${sha}` };
@@ -1787,6 +1806,30 @@ describe("checkOpenclawPackageSetting (alphaclaw openclaw-package check)", () =>
     expect(check(codexOf({ extensions: ["./src/index.ts"] }, "dist/index.mjs"))).toMatchObject({ ok: true, plugin: { name: "@openclaw/codex" } });
     expect(check(codexOf({ extensions: ["./index.ts"], runtimeExtensions: ["./dist/index.js"] }, "dist/index.js"))).toMatchObject({ ok: true, plugin: { name: "@openclaw/codex" } });
     expectStockIntact(install);
+  });
+
+  it("readVerifiedPackage streams to destPath with 0600 permissions and unlinks destPath on sha_mismatch", () => {
+    const install = makeInstall();
+    const pkg = makePackage({ files: { "dist/payload.txt": "x".repeat(200 * 1024) } });
+    const destOk = path.join(tmp("stream-dest-"), "verified.tgz");
+    const ok = override.readVerifiedPackage({
+      entry: { file: pkg.file, sha256: pkg.sha256 },
+      openclawDir: install.openclawDir,
+      destPath: destOk,
+    });
+    expect(ok).toEqual({ size: fs.statSync(pkg.file).size, sha256: pkg.sha256 });
+    expect(fs.statSync(destOk).mode & 0o777).toBe(0o600);
+    expect(fs.readFileSync(destOk).equals(fs.readFileSync(pkg.file))).toBe(true);
+
+    const destBad = path.join(tmp("stream-dest-bad-"), "bad.tgz");
+    expect(() =>
+      override.readVerifiedPackage({
+        entry: { file: pkg.file, sha256: "f".repeat(64) },
+        openclawDir: install.openclawDir,
+        destPath: destBad,
+      }),
+    ).toThrow(/expected .* file /i);
+    expect(fs.existsSync(destBad)).toBe(false);
   });
 });
 
@@ -2001,5 +2044,48 @@ describe("the launch, watchdog and notification paths", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("streaming tar worker (openclaw-package-tar-worker.js)", () => {
+  const kTarWorkerPath = path.resolve(__dirname, "../../lib/server/openclaw-package-tar-worker.js");
+  const runWorker = (payload) => {
+    const res = require("child_process").spawnSync(process.execPath, [kTarWorkerPath], {
+      input: JSON.stringify(payload),
+      encoding: "utf8",
+      env: { PATH: process.env.PATH || "", HOME: os.tmpdir(), TMPDIR: os.tmpdir() },
+    });
+    expect(res.status).toBe(0);
+    return JSON.parse(res.stdout);
+  };
+
+  it("streams multi-chunk incompressible archives (>128 KiB) without corrupting bytes", () => {
+    const install = makeInstall();
+    const payload = crypto.randomBytes(192 * 1024);
+    const pkgFile = makePackage({ files: { "dist/incompressible.bin": payload } });
+    const verdict = apply(install, { ALPHACLAW_OPENCLAW_PACKAGES: settingOf(pkgFile) });
+    expect(verdict).toMatchObject({ status: "applied", sha256: pkgFile.sha256 });
+    const extracted = fs.readFileSync(path.join(install.stock, "dist", "incompressible.bin"));
+    expect(Buffer.compare(extracted, payload)).toBe(0);
+  });
+
+  it("enforces fail-closed worker validation for missing args, unsafe archives, and plugin-manifest filtering", () => {
+    expect(runWorker({})).toMatchObject({ ok: false, reason: "unpack_failed" });
+
+    const unsafePkg = makePackage({ symlink: true });
+    const unsafeOut = path.join(tmp("worker-unsafe-"), "out");
+    expect(runWorker({ archivePath: unsafePkg.file, cwd: unsafeOut })).toMatchObject({
+      ok: false,
+      reason: "unsafe_archive",
+    });
+    expect(fs.existsSync(unsafeOut)).toBe(false);
+
+    const validPkg = makePackage({ files: { "dist/extra.js": "export const ok = 1;\n" } });
+    const manifestOut = path.join(tmp("worker-manifest-"), "out");
+    const result = runWorker({ archivePath: validPkg.file, cwd: manifestOut, filterMode: "plugin-manifest" });
+    expect(result.ok).toBe(true);
+    expect(result.shipped).toEqual(expect.arrayContaining(["package.json", "dist/extra.js"]));
+    expect(fs.existsSync(path.join(manifestOut, "package.json"))).toBe(true);
+    expect(fs.existsSync(path.join(manifestOut, "dist", "extra.js"))).toBe(false);
   });
 });

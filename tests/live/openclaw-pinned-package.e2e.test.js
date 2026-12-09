@@ -65,7 +65,7 @@ const makeStandIn = ({ rootDir, probeFile }) => {
   fs.writeFileSync(entry, shebang + probe + text.slice(shebang.length));
   const file = path.join(rootDir, "openclaw-packages", `openclaw-${stockPkg.version}-standin.tgz`);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  tar.c({ gzip: true, file, cwd: src, sync: true, portable: true }, ["package"]);
+  tar.createSync({ gzip: true, file, cwd: src, portable: true }, ["package"]);
   fs.chmodSync(file, 0o600);
   fs.rmSync(src, { recursive: true, force: true });
   const sha256 = crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
@@ -86,7 +86,7 @@ const makeCodexStandIn = ({ rootDir, version, built = true }) => {
   if (built) fs.writeFileSync(path.join(pkgRoot, "dist", "index.js"), 'export default { id: "codex", name: "Codex stand-in", register() {} };\n');
   const file = path.join(rootDir, "openclaw-packages", `openclaw-codex-${version}-${built ? "built" : "source"}.tgz`);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  tar.c({ gzip: true, file, cwd: src, sync: true, portable: true }, ["package"]);
+  tar.createSync({ gzip: true, file, cwd: src, portable: true }, ["package"]);
   fs.chmodSync(file, 0o600);
   fs.rmSync(src, { recursive: true, force: true });
   return { file, sha256: crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex") };

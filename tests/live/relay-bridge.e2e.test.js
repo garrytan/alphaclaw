@@ -16,6 +16,9 @@ const kRootDir = liveHelpers.mkTemp("alphaclaw-live-relay-root-");
 process.env.ALPHACLAW_ROOT_DIR = kRootDir;
 delete process.env.OPENCLAW_GIT_DIR;
 delete process.env.OPENCLAW_NO_RESPAWN;
+// A host NODE_OPTIONS (such as --report-directory=) reaches OpenClaw's
+// worker_threads via gatewayEnv(), which refuses process-only flags.
+delete process.env.NODE_OPTIONS;
 for (const key of ["VITEST", "VITEST_MODE", "VITEST_POOL_ID", "VITEST_WORKER_ID", "NODE_ENV", "TEST"]) {
   delete process.env[key];
 }
@@ -204,7 +207,7 @@ describeLive(`LIVE Agent Relay bridge against the ${kCandidateBinDir ? "candidat
         ALPHACLAW_RELAY_BRAIN_BIN: kRealGbrain || path.join(__dirname, "..", "fixtures", "fake-gbrain.js"),
       },
       brainArchiveOptions: {
-        env: scratchBrain ? scratchBrain.env : { ...liveHelpers.scrubTestRunnerEnv(), GBRAIN_FAKE_DIR: fakeGbrainDir, GBRAIN_FAKE_CHECKOUT: path.join(fakeGbrainDir, "relay-src") },
+        env: scratchBrain ? liveHelpers.scrubTestRunnerEnv(scratchBrain.env) : { ...liveHelpers.scrubTestRunnerEnv(), GBRAIN_FAKE_DIR: fakeGbrainDir, GBRAIN_FAKE_CHECKOUT: path.join(fakeGbrainDir, "relay-src") },
         now: () => Date.now() + archiveClockOffsetMs,
         sleep: async () => {},
       },
