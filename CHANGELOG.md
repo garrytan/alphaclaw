@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.384] - 2026-12-09
+
+Rewrote the root README into a concise ~140-line quickstart and architecture guide and moved the full operator handbooks, environment-variable reference, and security notes into linked pages under `docs/`.
+
+### Changed
+- **Root README and `docs/` handbook split:** Moved deployment recipes, Setup UI pages, CLI reference, OpenClaw pin/watchdog/local-rescue runbooks, integrations/relay/proxy guides, the environment-variable table, and security notes into `docs/setup-and-deployment.md`, `docs/operations.md`, `docs/integrations.md`, `docs/environment-variables.md`, and `docs/security.md`. Fixed stale upstream CI/npm badges to target `garrytan/alphaclaw` and updated doc coverage tests to guard the moved pages.
+
 ## [0.10.383] - 2026-12-09
 
 Hardened file-browser and relay credential boundaries, removed raw webhook body retention, closed gateway environment-scrubbing and plugin-health validation gaps, and fixed OpenAI-compatible endpoint toggling and SQLite file modes.
