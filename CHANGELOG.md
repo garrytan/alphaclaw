@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.386] - 2026-12-09
+
+Added a read-only `GET /api/gateway/activity` endpoint returning aggregate active OpenClaw run and session counts without exposing session keys, titles, or chat text, so operators and pre-restart checks can see whether turns are running before restarting the gateway.
+
+### Added
+- **Read-only gateway active-run summary (`GET /api/gateway/activity`):** Queries OpenClaw's `sessions.list` RPC (`activeOnly: true`, `includeGlobal: true`, `includeUnknown: true`, `limit: 200`, `rowMode: "compact"`) with single-flight request coalescing, returning aggregate `activeRuns`, `activeSessions`, `runCountExact`, `oldestActiveAgeMs`, coarse `byKind` / `byChannel` buckets, and `truncated`, failing honestly with `available: false` and `null` counts when unreachable, and classified as safe manifest operation `system.gateway-activity`.
+
 ## [0.10.385] - 2026-12-09
 
 Upgraded AlphaClaw's root `tar` dependency to `8.0.5` to remediate CVE-2026-140252 and scrubbed inherited `NODE_OPTIONS` in the live Agent Relay bridge suite so OpenClaw worker threads start reliably on hosts with process-only diagnostic flags.
