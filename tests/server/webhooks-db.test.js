@@ -504,6 +504,11 @@ describe("server/webhooks-db", () => {
     const legacyInsert = legacy.prepare(
       "INSERT INTO webhook_requests (hook_name, method, payload, payload_truncated, payload_size, gateway_status, gateway_body) VALUES (?, 'POST', ?, 1, 44, 200, ?)",
     );
+    // Construct a >256-char local refusal whose 256th character is a space so
+    // the scrub predicate must stay idempotent across subsequent boots.
+    const longRefusalWithSpaceAt256 = `AlphaClaw refused ${"x".repeat(237)} trailing detail beyond 256`;
+    expect(longRefusalWithSpaceAt256[255]).toBe(" ");
+    legacyInsert.run("health-sync", '{"legacy":"private-body"}', longRefusalWithSpaceAt256);
     legacyInsert.run("health-sync", '{"legacy":"private-body"}', "[UPSTREAM ERROR] private-upstream-secret");
     legacyInsert.run("health-sync", '{"legacy":"private-body"}', "[NOT DURABLY ACCEPTED] legacy-secret-reply");
     legacy.close();
@@ -534,6 +539,18 @@ describe("server/webhooks-db", () => {
     expect(JSON.stringify(listAfterReopen)).not.toContain("legacy-secret-reply");
     expect(JSON.stringify(listAfterReopen)).not.toContain("private-upstream-secret");
     expect(listAfterReopen.some((r) => r.diagnosticNote === "[UPSTREAM ERROR]")).toBe(true);
+
+    // Reopening a second time must be a no-op (no repeat VACUUM loop on 256-char boundary rows).
+    const secondBootExecSpy = vi.spyOn(DatabaseSync.prototype, "exec");
+    try {
+      currentWebhooksDb.closeWebhooksDb();
+      currentWebhooksDb = loadWebhooksDb();
+      currentWebhooksDb.initWebhooksDb({ rootDir: currentRootDir });
+      const secondCalls = secondBootExecSpy.mock.calls.map(([sql]) => String(sql));
+      expect(secondCalls).not.toContain("VACUUM");
+    } finally {
+      secondBootExecSpy.mockRestore();
+    }
 
     // Verify freed SQLite pages were wiped and vacuumed on disk (not recoverable via raw bytes).
     closeWebhooksDb();
