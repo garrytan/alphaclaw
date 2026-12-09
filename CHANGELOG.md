@@ -5,12 +5,27 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.384] - 2026-12-09
+## [0.10.386] - 2026-12-09
 
-Added a read-only `GET /api/gateway/activity` endpoint so operators and pre-restart checks can see whether OpenClaw has live active turns before restarting the gateway.
+Added a read-only `GET /api/gateway/activity` endpoint returning aggregate active OpenClaw run and session counts without exposing session keys, titles, or chat text, so operators and pre-restart checks can see whether turns are running before restarting the gateway.
 
 ### Added
-- **Read-only active-run visibility before gateway restarts (`lib/server/gateway-activity.js`, `lib/server/routes/system.js`, `lib/server/admin-manifest/domains/system.js`):** Added `GET /api/gateway/activity` (classified as `safe` op `system.gateway-activity`, `Cache-Control: no-store`, single-flight coalesced) querying OpenClaw's `sessions.list` RPC with `activeOnly: true`, `includeGlobal: true`, `includeUnknown: true`, and `rowMode: "compact"` to report aggregate active run and session counts, `runCountExact`, oldest active session age, coarse kind/channel breakdowns, and truncation status without exposing session keys, chat/topic IDs, titles, message text, or PII. Returns `available: false` with `null` counts whenever the gateway or RPC probe is unreachable so pre-restart callers never mistake a failed probe for an idle gateway.
+- **Read-only gateway active-run summary (`GET /api/gateway/activity`):** Queries OpenClaw's `sessions.list` RPC (`activeOnly: true`, `includeGlobal: true`, `includeUnknown: true`, `limit: 200`, `rowMode: "compact"`) with single-flight request coalescing, returning aggregate `activeRuns`, `activeSessions`, `runCountExact`, `oldestActiveAgeMs`, coarse `byKind` / `byChannel` buckets, and `truncated`, failing honestly with `available: false` and `null` counts when unreachable, and classified as safe manifest operation `system.gateway-activity`.
+
+## [0.10.385] - 2026-12-09
+
+Upgraded AlphaClaw's root `tar` dependency to `8.0.5` to remediate CVE-2026-140252 and scrubbed inherited `NODE_OPTIONS` in the live Agent Relay bridge suite so OpenClaw worker threads start reliably on hosts with process-only diagnostic flags.
+
+### Fixed
+- **Upgrade root `tar` from `7.5.22` to `8.0.5` (CVE-2026-140252):** Updated `package.json` and `package-lock.json` to `tar@8.0.5` (keeping root `express` on `4.x` and dropping obsolete `tar@7` transitive dependencies), streamed SHA-256 package verification in 64 KiB chunks in `lib/server/openclaw-package-override.js`, and ported archive validation/extraction to `tar@8`'s streaming async APIs (`tar.list`/`tar.extract` with `strict: true` in `lib/server/openclaw-package-tar-worker.js`, avoiding `tar@8`'s `gunzipSync` ~1 GiB RSS spike on full OpenClaw archives) alongside updating test fixtures to `tar.createSync`/`tar.extractSync`.
+- **Scrub inherited `NODE_OPTIONS` in `tests/live/relay-bridge.e2e.test.js`:** Cleared `process.env.NODE_OPTIONS` at suite startup and passed `scratchBrain.env` through `liveHelpers.scrubTestRunnerEnv()` so process-only host flags such as `--report-directory=` never reach OpenClaw's `worker_threads` and trigger `ERR_WORKER_INVALID_EXEC_ARGV`.
+
+## [0.10.384] - 2026-12-09
+
+Rewrote the root README into a concise ~140-line quickstart and architecture guide and moved the full operator handbooks, environment-variable reference, and security notes into linked pages under `docs/`.
+
+### Changed
+- **Root README and `docs/` handbook split:** Moved deployment recipes, Setup UI pages, CLI reference, OpenClaw pin/watchdog/local-rescue runbooks, integrations/relay/proxy guides, the environment-variable table, and security notes into `docs/setup-and-deployment.md`, `docs/operations.md`, `docs/integrations.md`, `docs/environment-variables.md`, and `docs/security.md`. Fixed stale upstream CI/npm badges to target `garrytan/alphaclaw` and updated doc coverage tests to guard the moved pages.
 
 ## [0.10.383] - 2026-12-09
 

@@ -236,8 +236,8 @@ describe("node-runtime — the floor, the pin and the image move together (v0.9.
       return match;
     };
     const dockerfile = fromLine("Dockerfile");
-    const readme = fromLine("README.md");
-    expect(readme[0]).toBe(dockerfile[0]);
+    const setupDoc = fromLine("docs/setup-and-deployment.md");
+    expect(setupDoc[0]).toBe(dockerfile[0]);
     const major = Number(dockerfile[1]);
     // The tag floats within its major line: its newest patch must be inside
     // the range, and the line must be one the range names at all.
