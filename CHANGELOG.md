@@ -13,6 +13,13 @@ Upgraded AlphaClaw's root `tar` dependency to `8.0.5` to remediate CVE-2026-1402
 - **Upgrade root `tar` from `7.5.22` to `8.0.5` (CVE-2026-140252):** Updated `package.json` and `package-lock.json` to `tar@8.0.5` (keeping root `express` on `4.x` and dropping obsolete `tar@7` transitive dependencies), streamed SHA-256 package verification in 64 KiB chunks in `lib/server/openclaw-package-override.js`, and ported archive validation/extraction to `tar@8`'s streaming async APIs (`tar.list`/`tar.extract` with `strict: true` in `lib/server/openclaw-package-tar-worker.js`, avoiding `tar@8`'s `gunzipSync` ~1 GiB RSS spike on full OpenClaw archives) alongside updating test fixtures to `tar.createSync`/`tar.extractSync`.
 - **Scrub inherited `NODE_OPTIONS` in `tests/live/relay-bridge.e2e.test.js`:** Cleared `process.env.NODE_OPTIONS` at suite startup and passed `scratchBrain.env` through `liveHelpers.scrubTestRunnerEnv()` so process-only host flags such as `--report-directory=` never reach OpenClaw's `worker_threads` and trigger `ERR_WORKER_INVALID_EXEC_ARGV`.
 
+## [0.10.384] - 2026-12-09
+
+Rewrote the root README into a concise ~140-line quickstart and architecture guide and moved the full operator handbooks, environment-variable reference, and security notes into linked pages under `docs/`.
+
+### Changed
+- **Root README and `docs/` handbook split:** Moved deployment recipes, Setup UI pages, CLI reference, OpenClaw pin/watchdog/local-rescue runbooks, integrations/relay/proxy guides, the environment-variable table, and security notes into `docs/setup-and-deployment.md`, `docs/operations.md`, `docs/integrations.md`, `docs/environment-variables.md`, and `docs/security.md`. Fixed stale upstream CI/npm badges to target `garrytan/alphaclaw` and updated doc coverage tests to guard the moved pages.
+
 ## [0.10.383] - 2026-12-09
 
 Hardened file-browser and relay credential boundaries, removed raw webhook body retention, closed gateway environment-scrubbing and plugin-health validation gaps, and fixed OpenAI-compatible endpoint toggling and SQLite file modes.
