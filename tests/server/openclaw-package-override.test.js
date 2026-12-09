@@ -1998,3 +1998,46 @@ describe("the launch, watchdog and notification paths", () => {
     }
   });
 });
+
+describe("streaming tar worker (openclaw-package-tar-worker.js)", () => {
+  const kTarWorkerPath = path.resolve(__dirname, "../../lib/server/openclaw-package-tar-worker.js");
+  const runWorker = (payload) => {
+    const res = require("child_process").spawnSync(process.execPath, [kTarWorkerPath], {
+      input: JSON.stringify(payload),
+      encoding: "utf8",
+      env: { PATH: process.env.PATH || "", HOME: os.tmpdir(), TMPDIR: os.tmpdir() },
+    });
+    expect(res.status).toBe(0);
+    return JSON.parse(res.stdout);
+  };
+
+  it("streams multi-chunk incompressible archives (>128 KiB) without corrupting bytes", () => {
+    const install = makeInstall();
+    const payload = crypto.randomBytes(192 * 1024);
+    const pkgFile = makePackage({ files: { "dist/incompressible.bin": payload } });
+    const verdict = apply(install, { ALPHACLAW_OPENCLAW_PACKAGES: settingOf(pkgFile) });
+    expect(verdict).toMatchObject({ status: "applied", sha256: pkgFile.sha256 });
+    const extracted = fs.readFileSync(path.join(install.stock, "dist", "incompressible.bin"));
+    expect(Buffer.compare(extracted, payload)).toBe(0);
+  });
+
+  it("enforces fail-closed worker validation for missing args, unsafe archives, and plugin-manifest filtering", () => {
+    expect(runWorker({})).toMatchObject({ ok: false, reason: "unpack_failed" });
+
+    const unsafePkg = makePackage({ symlink: true });
+    const unsafeOut = path.join(tmp("worker-unsafe-"), "out");
+    expect(runWorker({ archivePath: unsafePkg.file, cwd: unsafeOut })).toMatchObject({
+      ok: false,
+      reason: "unsafe_archive",
+    });
+    expect(fs.existsSync(unsafeOut)).toBe(false);
+
+    const validPkg = makePackage({ files: { "dist/extra.js": "export const ok = 1;\n" } });
+    const manifestOut = path.join(tmp("worker-manifest-"), "out");
+    const result = runWorker({ archivePath: validPkg.file, cwd: manifestOut, filterMode: "plugin-manifest" });
+    expect(result.ok).toBe(true);
+    expect(result.shipped).toEqual(expect.arrayContaining(["package.json", "dist/extra.js"]));
+    expect(fs.existsSync(path.join(manifestOut, "package.json"))).toBe(true);
+    expect(fs.existsSync(path.join(manifestOut, "dist", "extra.js"))).toBe(false);
+  });
+});
