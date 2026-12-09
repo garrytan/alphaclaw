@@ -12673,7 +12673,7 @@ describe("Doctor admission accounting", () => {
 
   it("refuses automatic Doctor repair while pre_upgrade_config_failed hold is active while still allowing forced manual repair", async () => {
     const repairRunner = vi.fn(async () => ({ ok: true }));
-    const { watchdog } = createHarness({
+    const { watchdog, insertWatchdogEvent } = createHarness({
       autoRepair: true,
       repairRunner,
       readPreUpgradeConfigHold: () => ({
@@ -12689,11 +12689,33 @@ describe("Doctor admission accounting", () => {
         reason: "pre_upgrade_config_held",
       });
       expect(repairRunner).not.toHaveBeenCalled();
+      expect(insertWatchdogEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          eventType: "repair",
+          source: "degraded_retry",
+          status: "skipped",
+          details: expect.objectContaining({
+            reason: "pre_upgrade_config_held",
+            holdReason: "pre_upgrade_config_failed",
+          }),
+        }),
+      );
 
       expect(await watchdog.runRepair({ source: "manual", correlationId: "manual-override", force: true })).toMatchObject({
         ok: true,
       });
       expect(repairRunner).toHaveBeenCalledTimes(1);
     } finally { watchdog.stop(); }
+
+    // Wiring guard: every readPreUpgradeConfigHold callback in lib/server.js must require the module
+    // rather than referencing an undeclared bare identifier.
+    const fsModule = require("fs");
+    const pathModule = require("path");
+    const serverSource = fsModule.readFileSync(pathModule.join(__dirname, "../../lib/server.js"), "utf8");
+    const callbacks = [...serverSource.matchAll(/readPreUpgradeConfigHold:\s*\(\)\s*=>\s*([\s\S]{0,160})/g)];
+    expect(callbacks.length).toBeGreaterThanOrEqual(2);
+    for (const match of callbacks) {
+      expect(match[1]).toContain('require("./server/openclaw-package-override").readPreUpgradeConfigHold');
+    }
   });
 });

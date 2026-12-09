@@ -1257,8 +1257,9 @@ describe("a pinned @openclaw/codex next to the pinned OpenClaw", () => {
     const pkgOnlyEnv = { ALPHACLAW_OPENCLAW_PACKAGES: settingOf(pkg) };
     const env = codexSetting(pkg, codex);
 
-    // Earlier boot applied the pinned OpenClaw package cleanly (leaving an "applied" verdict on disk).
-    expect(apply(roBox, pkgOnlyEnv, { nowFn: () => 1_788_681_450_000 })).toMatchObject({ status: "applied" });
+    // Earlier boot applied the pinned OpenClaw package cleanly (leaving an "applied" verdict on disk,
+    // even with a future wall-clock timestamp to verify clock rollback cannot clear the in-memory refusal).
+    expect(apply(roBox, pkgOnlyEnv, { nowFn: () => 1_788_689_999_000 })).toMatchObject({ status: "applied" });
 
     // Simulate read-only .alphaclaw: snapshot write AND verdict write BOTH fail.
     const roFs = {
@@ -1883,6 +1884,50 @@ describe("the launch, watchdog and notification paths", () => {
       expect(spawn).not.toHaveBeenCalled();
     } finally {
       gateway.setGatewayPrelaunchHookHandler(null);
+      if (original != null) process.env.ALPHACLAW_OPENCLAW_PACKAGES = original;
+    }
+  });
+
+  it("with the setting unset and no package marker, requestGatewayLaunch still aborts while pre_upgrade_config_failed hold is active", async () => {
+    const gateway = require("../../lib/server/gateway");
+    const constants = require("../../lib/server/constants");
+    const selfDependency = require("../../lib/server/self-dependency");
+    const original = process.env.ALPHACLAW_OPENCLAW_PACKAGES;
+    delete process.env.ALPHACLAW_OPENCLAW_PACKAGES;
+    const install = makeInstall();
+    const managedDir = path.join(constants.OPENCLAW_DIR, ".alphaclaw");
+    const verdictFile = path.join(managedDir, "openclaw-package.json");
+    const hadVerdict = fs.existsSync(verdictFile);
+    const priorVerdict = hadVerdict ? fs.readFileSync(verdictFile, "utf8") : null;
+    fs.mkdirSync(managedDir, { recursive: true });
+    writeJson(verdictFile, {
+      at: new Date().toISOString(),
+      status: "refused",
+      reason: "pre_upgrade_config_failed",
+      detail: "rollback snapshot failed",
+    });
+    vi.spyOn(selfDependency, "resolveSelfDependency").mockReturnValue({ installDir: install.installDir });
+    const spawn = vi.spyOn(require("child_process"), "spawn").mockImplementation(() => {
+      throw new Error("spawned");
+    });
+    const outcomes = [];
+    gateway.setGatewayPrelaunchHookHandler((outcome) => outcomes.push(outcome));
+    try {
+      const result = await gateway.requestGatewayLaunch({ site: "managed launch", reconcileIncumbent: false });
+      expect(result).toMatchObject({ outcome: "launch_aborted", detail: "openclaw_package" });
+      expect(outcomes).toEqual([
+        expect.objectContaining({
+          step: "openclaw_package",
+          status: "refused",
+          code: "openclaw_package_pre_upgrade_config_failed",
+          reason: "pre_upgrade_config_failed",
+        }),
+      ]);
+      expect(spawn).not.toHaveBeenCalled();
+    } finally {
+      gateway.setGatewayPrelaunchHookHandler(null);
+      if (hadVerdict) fs.writeFileSync(verdictFile, priorVerdict);
+      else fs.rmSync(verdictFile, { force: true });
       if (original != null) process.env.ALPHACLAW_OPENCLAW_PACKAGES = original;
     }
   });

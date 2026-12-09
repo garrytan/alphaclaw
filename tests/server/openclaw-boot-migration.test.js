@@ -257,11 +257,34 @@ describe("server/openclaw-boot-migration", () => {
     ).toEqual({ ok: true, status: "kept", reason: null, path: copyPath });
     expect(fs.readFileSync(copyPath, "utf8")).toBe(initialConfig);
 
-    // Roll back to 2026.10.9 WITHOUT advancing record.at (B's Doctor never completed, so A's Doctor does not rerun)
-    // and edit openclaw.json on A.
+    // Same-boot config normalization before Doctor mutates unstamped openclaw.json:
+    // Doctor's keepPreUpgradeConfig MUST preserve the original bin-phase snapshot, not overwrite it with normalized bytes.
+    const normalizedConfig = '{"meta":{"lastTouchedVersion":"2026.10.9"},"normalized":true}\n';
+    fs.writeFileSync(configPath, normalizedConfig);
+    expect(
+      keepPreUpgradeConfig({ ...box, installedVersion: "2026.11.2", completedForVersion: "2026.10.9", nowFn: () => kNow + 20, logger: silentLogger() }),
+    ).toBe(copyPath);
+    expect(fs.readFileSync(copyPath, "utf8")).toBe(initialConfig);
+
+    // Roll back to 2026.10.9 (B's Doctor never completed, so A's Doctor skips without running,
+    // but runBootMigration records the return to A by advancing record.at past preUpgradeConfig.at).
+    fs.writeFileSync(configPath, initialConfig);
+    const doctorOnRollback = vi.fn(async () => ({ ok: true }));
+    await expect(
+      runBootMigration({
+        ...box,
+        installedVersion: "2026.10.9",
+        runDoctorFix: doctorOnRollback,
+        nowFn: () => kNow + 100,
+        logger: silentLogger(),
+      }),
+    ).resolves.toMatchObject({ status: "ok", ran: false });
+    expect(doctorOnRollback).not.toHaveBeenCalled();
+
+    // Operator edits openclaw.json while back on A.
     fs.writeFileSync(configPath, editedConfig);
 
-    // If .alphaclaw is unwritable on retry after editing A, fail closed instead of certifying the stale T1 snapshot.
+    // If .alphaclaw is unwritable on retry after rollback, fail closed instead of certifying the stale T1 snapshot.
     const blockedRefreshFs = {
       ...fs,
       renameSync: (from, to) => {
@@ -413,6 +436,35 @@ describe("server/openclaw-boot-migration", () => {
         logger: silentLogger(),
       }),
     ).toMatchObject({ ok: false, status: "failed", reason: "snapshot_unverified" });
+  });
+
+  it("rejects symlinked or world-readable pre-upgrade copies and rewrites them as private regular 0600 files", () => {
+    const box = newBox();
+    const configPath = path.join(box.openclawDir, "openclaw.json");
+    const copyPath = path.join(box.managedDir, "openclaw.json.pre-2026.11.4");
+    const oldConfig = '{"meta":{"lastTouchedVersion":"2026.11.3"}}\n';
+    fs.writeFileSync(configPath, oldConfig);
+    recordDoctorCompletedForPin({ managedDir: box.managedDir, version: "2026.11.3", nowFn: () => kNow - 10 });
+    expect(
+      ensureVerifiedPreUpgradeConfig({ ...box, installedVersion: "2026.11.4", nowFn: () => kNow, logger: silentLogger() }),
+    ).toEqual({ ok: true, status: "kept", reason: null, path: copyPath });
+
+    // Relax permissions to 0644 -> must not trust as verified; rewrites with 0600.
+    fs.chmodSync(copyPath, 0o644);
+    expect(
+      ensureVerifiedPreUpgradeConfig({ ...box, installedVersion: "2026.11.4", nowFn: () => kNow + 1, logger: silentLogger() }),
+    ).toEqual({ ok: true, status: "kept", reason: null, path: copyPath });
+    expect(fs.statSync(copyPath).mode & 0o777).toBe(0o600);
+
+    // Replace copy with a symlink pointing at live openclaw.json -> must not trust as verified; replaces with regular 0600 file.
+    fs.unlinkSync(copyPath);
+    fs.symlinkSync(configPath, copyPath);
+    expect(
+      ensureVerifiedPreUpgradeConfig({ ...box, installedVersion: "2026.11.4", nowFn: () => kNow + 2, logger: silentLogger() }),
+    ).toEqual({ ok: true, status: "kept", reason: null, path: copyPath });
+    expect(fs.lstatSync(copyPath).isSymbolicLink()).toBe(false);
+    expect(fs.lstatSync(copyPath).isFile()).toBe(true);
+    expect(fs.lstatSync(copyPath).mode & 0o777).toBe(0o600);
   });
 
   it.each([
