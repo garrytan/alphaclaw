@@ -5,7 +5,7 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.386] - 2026-12-09
+## [0.10.387] - 2026-12-09
 
 Fixed WhatsApp "Generate QR": the Setup UI now shows a real, scannable QR code from the running gateway instead of terminal text, and waits for a restarting gateway on its own.
 
@@ -17,6 +17,13 @@ Fixed WhatsApp "Generate QR": the Setup UI now shows a real, scannable QR code f
 
 ### Added
 - **`POST /api/channels/accounts/login/wait`:** long-polls the pairing (about 20 seconds per call) and answers `linked`, `qr` (a rotated code), `waiting`, or `expired`. Agents see it as `channels.account-login-wait`. Phone numbers and WhatsApp ids are stripped from every message the API returns or logs.
+
+## [0.10.386] - 2026-12-09
+
+Added a read-only `GET /api/gateway/activity` endpoint returning aggregate active OpenClaw run and session counts without exposing session keys, titles, or chat text, so operators and pre-restart checks can see whether turns are running before restarting the gateway.
+
+### Added
+- **Read-only gateway active-run summary (`GET /api/gateway/activity`):** Queries OpenClaw's `sessions.list` RPC (`activeOnly: true`, `includeGlobal: true`, `includeUnknown: true`, `limit: 200`, `rowMode: "compact"`) with single-flight request coalescing, returning aggregate `activeRuns`, `activeSessions`, `runCountExact`, `oldestActiveAgeMs`, coarse `byKind` / `byChannel` buckets, and `truncated`, failing honestly with `available: false` and `null` counts when unreachable, and classified as safe manifest operation `system.gateway-activity`.
 
 ## [0.10.385] - 2026-12-09
 
