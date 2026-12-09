@@ -293,13 +293,22 @@ describe("scripts/dev/rehearse-openclaw-pin.mjs", () => {
     expect(rUnknown.ok).toBe(false);
     expect(rUnknown.checks.sqlite_integrity.schemaErrors).toContain("schema_neutral_target_schema_unknown");
 
-    // Real target tarball declaring 42/45 over live 41/43 fails schema-neutral even when expectedSchemas is omitted!
+    // Real target tarball declaring 42/45 over live 41/43 fails schema-neutral BOTH when expectedSchemas is omitted AND when tuple claims stale 41/43!
     const fxReal = buildFixture({
       mode: "schema-neutral",
       buildRealTarballs: true,
       targetSchemaVersions: { state: 42, agent: 45 },
     });
     tempDirs.push(fxReal.root);
+    const rStaleTupleOverride = mod.rehearseOpenclawPin(fxReal.tuple, { dryRun: true });
+    expect(rStaleTupleOverride.ok).toBe(false);
+    expect(rStaleTupleOverride.checks.sqlite_integrity.schemaErrors).toEqual(
+      expect.arrayContaining([
+        "target_state_schema_mismatch:tuple=41,package=42",
+        "target_agent_schema_mismatch:tuple=43,package=45",
+        "schema_advance_in_schema_neutral_mode",
+      ]),
+    );
     delete fxReal.tuple.expectedSchemas;
     const rAdvanceFromPkg = mod.rehearseOpenclawPin(fxReal.tuple, { dryRun: true });
     expect(rAdvanceFromPkg.ok).toBe(false);
@@ -398,6 +407,15 @@ describe("scripts/dev/rehearse-openclaw-pin.mjs", () => {
     const rMissing = mod.rehearseOpenclawPin(fxMissingAgent.tuple, { dryRun: true, mock: true });
     expect(rMissing.ok).toBe(false);
     expect(rMissing.checks.sqlite_integrity.agentDbs.find((d) => d.agentId === "missingAgent").errorCode).toBe("configured_agent_db_missing");
+
+    // 0-byte truncated openclaw.sqlite fails closed even when expectedSchemas is omitted
+    const fxTrunc = buildFixture({ mode: "one-way" });
+    tempDirs.push(fxTrunc.root);
+    fs.truncateSync(path.join(fxTrunc.realStateDir, "state", "openclaw.sqlite"), 0);
+    delete fxTrunc.tuple.expectedSchemas;
+    const rTrunc = mod.rehearseOpenclawPin(fxTrunc.tuple, { dryRun: true, mock: true });
+    expect(rTrunc.ok).toBe(false);
+    expect(rTrunc.checks.sqlite_integrity.stateDb.errorCode).toBe("empty_database");
   });
 
   it("handles JSON5 openclaw.json stamps, dangling/unreadable/stale snapshots, and strict ensureSnapshot", () => {
@@ -482,6 +500,28 @@ describe("scripts/dev/rehearse-openclaw-pin.mjs", () => {
     expect(rOk.ok).toBe(true);
     expect(rOk.rollbackBackupVerified).toBe(true);
 
+    // Unpinned backup without sha256 does NOT report rollbackBackupVerified: true and fails when requireRollbackBackup is true
+    const rUnpinned = mod.rehearseOpenclawPin(
+      { ...fx.tuple, rollbackBackupPath: backupPath },
+      { dryRun: true, mock: true },
+    );
+    expect(rUnpinned.ok).toBe(true);
+    expect(rUnpinned.rollbackBackupVerified).toBe(false);
+    expect(rUnpinned.checks.rollback_backup.status).toBe("unpinned_digest");
+
+    const rReqNoSha = mod.rehearseOpenclawPin(
+      { ...fx.tuple, rollbackBackupPath: backupPath, requireRollbackBackup: true },
+      { dryRun: true, mock: true },
+    );
+    expect(rReqNoSha.ok).toBe(false);
+    expect(rReqNoSha.checks.rollback_backup.reason).toBe("missing_pinned_sha256");
+
+    // Unsafe mode, wrong digest, and empty backup fail closed
+    fs.chmodSync(backupPath, 0o644);
+    expect(mod.rehearseOpenclawPin({ ...fx.tuple, rollbackBackupPath: backupPath, rollbackBackupSha256: sha256File(backupPath) }, { dryRun: true, mock: true }).checks.rollback_backup.reason).toBe("mode_unsafe");
+    fs.chmodSync(backupPath, 0o600);
+    expect(mod.rehearseOpenclawPin({ ...fx.tuple, rollbackBackupPath: backupPath, rollbackBackupSha256: "0".repeat(64) }, { dryRun: true, mock: true }).checks.rollback_backup.reason).toBe("sha256_mismatch");
+
     const rMissing = mod.rehearseOpenclawPin(
       { ...fx.tuple, requireRollbackBackup: true },
       { dryRun: true, mock: true },
@@ -537,6 +577,28 @@ describe("scripts/dev/rehearse-openclaw-pin.mjs", () => {
     expect(rCrossDev.ok).toBe(false);
     expect(rCrossDev.checks.swap_guard.reason).toBe("CROSS_DEVICE_SWAP_FORBIDDEN");
     expect(rCrossDev.invariants.swap_same_st_dev).toBe(false);
+
+    // Enclosing mount mismatch (staging under a separate bind mount) fails CROSS_MOUNT_SWAP_FORBIDDEN
+    const crossMountPoints = new Set(["/", fx.tarballDir]);
+    const rCrossMount = mod.rehearseOpenclawPin(
+      { ...fx.tuple, stagingParentDir: fx.tarballDir },
+      { dryRun: true, mock: true, mountPoints: crossMountPoints },
+    );
+    expect(rCrossMount.ok).toBe(false);
+    expect(rCrossMount.checks.swap_guard.reason).toBe("CROSS_MOUNT_SWAP_FORBIDDEN");
+
+    // Non-Linux / missing mountinfo fails closed instead of claiming nonMountpointVerified: true
+    const noMountinfoFs = {
+      lstatSync: (p) => fs.lstatSync(p),
+      realpathSync: (p) => fs.realpathSync(p),
+      statSync: (p) => fs.statSync(p),
+      accessSync: (p, m) => fs.accessSync(p, m),
+      existsSync: () => false,
+    };
+    const rNoMountinfo = mod.rehearseOpenclawPin(fx.tuple, { dryRun: true, mock: true, fsModule: noMountinfoFs });
+    expect(rNoMountinfo.ok).toBe(false);
+    expect(rNoMountinfo.checks.swap_guard.reason).toBe("mountinfo_unavailable");
+    expect(rNoMountinfo.invariants.swap_non_mountpoint).toBe(false);
   });
 
   it("detects blank workspace regressions, hash drift, and ambiguous multi-agent configured workspaces", () => {
