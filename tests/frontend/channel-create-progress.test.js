@@ -160,6 +160,16 @@ describe("frontend/channel create progress panel", () => {
     expect(view.text).not.toContain("the add keeps going and the page shows its progress");
   });
 
+  it("offers no way out of the window during an overdue install, only the explanation", () => {
+    vi.setSystemTime(kT0 + 90_000);
+    const view = render({
+      operation: runTo([event("phase", "saving", 100), event("phase", "installing", 1000, { budgetMs: 180_000 })]),
+    });
+    expect(view.text).toContain("Taking longer than usual.");
+    expect(view.links).toEqual([]);
+    expect(view.buttons.map((button) => [button.idleLabel, button.disabled])).toEqual([["Hide", true]]);
+  });
+
   it("says the stream is reconnecting without stopping the list", () => {
     const operation = applyChannelCreateEvent(
       runTo(kRestarting),

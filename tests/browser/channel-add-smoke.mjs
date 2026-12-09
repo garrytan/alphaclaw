@@ -90,9 +90,16 @@ try {
   mark("a finished add says Ready, names the next step and has written the channel, allowlist and binding");
 
   await dialog().getByRole("button", { name: "Link WhatsApp" }).click();
-  await dialog().getByText("Link WhatsApp", { exact: false }).first().waitFor();
-  assert.equal(await dialog().locator("[data-channel-create]").count(), 0, "the progress panel hands over to the link dialog");
-  mark("Link WhatsApp opens the existing WhatsApp link dialog for the new account");
+  const linkDialog = page.getByRole("dialog", { name: "Link WhatsApp via QR" });
+  await linkDialog.getByRole("img", { name: "WhatsApp QR code to scan with your phone" }).waitFor();
+  assert.equal(await page.getByRole("dialog").count(), 1, "one window at a time: the progress window hands over to the QR window");
+  assert.equal(await page.locator("[data-channel-create]").count(), 0, "the progress panel is gone once the QR window is open");
+  assert.deepEqual(fixture.loginRequests()[0], { method: "web.login.start", accountId: "default" }, "the QR is requested for the account that was just added");
+  assert.equal(await page.locator("[data-channel-create-notice]").count(), 0, "a finished add leaves no notice behind the QR window");
+  await shot("05b-link-whatsapp-qr");
+  await linkDialog.getByRole("button", { name: "Close" }).first().click();
+  await linkDialog.waitFor({ state: "detached" });
+  mark("Link WhatsApp opens the WhatsApp QR window for the new account, with a code to scan");
 
   await seed("slow-stop", ["terminating"]);
   await openForm();
@@ -160,8 +167,12 @@ try {
   await notice.getByRole("button", { name: "Show progress" }).waitFor();
   await release("stopping");
   await page.getByText("Channel configured").waitFor();
+  await notice.getByText("WhatsApp channel added").waitFor();
+  await page.getByText("WhatsApp", { exact: true }).first().waitFor();
+  await notice.getByRole("button", { name: "View details" }).click();
+  await dialog().getByRole("button", { name: "Link WhatsApp" }).waitFor();
+  await dialog().getByRole("button", { name: "Done" }).click();
   await notice.waitFor({ state: "detached" });
-  await page.getByText("WhatsApp", { exact: true }).waitFor();
   mark("hiding the window or opening another page keeps the add visible, and a toast reports the outcome");
 
   const clocked = await context.newPage();

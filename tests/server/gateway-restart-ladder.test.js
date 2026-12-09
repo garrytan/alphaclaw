@@ -1186,6 +1186,20 @@ describe("stop ladder + cold restart (v0.10.0)", () => {
       expect(term.at - askAt).toBeGreaterThanOrEqual(4000);
     });
 
+    it("keeps the ask's full grace when the terminal message arrives while the gateway still listens", async () => {
+      const { child, launcherPid } = await bootManaged(gateway, world);
+      world.restartCli = "ignored";
+      const askAt = Date.now();
+      setTimeout(() => child.stdout.emit("data", Buffer.from(`${supervisorLine}\n`)), 500);
+      const { value, error } = await runRestart({ ladder: { ...ladder, askOverheadMs: 1000, askPostCloseSettleMs: 500 } }, 6000);
+      expect(error).toBeNull();
+      expect(value.stopEvidence.askExit).toBe("did_not_settle");
+      expect(value.stopEvidence).not.toHaveProperty("askClosedNotExitedLine");
+      const term = world.signalLog.find(({ pid, sig }) => pid === -launcherPid && sig === "SIGTERM");
+      expect(term.at - askAt).toBeGreaterThanOrEqual(4000);
+      expect(console.log.mock.calls.some(([msg]) => /asking status=close_line_ignored reason=still_listening/.test(msg))).toBe(true);
+    });
+
     it("does not shorten an adopted gateway's drain just because its port closed", async () => {
       const pid = nextPid++;
       world.add(pid, { ppid: 1, listens: true });

@@ -25,6 +25,7 @@ import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import express from "express";
+import { renderQrPngDataUrl } from "openclaw/plugin-sdk/media-runtime";
 
 const require = createRequire(import.meta.url);
 export const kScenarios = ["success", "slow-stop", "restart-failed", "add-failed"];
@@ -39,8 +40,10 @@ export const createChannelAddFixture = async ({ scenario = "success", port = 0 }
   const { createAgentsService } = require("../../lib/server/agents/service");
   const { createOperationEventsService } = require("../../lib/server/operation-events");
   const { registerAgentRoutes } = require("../../lib/server/routes/agents");
+  const { createWhatsAppLoginService } = require("../../lib/server/whatsapp-login");
   const configPath = path.join(OPENCLAW_DIR, "openclaw.json");
-  const state = { scenario, holds: new Set(), waiting: new Map(), envVars: [], commands: [] };
+  const state = { scenario, holds: new Set(), waiting: new Map(), envVars: [], commands: [], loginRequests: [] };
+  const qrCode = await renderQrPngDataUrl(`https://example.com/alphaclaw-fixture/not-a-whatsapp-pairing-code/${"x".repeat(160)}`);
 
   const readConfig = () => JSON.parse(fs.readFileSync(configPath, "utf8"));
   const seed = (name, holds = []) => {
@@ -49,6 +52,7 @@ export const createChannelAddFixture = async ({ scenario = "success", port = 0 }
     state.scenario = name;
     state.holds = new Set(holds);
     state.commands = [];
+    state.loginRequests = [];
     state.envVars = [{ key: "TELEGRAM_BOT_TOKEN", value: "100000001:fixture-token" }];
     fs.rmSync(OPENCLAW_DIR, { recursive: true, force: true });
     fs.mkdirSync(OPENCLAW_DIR, { recursive: true });
@@ -173,7 +177,19 @@ export const createChannelAddFixture = async ({ scenario = "success", port = 0 }
   const css = ["theme.css", "tailwind.generated.css", "shell.css"].map((name) => fs.readFileSync(path.join("lib/public/css", name), "utf8")).join("\n");
   const app = express();
   app.use(express.json());
-  registerAgentRoutes({ app, agentsService, operationEvents });
+  // The gateway's WhatsApp pairing calls, scripted: one placeholder QR, then
+  // "still waiting". The login service and its routes are the shipped ones.
+  const whatsAppLogin = createWhatsAppLoginService({
+    requestGateway: async (method, params) => {
+      state.loginRequests.push({ method, accountId: params.accountId ?? null });
+      if (method === "web.login.start") return { qrDataUrl: qrCode, message: "Scan this QR in WhatsApp → Linked Devices." };
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      return { connected: false, message: "Still waiting for the QR scan. Let me know when you’ve scanned it." };
+    },
+    getGatewayStatus: async () => ({ restartInProgress: false, gatewayRunning: true }),
+    log: () => {},
+  });
+  registerAgentRoutes({ app, agentsService, operationEvents, whatsAppLogin });
   app.get("/api/openclaw/capabilities", (_req, res) => res.json({ ok: true, capabilities: {} }));
   app.get("/api/channels/buzz/setup", (_req, res) => res.json({ ok: true, setup: null }));
   app.get("/__fixture/release/:point", (req, res) => {
@@ -211,6 +227,7 @@ export const createChannelAddFixture = async ({ scenario = "success", port = 0 }
     seed,
     readConfig,
     commands: () => state.commands.slice(),
+    loginRequests: () => state.loginRequests.slice(),
     waiting: () => [...state.waiting.keys()],
     release: (point) => {
       const release = state.waiting.get(point);

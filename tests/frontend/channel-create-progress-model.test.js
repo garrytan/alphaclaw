@@ -220,7 +220,7 @@ describe("frontend/channel create progress model", () => {
   it("leaves a gateway that automatic recovery owns to the status page", () => {
     const operation = restartFailed(kThroughStop, { code: "stop_failed", error: "Couldn't confirm the old gateway stopped." });
     const view = buildChannelCreateView(operation, kT0 + 340_000);
-    expect(view.title).toBe("WhatsApp channel saved, gateway not running yet");
+    expect(view.title).toBe("WhatsApp channel saved, restart did not finish");
     expect(view.failure.action).toBe("status");
     expect(states(view)).toEqual(["done", "done", "failed", "pending", "pending"]);
   });

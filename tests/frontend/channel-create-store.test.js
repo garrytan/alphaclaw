@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 describe("frontend/channel create store", () => {
   let transport;
   let store;
+  let invalidateCache;
   const loadStore = async () => import("../../lib/public/js/components/channels/create-progress/store.js");
 
   beforeEach(async () => {
@@ -18,6 +19,8 @@ describe("frontend/channel create store", () => {
           }),
       ),
     }));
+    invalidateCache = vi.fn();
+    vi.doMock("../../lib/public/js/lib/api-cache.js", () => ({ invalidateCache }));
     store = await loadStore();
   });
 
@@ -65,6 +68,21 @@ describe("frontend/channel create store", () => {
     });
     store.resetChannelCreate();
     expect(store.getChannelCreateOperation()).toBeNull();
+  });
+
+  it("drops the cached channel list when an add ends, whichever page is open, and not before", async () => {
+    const added = store.startChannelCreate({ provider: "whatsapp" });
+    expect(invalidateCache).not.toHaveBeenCalled();
+    transport.settle.resolve({ ok: true });
+    await added;
+    expect(invalidateCache).toHaveBeenCalledTimes(1);
+    expect(invalidateCache).toHaveBeenCalledWith("/api/channels/accounts");
+
+    store.resetChannelCreate();
+    const refused = store.startChannelCreate({ provider: "telegram" });
+    transport.settle.reject(new Error("OpenClaw refused the add"));
+    await refused;
+    expect(invalidateCache).toHaveBeenCalledTimes(2);
   });
 
   it("counts mounted progress panels so the starter knows whether to toast", () => {

@@ -14,6 +14,12 @@ describe("frontend/restart-evidence", () => {
     expect(lines.some(([, text]) => /refused/.test(text))).toBe(false);
   });
 
+  it("a gateway that closed its port but did not exit reads as stopped after a short wait, never as an OpenClaw refusal (GST-6050)", () => {
+    const lines = describeStopEvidenceLines({ stopEvidence: { how: "sigterm", askExit: "closed_not_exited", askRefusedLine: null } });
+    expect(lines.find(([label]) => label === "Graceful stop")[1]).toMatch(/closed its port but did not exit/);
+    expect(lines.some(([, text]) => /refused/.test(text))).toBe(false);
+  });
+
   it("a non-zero ask exit without a graceful stop still reads as refused", () => {
     const lines = describeStopEvidenceLines({ stopEvidence: { how: "sigterm", askExit: 1, askRefusedLine: "nope" } });
     expect(lines.find(([label]) => label === "Graceful stop")[1]).toBe("OpenClaw refused: nope");
