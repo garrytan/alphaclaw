@@ -386,16 +386,41 @@ describe("frontend/useChannelLogin", () => {
     expect(api.runChannelAccountLogin).toHaveBeenCalledTimes(2);
   });
 
-  it("picks an interrupted relink back up after the page remounts, without repeating the sign-out", async () => {
+  it("takes over a sign-out still in flight when the page remounts, instead of asking a second time", async () => {
+    const forced = deferred();
     api.runChannelAccountLogin
       .mockResolvedValueOnce({ state: "already_linked" })
-      .mockReturnValueOnce(deferred().promise)
-      .mockResolvedValueOnce({ state: "already_linked" });
+      .mockReturnValueOnce(forced.promise);
     render().openLogin(kAccount);
     await step();
     render().loginActions.confirmRelink();
     expect(render().login).toMatchObject({ phase: kLoginPhase.starting, relink: true });
 
+    harness.reset();
+    expect((await step()).login.phase).toBe(kLoginPhase.starting);
+    expect(api.runChannelAccountLogin).toHaveBeenCalledTimes(2);
+
+    forced.resolve({ state: "qr", qrDataUrl: kQr, expiresInMs: 180000 });
+    const { login } = await step();
+    expect(login).toMatchObject({ phase: kLoginPhase.qr, qrDataUrl: kQr });
+    expect(api.runChannelAccountLogin).toHaveBeenCalledTimes(2);
+    expect(api.waitChannelAccountLogin).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks again without the sign-out when the request finished while the page was away", async () => {
+    const forced = deferred();
+    api.runChannelAccountLogin
+      .mockResolvedValueOnce({ state: "already_linked" })
+      .mockReturnValueOnce(forced.promise)
+      .mockResolvedValueOnce({ state: "already_linked" });
+    render().openLogin(kAccount);
+    await step();
+    render().loginActions.confirmRelink();
+    render();
+
+    harness.slots.forEach((slot) => slot?.cleanup?.());
+    forced.reject(new Error("network down"));
+    await settle();
     harness.reset();
     const { login } = await step();
     expect(api.runChannelAccountLogin).toHaveBeenCalledTimes(3);

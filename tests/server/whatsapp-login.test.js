@@ -223,7 +223,7 @@ describe("server/whatsapp-login service", () => {
 
     expect(requestGateway).toHaveBeenCalledWith(
       "web.login.wait",
-      { channel: "whatsapp", timeoutMs: 15000, sessionKey: "s1", currentQrDataUrl: kQr },
+      { channel: "whatsapp", accountId: "default", timeoutMs: 15000, sessionKey: "s1", currentQrDataUrl: kQr },
       18000,
     );
     expect(result).toMatchObject({ state: "qr", qrDataUrl: kQr2 });
@@ -303,17 +303,28 @@ describe("server/whatsapp-login service", () => {
     expect(requestGateway).not.toHaveBeenCalled();
   });
 
-  it("lets the gateway pick its default WhatsApp account, and names any other account", async () => {
-    const { service, requestGateway } = buildService({ answers: [kStartQr, kStartQr, kStartQr, { connected: false, message: "Still waiting for the QR scan." }] });
+  it("passes a named account as given, default included, and lets the gateway choose only when none is named", async () => {
+    const waiting = { connected: false, message: "Still waiting for the QR scan." };
+    const { service, requestGateway } = buildService({ answers: [kStartQr, waiting, kStartQr, waiting, kStartQr, waiting] });
     expect(await service.start({ provider: "whatsapp" })).toMatchObject({ state: "qr", accountId: "default" });
+    await service.wait({ provider: "whatsapp" });
     expect(await service.start({ provider: "whatsapp", accountId: "default" })).toMatchObject({ accountId: "default" });
+    await service.wait({ provider: "whatsapp", accountId: "default" });
     expect(await service.start({ provider: "whatsapp", accountId: "work" })).toMatchObject({ accountId: "work" });
     await service.wait({ provider: "whatsapp", accountId: "work" });
     const sent = requestGateway.mock.calls.map((call) => call[1]);
     expect("accountId" in sent[0]).toBe(false);
     expect("accountId" in sent[1]).toBe(false);
-    expect(sent[2].accountId).toBe("work");
-    expect(sent[3].accountId).toBe("work");
+    expect(sent.slice(2).map((params) => params.accountId)).toEqual(["default", "default", "work", "work"]);
+  });
+
+  it("hands back the gateway's own request to pick an account when several are configured", async () => {
+    const { service } = buildService({ answers: [gatewayAnswered("accountId is required for whatsapp; choose one of: home, work.")] });
+    const error = await service.start({ provider: "whatsapp" }).catch((caught) => caught);
+    expect(toLoginErrorBody(error).body).toMatchObject({
+      code: "login_failed",
+      hint: "The gateway reported: accountId is required for whatsapp; choose one of: home, work.",
+    });
   });
 
   it("keeps every gateway call inside the 30 seconds the admin CLI allows a request", async () => {

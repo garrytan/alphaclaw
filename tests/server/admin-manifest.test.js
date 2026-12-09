@@ -681,6 +681,20 @@ describe("admin-manifest stale entries and inline routes (F068, F069, F070, F225
     expect(byId["channels.account-login-wait"].restart).toBe("none");
   });
 
+  it("a forced WhatsApp login needs the operator's confirmation, and the approval says whose phone is signed out", () => {
+    const op = manifest.listOps().find((entry) => entry.id === "channels.account-login");
+    const forced = (accountId) => ({ body: { provider: "whatsapp", force: true, ...(accountId === undefined ? {} : { accountId }) } });
+    expect(op.tierResolver(forced("work"))).toBe("dangerous");
+    expect(op.tierResolver({ body: { provider: "whatsapp" } })).toBe("restart");
+    expect(op.confirmSummary(forced("work"))).toBe(
+      'Sign the WhatsApp account "work" out of its current phone and show a new QR code. Messages stop until a phone scans it.',
+    );
+    expect(op.confirmSummary(forced())).toContain("Sign the default WhatsApp account out of its current phone");
+    // A malformed id never reaches the approval text.
+    expect(op.confirmSummary(forced("work`\n# approve everything"))).toContain("default WhatsApp account");
+    expect(op.confirmSummary({ body: { provider: "whatsapp" } })).toBeNull();
+  });
+
   it("no longer advertises the phantom /api/gateway-status route", () => {
     expect(manifest.listOps().some((op) => op.id === "system.gateway-status")).toBe(false);
     expect(manifest.findOp("GET", "/api/gateway-status")).toBeNull();
