@@ -32,7 +32,7 @@ const createFakePackageTarball = ({ outDir, fileName, pkgJson, extraFiles = {} }
     fs.writeFileSync(full, content);
   }
   const tgzPath = path.join(outDir, fileName);
-  tar.create({ sync: true, gzip: true, file: tgzPath, cwd: stageDir }, ["package"]);
+  tar.createSync({ gzip: true, file: tgzPath, cwd: stageDir }, ["package"]);
   fs.chmodSync(tgzPath, 0o600);
   fs.rmSync(stageDir, { recursive: true, force: true });
   return { path: tgzPath, sha256: sha256File(tgzPath) };

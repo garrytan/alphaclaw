@@ -596,8 +596,7 @@ const readTarballSchemaVersions = (tarballPath, expectedSha256 = null) => {
     fs.chmodSync(scratch, 0o700);
     const verifiedTarball = path.join(scratch, "verified.tgz");
     fs.writeFileSync(verifiedTarball, bytes, { mode: 0o600 });
-    tar.extract({
-      sync: true,
+    tar.extractSync({
       file: verifiedTarball,
       cwd: scratch,
       preserveOwner: false,
