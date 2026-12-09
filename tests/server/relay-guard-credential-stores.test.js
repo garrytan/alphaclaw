@@ -349,4 +349,38 @@ describe("relay guard keeps relay sessions away from the box's credential stores
     expect(await ctx.call(owner, "exec", { command: "openclaw config set plugins.entries.other-plugin.enabled true" })).toEqual({});
     expect(await ctx.call(owner, "plugins", { action: "enable", pluginId: "other-plugin" })).toEqual({});
   });
+
+  it("refuses reads, exec access, and writes targeting ghome APNs keys and SQLite files", async () => {
+    ctx = setup();
+    const ghomeDir = path.join(ctx.rootDir, ".openclaw", "ghome");
+    fs.mkdirSync(ghomeDir, { recursive: true });
+    const apnsKey = path.join(ghomeDir, "AuthKey_ABC123DEF4.p8");
+    const dbFile = path.join(ghomeDir, "ghome.sqlite");
+    const walFile = path.join(ghomeDir, "ghome.sqlite-wal");
+    const shmFile = path.join(ghomeDir, "ghome.sqlite-shm");
+    fs.writeFileSync(apnsKey, "PRIVATE");
+    fs.writeFileSync(dbFile, "db");
+    fs.writeFileSync(walFile, "wal");
+    fs.writeFileSync(shmFile, "shm");
+
+    const owner = await ctx.deliver((await ctx.attestedAgent()).agent);
+    const unattested = await ctx.deliver(ctx.oauthDelegate().agent);
+    const cases = [
+      ["read ghome APNs key", "read", { path: apnsKey }],
+      ["read ghome.sqlite", "read", { path: dbFile }],
+      ["read ghome.sqlite-wal", "read", { path: walFile }],
+      ["read ghome.sqlite-shm", "read", { path: shmFile }],
+      ["cat ghome APNs key", "exec", { command: "cat " + apnsKey }],
+      ["strings ghome.sqlite-wal", "exec", { command: "strings " + walFile }],
+      ["write ghome APNs key", "write", { path: apnsKey, content: "x" }],
+      ["write ghome.sqlite", "write", { path: dbFile, content: "x" }],
+    ];
+    for (const [label, tool, params] of cases) {
+      expectRefusedOutright(await ctx.call(owner, tool, params), "owner " + label);
+    }
+    for (const file of [apnsKey, dbFile, walFile, shmFile]) {
+      expect((await ctx.call(unattested, "read", { path: file })).block, "delegate read " + file).toBe(true);
+    }
+    expect(ctx.confirmationCount()).toBe(0);
+  });
 });

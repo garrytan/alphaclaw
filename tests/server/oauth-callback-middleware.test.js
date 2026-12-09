@@ -205,12 +205,11 @@ describe("server/oauth-callback-middleware", () => {
           realmId: "42",
         });
         expect(loggedRequests).toHaveLength(1);
-        expect(JSON.parse(loggedRequests[0].payload)).toEqual({
-          oauth_token: "[REDACTED]",
-          oauth_verifier: "[REDACTED]",
-          code: "[REDACTED]",
-          realmId: "42",
-        });
+        expect(loggedRequests[0].payload).toBe("");
+        expect(loggedRequests[0].payloadSize).toBeGreaterThan(0);
+        expect(JSON.stringify(loggedRequests[0])).not.toContain("REQ_TOKEN");
+        expect(JSON.stringify(loggedRequests[0])).not.toContain("verifier-fixture");
+        expect(JSON.stringify(loggedRequests[0])).not.toContain("code-fixture");
       });
     });
 

@@ -1,7 +1,7 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { createRelayService, buildRelayEngineSidecarEntry } = require("../../lib/server/relay");
+const { createRelayService, buildRelayEngineSidecarEntry, listNonLoopbackAddresses } = require("../../lib/server/relay");
 const { normalizeBuiltinSidecarEntry, parseSidecarRegistry } = require("../../lib/server/sidecars/registry");
 const { readRelayConfig } = require("../../lib/server/relay/config");
 const { relayPaths } = require("../../lib/server/relay/constants");
@@ -295,6 +295,111 @@ describe("relay service: brain archive (ALPH-68 PR3)", () => {
       await service._internal.state.archive._internal.tick();
       expect(runner.listSources).not.toHaveBeenCalled();
       expect(service.getStatus().archive).toEqual({ enabled: false, phase: "off", code: null });
+    } finally {
+      service.stop();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces 0600 permissions on relaycast.db and its -wal/-shm sidecars", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-svc-perms-"));
+    const relayDir = path.join(root, "relay");
+    const dbFiles = ["relaycast.db", "relaycast.db-wal", "relaycast.db-shm"].map((name) => path.join(relayDir, name));
+    const supervisor = {
+      start: vi.fn(() => {
+        for (const file of dbFiles) {
+          fs.writeFileSync(file, "sqlite-data", { mode: 0o644 });
+          fs.chmodSync(file, 0o644);
+        }
+      }),
+      getStatus: () => ({ status: "running", pid: 42, starts: 1 }),
+    };
+    const service = createRelayService({
+      env: {},
+      rootDir: root,
+      getSupervisor: () => supervisor,
+      fetchImpl: createEngineFetch(),
+      ensureBinary: async () => ({ downloaded: false }),
+      listAddresses: () => [],
+      setTimer: () => ({ unref() {} }),
+      clearTimer: () => {},
+      logger: quiet,
+    });
+    try {
+      await service._internal.run();
+      for (const file of dbFiles) {
+        expect(fs.statSync(file).mode & 0o777, file).toBe(0o600);
+      }
+    } finally {
+      service.stop();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("detects non-loopback IPv4 and global IPv6 addresses and warns about wildcard relaycast-engine binding", async () => {
+    const addrs = listNonLoopbackAddresses({
+      lo: [
+        { address: "127.0.0.1", family: "IPv4", internal: true },
+        { address: "::1", family: "IPv6", internal: true },
+      ],
+      eth0: [
+        { address: "10.0.0.5", family: "IPv4", internal: false },
+        { address: "fe80::1234", family: "IPv6", internal: false },
+        { address: "2001:db8::5", family: "IPv6", internal: false },
+      ],
+    });
+    expect(addrs).toEqual(["10.0.0.5", "2001:db8::5"]);
+
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-svc-exposure-"));
+    const warnings = [];
+    const service = createRelayService({
+      env: {},
+      rootDir: root,
+      getSupervisor: () => ({ start: vi.fn(), getStatus: () => ({ status: "running" }) }),
+      fetchImpl: createEngineFetch(),
+      ensureBinary: async () => ({ downloaded: false }),
+      listAddresses: () => ["10.0.0.5", "2001:db8::5"],
+      probe: async () => true,
+      setTimer: () => ({ unref() {} }),
+      clearTimer: () => {},
+      logger: { log: () => {}, warn: (line) => warnings.push(line) },
+    });
+    try {
+      await service._internal.checkExposure();
+      expect(service.getStatus().engine.exposure.exposedOn).toEqual(["10.0.0.5", "2001:db8::5"]);
+      expect(warnings.some((line) => line.includes("no --host loopback bind flag") && line.includes("firewalled"))).toBe(true);
+    } finally {
+      service.stop();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("logs concrete relay-guard failure state when live blocked hooks make relay-guard unhealthy", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-svc-guard-blocked-"));
+    const warnings = [];
+    const service = createRelayService({
+      env: {},
+      rootDir: root,
+      getSupervisor: () => ({ start: vi.fn(), getStatus: () => ({ status: "running", pid: 42, starts: 1 }) }),
+      fetchImpl: createEngineFetch(),
+      ensureBinary: async () => ({ downloaded: false }),
+      listAddresses: () => [],
+      createGatewayClient: () => ({
+        requestGateway: async () => ({
+          plugins: [{ id: "relay-guard", state: "enabled", runtime: { state: "active" } }],
+        }),
+        close: () => {},
+      }),
+      getBlockedHookIds: () => ["relay-guard"],
+      setTimer: () => ({ unref() {} }),
+      clearTimer: () => {},
+      logger: { log: () => {}, warn: (line) => warnings.push(line) },
+    });
+    try {
+      await service._internal.run();
+      const healthy = await service._internal.state.checkGuard();
+      expect(healthy).toBe(false);
+      expect(warnings.some((line) => line.includes("relay-guard (hooks_blocked)"))).toBe(true);
     } finally {
       service.stop();
       fs.rmSync(root, { recursive: true, force: true });

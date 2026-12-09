@@ -334,4 +334,92 @@ describe("server/routes/webhooks reserved names", () => {
     expect(response.status).toBe(400);
     expect(createOauthCallbackCalls).toEqual([]);
   });
+
+  it("projects metadata-only on webhooks.requests and webhooks.request-detail without leaking bodies", async () => {
+    const webhooksManifest = require("../../lib/server/admin-manifest/domains/webhooks");
+    const listOp = webhooksManifest.ops.find((op) => op.id === "webhooks.requests");
+    const detailOp = webhooksManifest.ops.find((op) => op.id === "webhooks.request-detail");
+    expect(listOp?.tier).toBe("safe");
+    expect(detailOp?.tier).toBe("safe");
+    expect(typeof listOp?.redactResponse).toBe("function");
+    expect(typeof detailOp?.redactResponse).toBe("function");
+
+    const sampleRow = {
+      id: 42,
+      hookName: "health-sync",
+      method: "POST",
+      headers: { "content-type": "application/json", "x-private-header": "secret-val" },
+      payload: '{"heartRate":62,"transcript":"private-conversation"}',
+      payloadTruncated: false,
+      payloadSize: 54,
+      sourceIp: "203.0.113.9",
+      gatewayStatus: 200,
+      gatewayBody: '{"reply":"private-echo"}',
+      notDurablyAccepted: false,
+      diagnosticNote: "",
+      authMethod: "signed",
+      authKey: 1,
+      gatewayMs: 31,
+      createdAt: "2026-12-09T12:00:00.000Z",
+      status: "success",
+    };
+
+    const redactedList = listOp.redactResponse({ ok: true, requests: [sampleRow] });
+    expect(redactedList).toEqual({
+      ok: true,
+      requests: [
+        {
+          id: 42,
+          hookName: "health-sync",
+          method: "POST",
+          createdAt: "2026-12-09T12:00:00.000Z",
+          authMethod: "signed",
+          authKey: 1,
+          gatewayStatus: 200,
+          status: "success",
+          gatewayMs: 31,
+          payloadSize: 54,
+          notDurablyAccepted: false,
+        },
+      ],
+    });
+    expect(JSON.stringify(redactedList)).not.toContain("private-conversation");
+    expect(JSON.stringify(redactedList)).not.toContain("private-echo");
+    expect(JSON.stringify(redactedList)).not.toContain("secret-val");
+
+    const redactedDetail = detailOp.redactResponse({ ok: true, request: sampleRow });
+    expect(redactedDetail).toEqual({
+      ok: true,
+      request: redactedList.requests[0],
+    });
+
+    const openclawDir = "/tmp/openclaw";
+    const configPath = path.join(openclawDir, "openclaw.json");
+    const fs = createMemoryFs({
+      [configPath]: JSON.stringify({ agents: { list: [{ id: "main", default: true }] } }),
+    });
+    const app = createApp({
+      fs,
+      constants: { OPENCLAW_DIR: openclawDir },
+      webhooksDb: {
+        getHookSummaries: () => [],
+        getRequests: () => [sampleRow],
+        getRequestById: () => sampleRow,
+        deleteRequestsByHook: () => 0,
+      },
+    });
+    const listRes = await request(app).get("/api/webhooks/health-sync/requests");
+    expect(listRes.status).toBe(200);
+    expect(listRes.body.requests[0].payload).toBeUndefined();
+    expect(listRes.body.requests[0].gatewayBody).toBeUndefined();
+    expect(JSON.stringify(listRes.body)).not.toContain("private-conversation");
+    expect(JSON.stringify(listRes.body)).not.toContain("private-echo");
+
+    const detailRes = await request(app).get("/api/webhooks/health-sync/requests/42");
+    expect(detailRes.status).toBe(200);
+    expect(detailRes.body.request.payload).toBeUndefined();
+    expect(detailRes.body.request.gatewayBody).toBeUndefined();
+    expect(JSON.stringify(detailRes.body)).not.toContain("private-conversation");
+    expect(JSON.stringify(detailRes.body)).not.toContain("private-echo");
+  });
 });

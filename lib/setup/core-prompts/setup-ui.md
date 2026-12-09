@@ -22,7 +22,7 @@ Old links (`#general`, `#watchdog`, `#cron`, `#envars`) still open the renamed p
 | Relay    | `{{SETUP_UI_URL}}#relay`    | Agent Relay (self-hosted agent-to-agent messaging) — health, the agents on the relay, relay messages waiting on the owner or failed, the logged message history (bodies shown to signed-in people only) |
 | Models & keys | `{{SETUP_UI_URL}}#models` | Available Models list with primary-model selection, and Provider Authentication — API keys / auth profiles per provider (Anthropic, OpenAI, Gemini, Mistral, Voyage, Groq, Deepgram and others), Codex OAuth, auth-profile ordering |
 | Environment | `{{SETUP_UI_URL}}#environment` | View/edit/add environment variables (saved to `{{ENV_FILE}}`), gateway restart prompt to apply changes |
-| Webhooks | `{{SETUP_UI_URL}}#webhooks` | (reached from Integrations) Webhook endpoints — create flow, transform modules, request history and payload inspection, OAuth callback aliases, Gmail watch delivery |
+| Webhooks | `{{SETUP_UI_URL}}#webhooks` | (reached from Integrations) Webhook endpoints — create flow, transform modules, request history (metadata only), OAuth callback aliases, Gmail watch delivery |
 | Nodes    | `{{SETUP_UI_URL}}#nodes`    | (reached from Integrations) Worker nodes — Node Setup Wizard and pairing approval, connected-node list, browser attach, exec policy (host, security, ask) and the command allowlist |
 | Team     | `{{SETUP_UI_URL}}#team`     | Team access (needs OpenClaw 2026.8+) — member accounts, invites, roles, who's online; the enable wizard switches gateway auth to trusted-proxy |
 | Browse   | `{{SETUP_UI_URL}}#browse`   | File browser and editor rooted at `.openclaw` (opened from the sidebar file tree), markdown preview/edit, diff review and git-aware save/sync |

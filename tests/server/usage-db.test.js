@@ -551,6 +551,15 @@ describe("server/usage-db", () => {
       .map((row) => row.name);
     expect(indexes).toContain("idx_usage_events_session_ref");
   });
+
+  it("enforces owner-only 0600 permissions on usage.db and WAL sidecars at server init", () => {
+    const { rootDir } = createUsageDbContext("usage-db-mode-");
+    const dbPath = path.join(rootDir, "db", "usage.db");
+    for (const candidate of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+      if (!fs.existsSync(candidate)) continue;
+      expect(fs.statSync(candidate).mode & 0o777).toBe(0o600);
+    }
+  });
 });
 
 // withStaleOnBusy: reads that hit SQLITE_BUSY after the 250ms busy_timeout

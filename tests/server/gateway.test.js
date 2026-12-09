@@ -1034,6 +1034,185 @@ describe("server/gateway restart behavior", () => {
     });
   });
 
+  it("disables gateway OpenAI-compatible endpoints cleanly when openaiCompatApi is toggled off", () => {
+    let currentConfig = {
+      gateway: {
+        trustedProxies: ["127.0.0.1"],
+        http: {
+          endpoints: {
+            chatCompletions: {
+              enabled: true,
+              maxBodyBytes: 12345,
+            },
+            responses: {
+              enabled: true,
+              maxBodyBytes: 67890,
+            },
+          },
+        },
+        controlUi: {
+          basePath: "/openclaw",
+          allowedOrigins: ["https://setup.example.com"],
+        },
+      },
+    };
+    fs.existsSync = vi.fn((targetPath) => targetPath === kOnboardingMarkerPath);
+    mockAtomicConfigWrites((targetPath, contents) => {
+      if (targetPath === `${OPENCLAW_DIR}/openclaw.json`) {
+        currentConfig = JSON.parse(contents);
+      }
+    });
+    delete require.cache[modulePath];
+    const gateway = require(modulePath);
+    fs.readFileSync = vi.fn((targetPath) => {
+      if (targetPath === `${OPENCLAW_DIR}/openclaw.json`) {
+        return JSON.stringify(currentConfig);
+      }
+      if (targetPath === kAlphaclawConfigPath) {
+        return JSON.stringify({
+          features: { openaiCompatApi: { enabled: false } },
+        });
+      }
+      return "{}";
+    });
+
+    // Boot-time ensure without explicit toggle-off leaves operator-enabled endpoints untouched
+    // even when alphaclaw.json contains normalized openaiCompatApi.enabled=false from another save.
+    const bootChanged = gateway.ensureGatewayProxyConfig("https://setup.example.com");
+    expect(currentConfig.gateway.http.endpoints.chatCompletions.enabled).toBe(true);
+    expect(currentConfig.gateway.http.endpoints.responses.enabled).toBe(true);
+
+    // Explicit toggle-off flips both endpoints to enabled: false while preserving sibling keys.
+    const firstChanged = gateway.ensureGatewayProxyConfig("https://setup.example.com", {
+      disableOpenAiCompat: true,
+    });
+    expect(firstChanged).toBe(true);
+    expect(currentConfig.gateway.http.endpoints.chatCompletions).toEqual({
+      enabled: false,
+      maxBodyBytes: 12345,
+    });
+    expect(currentConfig.gateway.http.endpoints.responses).toEqual({
+      enabled: false,
+      maxBodyBytes: 67890,
+    });
+
+    const secondChanged = gateway.ensureGatewayProxyConfig("https://setup.example.com", {
+      disableOpenAiCompat: true,
+    });
+    expect(secondChanged).toBe(false);
+    expect(typeof bootChanged).toBe("boolean");
+  });
+
+  it("preserves operator-configured OpenAI-compatible endpoints when alphaclaw.json is absent or unreadable", () => {
+    const makeConfig = () => ({
+      gateway: {
+        trustedProxies: ["127.0.0.1"],
+        http: {
+          endpoints: {
+            chatCompletions: { enabled: true },
+            responses: { enabled: true },
+          },
+        },
+        controlUi: {
+          basePath: "/openclaw",
+          allowedOrigins: ["https://setup.example.com"],
+        },
+      },
+    });
+    fs.existsSync = vi.fn((targetPath) => targetPath === kOnboardingMarkerPath);
+    let writtenConfig = null;
+    mockAtomicConfigWrites((targetPath, contents) => {
+      if (targetPath === `${OPENCLAW_DIR}/openclaw.json`) {
+        writtenConfig = JSON.parse(contents);
+      }
+    });
+    delete require.cache[modulePath];
+    const gateway = require(modulePath);
+
+    // Case 1: alphaclaw.json missing (ENOENT) -> unset preference does not clobber openclaw.json.
+    const enoent = Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    const lstatSpy = vi.spyOn(fs, "lstatSync").mockImplementation(() => {
+      throw enoent;
+    });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      fs.readFileSync = vi.fn((targetPath) => {
+        if (targetPath === `${OPENCLAW_DIR}/openclaw.json`) return JSON.stringify(makeConfig());
+        if (targetPath === kAlphaclawConfigPath) throw enoent;
+        return "{}";
+      });
+      gateway.ensureGatewayProxyConfig("https://setup.example.com");
+      if (writtenConfig) {
+        expect(writtenConfig.gateway.http.endpoints).toEqual({
+          chatCompletions: { enabled: true },
+          responses: { enabled: true },
+        });
+      }
+
+      // Case 2: alphaclaw.json corrupt JSON -> strict read refuses to mutate endpoints.
+      writtenConfig = null;
+      fs.readFileSync = vi.fn((targetPath) => {
+        if (targetPath === `${OPENCLAW_DIR}/openclaw.json`) return JSON.stringify(makeConfig());
+        if (targetPath === kAlphaclawConfigPath) return "{broken-json";
+        return "{}";
+      });
+      gateway.ensureGatewayProxyConfig("https://setup.example.com");
+      if (writtenConfig) {
+        expect(writtenConfig.gateway.http.endpoints).toEqual({
+          chatCompletions: { enabled: true },
+          responses: { enabled: true },
+        });
+      }
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("alphaclaw.json is unreadable"),
+      );
+    } finally {
+      lstatSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("captures live OpenClaw blocked-hook plugin diagnostics during runGatewayPluginProbe", async () => {
+    const EventEmitter = require("events");
+    delete require.cache[modulePath];
+    const gateway = require(modulePath);
+    const fakeChild = new EventEmitter();
+    fakeChild.pid = 99999;
+    fakeChild.exitCode = null;
+    fakeChild.signalCode = null;
+    fakeChild.stdout = new EventEmitter();
+    fakeChild.stderr = new EventEmitter();
+    fakeChild.kill = vi.fn(() => {
+      fakeChild.exitCode = 0;
+      fakeChild.emit("exit", 0, null);
+    });
+    const probePromise = gateway.runGatewayPluginProbe({
+      timeoutMs: 2000,
+      stderrDrainMs: 60,
+      spawnImpl: () => {
+        setTimeout(() => {
+          fakeChild.stdout.emit(
+            "data",
+            Buffer.from("2026-12-09T17:21:47.123+00:00 [gateway] http server listening (2 plugins: guard-a, telegram; 0.3s)\n"),
+          );
+        }, 10);
+        // Simulate stderr arriving on its separate pipe slightly after stdout listening.
+        setTimeout(() => {
+          fakeChild.stderr.emit(
+            "data",
+            Buffer.from(
+              '2026-12-09T17:21:47.124+00:00 [gateway] [plugins] typed hook "before_prompt_build" blocked by plugins.entries.guard-a.hooks.allowPromptModification=false (plugin=guard-a, source=/data/guard-a/index.js)\n',
+            ),
+          );
+        }, 25);
+        return fakeChild;
+      },
+    });
+    const outcome = await probePromise;
+    expect(outcome.ok).toBe(true);
+    expect(outcome.blockedHookIds).toEqual(["guard-a"]);
+  });
+
   describe("Managed remote MCP server config", () => {
     const kRemoteMcpEnvKeys = [
       "REMOTE_MCP_URL",

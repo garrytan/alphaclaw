@@ -2146,4 +2146,39 @@ process.stdout.write(JSON.stringify({ ok: true, contract_version: "v1", pad: "x"
     expect(res.json?.sessionId).toBe("café");
     expect(res.stdout).not.toContain("\uFFFD");
   });
+
+  it("enforces 0600 permissions on usage.db and its -wal/-shm sidecars", () => {
+    const rootDir = mkTempDir("alphaclaw-usage-perms-");
+    const dbDir = path.join(rootDir, "db");
+    fs.mkdirSync(dbDir, { recursive: true });
+    // Pre-create loose files to prove open/write tightens them to 0600.
+    const dbFile = path.join(dbDir, "usage.db");
+    fs.writeFileSync(dbFile, "", { mode: 0o644 });
+    fs.chmodSync(dbFile, 0o644);
+    const plugin = createPlugin({ rootDirOverride: rootDir });
+    const handlers = {};
+    plugin.register({
+      pluginConfig: { backend: "local" },
+      logger: { info: () => {}, error: () => {} },
+      on: (name, fn) => {
+        handlers[name] = fn;
+      },
+    });
+    handlers.llm_output(
+      {
+        runId: "perm-run-1",
+        sessionId: "perm-sess-1",
+        provider: "anthropic",
+        model: "claude-opus-5-5",
+        usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, total: 120 },
+      },
+      { sessionKey: "agent:main:web:1" },
+    );
+    for (const suffix of ["", "-wal", "-shm"]) {
+      const target = dbFile + suffix;
+      expect(fs.existsSync(target), target).toBe(true);
+      expect(fs.statSync(target).mode & 0o777, target).toBe(0o600);
+    }
+    plugin.close();
+  });
 });

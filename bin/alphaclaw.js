@@ -1102,12 +1102,14 @@ if (command === "guest-notes") {
 if (command === "admin") {
   const { runAdminCommand } = require("../lib/cli/admin");
   runAdminCommand({ argv: commandArgs.slice(1), rootDir })
-    .then((code) => process.exit(code))
+    .then((code) => {
+      process.stdout.write("", () => process.exit(code));
+    })
     .catch((error) => {
       process.stdout.write(
         `${JSON.stringify({ ok: false, code: "cli_error", message: error.message })}\n`,
+        () => process.exit(1),
       );
-      process.exit(1);
     });
   return;
 }
