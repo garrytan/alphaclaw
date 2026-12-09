@@ -5,8 +5,10 @@ const request = require("supertest");
 
 const {
   kActivitySessionLimit,
+  kActivityTimeoutMs,
   summarizeActiveSessions,
   readGatewayActivity,
+  createGatewayActivityReader,
 } = require("../../lib/server/gateway-activity");
 const { registerSystemRoutes } = require("../../lib/server/routes/system");
 const manifest = require("../../lib/server/admin-manifest");
@@ -28,6 +30,7 @@ describe("gateway-activity", () => {
       expect(result).toEqual({
         activeRunCount: 0,
         activeSessionCount: 0,
+        runCountExact: true,
         oldestRunAgeMs: null,
         byKind: {},
         byChannel: {},
@@ -35,7 +38,7 @@ describe("gateway-activity", () => {
       });
     });
 
-    it("aggregates active runs, oldest age, kind/channel breakdowns, and truncated flag", () => {
+    it("aggregates active runs, global/unknown scopes, oldest age, breakdowns, and truncated/exact flags", () => {
       const now = 200_000;
       const result = summarizeActiveSessions(
         {
@@ -73,6 +76,16 @@ describe("gateway-activity", () => {
               activeRunIds: ["run-g"],
               startedAt: 195_000,
             }),
+            makeRow("global", {
+              hasActiveRun: true,
+              activeRunIds: ["run-global"],
+              startedAt: 196_000,
+            }),
+            makeRow("unknown", {
+              hasActiveRun: true,
+              activeRunIds: ["run-unknown"],
+              startedAt: 197_000,
+            }),
             makeRow("agent:main:customchat:dm:user-1", {
               hasActiveRun: true,
               deliveryContext: { channel: "custom-plugin-private" },
@@ -89,14 +102,17 @@ describe("gateway-activity", () => {
       );
 
       expect(result).toEqual({
-        activeRunCount: 9,
-        activeSessionCount: 8,
+        activeRunCount: 11,
+        activeSessionCount: 10,
+        runCountExact: false,
         oldestRunAgeMs: 80_000,
         byKind: {
           channel: 1,
           cron: 1,
           direct: 1,
           dm: 1,
+          global: 1,
+          other: 1,
           relay: 1,
           subagent: 1,
           "telegram-dm": 1,
@@ -105,7 +121,7 @@ describe("gateway-activity", () => {
         byChannel: {
           cron: 1,
           discord: 1,
-          internal: 1,
+          internal: 3,
           other: 1,
           relay: 1,
           subagent: 1,
@@ -115,14 +131,36 @@ describe("gateway-activity", () => {
       });
     });
 
+    it("marks runCountExact false when an active row omits or empties activeRunIds", () => {
+      const result = summarizeActiveSessions(
+        {
+          sessions: [
+            makeRow("global", { hasActiveRun: true, activeRunIds: [], startedAt: 95_000 }),
+          ],
+          hasMore: false,
+        },
+        { observedAtMs: 100_000 },
+      );
+      expect(result).toEqual({
+        activeRunCount: 1,
+        activeSessionCount: 1,
+        runCountExact: false,
+        oldestRunAgeMs: 5_000,
+        byKind: { global: 1 },
+        byChannel: { internal: 1 },
+        truncated: false,
+      });
+    });
+
     it("clamps future startedAt timestamps to 0ms", () => {
       const result = summarizeActiveSessions(
         {
-          sessions: [makeRow("agent:main:main", { hasActiveRun: true, startedAt: 105_000 })],
+          sessions: [makeRow("agent:main:main", { hasActiveRun: true, activeRunIds: ["r1"], startedAt: 105_000 })],
         },
         { observedAtMs: 100_000 },
       );
       expect(result.oldestRunAgeMs).toBe(0);
+      expect(result.runCountExact).toBe(true);
     });
 
     it("never leaks session keys, chat/topic IDs, peer names, titles, run IDs, or message content", () => {
@@ -192,6 +230,7 @@ describe("gateway-activity", () => {
         gatewayRunning: false,
         activeRunCount: 0,
         activeSessionCount: 0,
+        runCountExact: true,
         oldestRunAgeMs: null,
         byKind: {},
         byChannel: {},
@@ -200,7 +239,7 @@ describe("gateway-activity", () => {
       });
     });
 
-    it("returns gateway_stopped without calling gateway RPC", async () => {
+    it("returns gateway_stopped with null counts (never fabricated 0) when gateway probe fails", async () => {
       const clawCmd = vi.fn();
       const result = await readGatewayActivity({
         clawCmd,
@@ -214,8 +253,9 @@ describe("gateway-activity", () => {
         available: false,
         reason: "gateway_stopped",
         gatewayRunning: false,
-        activeRunCount: 0,
-        activeSessionCount: 0,
+        activeRunCount: null,
+        activeSessionCount: null,
+        runCountExact: false,
         oldestRunAgeMs: null,
         byKind: {},
         byChannel: {},
@@ -224,38 +264,45 @@ describe("gateway-activity", () => {
       });
     });
 
-    it("fails honestly with null counts (never fabricated 0) when RPC fails while gateway runs", async () => {
-      const clawCmd = vi.fn(async () => ({ ok: false, stdout: "", stderr: "timeout" }));
-      const result = await readGatewayActivity({
-        clawCmd,
-        isOnboarded: () => true,
-        isGatewayRunning: async () => true,
-        nowMs: () => 3456,
-      });
-      expect(clawCmd).toHaveBeenCalledTimes(1);
-      expect(result).toEqual({
-        ok: true,
-        available: false,
-        reason: "rpc_unavailable",
-        gatewayRunning: true,
-        activeRunCount: null,
-        activeSessionCount: null,
-        oldestRunAgeMs: null,
-        byKind: {},
-        byChannel: {},
-        truncated: false,
-        observedAtMs: 3456,
-      });
+    it("fails honestly with null counts when clawCmd is missing, fails, or returns malformed/non-array JSON", async () => {
+      const cases = [
+        null,
+        vi.fn(async () => ({ ok: false, stdout: "", stderr: "timeout" })),
+        vi.fn(async () => ({ ok: true, stdout: "not-json", stderr: "" })),
+        vi.fn(async () => ({ ok: true, stdout: JSON.stringify({ sessions: null }), stderr: "" })),
+      ];
+      for (const clawCmd of cases) {
+        const result = await readGatewayActivity({
+          clawCmd,
+          isOnboarded: () => true,
+          isGatewayRunning: async () => true,
+          nowMs: () => 3456,
+        });
+        expect(result).toEqual({
+          ok: true,
+          available: false,
+          reason: "rpc_unavailable",
+          gatewayRunning: true,
+          activeRunCount: null,
+          activeSessionCount: null,
+          runCountExact: false,
+          oldestRunAgeMs: null,
+          byKind: {},
+          byChannel: {},
+          truncated: false,
+          observedAtMs: 3456,
+        });
+      }
     });
 
-    it("queries sessions.list with activeOnly + compact rowMode and returns live summary", async () => {
+    it("queries sessions.list with activeOnly, includeGlobal, includeUnknown, compact rowMode, and timeout", async () => {
       const clawCmd = vi.fn(async () => ({
         ok: true,
         stdout: JSON.stringify({
           sessions: [
-            makeRow("agent:main:telegram:group:-10042:topic:42", {
+            makeRow("global", {
               hasActiveRun: true,
-              activeRunIds: ["run-1"],
+              activeRunIds: ["run-global-1"],
               startedAt: 90_000,
             }),
           ],
@@ -270,11 +317,14 @@ describe("gateway-activity", () => {
         nowMs: () => 100_000,
       });
       expect(clawCmd).toHaveBeenCalledTimes(1);
-      const [cmd] = clawCmd.mock.calls[0];
+      const [cmd, opts] = clawCmd.mock.calls[0];
       expect(cmd).toContain("sessions.list");
       expect(cmd).toContain(`"activeOnly":true`);
+      expect(cmd).toContain(`"includeGlobal":true`);
+      expect(cmd).toContain(`"includeUnknown":true`);
       expect(cmd).toContain(`"limit":${kActivitySessionLimit}`);
       expect(cmd).toContain(`"rowMode":"compact"`);
+      expect(opts).toMatchObject({ quiet: true, timeoutMs: kActivityTimeoutMs });
       expect(result).toEqual({
         ok: true,
         available: true,
@@ -282,12 +332,59 @@ describe("gateway-activity", () => {
         gatewayRunning: true,
         activeRunCount: 1,
         activeSessionCount: 1,
+        runCountExact: true,
         oldestRunAgeMs: 10_000,
-        byKind: { "telegram-topic": 1 },
-        byChannel: { telegram: 1 },
+        byKind: { global: 1 },
+        byChannel: { internal: 1 },
         truncated: false,
         observedAtMs: 100_000,
       });
+    });
+
+    it("coalesces concurrent readers single-flight without caching stale results", async () => {
+      let releaseRpc;
+      let calls = 0;
+      const clawCmd = vi.fn(async () => {
+        calls += 1;
+        const count = calls;
+        if (count === 1) {
+          await new Promise((resolve) => {
+            releaseRpc = resolve;
+          });
+        }
+        return {
+          ok: true,
+          stdout: JSON.stringify({
+            sessions:
+              count === 1
+                ? [makeRow("agent:main:main", { hasActiveRun: true, activeRunIds: ["r1"], startedAt: 90_000 })]
+                : [],
+            hasMore: false,
+          }),
+          stderr: "",
+        };
+      });
+      const readActivity = createGatewayActivityReader({
+        clawCmd,
+        isOnboarded: () => true,
+        isGatewayRunning: async () => true,
+        nowMs: () => 100_000,
+      });
+
+      const p1 = readActivity();
+      const p2 = readActivity();
+      await Promise.resolve();
+      await Promise.resolve();
+      releaseRpc();
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect(clawCmd).toHaveBeenCalledTimes(1);
+      expect(r1).toEqual(r2);
+      expect(r1.activeRunCount).toBe(1);
+
+      // Next call after settlement probes fresh state (no stale cache).
+      const r3 = await readActivity();
+      expect(clawCmd).toHaveBeenCalledTimes(2);
+      expect(r3.activeRunCount).toBe(0);
     });
   });
 
@@ -379,6 +476,7 @@ describe("gateway-activity", () => {
           gatewayRunning: true,
           activeRunCount: 1,
           activeSessionCount: 1,
+          runCountExact: true,
           oldestRunAgeMs: 15_000,
           byKind: { "telegram-topic": 1 },
           byChannel: { telegram: 1 },
