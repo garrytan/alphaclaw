@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.384] - 2026-12-09
+
+Added a read-only `GET /api/gateway/activity` endpoint so operators and pre-restart checks can see whether OpenClaw has live active turns before restarting the gateway.
+
+### Added
+- **Read-only active-run visibility before gateway restarts (`lib/server/gateway-activity.js`, `lib/server/routes/system.js`, `lib/server/admin-manifest/domains/system.js`):** Added `GET /api/gateway/activity` (classified as `safe` op `system.gateway-activity`, `Cache-Control: no-store`) querying OpenClaw's `sessions.list` RPC with `activeOnly: true` and `rowMode: "compact"` to report aggregate active run and session counts, oldest active run age, coarse kind/channel breakdowns, and truncation status without exposing session keys, chat/topic IDs, titles, message text, or PII. Returns `available: false` with `null` counts when the gateway is running but RPC is unreachable so pre-restart callers never mistake a failed probe for an idle gateway.
+
 ## [0.10.383] - 2026-12-09
 
 Hardened file-browser and relay credential boundaries, removed raw webhook body retention, closed gateway environment-scrubbing and plugin-health validation gaps, and fixed OpenAI-compatible endpoint toggling and SQLite file modes.
