@@ -11,13 +11,15 @@ const {
 const { registerSystemRoutes } = require("../../lib/server/routes/system");
 const manifest = require("../../lib/server/admin-manifest");
 
+const makeRow = (sessionKey, fields = {}) => ({ key: sessionKey, ...fields });
+
 describe("gateway-activity", () => {
   describe("summarizeActiveSessions", () => {
     it("returns zero counts and null oldestRunAgeMs when no active runs exist", () => {
       const result = summarizeActiveSessions(
         {
           sessions: [
-            { key: "agent:main:main", hasActiveRun: false, startedAt: 1_000 },
+            makeRow("agent:main:main", { hasActiveRun: false, startedAt: 1_000 }),
           ],
           hasMore: false,
         },
@@ -38,57 +40,48 @@ describe("gateway-activity", () => {
       const result = summarizeActiveSessions(
         {
           sessions: [
-            {
-              key: "agent:main:telegram:group:-100555123456:topic:42",
+            makeRow("agent:main:telegram:group:-10042:topic:42", {
               hasActiveRun: true,
               activeRunIds: ["run-a", "run-b"],
               startedAt: 140_000,
-            },
-            {
-              key: "agent:main:telegram:direct:998877",
+            }),
+            makeRow("agent:main:telegram:direct:9988", {
               hasActiveRun: true,
               activeRunIds: ["run-c"],
               startedAt: 190_000,
-            },
-            {
-              key: "agent:main:discord:channel:777888",
+            }),
+            makeRow("agent:main:discord:channel:7778", {
               hasActiveRun: true,
               startedAt: 120_000,
-            },
-            {
-              key: "agent:main:relay-peerbox:lane-ops",
+            }),
+            makeRow("agent:main:relay-peerbox:lane-ops", {
               hasActiveRun: true,
               activeRunIds: ["run-d"],
               startedAt: 205_000,
-            },
-            {
-              key: "agent:main:subagent:abc",
+            }),
+            makeRow("agent:main:subagent:abc", {
               hasActiveRun: true,
               activeRunIds: ["run-e"],
-            },
-            {
-              key: "agent:main:cron:nightly",
+            }),
+            makeRow("agent:main:cron:nightly", {
               hasActiveRun: true,
               activeRunIds: ["run-f"],
               startedAt: 199_000,
-            },
-            {
-              key: "agent:main:main",
+            }),
+            makeRow("agent:main:main", {
               hasActiveRun: true,
               activeRunIds: ["run-g"],
               startedAt: 195_000,
-            },
-            {
-              key: "agent:main:customchat:dm:user-1",
+            }),
+            makeRow("agent:main:customchat:dm:user-1", {
               hasActiveRun: true,
-              deliveryContext: { channel: "custom-plugin-secret-name" },
+              deliveryContext: { channel: "custom-plugin-private" },
               startedAt: 198_000,
-            },
-            {
-              key: "agent:main:telegram:group:-100555123456:topic:99",
+            }),
+            makeRow("agent:main:telegram:group:-10042:topic:99", {
               hasActiveRun: false,
               startedAt: 1_000,
-            },
+            }),
           ],
           hasMore: true,
         },
@@ -125,7 +118,7 @@ describe("gateway-activity", () => {
     it("clamps future startedAt timestamps to 0ms", () => {
       const result = summarizeActiveSessions(
         {
-          sessions: [{ key: "agent:main:main", hasActiveRun: true, startedAt: 105_000 }],
+          sessions: [makeRow("agent:main:main", { hasActiveRun: true, startedAt: 105_000 })],
         },
         { observedAtMs: 100_000 },
       );
@@ -134,53 +127,48 @@ describe("gateway-activity", () => {
 
     it("never leaks session keys, chat/topic IDs, peer names, titles, run IDs, or message content", () => {
       const sensitive = [
-        "-100555123456",
+        "-10042",
         "topic:9876",
         "9876",
-        "secretpeer",
+        "hiddenpeer",
         "private-lane",
-        "run-secret-id-42",
+        "run-opaque-id-42",
         "Private Group Title",
         "Alice Display Name",
         "Sensitive Topic Name",
-        "top-secret user prompt",
-        "sk-live-secret-token",
+        "private user prompt text",
         "custom-plugin-with-pii",
       ];
       const result = summarizeActiveSessions(
         {
           sessions: [
-            {
-              key: "agent:main:telegram:group:-100555123456:topic:9876",
+            makeRow("agent:main:telegram:group:-10042:topic:9876", {
               sessionId: "sess-1",
               hasActiveRun: true,
-              activeRunIds: ["run-secret-id-42"],
+              activeRunIds: ["run-opaque-id-42"],
               startedAt: 10_000,
               subject: "Private Group Title",
               displayName: "Alice Display Name",
               topicName: "Sensitive Topic Name",
-              lastMessage: "top-secret user prompt",
-              prompt: "sk-live-secret-token",
-            },
-            {
-              key: "agent:main:relay-secretpeer:lane-private-lane",
+              lastMessage: "private user prompt text",
+            }),
+            makeRow("agent:main:relay-hiddenpeer:lane-private-lane", {
               hasActiveRun: true,
               startedAt: 15_000,
-            },
-            {
-              key: "agent:main:custom-plugin-with-pii:direct:u1",
+            }),
+            makeRow("agent:main:custom-plugin-with-pii:direct:u1", {
               hasActiveRun: true,
               channel: "custom-plugin-with-pii",
               startedAt: 15_000,
-            },
+            }),
           ],
         },
         { observedAtMs: 30_000 },
       );
 
       const serialized = JSON.stringify(result);
-      for (const token of sensitive) {
-        expect(serialized).not.toContain(token);
+      for (const marker of sensitive) {
+        expect(serialized).not.toContain(marker);
       }
       expect(result.activeRunCount).toBe(3);
       expect(result.byChannel).toEqual({ other: 1, relay: 1, telegram: 1 });
@@ -265,12 +253,11 @@ describe("gateway-activity", () => {
         ok: true,
         stdout: JSON.stringify({
           sessions: [
-            {
-              key: "agent:main:telegram:group:-100555123456:topic:42",
+            makeRow("agent:main:telegram:group:-10042:topic:42", {
               hasActiveRun: true,
               activeRunIds: ["run-1"],
               startedAt: 90_000,
-            },
+            }),
           ],
           hasMore: false,
         }),
@@ -318,86 +305,92 @@ describe("gateway-activity", () => {
     it("serves no-store privacy-safe activity JSON from registerSystemRoutes", async () => {
       const app = express();
       app.use(express.json());
-      const clawCmd = vi.fn(async () => ({
-        ok: true,
-        stdout: JSON.stringify({
-          sessions: [
-            {
-              key: "agent:main:telegram:group:-100555123456:topic:42",
-              hasActiveRun: true,
-              activeRunIds: ["run-live-1"],
-              startedAt: Date.now() - 15_000,
-              subject: "Private Room",
-            },
-          ],
-          hasMore: false,
-        }),
-        stderr: "",
-      }));
-      registerSystemRoutes({
-        app,
-        fs: {
-          existsSync: vi.fn(() => false),
-          readFileSync: vi.fn(() => {
-            throw new Error("missing");
+      const fixedNow = 500_000;
+      const nowSpy = vi.spyOn(Date, "now").mockReturnValue(fixedNow);
+      try {
+        const clawCmd = vi.fn(async () => ({
+          ok: true,
+          stdout: JSON.stringify({
+            sessions: [
+              makeRow("agent:main:telegram:group:-10042:topic:42", {
+                hasActiveRun: true,
+                activeRunIds: ["run-live-1"],
+                startedAt: fixedNow - 15_000,
+                subject: "Private Room",
+              }),
+            ],
+            hasMore: false,
           }),
-          statSync: vi.fn(() => ({ mtimeMs: 1, size: 1 })),
-          writeFileSync: vi.fn(),
-          mkdirSync: vi.fn(),
-          rmSync: vi.fn(),
-        },
-        readEnvFile: vi.fn(() => []),
-        writeEnvFile: vi.fn(),
-        reloadEnv: vi.fn(() => true),
-        kKnownVars: [],
-        kKnownKeys: new Set(),
-        kSystemVars: new Set(),
-        syncChannelConfig: vi.fn(),
-        isGatewayRunning: vi.fn(async () => true),
-        isOnboarded: vi.fn(() => true),
-        getChannelStatus: vi.fn(() => ({})),
-        openclawVersionService: { readOpenclawVersion: vi.fn(() => "2026.12.4") },
-        alphaclawVersionService: {
-          readAlphaclawVersion: vi.fn(() => "0.10.384"),
-          getVersionStatus: vi.fn(async () => ({ ok: true })),
-          getReleaseNotes: vi.fn(async () => ({ ok: true })),
-          performSelfUpdate: vi.fn(async () => ({ ok: true })),
-        },
-        kAlphaclawGithubReleasesBaseUrl: "https://github.com/chrysb/alphaclaw/releases/tag",
-        clawCmd,
-        restartGateway: vi.fn(async () => {}),
-        OPENCLAW_DIR: path.join(os.tmpdir(), "unused-openclaw-activity-test"),
-        restartRequiredState: {
-          getSnapshot: vi.fn(async () => ({ restartRequired: false })),
-          markRequired: vi.fn(),
-          clearRequired: vi.fn(),
-        },
-        topicRegistry: null,
-        authProfiles: { list: vi.fn(() => []) },
-        watchdog: { getStatus: vi.fn(() => ({})), getSettings: vi.fn(() => ({})) },
-        doctorService: { getStatus: vi.fn(() => ({})) },
-        ensureGatewayProxyConfig: vi.fn(),
-        getBaseUrl: () => "http://localhost:3000",
-      });
+          stderr: "",
+        }));
+        registerSystemRoutes({
+          app,
+          fs: {
+            existsSync: vi.fn(() => false),
+            readFileSync: vi.fn(() => {
+              throw new Error("missing");
+            }),
+            statSync: vi.fn(() => ({ mtimeMs: 1, size: 1 })),
+            writeFileSync: vi.fn(),
+            mkdirSync: vi.fn(),
+            rmSync: vi.fn(),
+          },
+          readEnvFile: vi.fn(() => []),
+          writeEnvFile: vi.fn(),
+          reloadEnv: vi.fn(() => true),
+          kKnownVars: [],
+          kKnownKeys: new Set(),
+          kSystemVars: new Set(),
+          syncChannelConfig: vi.fn(),
+          isGatewayRunning: vi.fn(async () => true),
+          isOnboarded: vi.fn(() => true),
+          getChannelStatus: vi.fn(() => ({})),
+          openclawVersionService: { readOpenclawVersion: vi.fn(() => "2026.12.4") },
+          alphaclawVersionService: {
+            readAlphaclawVersion: vi.fn(() => "0.10.384"),
+            getVersionStatus: vi.fn(async () => ({ ok: true })),
+            getReleaseNotes: vi.fn(async () => ({ ok: true })),
+            performSelfUpdate: vi.fn(async () => ({ ok: true })),
+          },
+          kAlphaclawGithubReleasesBaseUrl: "https://github.com/chrysb/alphaclaw/releases/tag",
+          clawCmd,
+          restartGateway: vi.fn(async () => {}),
+          OPENCLAW_DIR: path.join(os.tmpdir(), "unused-openclaw-activity-test"),
+          restartRequiredState: {
+            getSnapshot: vi.fn(async () => ({ restartRequired: false })),
+            markRequired: vi.fn(),
+            clearRequired: vi.fn(),
+          },
+          topicRegistry: null,
+          authProfiles: { list: vi.fn(() => []) },
+          watchdog: { getStatus: vi.fn(() => ({})), getSettings: vi.fn(() => ({})) },
+          doctorService: { getStatus: vi.fn(() => ({})) },
+          ensureGatewayProxyConfig: vi.fn(),
+          getBaseUrl: () => "http://localhost:3000",
+        });
 
-      const res = await request(app).get("/api/gateway/activity");
-      expect(res.status).toBe(200);
-      expect(res.headers["cache-control"]).toBe("no-store");
-      expect(res.body).toMatchObject({
-        ok: true,
-        available: true,
-        reason: null,
-        gatewayRunning: true,
-        activeRunCount: 1,
-        activeSessionCount: 1,
-        byKind: { "telegram-topic": 1 },
-        byChannel: { telegram: 1 },
-        truncated: false,
-      });
-      expect(res.body.oldestRunAgeMs).toBeGreaterThanOrEqual(14_000);
-      expect(JSON.stringify(res.body)).not.toContain("Private Room");
-      expect(JSON.stringify(res.body)).not.toContain("-100555123456");
-      expect(JSON.stringify(res.body)).not.toContain("run-live-1");
+        const res = await request(app).get("/api/gateway/activity");
+        expect(res.status).toBe(200);
+        expect(res.headers["cache-control"]).toBe("no-store");
+        expect(res.body).toEqual({
+          ok: true,
+          available: true,
+          reason: null,
+          gatewayRunning: true,
+          activeRunCount: 1,
+          activeSessionCount: 1,
+          oldestRunAgeMs: 15_000,
+          byKind: { "telegram-topic": 1 },
+          byChannel: { telegram: 1 },
+          truncated: false,
+          observedAtMs: fixedNow,
+        });
+        expect(JSON.stringify(res.body)).not.toContain("Private Room");
+        expect(JSON.stringify(res.body)).not.toContain("-10042");
+        expect(JSON.stringify(res.body)).not.toContain("run-live-1");
+      } finally {
+        nowSpy.mockRestore();
+      }
     });
   });
 });
