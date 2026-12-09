@@ -30,6 +30,17 @@ describe("frontend/channel login model", () => {
     });
   });
 
+  it("at zero, waits for the gateway's word instead of showing a dead code or calling it expired", () => {
+    const view = buildLoginView({ phase: kLoginPhase.qr, expiresAtMs: 200_000, nowMs: 200_000 });
+    expect(view.showQr).toBeUndefined();
+    expect(view.showSteps).toBeUndefined();
+    expect(view.countdown).toBeUndefined();
+    expect(view.stage).toEqual({ tone: "accent", busy: true, title: "Checking whether the code was scanned…" });
+    expect(view.pill.label).toBe("Checking…");
+    expect(view.primary).toBeUndefined();
+    expect(buildLoginView({ phase: kLoginPhase.qr, expiresAtMs: 200_000, nowMs: 199_999 }).showQr).toBe(true);
+  });
+
   it("shows no countdown when the server does not know when the code expires", () => {
     expect(buildLoginView({ phase: kLoginPhase.qr, expiresAtMs: null, nowMs: 1 }).countdown).toBeNull();
   });

@@ -8,7 +8,8 @@
 // Scenarios: qr (default), loading, gateway-starting, gateway-restarting,
 // whatsapp-loading, failed, already-linked. GET /__fixture/<scenario> switches
 // a running fixture; GET /__fixture/signal/<rotate|link|expire> answers the
-// pending wait. Add ?theme=light for the light theme. The QR encodes a
+// pending wait; GET /__fixture/clock/<ms> moves the server's clock forward.
+// Add ?theme=light for the light theme. The QR encodes a
 // placeholder URL, never a WhatsApp pairing code.
 import fs from "node:fs";
 import path from "node:path";
@@ -37,7 +38,7 @@ export const createWhatsAppQrFixture = async ({ scenario = "qr", port = 0 } = {}
   const qrCodes = await Promise.all(
     [1, 2, 3].map((n) => renderQrPngDataUrl(`https://example.com/alphaclaw-fixture/not-a-whatsapp-pairing-code/${n}-${"x".repeat(160)}`)),
   );
-  const state = { scenario, qrIndex: 0, signal: null, active: false, linked: scenario === "already-linked", held: [] };
+  const state = { scenario, qrIndex: 0, signal: null, login: null, linked: scenario === "already-linked", held: [], clockSkewMs: 0 };
   const requests = [];
   const gatewayError = (message, code) => Object.assign(new Error(message), { gatewayResponded: true, gatewayCode: code });
 
@@ -54,22 +55,24 @@ export const createWhatsAppQrFixture = async ({ scenario = "qr", port = 0 } = {}
       }
       state.qrIndex = 0;
       state.signal = null;
-      state.active = true;
+      state.login = { ended: null };
       return { qrDataUrl: qrCodes[0], message: "Scan this QR in WhatsApp → Linked Devices." };
     }
+    // Like the real plugin: a wait holds the login it started on. Every wait
+    // already listening hears how that login ended; one that starts after it
+    // is gone hears "no active login".
+    const login = state.login;
+    if (!login) return { connected: false, message: "No active WhatsApp login in progress." };
     await new Promise((resolve) => setTimeout(resolve, kWaitPollMs));
-    // Like the real plugin: once a wait reported the link or the expiry, the
-    // login is gone and every other wait hears "no active login".
-    if (!state.active) return { connected: false, message: "No active WhatsApp login in progress." };
-    const signal = state.signal;
-    state.signal = null;
-    if (signal === "link") {
-      state.active = false;
-      state.linked = true;
-      return { connected: true, message: "✅ Linked! WhatsApp is ready." };
+    const signal = state.login === login ? state.signal : null;
+    if (signal) state.signal = null;
+    if (signal === "link" || signal === "expire") {
+      login.ended = signal;
+      state.login = null;
+      if (signal === "link") state.linked = true;
     }
-    if (signal === "expire") {
-      state.active = false;
+    if (login.ended === "link") return { connected: true, message: "✅ Linked! WhatsApp is ready." };
+    if (login.ended === "expire") {
       return { connected: false, message: "The login QR expired. Ask me to generate a new one." };
     }
     if (signal === "rotate") {
@@ -85,7 +88,7 @@ export const createWhatsAppQrFixture = async ({ scenario = "qr", port = 0 } = {}
       restartInProgress: state.scenario === "gateway-restarting",
       gatewayRunning: state.scenario !== "gateway-starting",
     }),
-    hasSavedCredentials: () => state.linked,
+    now: () => Date.now() + state.clockSkewMs,
     log: () => {},
   });
   const agentsService = {
@@ -125,11 +128,15 @@ export const createWhatsAppQrFixture = async ({ scenario = "qr", port = 0 } = {}
     state.signal = req.params.signal;
     res.json({ ok: true, signal: state.signal });
   });
+  app.get("/__fixture/clock/:ms", (req, res) => {
+    state.clockSkewMs += Number(req.params.ms) || 0;
+    res.json({ ok: true, clockSkewMs: state.clockSkewMs });
+  });
   app.get("/__fixture/:scenario", (req, res) => {
     if (!kScenarios.includes(req.params.scenario)) return res.status(404).json({ ok: false, scenarios: kScenarios });
     state.scenario = req.params.scenario;
     state.linked = state.scenario === "already-linked";
-    state.active = false;
+    state.login = null;
     for (const release of state.held.splice(0)) release();
     res.json({ ok: true, scenario: state.scenario });
   });

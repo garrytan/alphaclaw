@@ -202,6 +202,7 @@ describe("frontend/useChannelLogin", () => {
     const { login } = await step();
     expect(login.phase).toBe(kLoginPhase.failed);
     expect(login.error.message).toBe("The gateway is restarting.");
+    expect(api.runChannelAccountLogin).toHaveBeenCalledTimes(1);
   });
 
   it("shows any other failure as an error to retry, with nothing forced", async () => {
@@ -230,21 +231,46 @@ describe("frontend/useChannelLogin", () => {
     expect(gatewayRetry().enabled).toBe(true);
   });
 
-  it("expires the code when the gateway says so, and when the countdown runs out", async () => {
+  it("expires the code when the gateway says so, and a plain refresh forces nothing", async () => {
     api.runChannelAccountLogin.mockResolvedValue({ state: "qr", qrDataUrl: kQr, expiresInMs: 180000 });
     api.waitChannelAccountLogin.mockResolvedValueOnce({ state: "expired" });
     render().openLogin(kAccount);
     expect((await step()).login).toMatchObject({ phase: kLoginPhase.expired, qrDataUrl: "" });
 
-    vi.useFakeTimers({ toFake: ["Date"] });
     render().loginActions.refresh();
     expect((await step()).login.phase).toBe(kLoginPhase.qr);
-    expect(expiryTick().enabled).toBe(true);
-    expiryTick().callback();
-    expect(render().login.phase).toBe(kLoginPhase.qr);
+    expect(api.runChannelAccountLogin.mock.calls.every(([payload]) => payload.force === undefined)).toBe(true);
+  });
+
+  it("keeps listening when the countdown reaches zero, so a last-second scan still links", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const wait = deferred();
+    api.runChannelAccountLogin.mockResolvedValue({ state: "qr", qrDataUrl: kQr, expiresInMs: 180000 });
+    api.waitChannelAccountLogin.mockReturnValueOnce(wait.promise);
+    render().openLogin(kAccount);
+    expect((await step()).login.phase).toBe(kLoginPhase.qr);
+    expect(expiryTick()).toBeUndefined();
+
     vi.setSystemTime(Date.now() + 180_001);
-    expiryTick().callback();
-    expect(render().login).toMatchObject({ phase: kLoginPhase.expired, qrDataUrl: "" });
+    expect((await step()).login.phase).toBe(kLoginPhase.qr);
+    expect(api.waitChannelAccountLogin).toHaveBeenCalledTimes(1);
+    expect(api.waitChannelAccountLogin.mock.calls[0][1].signal.aborted).toBe(false);
+
+    wait.resolve({ state: "linked" });
+    expect((await step()).login.phase).toBe(kLoginPhase.linked);
+    expect(showToast).toHaveBeenCalledWith("WhatsApp linked", "success");
+  });
+
+  it("keeps the countdown in step with what the gateway reports on each poll", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    api.runChannelAccountLogin.mockResolvedValue({ state: "qr", qrDataUrl: kQr, expiresInMs: 180000 });
+    api.waitChannelAccountLogin
+      .mockResolvedValueOnce({ state: "waiting", expiresInMs: 150000 })
+      .mockResolvedValueOnce({ state: "qr", qrDataUrl: kQr2, expiresInMs: 120000 })
+      .mockResolvedValueOnce({ state: "waiting", expiresInMs: null });
+    render().openLogin(kAccount);
+    const { login } = await step();
+    expect(login).toMatchObject({ phase: kLoginPhase.qr, qrDataUrl: kQr2, expiresAtMs: Date.now() + 120000 });
   });
 
   it("only signs a linked session out after an explicit confirmation", async () => {
@@ -270,7 +296,7 @@ describe("frontend/useChannelLogin", () => {
     expect(login.phase).toBe(kLoginPhase.qr);
   });
 
-  it("keeps a confirmed relink through a gateway restart instead of quietly dropping it", async () => {
+  it("asks for the sign-out once: a retry after a gateway restart never repeats it", async () => {
     api.runChannelAccountLogin
       .mockResolvedValueOnce({ state: "already_linked" })
       .mockRejectedValueOnce(coded("gateway_restarting"))
@@ -279,12 +305,64 @@ describe("frontend/useChannelLogin", () => {
     await step();
 
     render().loginActions.confirmRelink();
-    expect((await step()).login).toMatchObject({ phase: kLoginPhase.waitingForGateway, force: true });
+    expect((await step()).login).toMatchObject({ phase: kLoginPhase.waitingForGateway, relink: true });
+    expect(api.runChannelAccountLogin).toHaveBeenLastCalledWith({ provider: "whatsapp", accountId: "default", force: true });
     gatewayRetry().callback();
     const { login } = await step();
 
-    expect(api.runChannelAccountLogin).toHaveBeenLastCalledWith({ provider: "whatsapp", accountId: "default", force: true });
-    expect(login).toMatchObject({ phase: kLoginPhase.qr, force: false });
+    expect(api.runChannelAccountLogin).toHaveBeenLastCalledWith({ provider: "whatsapp", accountId: "default" });
+    expect(login).toMatchObject({ phase: kLoginPhase.qr, relink: false });
+  });
+
+  it("asks again before signing out when a retried relink finds the account still linked", async () => {
+    api.runChannelAccountLogin
+      .mockResolvedValueOnce({ state: "already_linked" })
+      .mockRejectedValueOnce(coded("gateway_restarting"))
+      .mockResolvedValueOnce({ state: "already_linked" });
+    render().openLogin(kAccount);
+    await step();
+    render().loginActions.confirmRelink();
+    await step();
+    gatewayRetry().callback();
+    const { login } = await step();
+
+    expect(login).toMatchObject({ phase: kLoginPhase.alreadyLinked, confirmingRelink: true, relink: false });
+    expect(api.runChannelAccountLogin.mock.calls.filter(([payload]) => payload.force === true)).toHaveLength(1);
+  });
+
+  it("sends nothing for a relink that sat in a hidden tab past the wait limit", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    api.runChannelAccountLogin
+      .mockResolvedValueOnce({ state: "already_linked" })
+      .mockRejectedValueOnce(coded("gateway_restarting", "The gateway is restarting."));
+    render().openLogin(kAccount);
+    await step();
+    render().loginActions.confirmRelink();
+    expect((await step()).login.phase).toBe(kLoginPhase.waitingForGateway);
+
+    vi.setSystemTime(Date.now() + 60 * 60 * 1000);
+    gatewayRetry().callback();
+    const { login } = await step();
+    expect(login.phase).toBe(kLoginPhase.failed);
+    expect(login.error.message).toBe("The gateway is restarting.");
+    expect(api.runChannelAccountLogin).toHaveBeenCalledTimes(2);
+  });
+
+  it("picks an interrupted relink back up after the page remounts, without repeating the sign-out", async () => {
+    api.runChannelAccountLogin
+      .mockResolvedValueOnce({ state: "already_linked" })
+      .mockReturnValueOnce(deferred().promise)
+      .mockResolvedValueOnce({ state: "already_linked" });
+    render().openLogin(kAccount);
+    await step();
+    render().loginActions.confirmRelink();
+    expect(render().login).toMatchObject({ phase: kLoginPhase.starting, relink: true });
+
+    harness.reset();
+    const { login } = await step();
+    expect(api.runChannelAccountLogin).toHaveBeenCalledTimes(3);
+    expect(api.runChannelAccountLogin).toHaveBeenLastCalledWith({ provider: "whatsapp", accountId: "default" });
+    expect(login).toMatchObject({ phase: kLoginPhase.alreadyLinked, confirmingRelink: true });
   });
 
   it("drops a late answer after the modal was closed, and aborts the long-poll", async () => {

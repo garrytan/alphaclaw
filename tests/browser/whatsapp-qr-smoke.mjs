@@ -92,9 +92,15 @@ try {
   await see("Waiting for scan…");
   mark("an expired pairing offers Refresh QR and a new code appears");
 
+  assert.equal((await fetch(`${fixture.url}/__fixture/clock/177000`)).status, 200);
+  await see("Checking whether the code was scanned…");
+  assert.equal(await qrImage.count(), 0, "a code past its time is taken off screen");
+  assert.equal(await dialog.getByRole("button", { name: "Refresh QR", exact: true }).count(), 0, "not called expired before the gateway says so");
+  await shot("e2-time-up-still-listening");
   await signal("link");
   await see("WhatsApp linked");
   assert.equal(await qrImage.count(), 0);
+  mark("when the countdown reaches zero the modal keeps listening, and a last-second scan still links");
   await shot("c-linked");
   await dialog.getByRole("button", { name: "Done", exact: true }).click();
   await dialog.waitFor({ state: "detached" });

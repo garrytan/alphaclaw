@@ -81,6 +81,7 @@ describe("frontend/ChannelLoginModal", () => {
     const cases = [
       [{ phase: kLoginPhase.starting }, "Asking WhatsApp for a fresh code."],
       [{ phase: kLoginPhase.waitingForGateway, error: { code: "gateway_restarting" } }, "Waiting for the gateway to restart…"],
+      [{ phase: kLoginPhase.qr, qrDataUrl: kQr, expiresAtMs: 1 }, "Checking whether the code was scanned…"],
       [{ phase: kLoginPhase.expired, qrDataUrl: kQr }, "QR code expired"],
       [{ phase: kLoginPhase.failed, error: new Error("boom") }, "Couldn't get a QR code"],
       [{ phase: kLoginPhase.linked }, "WhatsApp linked"],
