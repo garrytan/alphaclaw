@@ -267,6 +267,11 @@ v0.10.274 AlphaClaw ends the wait at once, logs `asking
 status=restarted_in_place`, stops it with SIGTERM and starts a fresh gateway;
 the stop evidence says OpenClaw restarted inside the same process.
 
+When a managed gateway logs that it has finished closing and will exit,
+AlphaClaw gives it eight seconds to do so before sending SIGTERM (`asking
+status=closed_not_exited`). A closed port alone does not shorten the wait:
+OpenClaw can still be settling session work after it closes the listener.
+
 To change the grace, set `ALPHACLAW_GATEWAY_RESTART_GRACE_SECONDS` in the
 deployment environment and restart AlphaClaw (it is read at process start and
 never from `.env`). Values outside 30–300 are clamped with one warning line.

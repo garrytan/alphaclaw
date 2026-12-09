@@ -1114,6 +1114,90 @@ describe("stop ladder + cold restart (v0.10.0)", () => {
     });
   });
 
+  describe("a gateway that closed for restart but has not exited", () => {
+    const supervisorLine = "[gateway] restart mode: full process restart (supervisor restart)";
+    const settleLadder = { ...ladder, askGraceMs: 60_000, askPostCloseSettleMs: 1000 };
+
+    it.each([
+      supervisorLine,
+      "[gateway] restart mode: replaced runtime must exit (OPENCLAW_NO_RESPAWN)",
+      "[gateway] restart mode: fresh process unavailable; leaving Gateway stopped (OPENCLAW_NO_RESPAWN)",
+      "[gateway] full process restart failed (spawn EAGAIN); leaving Gateway stopped for recovery",
+      "[gateway] launchd restart handoff failed to spawn; the replaced runtime cannot resume",
+      "[gateway] foreground update did not authorize a fresh Gateway; leaving it stopped for recovery",
+      "[gateway] Gateway launcher exited before readiness. Restart it with: openclaw gateway",
+    ])("gives the old process the settle grace after its first terminal line: %s", async (line) => {
+      const { child, launcherPid, workerPid } = await bootManaged(gateway, world);
+      world.restartCli = "ignored";
+      let closedAt;
+      setTimeout(() => {
+        world.procs.get(workerPid).listens = false;
+        child.stdout.emit("data", Buffer.from(line.slice(0, 23)));
+        child.stderr.emit("data", Buffer.from("[gateway] shutdown drain budget remains with timeout 60000ms\n"));
+        closedAt = Date.now();
+        child.stdout.emit("data", Buffer.from(`${line.slice(23)}\n`));
+      }, 2500);
+      setTimeout(() => child.stdout.emit("data", Buffer.from(`${line}\n`)), 3200);
+      const onStep = vi.fn();
+      const { value, error } = await runRestart({ ladder: settleLadder, onStep }, 6000);
+      expect(error).toBeNull();
+      expect(value.how).toBe("sigterm");
+      const term = world.signalLog.find(({ pid, sig }) => pid === -launcherPid && sig === "SIGTERM");
+      expect(term.at - closedAt).toBeGreaterThanOrEqual(1000);
+      expect(term.at - closedAt).toBeLessThan(1500);
+      expect(value.stopEvidence).toMatchObject({ askExit: "closed_not_exited", askClosedNotExitedLine: line, askDrainMs: 60_000, askRefusedLine: null });
+      expect(onStep).toHaveBeenCalledWith({ step: "stopping", status: "running", detail: { phase: "terminating", reason: "closed_not_exited" } });
+      expect(console.log.mock.calls.some(([msg]) => /asking status=closed_not_exited ms=\d+ settleMs=1000 drainMs=60000 line=/.test(msg))).toBe(true);
+    });
+
+    it("books a process that exits during the settle grace as graceful", async () => {
+      const { child, launcherPid } = await bootManaged(gateway, world);
+      world.gracefulDelayMs = 1000;
+      setTimeout(() => child.stderr.emit("data", Buffer.from(`${supervisorLine}\n`)), 500);
+      const { value, error } = await runRestart({ ladder: settleLadder }, 4000);
+      expect(error).toBeNull();
+      expect(value.how).toBe("graceful");
+      expect(value.stopEvidence).toMatchObject({ askExit: null, askClosedNotExitedLine: supervisorLine });
+      expect(world.signals.filter(([pid, sig]) => pid === -launcherPid && sig !== 0)).toEqual([]);
+    });
+
+    it("a stale refusal probe cannot overrule a terminal line received during the probe", async () => {
+      const { child, launcherPid } = await bootManaged(gateway, world);
+      world.restartCli = "rejected";
+      world.readyState = "hang";
+      setTimeout(() => child.stderr.emit("data", Buffer.from(`${supervisorLine}\n`)), 1500);
+      setTimeout(() => { world.readyState = "ready"; world.exit(launcherPid, 0); }, 2100);
+      const { value, error } = await runRestart({ ladder: settleLadder }, 5000);
+      expect(error).toBeNull();
+      expect(value.how).toBe("graceful");
+      expect(world.signals.filter(([pid, sig]) => pid === -launcherPid && sig !== 0)).toEqual([]);
+    });
+
+    it("an open listener without a terminal message waits out the ask, even when other output quotes the message", async () => {
+      const { child, launcherPid } = await bootManaged(gateway, world);
+      world.restartCli = "ignored";
+      const askAt = Date.now();
+      setTimeout(() => child.stderr.emit("data", Buffer.from(`[tool] ${supervisorLine}\n[gateway] restart mode: managed update handoff owns successor\n`)), 500);
+      const { value, error } = await runRestart({ ladder: { ...ladder, askOverheadMs: 1000, askPostCloseSettleMs: 500 } }, 6000);
+      expect(error).toBeNull();
+      expect(value.stopEvidence.askExit).toBe("did_not_settle");
+      expect(value.stopEvidence).not.toHaveProperty("askClosedNotExitedLine");
+      const term = world.signalLog.find(({ pid, sig }) => pid === -launcherPid && sig === "SIGTERM");
+      expect(term.at - askAt).toBeGreaterThanOrEqual(4000);
+    });
+
+    it("does not shorten an adopted gateway's drain just because its port closed", async () => {
+      const pid = nextPid++;
+      world.add(pid, { ppid: 1, listens: true });
+      world.gracefulDelayMs = 3000;
+      setTimeout(() => { world.procs.get(pid).listens = false; }, 500);
+      const { value, error } = await runRestart({ ladder: settleLadder }, 6000);
+      expect(error).toBeNull();
+      expect(value.how).toBe("graceful");
+      expect(world.signals.filter(([target, sig]) => Math.abs(target) === pid && sig !== 0)).toEqual([]);
+    });
+  });
+
   it("a requested restart hands the wedge sweep its op id and source without waiting on it; shutdown never does (ALPH-17 PR 6)", async () => {
     await bootManaged(gateway, world);
     world.restartCli = "graceful";
