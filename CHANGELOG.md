@@ -5,6 +5,14 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.385] - 2026-12-09
+
+Upgraded AlphaClaw's root `tar` dependency to `8.0.5` to remediate CVE-2026-140252 and scrubbed inherited `NODE_OPTIONS` in the live Agent Relay bridge suite so OpenClaw worker threads start reliably on hosts with process-only diagnostic flags.
+
+### Fixed
+- **Upgrade root `tar` from `7.5.22` to `8.0.5` (CVE-2026-140252):** Updated `package.json` and `package-lock.json` to `tar@8.0.5` (keeping root `express` on `4.x` and dropping obsolete `tar@7` transitive dependencies) and ported pinned-package archive validation, extraction, and test fixtures (`lib/server/openclaw-package-override.js`, `tests/server/openclaw-package-override.test.js`, `tests/live/openclaw-pinned-package.e2e.test.js`) to `tar@8`'s explicit sync APIs (`listSync`, `extractSync`, `createSync`) with `strict: true`.
+- **Scrub inherited `NODE_OPTIONS` in `tests/live/relay-bridge.e2e.test.js`:** Cleared `process.env.NODE_OPTIONS` at suite startup and passed `scratchBrain.env` through `liveHelpers.scrubTestRunnerEnv()` so process-only host flags such as `--report-directory=` never reach OpenClaw's `worker_threads` and trigger `ERR_WORKER_INVALID_EXEC_ARGV`.
+
 ## [0.10.383] - 2026-12-09
 
 Hardened file-browser and relay credential boundaries, removed raw webhook body retention, closed gateway environment-scrubbing and plugin-health validation gaps, and fixed OpenAI-compatible endpoint toggling and SQLite file modes.
