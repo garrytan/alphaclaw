@@ -256,7 +256,7 @@ describe("scripts/dev/rehearse-openclaw-pin.mjs", () => {
     expect(receipt.checks.pre_upgrade_config_snapshot.ok).toBe(true);
     expect(receipt.checks.pre_upgrade_config_snapshot.status).toBe("verified");
     expect(receipt.checks.pre_upgrade_config_snapshot.snapshotPath).toBe(
-      path.join(fx.stateDir, ".alphaclaw", "openclaw.json.pre-2026.12.6"),
+      path.join(fx.realStateDir, ".alphaclaw", "openclaw.json.pre-2026.12.6"),
     );
     expect(receipt.checks.rollback_backup.status).toBe("not_provided_preflight_only");
     expect(receipt.checks.swap_guard.ok).toBe(true);
@@ -684,5 +684,181 @@ describe("scripts/dev/rehearse-openclaw-pin.mjs", () => {
     const badCli = mod.rehearseOpenclawPin({ ...fx.tuple, installDir: fx.root }, { dryRun: true, useCli: true });
     expect(badCli.ok).toBe(false);
     expect(badCli.checks.openclaw_package_check.prior.reason).toBe("cli_incompatible_roots");
+  });
+
+  it("inspects WAL-mode SQLite DBs in dry-run without creating -shm in live stateDir and checks custom agentDir ahead of stale default dirs", () => {
+    const fx = buildFixture({ mode: "one-way" });
+    tempDirs.push(fx.root);
+
+    // Put state DB in WAL mode with an uncheckpointed user_version update and remove -shm
+    const stateDbPath = path.join(fx.realStateDir, "state", "openclaw.sqlite");
+    const db = new DatabaseSync(stateDbPath);
+    try {
+      db.exec("PRAGMA journal_mode = WAL; PRAGMA user_version = 41; INSERT INTO sentinel (label) VALUES ('wal-row');");
+    } finally {
+      db.close();
+    }
+    const shmPath = `${stateDbPath}-shm`;
+    if (fs.existsSync(shmPath)) fs.rmSync(shmPath);
+
+    // Configure a custom agentDir for 'ops' with a corrupted DB while leaving a healthy stale DB at agents/ops/agent/
+    const customOpsDir = path.join(fx.root, "custom-ops-agent");
+    fs.mkdirSync(customOpsDir, { recursive: true });
+    fs.writeFileSync(path.join(customOpsDir, "openclaw-agent.sqlite"), "not-a-valid-sqlite-db");
+    fs.writeFileSync(
+      path.join(fx.realStateDir, "openclaw.json"),
+      JSON.stringify({
+        meta: { lastTouchedVersion: "2026.12.4" },
+        agents: {
+          defaults: { workspace: fx.workspaceDir },
+          entries: {
+            main: {},
+            ops: { agentDir: customOpsDir },
+          },
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const r = mod.rehearseOpenclawPin(fx.tuple, { dryRun: true, mock: true });
+    expect(fs.existsSync(shmPath)).toBe(false);
+    expect(r.checks.sqlite_integrity.stateDb.ok).toBe(true);
+    expect(r.checks.sqlite_integrity.stateDb.userVersion).toBe(41);
+    const opsEntry = r.checks.sqlite_integrity.agentDbs.find((a) => a.agentId === "ops");
+    expect(opsEntry.ok).toBe(false);
+    expect(opsEntry.relativePath).toBe(path.join(customOpsDir, "openclaw-agent.sqlite"));
+  });
+
+  it("enforces prior package schema compatibility against live DBs, rejects malformed package schemaVersions, and detects implicit per-agent workspace ambiguity", () => {
+    // 1. Prior package declaring schema older than live DB fails closed (even when priorPin differs from installed stock pin)
+    const fxPrior = buildFixture({
+      priorPin: "2026.12.5",
+      targetPin: "2026.12.6",
+      mode: "one-way",
+      stateVersion: 42,
+      agentVersion: 45,
+      buildRealTarballs: true,
+    });
+    tempDirs.push(fxPrior.root);
+    const stockPkg = JSON.parse(
+      fs.readFileSync(path.resolve(__dirname, "../../node_modules/openclaw/package.json"), "utf8"),
+    );
+    const oldPriorCore = createFakePackageTarball({
+      outDir: path.join(fxPrior.root, "tarballs"),
+      fileName: "openclaw-old-prior.tgz",
+      pkgJson: {
+        name: "openclaw",
+        version: "2026.12.5",
+        engines: stockPkg.engines,
+        dependencies: stockPkg.dependencies,
+        optionalDependencies: stockPkg.optionalDependencies,
+        peerDependencies: stockPkg.peerDependencies,
+        bundleDependencies: stockPkg.bundleDependencies,
+        openclaw: { schemaVersions: { state: 40, agent: 42 } },
+      },
+      extraFiles: { "openclaw.mjs": "export default {};\n" },
+    });
+    const tupleOldPrior = {
+      ...fxPrior.tuple,
+      expectedSchemas: { target: { state: 42, agent: 45 } },
+      priorTarballs: [{ role: "core", path: oldPriorCore.path, sha256: oldPriorCore.sha256 }, fxPrior.tuple.priorTarballs[1]],
+    };
+    const rOldPrior = mod.rehearseOpenclawPin(tupleOldPrior, { dryRun: true, mock: false });
+    expect(rOldPrior.ok).toBe(false);
+    expect(rOldPrior.checks.sqlite_integrity.schemaErrors.some((e) => e.startsWith("prior_state_schema_below_live:"))).toBe(true);
+
+    // 2. Partially malformed target openclaw.schemaVersions fails closed instead of falling back to tuple.expectedSchemas
+    const badMetaCore = createFakePackageTarball({
+      outDir: path.join(fxPrior.root, "tarballs"),
+      fileName: "openclaw-bad-meta.tgz",
+      pkgJson: {
+        name: "openclaw",
+        version: "2026.12.6",
+        engines: stockPkg.engines,
+        dependencies: stockPkg.dependencies,
+        optionalDependencies: stockPkg.optionalDependencies,
+        peerDependencies: stockPkg.peerDependencies,
+        bundleDependencies: stockPkg.bundleDependencies,
+        openclaw: { schemaVersions: { state: 42 } },
+      },
+      extraFiles: { "openclaw.mjs": "export default {};\n" },
+    });
+    const tupleBadMeta = {
+      ...fxPrior.tuple,
+      targetTarballs: [{ role: "core", path: badMetaCore.path, sha256: badMetaCore.sha256 }, fxPrior.tuple.targetTarballs[1]],
+    };
+    const rBadMeta = mod.rehearseOpenclawPin(tupleBadMeta, { dryRun: true, mock: false });
+    expect(rBadMeta.ok).toBe(false);
+    expect(rBadMeta.checks.openclaw_package_check.target.reason).toBe("invalid_declared_schema_versions");
+
+    // 3. Implicit per-agent workspace without agents.defaults.workspace triggers ambiguous_multiple_workspaces
+    const fxImp = buildFixture({ mode: "one-way", createSnapshot: false });
+    tempDirs.push(fxImp.root);
+    delete fxImp.tuple.workspaceDir;
+    fs.writeFileSync(
+      path.join(fxImp.realStateDir, "openclaw.json"),
+      JSON.stringify({
+        meta: { lastTouchedVersion: "2026.12.4" },
+        agents: {
+          entries: {
+            main: { workspace: fxImp.workspaceDir },
+            ops: {},
+          },
+        },
+      }),
+      { mode: 0o600 },
+    );
+    const rImp = mod.rehearseOpenclawPin(fxImp.tuple, { dryRun: true, mock: true });
+    expect(rImp.ok).toBe(false);
+    expect(rImp.checks.workspace_hash.reason).toBe("ambiguous_multiple_workspaces");
+  });
+
+  it("rejects tampered snapshot digest, missing required snapshot, missing completedForVersion, empty mountPoints, nested submounts, and invalid backup files", () => {
+    const fx = buildFixture({ mode: "one-way", createSnapshot: true });
+    tempDirs.push(fx.root);
+    fs.writeFileSync(path.join(fx.realStateDir, ".alphaclaw", "openclaw.json.pre-2026.12.6"), '{"tampered":true}', { mode: 0o600 });
+    const rTampered = mod.rehearseOpenclawPin(fx.tuple, { dryRun: true, mock: true });
+    expect(rTampered.ok).toBe(false);
+    expect(rTampered.checks.pre_upgrade_config_snapshot.reason).toBe("sha256_mismatch");
+
+    const fxMissing = buildFixture({ mode: "one-way", createSnapshot: false });
+    tempDirs.push(fxMissing.root);
+    const rMissing = mod.rehearseOpenclawPin({ ...fxMissing.tuple, requireExistingSnapshot: true }, { dryRun: true, mock: true });
+    expect(rMissing.ok).toBe(false);
+    expect(rMissing.checks.pre_upgrade_config_snapshot.status).toBe("missing_snapshot");
+
+    // Missing completedForVersion fails closed in dry-run (writer would skip capture as first_install)
+    fs.writeFileSync(path.join(fxMissing.realStateDir, ".alphaclaw", "openclaw-boot-migration.json"), "{}", { mode: 0o600 });
+    const rNoCompleted = mod.rehearseOpenclawPin(fxMissing.tuple, { dryRun: true, mock: true });
+    expect(rNoCompleted.ok).toBe(false);
+    expect(rNoCompleted.checks.pre_upgrade_config_snapshot.status).toBe("missing_completed_version");
+
+    // Empty mountPoints Set and nested submounts inside stateDir fail closed
+    const rEmptyMounts = mod.rehearseOpenclawPin(fx.tuple, { dryRun: true, mock: true, mountPoints: new Set() });
+    expect(rEmptyMounts.ok).toBe(false);
+    expect(rEmptyMounts.checks.swap_guard.reason).toBe("MOUNTINFO_UNAVAILABLE");
+
+    const submount = path.join(fx.realStateDir, "workspace");
+    const rSub = mod.rehearseOpenclawPin(fx.tuple, { dryRun: true, mock: true, mountPoints: new Set(["/", submount]) });
+    expect(rSub.ok).toBe(false);
+    expect(rSub.checks.swap_guard.reason).toBe("SUBMOUNT_INSIDE_TARGET_FORBIDDEN");
+
+    // Empty backup file and world-writable backup parent fail closed
+    const backupDir = path.join(fx.root, "backups");
+    fs.mkdirSync(backupDir, { mode: 0o700 });
+    const emptyBackup = path.join(backupDir, "empty.tar.gz");
+    fs.writeFileSync(emptyBackup, "", { mode: 0o600 });
+    const rEmptyBackup = mod.rehearseOpenclawPin({ ...fx.tuple, rollbackBackupPath: emptyBackup }, { dryRun: true, mock: true });
+    expect(rEmptyBackup.ok).toBe(false);
+    expect(rEmptyBackup.checks.rollback_backup.reason).toBe("empty_backup");
+
+    const openDir = path.join(fx.root, "open-backups");
+    fs.mkdirSync(openDir, { mode: 0o777 });
+    fs.chmodSync(openDir, 0o777);
+    const openBackup = path.join(openDir, "backup.tar.gz");
+    fs.writeFileSync(openBackup, "archive-bytes", { mode: 0o600 });
+    const rOpenParent = mod.rehearseOpenclawPin({ ...fx.tuple, rollbackBackupPath: openBackup }, { dryRun: true, mock: true });
+    expect(rOpenParent.ok).toBe(false);
+    expect(rOpenParent.checks.rollback_backup.reason).toBe("parent_mode_unsafe");
   });
 });
