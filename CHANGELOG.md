@@ -5,6 +5,14 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.390] - 2026-12-10
+
+Slow cold gateway restarts with many plugins no longer trigger false required-plugins holds while OpenClaw is still loading plugins before logging `http server listening`.
+
+### Fixed
+- **Required-plugins guard waits out slow cold plugin loads instead of killing a booting gateway:** OpenClaw binds its gateway port before finishing post-bind plugin loading, so periodic `plugins.list` polls could observe `unloaded` plugins twice and trip a false `while_running` hold before `http server listening` logged on slow (>120 s) multi-plugin cold starts. The guard now defers `while_running` polls for a live managed gateway generation that has neither logged `http server listening` nor reported `/readyz` ready, up to `GATEWAY_RESTART_READY_TIMEOUT` (300 s default), while keeping webhooks fail-closed (`503`) throughout. If the gateway logs `http server listening` or reaches `/readyz` ready without a required plugin, or stays wedged past the startup grace ceiling, it still holds and stops immediately.
+- **Retry plugin probes honor `GATEWAY_RESTART_READY_TIMEOUT`:** Aligned `kGatewayPluginProbeTimeoutMs` to `max(180 s, GATEWAY_RESTART_READY_TIMEOUT)` (300 s default) so probe boots on slow multi-plugin hosts do not time out at 180 s, and preserved shorter recheck timers scheduled inside `required-plugins-guard` ticks instead of overwriting them back to 60 s.
+
 ## [0.10.389] - 2026-12-09
 
 Adding a channel now shows what the server is doing, step by step, instead of a button that reads "Adding channel..." and then "Rebooting..." for minutes, and a gateway that closes its port but does not exit no longer holds the restart for the full three-minute grace period.
