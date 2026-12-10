@@ -142,6 +142,18 @@ describe("lib/server.js composition pins (lane C / lane A hand-offs)", () => {
     expect(serverSource).not.toContain("getLastGatewayStopEvidence");
   });
 
+  it("wires requiredPluginsGuard boot-grace and readiness seams from gatewayModule and probeGatewayReadiness", () => {
+    const start = serverSource.indexOf('const guard = require("./server/required-plugins-guard").createRequiredPluginsGuard({');
+    expect(start).toBeGreaterThan(-1);
+    const block = serverSource.slice(start, serverSource.indexOf("gatewayModule.setGatewayRequiredPluginsGate", start));
+    expect(block).toContain("getGatewayBootStartedAt: (generation) => gatewayModule.getManagedLaunchStartedAt(generation),");
+    expect(block).toContain('require("./server/gateway-readiness").probeGatewayReadiness');
+    expect(block).toContain("isGatewayReady:");
+    const launchHandler = serverSource.indexOf("setGatewayLaunchHandler((payload) => {");
+    const launchBlock = serverSource.slice(launchHandler, serverSource.indexOf("});", launchHandler));
+    expect(launchBlock).toContain("requiredPluginsGuard.onGatewayReady(payload);");
+  });
+
   it("createWatchdog receives the v0.9.75 relaunch/identity seams (requestGatewayLaunch, discoverServingIdentity, readProcStartTicks, classifyOwnershipConflict, getLaunchGeneration) and a cold-restart dep that forwards its options (the lease fence)", () => {
     const start = serverSource.indexOf("const watchdog = createWatchdog({");
     expect(start).toBeGreaterThan(-1);
