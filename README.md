@@ -5,7 +5,7 @@
 
 AlphaClaw wraps [OpenClaw](https://github.com/openclaw/openclaw) with a browser Setup UI, self-healing gateway watchdog, and Git-backed state sync for Linux and Docker hosts. Run one or more OpenClaw agents from a web dashboard with automatic crash and memory-leak recovery instead of editing config files or rescuing boxes over SSH.
 
-This repository (`garrytan/alphaclaw`) is a maintained fork of [chrysb/alphaclaw](https://github.com/chrysb/alphaclaw) pinning **OpenClaw 2026.12.6**. Install from source or Docker; this fork is not published to npm.
+This repository (`garrytan/alphaclaw`) is a maintained fork of [chrysb/alphaclaw](https://github.com/chrysb/alphaclaw) pinning **OpenClaw 2026.12.7**. Install from source or Docker; this fork is not published to npm.
 
 ## Quickstart
 
@@ -109,7 +109,7 @@ Common commands below (in a source checkout, replace `alphaclaw` with `node bin/
 ## Limits and Non-Goals
 
 - **Linux and Docker only:** targets Linux containers and servers. macOS local development and Windows are not supported.
-- **Pinned OpenClaw version:** runs the exact `openclaw` dependency pinned in `package.json` (`2026.12.6`). In-app OpenClaw version switching is removed; pin moves ship with AlphaClaw updates.
+- **Pinned OpenClaw version:** runs the exact `openclaw` dependency pinned in `package.json` (`2026.12.7`). In-app OpenClaw version switching is removed; pin moves ship with AlphaClaw updates.
 - **Source and Docker fork:** `garrytan/alphaclaw` is maintained separately from upstream [chrysb/alphaclaw](https://github.com/chrysb/alphaclaw) and does not publish to npm.
 - **Single-host supervisor:** supervises one local OpenClaw gateway on `127.0.0.1:18789` per persistent state directory, not multi-node HA clustering.
 - **Memory floor:** allocate at least **2 GB RAM and 1 CPU** in production. 512 MB containers can OOM under normal load when running the server, gateway, cron sync, and sidecars together.
@@ -141,6 +141,6 @@ CI (`.github/workflows/ci.yml` and `.github/workflows/container-e2e.yml`) requir
 
 ### OpenClaw Version
 
-AlphaClaw runs **OpenClaw 2026.12.6 (the current pin)** with no in-UI version switching. For SQLite schema compatibility, migration guidance, and rollback steps, see [OpenClaw Version](docs/operations.md#openclaw-version) and [Upgrade Troubleshooting](docs/upgrade-troubleshooting.md).
+AlphaClaw runs **OpenClaw 2026.12.7 (the current pin)** with no in-UI version switching. For SQLite schema compatibility, migration guidance, and rollback steps, see [OpenClaw Version](docs/operations.md#openclaw-version) and [Upgrade Troubleshooting](docs/upgrade-troubleshooting.md).
 
 See [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md), [LICENSE](LICENSE) (MIT), and upstream project site [alphaclaw.md](https://alphaclaw.md).

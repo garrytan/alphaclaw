@@ -33,9 +33,9 @@ state still retries once every 24 hours. Timeouts, cancellations, a full disk
 and a busy state are never remembered. `alphaclaw diagnose` shows all of it
 under OpenClaw.
 
-## Rolling back a one-way pin migration (e.g. 2026.12.6 → 2026.12.4)
+## Rolling back a one-way pin migration (e.g. 2026.12.7 → 2026.12.4)
 
-When an OpenClaw pin advances SQLite schemas (such as 2026.12.4 → 2026.12.6,
+When an OpenClaw pin advances SQLite schemas (such as 2026.12.4 → 2026.12.7,
 state 41 → 42 and agent 43 → 45), older OpenClaw binaries refuse the migrated
 databases. Always capture a verified archive before upgrading (**Back up now**
 or `openclaw backup create --verify`).
@@ -298,6 +298,11 @@ cannot write its restart handoff). Its drain is already done, so since
 v0.10.274 AlphaClaw ends the wait at once, logs `asking
 status=restarted_in_place`, stops it with SIGTERM and starts a fresh gateway;
 the stop evidence says OpenClaw restarted inside the same process.
+
+When a managed gateway logs that it has finished closing and will exit,
+AlphaClaw gives it eight seconds to do so before sending SIGTERM (`asking
+status=closed_not_exited`). A closed port alone does not shorten the wait:
+OpenClaw can still be settling session work after it closes the listener.
 
 To change the grace, set `ALPHACLAW_GATEWAY_RESTART_GRACE_SECONDS` in the
 deployment environment and restart AlphaClaw (it is read at process start and

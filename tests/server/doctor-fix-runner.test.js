@@ -935,7 +935,7 @@ describe("server/doctor-fix-runner — OpenClaw Doctor compat hook scoping", () 
     expect(passedEnv).not.toHaveProperty(kDoctorCompatVersionEnvKey);
   });
 
-  it("leaves pinned OpenClaw 2026.12.6 unarmed under the default production compat table", async () => {
+  it("leaves pinned OpenClaw 2026.12.7 unarmed under the default production compat table", async () => {
     const openclawDir = mkOpenclawDir();
     const runStream = { runStreamed: vi.fn(async () => ({ ok: true, tail: "Doctor complete\n" })) };
     const gwEnv = {
@@ -950,7 +950,7 @@ describe("server/doctor-fix-runner — OpenClaw Doctor compat hook scoping", () 
       notifier: { notify: vi.fn() },
       resolveOpenclawPackage: () => ({
         packageDir: path.resolve(__dirname, "../../node_modules/openclaw"),
-        version: "2026.12.6",
+        version: "2026.12.7",
       }),
       logger: kSilentLogger,
     });

@@ -2767,6 +2767,7 @@ describe("server/gateway restart behavior", () => {
         LAUNCH_FAILED: "launch_failed",
       });
       expect(gateway.getLaunchGeneration()).toBe(0);
+      expect(gateway.getManagedLaunchStartedAt(0)).toBeNull();
 
       const requested = await gateway.requestGatewayLaunch({ site: "repair" });
       expect(requested).toMatchObject({
@@ -2782,6 +2783,8 @@ describe("server/gateway restart behavior", () => {
         childEnv: expect.any(Object),
       });
       expect(gateway.getLaunchGeneration()).toBe(1);
+      expect(Number.isFinite(gateway.getManagedLaunchStartedAt(1))).toBe(true);
+      expect(gateway.getManagedLaunchStartedAt(2)).toBeNull();
       expect(childProcess.spawn).toHaveBeenCalledWith(
         "openclaw",
         ["gateway", "run"],
@@ -2801,6 +2804,7 @@ describe("server/gateway restart behavior", () => {
       expect(gateway.getLaunchGeneration()).toBe(1);
 
       closeChild(first, 1);
+      expect(gateway.getManagedLaunchStartedAt(1)).toBeNull();
       expect(exitHandler).toHaveBeenCalledTimes(1);
       expect(exitHandler).toHaveBeenCalledWith(
         expect.objectContaining({ pid: 1234, code: 1, generation: 1 }),
@@ -2814,6 +2818,9 @@ describe("server/gateway restart behavior", () => {
         generation: 2,
       });
       expect(gateway.getLaunchGeneration()).toBe(2);
+      expect(Number.isFinite(gateway.getManagedLaunchStartedAt(2))).toBe(true);
+      expect(gateway.getManagedLaunchStartedAt(1)).toBeNull();
+      expect(gateway.kGatewayPluginProbeTimeoutMs).toBeGreaterThanOrEqual(180 * 1000);
       gateway.setGatewayExitHandler(null);
     });
 

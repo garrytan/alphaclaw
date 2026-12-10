@@ -2,8 +2,11 @@ import { describe, expect, it, vi } from "vitest";
 import {
   cachedFetch,
   getCached,
+  getCacheSnapshot,
   invalidateCache,
+  markCacheStale,
   setCached,
+  subscribeCache,
 } from "../../lib/public/js/lib/api-cache.js";
 
 // The cache is module-level state, so every test uses its own key.
@@ -241,6 +244,33 @@ describe("frontend/api-cache generation guards", () => {
     resolveOld("stale");
     await expect(oldPromise).resolves.toBe("stale");
     expect(getCached("gen-poll-key")).toBe("poll-write");
+  });
+
+  it("markCacheStale keeps the rows on screen, makes the next read fetch again, and survives that read failing", async () => {
+    await cachedFetch("stale-key", async () => "rows");
+    const subscriber = vi.fn();
+    const unsubscribe = subscribeCache("stale-key", subscriber);
+    subscriber.mockClear();
+
+    markCacheStale("stale-key");
+    expect(getCached("stale-key")).toBe("rows");
+    expect(subscriber).not.toHaveBeenCalled();
+
+    const failing = vi.fn(async () => { throw Object.assign(new Error("unavailable"), { status: 503 }); });
+    await expect(cachedFetch("stale-key", failing, { maxAgeMs: 30_000 })).resolves.toBe("rows");
+    await vi.waitFor(() => expect(getCacheSnapshot("stale-key").error?.status).toBe(503));
+    expect(failing).toHaveBeenCalledTimes(1);
+    expect(getCached("stale-key")).toBe("rows");
+
+    const fresh = vi.fn(async () => "rows plus the new channel");
+    await expect(cachedFetch("stale-key", fresh, { maxAgeMs: 30_000 })).resolves.toBe("rows");
+    await vi.waitFor(() => expect(getCached("stale-key")).toBe("rows plus the new channel"));
+    await expect(cachedFetch("stale-key", fresh, { maxAgeMs: 30_000 })).resolves.toBe("rows plus the new channel");
+    expect(fresh).toHaveBeenCalledTimes(1);
+
+    markCacheStale("never-read-key");
+    expect(getCacheSnapshot("never-read-key").loaded).toBe(false);
+    unsubscribe();
   });
 
   it("plain reads do not dedupe onto an in-flight promise made obsolete by invalidateCache", async () => {

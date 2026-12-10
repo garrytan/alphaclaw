@@ -2290,10 +2290,10 @@ describe("alphaclaw transcript-delta producer (OpenClaw 2026.12.4 v43)", () => {
       const v45Manifest = path.join(tmp, "openclaw-v45.package.json");
       fs.writeFileSync(
         v45Manifest,
-        JSON.stringify({ name: "openclaw", version: "2026.12.6", openclaw: { schemaVersions: { state: 42, agent: 45 } } }),
+        JSON.stringify({ name: "openclaw", version: "2026.12.7", openclaw: { schemaVersions: { state: 42, agent: 45 } } }),
       );
 
-      // (a) Default runtime call with no override emits the installed OpenClaw's declared agent schema (45 on 2026.12.6).
+      // (a) Default runtime call with no override emits the installed OpenClaw's declared agent schema (45 on 2026.12.7).
       const emptyStateDir = path.join(tmp, "state-empty");
       fs.mkdirSync(emptyStateDir, { recursive: true });
       const resDefault = await collectRun({

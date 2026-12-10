@@ -971,3 +971,309 @@ describe("hardening: the hold and the webhook gate under repeated failures and r
   });
 });
 
+describe("cold boot startup grace: slow multi-plugin boots vs fail-closed enforcement", () => {
+  const kOtherPlugins22 = Array.from({ length: 22 }, (_, i) => `plugin-${i + 1}`);
+  const kLoaded24 = `http server listening (24 plugins: plugin-a, plugin-b, ${kOtherPlugins22.join(", ")}; 136.3s)`;
+  const kMissing24 = `http server listening (23 plugins: plugin-b, ${kOtherPlugins22.join(", ")}; 136.3s)`;
+
+  it("does not trip while_running during a >120s cold boot before http server listening, keeps webhooks closed, and verifies cleanly once listening logs", async () => {
+    let bootStartedAt = null;
+    let ready = false;
+    let pluginsListCalls = 0;
+    const { guard, world } = setup({
+      raw: "plugin-a,plugin-b",
+      serving: false,
+      startupGraceMs: 300 * 1000,
+      isGatewayReady: async () => ready,
+      getGatewayBootStartedAt: (gen) => (gen === world.generation ? bootStartedAt : null),
+      pluginsList: async () => {
+        pluginsListCalls += 1;
+        return {
+          plugins: [
+            { id: "plugin-a", runtime: { state: "unloaded" } },
+            { id: "plugin-b", runtime: { state: "unloaded" } },
+          ],
+        };
+      },
+    });
+    guard.start();
+
+    // Generation 2 starts a slow cold boot (e.g. 136.3s across 24 plugins).
+    world.generation = 2;
+    bootStartedAt = world.nowMs;
+    // Port binds early (~43s in) while plugins are still loading and /readyz is not ready.
+    await world.advance(43 * 1000);
+    world.serving = true;
+    ready = false;
+
+    // Advance well past 120s (to 135s): periodic 60s ticks must NOT trip while_running or stop the booting gateway.
+    await world.advance(92 * 1000);
+    expect(guard.isHeld()).toBe(false);
+    expect(world.stops).toEqual([]);
+    expect(pluginsListCalls).toBe(0);
+    // Webhooks stay strictly fail-closed until plugins load and listening logs.
+    expect(hookStatus(guard)).toMatchObject({
+      passed: false,
+      status: 503,
+      body: { code: "required_plugin_unverified" },
+    });
+
+    // At 136.3s, plugin loading finishes and OpenClaw logs http server listening with both required plugins.
+    await world.advance(1300);
+    guard.onListening({ generation: 2, line: kLoaded24 });
+    ready = true;
+    expect(guard.isHeld()).toBe(false);
+    expect(guard.getStatus().state).toBe("verified");
+    expect(hookStatus(guard).passed).toBe(true);
+    guard.stop();
+  });
+
+  it("holds and stops immediately when a slow >120s cold boot reaches http server listening without a required plugin", async () => {
+    let bootStartedAt = null;
+    const { guard, world } = setup({
+      raw: "plugin-a,plugin-b",
+      serving: true,
+      startupGraceMs: 300 * 1000,
+      isGatewayReady: async () => false,
+      getGatewayBootStartedAt: (gen) => (gen === world.generation ? bootStartedAt : null),
+      pluginsList: async () => ({
+        plugins: [
+          { id: "plugin-a", runtime: { state: "unloaded" } },
+          { id: "plugin-b", runtime: { state: "unloaded" } },
+        ],
+      }),
+    });
+    guard.start();
+    world.generation = 2;
+    bootStartedAt = world.nowMs;
+
+    // Still booting at 130s: no false hold yet.
+    await world.advance(130 * 1000);
+    expect(guard.isHeld()).toBe(false);
+
+    // At 136.3s, http server listening prints without plugin-a -> immediate fail-closed hold & stop.
+    await world.advance(6300);
+    guard.onListening({ generation: 2, line: kMissing24 });
+    await flush();
+    expect(guard.isHeld()).toBe(true);
+    expect(guard.getStatus().hold).toMatchObject({
+      source: "after_start",
+      missing: [{ id: "plugin-a", state: "not_loaded" }],
+    });
+    expect(world.stops).toHaveLength(1);
+    expect(hookStatus(guard).status).toBe(503);
+    guard.stop();
+  });
+
+  it("holds and stops immediately when the gateway becomes ready without http server listening and without a required plugin", async () => {
+    let bootStartedAt = null;
+    let ready = false;
+    const { guard, world } = setup({
+      raw: "plugin-a,plugin-b",
+      serving: true,
+      startupGraceMs: 300 * 1000,
+      isGatewayReady: async () => ready,
+      getGatewayBootStartedAt: (gen) => (gen === world.generation ? bootStartedAt : null),
+      pluginsList: async () => ({
+        plugins: [
+          { id: "plugin-a", runtime: { state: "unloaded" } },
+          { id: "plugin-b", runtime: { state: "active" } },
+        ],
+      }),
+    });
+    guard.start();
+    world.generation = 2;
+    bootStartedAt = world.nowMs;
+
+    // Still booting at 20s: deferred cleanly.
+    await world.advance(20 * 1000);
+    expect(guard.isHeld()).toBe(false);
+
+    // At 25s, /readyz flips ready without any http server listening line; onGatewayReady wakes the check in 1s.
+    await world.advance(5 * 1000);
+    ready = true;
+    guard.onGatewayReady({ generation: 2 });
+    await world.advance(1000);
+    expect(guard.isHeld()).toBe(true);
+    expect(guard.getStatus().hold).toMatchObject({
+      source: "while_running",
+      missing: [{ id: "plugin-a", state: "unloaded" }],
+    });
+    expect(world.stops).toHaveLength(1);
+    guard.stop();
+  });
+
+  it("fails closed right at the startup grace ceiling when a wedged boot never logs listening or loads required plugins", async () => {
+    let bootStartedAt = null;
+    const { guard, world } = setup({
+      raw: "plugin-a",
+      serving: true,
+      startupGraceMs: 300 * 1000,
+      isGatewayReady: async () => false,
+      getGatewayBootStartedAt: (gen) => (gen === world.generation ? bootStartedAt : null),
+      pluginsList: async () => ({
+        plugins: [{ id: "plugin-a", runtime: { state: "unloaded" } }],
+      }),
+    });
+    guard.start();
+    world.generation = 2;
+    bootStartedAt = world.nowMs;
+
+    // Inside the 300s ceiling (up to 299s): not held, webhooks stay 503.
+    await world.advance(299 * 1000);
+    expect(guard.isHeld()).toBe(false);
+    expect(world.stops).toEqual([]);
+    expect(hookStatus(guard).status).toBe(503);
+
+    // Crossing the 300s ceiling triggers an immediate authoritative hold & stop (scheduled at exact remainingMs).
+    await world.advance(2 * 1000);
+    expect(guard.isHeld()).toBe(true);
+    expect(guard.getStatus().hold).toMatchObject({
+      source: "while_running",
+      missing: [{ id: "plugin-a", state: "unloaded" }],
+    });
+    expect(world.stops).toHaveLength(1);
+    guard.stop();
+  });
+
+  it("gives no boot grace to an adopted gateway (null bootStartedAt) and preserves steady-state while_running checks after ready-only verification", async () => {
+    // 1. Adopted gateway (no managed launch timestamp) still fails closed via 30s confirm without waiting 300s.
+    const adopted = setup({
+      raw: "plugin-a",
+      serving: true,
+      startupGraceMs: 300 * 1000,
+      isGatewayReady: async () => false,
+      getGatewayBootStartedAt: () => null,
+      pluginsList: async () => ({
+        plugins: [{ id: "plugin-a", runtime: { state: "unloaded" } }],
+      }),
+    });
+    adopted.guard.start();
+    await adopted.world.advance(5 * 1000);
+    expect(adopted.guard.isHeld()).toBe(false);
+    // 30s confirmation timer fires without being overwritten to 60s.
+    await adopted.world.advance(30 * 1000);
+    expect(adopted.guard.isHeld()).toBe(true);
+    expect(adopted.world.stops).toHaveLength(1);
+    adopted.guard.stop();
+
+    // 2. Ready-verified gateway (without onListening) keeps enforcing while_running even if /readyz later blips false.
+    let ready = true;
+    let bootStartedAt = null;
+    const running = setup({
+      raw: "plugin-a",
+      serving: true,
+      startupGraceMs: 300 * 1000,
+      isGatewayReady: async () => ready,
+      getGatewayBootStartedAt: (gen) => (gen === running.world.generation ? bootStartedAt : null),
+      pluginsList: async () => ({
+        plugins: [{ id: "plugin-a", runtime: { state: "active" } }],
+      }),
+    });
+    running.guard.start();
+    running.world.generation = 2;
+    bootStartedAt = running.world.nowMs;
+    await running.world.advance(5 * 1000);
+    expect(running.guard.getStatus().state).toBe("verified");
+
+    // Later /readyz blips false AND plugin-a drops while still <300s from boot -> steady-state 30s hold still fires.
+    ready = false;
+    running.world.pluginsList = async () => ({
+      plugins: [{ id: "plugin-a", runtime: { state: "unloaded" } }],
+    });
+    await running.world.advance(60 * 1000);
+    expect(running.guard.isHeld()).toBe(false);
+    await running.world.advance(30 * 1000);
+    expect(running.guard.isHeld()).toBe(true);
+    expect(running.world.stops).toHaveLength(1);
+    running.guard.stop();
+  });
+
+  it("ignores a stale ready check when onListening verifies while isGatewayReady is in flight", async () => {
+    let resolveReady;
+    let bootStartedAt = null;
+    const { guard, world } = setup({
+      raw: "plugin-a",
+      serving: true,
+      startupGraceMs: 300 * 1000,
+      isGatewayReady: () => new Promise((resolve) => { resolveReady = resolve; }),
+      getGatewayBootStartedAt: (gen) => (gen === world.generation ? bootStartedAt : null),
+      pluginsList: async () => ({
+        plugins: [{ id: "plugin-a", runtime: { state: "unloaded" } }],
+      }),
+    });
+    world.generation = 2;
+    bootStartedAt = world.nowMs;
+    const checking = guard.checkRunning();
+    await flush();
+    // While /readyz probe is in flight, http server listening verifies generation 2.
+    guard.onListening({ generation: 2, line: kLoaded24 });
+    resolveReady(true);
+    await checking;
+    // A single missing plugins.list sighting on an already-verified gateway must NOT immediately hold (needs 30s confirm).
+    expect(guard.isHeld()).toBe(false);
+    expect(world.stops).toEqual([]);
+  });
+
+  it("keeps webhooks closed on early boot exit and protects a >120s probation relaunch until http server listening", async () => {
+    let bootStartedAt = null;
+    let ready = false;
+    const { guard, world } = setup({
+      raw: "plugin-a",
+      serving: true,
+      startupGraceMs: 300 * 1000,
+      isGatewayReady: async () => ready,
+      getGatewayBootStartedAt: (gen) => (gen === world.generation ? bootStartedAt : null),
+      probe: async () => ({ ok: true, line: kLoaded24 }),
+      pluginsList: async () => ({
+        plugins: [{ id: "plugin-a", runtime: { state: "service-failed" } }],
+      }),
+    });
+    guard.start();
+
+    // Put generation 1 on a service-failed hold so the relaunch enters probation.
+    guard.onListening({ generation: 1, line: kLoaded24 });
+    await guard.checkRunning();
+    world.nowMs += 31 * 1000;
+    await guard.checkRunning();
+    expect(guard.isHeld()).toBe(true);
+
+    // Retry clears hold into probation and launches generation 2.
+    expect(await guard.retry()).toMatchObject({ ok: true });
+    world.generation = 2;
+    bootStartedAt = world.nowMs;
+    ready = false;
+    world.pluginsList = async () => ({
+      plugins: [{ id: "plugin-a", runtime: { state: "unloaded" } }],
+    });
+
+    // Generation 2 crashes early before listening: webhooks stay 503, no false hold while nothing serves.
+    await world.advance(30 * 1000);
+    world.serving = false;
+    bootStartedAt = null;
+    await world.advance(60 * 1000);
+    expect(guard.isHeld()).toBe(false);
+    expect(hookStatus(guard).status).toBe(503);
+
+    // Generation 3 starts a slow 136s cold boot under probation: must not falsely re-hold mid-boot.
+    world.generation = 3;
+    bootStartedAt = world.nowMs;
+    world.serving = true;
+    await world.advance(135 * 1000);
+    expect(guard.isHeld()).toBe(false);
+    expect(hookStatus(guard).status).toBe(503);
+
+    // At 136.3s, http server listening logs and probation schedules plugins.list 1s later -> recovers cleanly.
+    await world.advance(1300);
+    world.pluginsList = async () => ({
+      plugins: [{ id: "plugin-a", runtime: { state: "active" } }],
+    });
+    guard.onListening({ generation: 3, line: kLoaded24 });
+    await world.advance(1000);
+    expect(guard.isHeld()).toBe(false);
+    expect(guard.getStatus().state).toBe("verified");
+    expect(hookStatus(guard).passed).toBe(true);
+    guard.stop();
+  });
+});
+

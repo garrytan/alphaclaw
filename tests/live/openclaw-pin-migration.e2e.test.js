@@ -1,4 +1,4 @@
-// LIVE TIER — Real OpenClaw 2026.12.4 -> 2026.12.6 one-way SQLite migration
+// LIVE TIER — Real OpenClaw 2026.12.4 -> 2026.12.7 one-way SQLite migration
 // and stock backup verify/restore verification across two populated agents.
 //
 // Proves:
@@ -6,7 +6,7 @@
 //      SQLite databases (main + ops, both schema 43) with synthetic rows.
 //   2. `openclaw backup create --verify --json` produces a verified archive on
 //      2026.12.4 before the upgrade.
-//   3. Stock OpenClaw 2026.12.6 `doctor --fix --non-interactive` migrates
+//   3. Stock OpenClaw 2026.12.7 `doctor --fix --non-interactive` migrates
 //      state 41 -> 42 and BOTH agent databases 43 -> 45 with intact ownership,
 //      integrity_check = ok, and exact row read-back across both agents.
 //   4. Stock OpenClaw 2026.12.4 refuses a disposable clone of the migrated
@@ -32,7 +32,7 @@ const {
 
 const describeLive = kLiveEnabled ? describe : describe.skip;
 const kPriorVersion = "2026.12.4";
-const kTargetVersion = "2026.12.6";
+const kTargetVersion = "2026.12.7";
 const kTestTimeoutMs = 300_000;
 
 const buildCliEnv = ({ homeDir, stateDir }) => ({
@@ -136,7 +136,7 @@ const findRestoredStateDir = (rootDir) => {
   return null;
 };
 
-describeLive("LIVE OpenClaw 2026.12.4 -> 2026.12.6 one-way migration and backup restore", () => {
+describeLive("LIVE OpenClaw 2026.12.4 -> 2026.12.7 one-way migration and backup restore", () => {
   it("migrates state 41->42 and two populated agent DBs 43->45, refuses 12.4 on migrated clone, and restores via stock 12.4 backup", {
     timeout: kTestTimeoutMs,
   }, () => {
@@ -205,7 +205,7 @@ describeLive("LIVE OpenClaw 2026.12.4 -> 2026.12.6 one-way migration and backup 
     expect(backupReport.verified).toBe(true);
     expect(fs.existsSync(backupReport.archivePath)).toBe(true);
 
-    // 3. Upgrade in place using pinned 2026.12.6 doctor --fix --non-interactive.
+    // 3. Upgrade in place using pinned 2026.12.7 doctor --fix --non-interactive.
     const upgradeDoctor = runOpenclaw(targetBin, ["doctor", "--fix", "--non-interactive"], cliEnv);
     expect(upgradeDoctor.status, `12.6 upgrade doctor failed:\n${upgradeDoctor.stderr}\n${upgradeDoctor.stdout}`).toBe(0);
 
@@ -233,7 +233,7 @@ describeLive("LIVE OpenClaw 2026.12.4 -> 2026.12.6 one-way migration and backup 
     expect(downgradeOutput).toMatch(/schema|newer|42|45|older than/i);
 
     // 5. Verify and restore the 2026.12.4 archive using the 2026.12.4 binary with clean
-    //    OPENCLAW_STATE_DIR (in production, move the failed 2026.12.6 state dir aside first
+    //    OPENCLAW_STATE_DIR (in production, move the failed 2026.12.7 state dir aside first
     //    or point OPENCLAW_STATE_DIR at an empty staging path, because 2026.12.4 refuses to
     //    start when OPENCLAW_STATE_DIR still holds schema 42/45 databases).
     const restoreHome = mkTemp("openclaw-pin-migration-restore-");
