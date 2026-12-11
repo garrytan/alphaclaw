@@ -275,6 +275,24 @@ describe("lib/server.js composition pins (lane C / lane A hand-offs)", () => {
     expect(plain.code).toBeUndefined();
     expect(plain.evidence.code).toBe("ready_timeout");
   });
+
+  it("calls relocateOpenclawArchiveReadCache fail-soft before runBootMigration so persistent-/tmp hosts clear any surviving symlink before first-boot openclaw doctor --fix", () => {
+    expect(serverSource).toMatch(
+      /const \{\s*relocateOpenclawArchiveReadCache,\s*isStreamingArchivePin,\s*\} = require\("\.\/server\/openclaw-archive-read-cache"\);/,
+    );
+    const bootStepsStart = serverSource.indexOf("bootSteps: {");
+    expect(bootStepsStart).toBeGreaterThan(-1);
+    const block = serverSource.slice(bootStepsStart, serverSource.indexOf("return runBootMigration({", bootStepsStart) + 30);
+    const recoverIdx = block.indexOf("serverDoctorGuard.recoverQuarantinedLastGood()");
+    const gateIdx = block.indexOf("if (isStreamingArchivePin(bootOpenclawVersion))");
+    const archiveIdx = block.indexOf("relocateOpenclawArchiveReadCache(");
+    const migrateIdx = block.indexOf("return runBootMigration({");
+    expect(recoverIdx).toBeGreaterThan(-1);
+    expect(gateIdx).toBeGreaterThan(recoverIdx);
+    expect(archiveIdx).toBeGreaterThan(gateIdx);
+    expect(migrateIdx).toBeGreaterThan(archiveIdx);
+    expect(block).toContain('openclawRuntime.getInfo().installedVersion ?? ""');
+  });
 });
 
 describe("gateway seam contracts + behaviour through the installed handler", () => {
