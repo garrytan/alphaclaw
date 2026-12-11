@@ -113,7 +113,7 @@ describe("server/llm-client", () => {
     expect(result).toMatchObject({
       ok: true,
       provider: "openai",
-      model: "gpt-5.6-sol",
+      model: "gpt-6.3-astra",
       text: "from openai",
     });
     expect(fetchImpl).toHaveBeenCalledTimes(2);
@@ -121,7 +121,8 @@ describe("server/llm-client", () => {
     expect(url).toBe("https://api.openai.com/v1/chat/completions");
     expect(options.headers.authorization).toBe("Bearer sk-oai");
     const body = JSON.parse(options.body);
-    // gpt-5.x rejects max_tokens; the param is max_completion_tokens.
+    expect(body.model).toBe("gpt-6.3-astra");
+    // Modern GPT models reject max_tokens; the param is max_completion_tokens.
     expect(body.max_completion_tokens).toBeGreaterThan(0);
     expect("max_tokens" in body).toBe(false);
   });

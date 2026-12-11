@@ -598,6 +598,66 @@ describe("Wave 1B: canonical pricing contract & golden fixture conformance (B1 /
     }
   });
 
+  it("prices openai:gpt-6.3-astra and preserves historical gpt-6.2-astra and gpt-6-astra cache_read rates", () => {
+    for (const [provider, model] of [
+      ["openai", "gpt-6.3-astra"],
+      ["openai", "openai/gpt-6.3-astra"],
+      ["", "openai:gpt-6.3-astra"],
+      ["", "gpt-6.3-astra"],
+    ]) {
+      expect(lookupCanonicalPricing(provider, model)).toEqual({
+        input: 8,
+        output: 40,
+        cache_read: 0.4,
+      });
+    }
+
+    const priced63 = priceUsageEvent({
+      provider: "openai",
+      model: "gpt-6.3-astra",
+      inputTokens: 1_000_000,
+      outputTokens: 500_000,
+      cacheReadTokens: 2_000_000,
+      cacheWriteTokens: 0,
+    });
+    expect(priced63.pricing_version).toBe("2026-12-11.v1");
+    expect(priced63.pricing_status).toBe("priced");
+    expect(priced63.rates_per_mtok).toEqual({
+      input: 8,
+      output: 40,
+      cache_read: 0.4,
+      cache_write: 8,
+    });
+    expect(priced63.input_cost_usd).toBeCloseTo(8, 9);
+    expect(priced63.output_cost_usd).toBeCloseTo(20, 9);
+    expect(priced63.cache_read_cost_usd).toBeCloseTo(0.8, 9);
+    expect(priced63.cost_usd).toBeCloseTo(28.8, 9);
+
+    const priced62 = priceUsageEvent({
+      provider: "openai",
+      model: "gpt-6.2-astra",
+      inputTokens: 1_000_000,
+      outputTokens: 500_000,
+      cacheReadTokens: 2_000_000,
+      cacheWriteTokens: 0,
+    });
+    expect(priced62.pricing_status).toBe("priced");
+    expect(priced62.cost_usd).toBeCloseTo(28.8, 9);
+
+    const priced60 = priceUsageEvent({
+      provider: "openai",
+      model: "gpt-6-astra",
+      inputTokens: 1_000_000,
+      outputTokens: 500_000,
+      cacheReadTokens: 2_000_000,
+      cacheWriteTokens: 0,
+    });
+    expect(priced60.pricing_status).toBe("priced");
+    expect(priced60.rates_per_mtok.cache_read).toBe(1);
+    expect(priced60.cache_read_cost_usd).toBeCloseTo(2, 9);
+    expect(priced60.cost_usd).toBeCloseTo(37, 9);
+  });
+
   it("never reprices router/proxy prefixes onto native vendor rows and rejects prototype keys", () => {
     expect(lookupCanonicalPricing("openrouter", "anthropic/claude-opus-5-5")).toBeUndefined();
     expect(lookupCanonicalPricing("proxy", "gemini-4-neon")).toBeUndefined();

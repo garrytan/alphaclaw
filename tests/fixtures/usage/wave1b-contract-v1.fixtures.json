@@ -1,6 +1,6 @@
 {
   "contract_version": "v1",
-  "pricing_version": "2026-12-07.v1",
+  "pricing_version": "2026-12-11.v1",
   "canonical_pricing_subset": {
     "anthropic:claude-opus-5-5": {
       "input": 4,
@@ -68,7 +68,7 @@
         "prompt_prefix_hash": null
       },
       "expected": {
-        "pricing_version": "2026-12-07.v1",
+        "pricing_version": "2026-12-11.v1",
         "pricing_status": "priced",
         "rates_per_mtok": {
           "input": 4,
@@ -112,7 +112,7 @@
         "prompt_prefix_hash": null
       },
       "expected": {
-        "pricing_version": "2026-12-07.v1",
+        "pricing_version": "2026-12-11.v1",
         "pricing_status": "priced",
         "rates_per_mtok": {
           "input": 0.1,
@@ -156,7 +156,7 @@
         "prompt_prefix_hash": null
       },
       "expected": {
-        "pricing_version": "2026-12-07.v1",
+        "pricing_version": "2026-12-11.v1",
         "pricing_status": "priced",
         "rates_per_mtok": {
           "input": 0.5,
@@ -200,7 +200,7 @@
         "prompt_prefix_hash": null
       },
       "expected": {
-        "pricing_version": "2026-12-07.v1",
+        "pricing_version": "2026-12-11.v1",
         "pricing_status": "unknown",
         "rates_per_mtok": null,
         "input_cost_usd": null,
@@ -239,7 +239,7 @@
         "prompt_prefix_hash": null
       },
       "expected": {
-        "pricing_version": "2026-12-07.v1",
+        "pricing_version": "2026-12-11.v1",
         "pricing_status": "free",
         "rates_per_mtok": {
           "input": 0,
@@ -283,7 +283,7 @@
         "prompt_prefix_hash": null
       },
       "expected": {
-        "pricing_version": "2026-12-07.v1",
+        "pricing_version": "2026-12-11.v1",
         "pricing_status": "priced",
         "rates_per_mtok": {
           "input": 2,
@@ -494,7 +494,7 @@
     "summary_with_unknown_model": {
       "ok": true,
       "contract_version": "v1",
-      "pricing_version": "2026-12-07.v1",
+      "pricing_version": "2026-12-11.v1",
       "summary": {
         "days": 30,
         "timeZone": "UTC",
@@ -555,7 +555,7 @@
     "status": {
       "ok": true,
       "contract_version": "v1",
-      "pricing_version": "2026-12-07.v1",
+      "pricing_version": "2026-12-11.v1",
       "schema_version": 1,
       "db_path": "$GBRAIN_HOME/.gbrain/usage.sqlite",
       "harnesses": {

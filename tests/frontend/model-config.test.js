@@ -88,6 +88,40 @@ describe("frontend/model-config", () => {
     }
   });
 
+  it("features GPT-6.3 Astra ahead of older Astra rows when listed in the catalog", async () => {
+    const modelConfig = await loadModelConfig();
+    const with63 = modelConfig.getFeaturedModels([
+      { key: "openai/gpt-6-astra", label: "GPT-6 Astra" },
+      { key: "openai/gpt-6.2-astra", label: "GPT-6.2 Astra" },
+      { key: "openai/gpt-6.3-astra", label: "gpt-6.3-astra" },
+    ]);
+    expect(with63).toEqual([
+      expect.objectContaining({
+        key: "openai/gpt-6.3-astra",
+        featuredLabel: "GPT-6.3 Astra",
+      }),
+    ]);
+
+    const with62 = modelConfig.getFeaturedModels([
+      { key: "openai/gpt-6-astra", label: "GPT-6 Astra" },
+      { key: "openai/gpt-6.2-astra", label: "gpt-6.2-astra" },
+    ]);
+    expect(with62).toEqual([
+      expect.objectContaining({
+        key: "openai/gpt-6.2-astra",
+        featuredLabel: "GPT-6.2 Astra",
+      }),
+    ]);
+
+    for (const [key, label] of [
+      ["openai/gpt-6.3-astra", "GPT-6.3 Astra"],
+      ["openai/gpt-6.2-astra", "GPT-6.2 Astra"],
+    ]) {
+      expect(modelConfig.getFriendlyModelLabel(key)).toBe(label);
+      expect(modelConfig.getOnboardingModelProvider({ modelKey: key })).toBe("openai-codex");
+    }
+  });
+
   it("does not offer openai/gpt-5.6-ultra, which the pinned OpenClaw cannot route", async () => {
     const modelConfig = await loadModelConfig();
     const catalog = modelConfig.withAlwaysAvailableModels([]);
