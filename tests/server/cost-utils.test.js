@@ -475,5 +475,37 @@ describe("server/cost-utils openclaw dist pricing scraper", () => {
     expect(astra60.pricingFound).toBe(true);
     expect(astra60.cacheReadCost).toBeCloseTo(2, 8);
     expect(astra60.totalCost).toBeCloseTo(37, 8);
+
+    const astraCodex = costUtils.deriveCostBreakdown({
+      provider: "openai-codex",
+      model: "gpt-6.3-astra",
+      inputTokens: 1_000_000,
+    });
+    expect(astraCodex.pricingFound).toBe(true);
+    expect(astraCodex.totalCost).toBeCloseTo(8, 8);
+
+    const astraUnqualified = costUtils.deriveCostBreakdown({
+      provider: "",
+      model: "gpt-6.3-astra",
+      inputTokens: 1_000_000,
+    });
+    expect(astraUnqualified.pricingFound).toBe(true);
+    expect(astraUnqualified.totalCost).toBeCloseTo(8, 8);
+
+    // Non-OpenAI providers must not inherit direct OpenAI Astra fallback rates.
+    for (const [provider, model] of [
+      ["openrouter", "openai/gpt-6.3-astra"],
+      ["", "openrouter/openai/gpt-6.3-astra"],
+      ["ollama", "gpt-6.3-astra"],
+      ["", "ollama/gpt-6.3-astra"],
+    ]) {
+      const skipped = costUtils.deriveCostBreakdown({
+        provider,
+        model,
+        inputTokens: 1_000_000,
+      });
+      expect(skipped.pricingFound, provider + ":" + model).toBe(false);
+      expect(skipped.totalCost, provider + ":" + model).toBe(0);
+    }
   });
 });
