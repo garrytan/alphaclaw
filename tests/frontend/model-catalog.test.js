@@ -135,24 +135,6 @@ describe("frontend/model-catalog", () => {
       ).toBe("openai/gpt-6-astra");
     });
 
-    it("prefers gpt-6.3-astra over older Astra models when listed in the catalog", async () => {
-      const { resolveOnboardingModelDefault } = await load();
-      const with62 = [...withGpt56, { key: "openai/gpt-6-astra" }, { key: "openai/gpt-6.2-astra" }];
-      const with63 = [...with62, { key: "openai/gpt-6.3-astra" }];
-      expect(
-        resolveOnboardingModelDefault({ catalog: with63, authProvider: "openai" }),
-      ).toBe("openai/gpt-6.3-astra");
-      expect(
-        resolveOnboardingModelDefault({ catalog: with63, authProvider: "openai-codex" }),
-      ).toBe("openai/gpt-6.3-astra");
-      expect(
-        resolveOnboardingModelDefault({ catalog: with62, authProvider: "openai" }),
-      ).toBe("openai/gpt-6.2-astra");
-      expect(
-        resolveOnboardingModelDefault({ catalog: with62, authProvider: "openai-codex" }),
-      ).toBe("openai/gpt-6.2-astra");
-    });
-
     it("never preselects a beta-only default absent from the catalog", async () => {
       const { resolveOnboardingModelDefault } = await load();
       // Stable-pin catalog: no gpt-5.6. Falls back to the catalog-gated default.

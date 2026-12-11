@@ -7,14 +7,11 @@ Versions follow this repository's `package.json` release counter.
 
 ## [0.10.392] - 2026-12-11
 
-OpenAI's GPT-6.3 Astra model is now supported across usage pricing, the Setup UI model picker and onboarding defaults, and the gateway startup medic.
+OpenAI's GPT-6.3 Astra model is now priced accurately across usage accounting and recognized in the Setup UI model picker and Codex OAuth allowlist when exposed by the live catalog.
 
 ### Added
-- **GPT-6.3 Astra pricing and cache-read accuracy:** Added `openai:gpt-6.3-astra` ($8 input / $40 output / $0.40 cache read per MTok) to the canonical usage pricing contract (`2026-12-11.v1`) and the local static fallback pricing table so turns on GPT-6.3 Astra bill accurately before OpenClaw's bundled manifest ships it. Preserved historical `openai:gpt-6.2-astra` and `openai:gpt-6-astra` rows and corrected `openai:gpt-6-astra`'s missing `cache_read` rate to $1.00/MTok.
-- **Setup UI & onboarding support for GPT-6.3 Astra:** Added `openai/gpt-6.3-astra` (and `openai/gpt-6.2-astra`) friendly labels, Codex OAuth onboarding acceptance, featured-model preference order, and catalog-gated OpenAI onboarding default preference (`gpt-6.3-astra -> gpt-6.2-astra -> gpt-6-astra`) whenever the live OpenClaw catalog exposes them (cold-start installs without live discovery continue to fall back to the bundled catalog).
-
-### Changed
-- **Gateway startup medic OpenAI seat:** Added `gpt-6.3-astra` ahead of `gpt-5.6-sol` as the primary OpenAI candidate in `kFrontierModelRanking` (keeping `gpt-5.6-sol` as a same-key fallback on non-401 failures, with Anthropic and Google seats unchanged).
+- **GPT-6.3 Astra pricing and cache-read accuracy:** Added `openai:gpt-6.3-astra` ($8 input / $40 output / $0.40 cache read per MTok) to the canonical usage pricing contract (`2026-12-11.v1`) and the local static fallback pricing table so GPT-6.3 Astra turns bill accurately before OpenClaw's bundled manifest ships it. Preserved historical `openai:gpt-6.2-astra` and `openai:gpt-6-astra` rows and corrected `openai:gpt-6-astra`'s missing `cache_read` rate to $1.00/MTok.
+- **Setup UI & Codex OAuth catalog support for GPT-6.3 Astra:** Added `openai/gpt-6.3-astra` (and `openai/gpt-6.2-astra`) friendly display labels, Codex OAuth onboarding acceptance, and featured Astra slot ordering (`gpt-6.3-astra -> gpt-6.2-astra -> gpt-6-astra`) when listed in the live OpenClaw model catalog.
 
 ## [0.10.391] - 2026-12-11
 
