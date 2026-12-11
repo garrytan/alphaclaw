@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.391] - 2026-12-11
+
+OpenClaw 2026.11.10 and newer no longer get a stale `/tmp/openclaw/session-archive-read-cache` symlink on every launch, legacy plaintext transcript copies on the data volume are cleaned up automatically, and OpenClaw Doctor no longer shows a persistent symlink-refusal warning (#546, thanks @exGeni).
+
+### Fixed
+- **Retire the legacy session-archive read-cache symlink on OpenClaw 2026.11.10+:** OpenClaw 2026.11.10+ streams compressed session archives directly without writing plaintext cache files, and its `core/doctor/session-archive-read-cache` check refuses symlinks. AlphaClaw now checks the installed OpenClaw version at runtime and, on `>= 2026.11.10`, stops creating the symlink, removes any surviving `/tmp/openclaw/session-archive-read-cache` symlink that points to AlphaClaw's data-volume cache directory (without touching real directories or symlinks pointing elsewhere), sweeps recognized legacy cache files (`.jsonl` and `.tmp`) with directory-identity checks while preserving unrelated entries, and removes the cache directory once empty. It also runs before boot migration (`openclaw doctor --fix`) so persistent-`/tmp` hosts clear any leftover symlink before first-boot Doctor runs. Older OpenClaw pins (`<= 2026.11.6`, or an unreadable version) keep the existing data-volume symlink behavior so rollbacks stay protected.
+
 ## [0.10.390] - 2026-12-10
 
 Slow cold gateway restarts with many plugins no longer trigger false required-plugins holds while OpenClaw is still loading plugins before logging `http server listening`.

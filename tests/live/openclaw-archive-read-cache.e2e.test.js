@@ -3,8 +3,14 @@ const path = require("path");
 const zlib = require("zlib");
 const { spawnSync } = require("child_process");
 
-const { kLiveEnabled, mkTemp, scrubTestRunnerEnv } = require("./live-helpers");
-const { relocateOpenclawArchiveReadCache } = require("../../lib/server/openclaw-archive-read-cache");
+const { kLiveEnabled, kSilentLogger, mkTemp, repoOpenclawBin, runCliJson, scrubTestRunnerEnv } = require("./live-helpers");
+const {
+  relocateOpenclawArchiveReadCache,
+  isStreamingArchivePin,
+  kOpenclawStreamedArchivesFrom,
+} = require("../../lib/server/openclaw-archive-read-cache");
+const { readInstalledOpenclawVersion } = require("../../lib/server/gateway-plugin-preflight");
+const { compareVersionParts } = require("../../lib/server/helpers");
 
 // LIVE tier: the pinned OpenClaw's session-archive read cache follows the
 // symlink AlphaClaw puts at /tmp/openclaw/session-archive-read-cache, so the
@@ -72,10 +78,12 @@ const readStreamed = (archivePath, scratch) => {
 describeLive("live: OpenClaw's archive read cache through AlphaClaw's data-volume link", () => {
   let scratch;
   let saved = null;
+  let tmpRootExisted = false;
 
   beforeAll(() => {
     scratch = mkTemp("alphaclaw-live-archive-cache-");
     fs.mkdirSync(path.join(scratch, "proc-tmp"), { recursive: true });
+    tmpRootExisted = fs.existsSync(kTmpRoot);
     try {
       fs.lstatSync(kLink);
       saved = path.join(scratch, "saved-cache");
@@ -87,7 +95,13 @@ describeLive("live: OpenClaw's archive read cache through AlphaClaw's data-volum
 
   afterAll(() => {
     try { if (fs.lstatSync(kLink).isSymbolicLink()) fs.unlinkSync(kLink); } catch {}
-    if (saved) fs.renameSync(saved, kLink);
+    if (saved) {
+      fs.renameSync(saved, kLink);
+    } else if (!tmpRootExisted) {
+      try {
+        if (fs.existsSync(kTmpRoot) && fs.readdirSync(kTmpRoot).length === 0) fs.rmdirSync(kTmpRoot);
+      } catch {}
+    }
   });
 
   // 2026.11.10 reads archives as a stream (openclaw/openclaw#192743, #193548)
@@ -138,5 +152,71 @@ describeLive("live: OpenClaw's archive read cache through AlphaClaw's data-volum
     expect(result.sha256).toBe(require("crypto").createHash("sha256").update(plain).digest("hex"));
     expect(fs.readdirSync(path.join(scratch, "proc-tmp"))).toEqual([]);
     expect(fs.existsSync(kLink)).toBe(false);
+  }, 120_000);
+
+  it("kOpenclawStreamedArchivesFrom agrees with whether the installed OpenClaw materializes archive copies", () => {
+    const installedVersion = readInstalledOpenclawVersion();
+    expect(installedVersion).toBeTruthy();
+    const expectedStreaming = compareVersionParts(installedVersion, kOpenclawStreamedArchivesFrom) >= 0;
+    expect(isStreamingArchivePin(installedVersion)).toBe(expectedStreaming);
+    expect(findMaterializer() === null).toBe(expectedStreaming);
+  }, 120_000);
+
+  it.runIf(findMaterializer() === null)("retires a pre-existing archive read-cache symlink and legacy copies so openclaw doctor --lint is clean", () => {
+    fs.mkdirSync(kTmpRoot, { recursive: true, mode: 0o700 });
+    fs.chmodSync(kTmpRoot, 0o700);
+    const targetDir = path.join(scratch, "data", "tmp", "openclaw-archive-read-cache");
+    fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+
+    const legacyJsonl = path.join(targetDir, `${"a".repeat(32)}-1024-1731142200000.jsonl`);
+    const legacyTmp = path.join(targetDir, `${"b".repeat(32)}-2048-1731142200001.jsonl.4242.0d5a1f3c-9a1b-4c2d-8e3f-1234567890ab.tmp`);
+    const unrelated = path.join(targetDir, "keep-me.txt");
+    fs.writeFileSync(legacyJsonl, "plaintext transcript copy\n");
+    fs.writeFileSync(legacyTmp, "partial transcript copy\n");
+    fs.writeFileSync(unrelated, "operator note\n");
+
+    try { if (fs.lstatSync(kLink).isSymbolicLink()) fs.unlinkSync(kLink); } catch {}
+    fs.symlinkSync(targetDir, kLink, "dir");
+
+    const stateDir = path.join(scratch, "openclaw-state");
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(stateDir, "openclaw.json"), JSON.stringify({ gateway: { mode: "local" } }));
+    const doctorEnv = { ...scrubTestRunnerEnv(), OPENCLAW_STATE_DIR: stateDir, HOME: scratch };
+    const doctorArgs = ["doctor", "--lint", "--json", "--only", "core/doctor/session-archive-read-cache"];
+
+    // Before retirement, OpenClaw Doctor refuses the symlinked cache directory.
+    const before = runCliJson(repoOpenclawBin(), doctorArgs, { env: doctorEnv, exits: [1] });
+    expect(before.findings?.length).toBeGreaterThan(0);
+    expect(before.findings[0].checkId).toBe("core/doctor/session-archive-read-cache");
+
+    // Retirement removes the symlink and recognized CACHE_FILEs while preserving unrelated files.
+    const retired = relocateOpenclawArchiveReadCache({ tmpRoot: kTmpRoot, targetDir, logger: kSilentLogger });
+    expect(retired).toMatchObject({
+      status: "retired",
+      changed: true,
+      linkRemoved: true,
+      filesRemoved: 2,
+      dirRemoved: false,
+    });
+    expect(() => fs.lstatSync(kLink)).toThrow();
+    expect(fs.readdirSync(targetDir)).toEqual(["keep-me.txt"]);
+
+    // After retirement, OpenClaw Doctor exits 0 with zero findings.
+    const after = runCliJson(repoOpenclawBin(), doctorArgs, { env: doctorEnv, exits: [0] });
+    expect(after.ok).toBe(true);
+    expect(after.findings).toEqual([]);
+
+    // Once unrelated entries are gone, retirement removes the empty directory and stays a silent no-op.
+    fs.unlinkSync(unrelated);
+    expect(relocateOpenclawArchiveReadCache({ tmpRoot: kTmpRoot, targetDir, logger: kSilentLogger })).toMatchObject({
+      status: "retired",
+      changed: true,
+      dirRemoved: true,
+    });
+    expect(fs.existsSync(targetDir)).toBe(false);
+    expect(relocateOpenclawArchiveReadCache({ tmpRoot: kTmpRoot, targetDir, logger: kSilentLogger })).toMatchObject({
+      status: "retired",
+      changed: false,
+    });
   }, 120_000);
 });
