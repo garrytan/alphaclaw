@@ -11,10 +11,10 @@ OpenAI's GPT-6.3 Astra model is now supported across usage pricing, the Setup UI
 
 ### Added
 - **GPT-6.3 Astra pricing and cache-read accuracy:** Added `openai:gpt-6.3-astra` ($8 input / $40 output / $0.40 cache read per MTok) to the canonical usage pricing contract (`2026-12-11.v1`) and the local static fallback pricing table so turns on GPT-6.3 Astra bill accurately before OpenClaw's bundled manifest ships it. Preserved historical `openai:gpt-6.2-astra` and `openai:gpt-6-astra` rows and corrected `openai:gpt-6-astra`'s missing `cache_read` rate to $1.00/MTok.
-- **Setup UI & onboarding support for GPT-6.3 Astra:** Added `openai/gpt-6.3-astra` (and `openai/gpt-6.2-astra`) friendly labels, Codex OAuth onboarding acceptance, featured-model preference order, and catalog-gated OpenAI onboarding default preference (`gpt-6.3-astra -> gpt-6.2-astra -> gpt-6-astra`).
+- **Setup UI & onboarding support for GPT-6.3 Astra:** Added `openai/gpt-6.3-astra` (and `openai/gpt-6.2-astra`) friendly labels, Codex OAuth onboarding acceptance, featured-model preference order, and catalog-gated OpenAI onboarding default preference (`gpt-6.3-astra -> gpt-6.2-astra -> gpt-6-astra`) whenever the live OpenClaw catalog exposes them (cold-start installs without live discovery continue to fall back to the bundled catalog).
 
 ### Changed
-- **Gateway startup medic OpenAI seat:** Upgraded the direct OpenAI candidate in `kFrontierModelRanking` from `gpt-5.6-sol` to `gpt-6.3-astra` while keeping the Anthropic and Google seats unchanged.
+- **Gateway startup medic OpenAI seat:** Added `gpt-6.3-astra` ahead of `gpt-5.6-sol` as the primary OpenAI candidate in `kFrontierModelRanking` (keeping `gpt-5.6-sol` as a same-key fallback on non-401 failures, with Anthropic and Google seats unchanged).
 
 ## [0.10.391] - 2026-12-11
 
