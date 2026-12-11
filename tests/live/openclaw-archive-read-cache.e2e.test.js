@@ -29,16 +29,35 @@ const kTmpRoot = "/tmp/openclaw";
 const kLink = path.join(kTmpRoot, "session-archive-read-cache");
 const kDistDir = path.resolve(__dirname, "../../node_modules/openclaw/dist");
 
-const findMaterializer = () => {
-  for (const name of fs.readdirSync(kDistDir)) {
-    if (!name.endsWith(".mjs")) continue;
-    const file = path.join(kDistDir, name);
-    const text = fs.readFileSync(file, "utf8");
-    if (!text.includes('"session-archive-read-cache"')) continue;
-    const alias = /materializeSessionArchiveForRead as (\w+)/.exec(text)?.[1];
-    if (alias) return { file, alias };
+const walkMjsFiles = (dir) => {
+  const files = [];
+  const stack = [dir];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) stack.push(full);
+      else if (entry.isFile() && entry.name.endsWith(".mjs")) files.push(full);
+    }
   }
-  return null;
+  return files;
+};
+
+let cachedMaterializer;
+const findMaterializer = (distDir = kDistDir) => {
+  if (distDir === kDistDir && cachedMaterializer !== undefined) return cachedMaterializer;
+  let found = null;
+  for (const file of walkMjsFiles(distDir)) {
+    const text = fs.readFileSync(file, "utf8");
+    if (!text.includes("materializeSessionArchiveForRead")) continue;
+    const alias = /materializeSessionArchiveForRead\s+as\s+(\w+)/.exec(text)?.[1];
+    if (alias) {
+      found = { file, alias };
+      break;
+    }
+  }
+  if (distDir === kDistDir) cachedMaterializer = found;
+  return found;
 };
 
 const materialize = (archivePath, scratch) => {
@@ -53,14 +72,21 @@ const materialize = (archivePath, scratch) => {
   return JSON.parse(result.stdout).path;
 };
 
-const findStreamReader = () => {
-  for (const name of fs.readdirSync(kDistDir)) {
-    if (!name.endsWith(".mjs")) continue;
-    const file = path.join(kDistDir, name);
-    const alias = /readSessionArchiveText as (\w+)/.exec(fs.readFileSync(file, "utf8"))?.[1];
-    if (alias) return { file, alias };
+let cachedStreamReader;
+const findStreamReader = (distDir = kDistDir) => {
+  if (distDir === kDistDir && cachedStreamReader !== undefined) return cachedStreamReader;
+  let found = null;
+  for (const file of walkMjsFiles(distDir)) {
+    const text = fs.readFileSync(file, "utf8");
+    if (!text.includes("readSessionArchiveText")) continue;
+    const alias = /readSessionArchiveText\s+as\s+(\w+)/.exec(text)?.[1];
+    if (alias) {
+      found = { file, alias };
+      break;
+    }
   }
-  return null;
+  if (distDir === kDistDir) cachedStreamReader = found;
+  return found;
 };
 
 const readStreamed = (archivePath, scratch) => {

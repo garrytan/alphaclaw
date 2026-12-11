@@ -217,6 +217,9 @@ describe("relocateOpenclawArchiveReadCache on streaming OpenClaw pins (>= 2026.1
     expect(isStreamingArchivePin("")).toBe(false);
     expect(isStreamingArchivePin(null)).toBe(false);
     expect(isStreamingArchivePin("not-a-version")).toBe(false);
+    expect(isStreamingArchivePin("2027deadbeef")).toBe(false);
+    expect(isStreamingArchivePin("999999")).toBe(false);
+    expect(isStreamingArchivePin("2026.12.bogus")).toBe(false);
     expect(isStreamingArchivePin("2026.11.10")).toBe(true);
     expect(isStreamingArchivePin("2026.11.10-1")).toBe(true);
     expect(isStreamingArchivePin("v2026.11.10")).toBe(true);
@@ -628,5 +631,115 @@ describe("relocateOpenclawArchiveReadCache on streaming OpenClaw pins (>= 2026.1
     });
     expect(fs.existsSync(roots.targetDir)).toBe(false);
     expect(log.warn.mock.calls[0][0]).toContain("EPERM");
+  });
+
+  it("strips trailing slashes so POSIX lstatSync never dereferences symlinked tmpRoot or targetDir and matches canonical symlinks", () => {
+    expect(resolveOpenclawTmpRoot({ ALPHACLAW_OPENCLAW_TMP_ROOT: "/x/openclaw///" })).toBe("/x/openclaw");
+
+    // Trailing slash on a symlinked targetDir must NOT follow the symlink.
+    const rootsLink = makeRoots();
+    const outside = path.join(rootsLink.base, "outside");
+    fs.mkdirSync(outside, { recursive: true, mode: 0o700 });
+    const outsideFile = path.join(outside, `${"6".repeat(32)}-1-1.jsonl`);
+    fs.writeFileSync(outsideFile, "keep");
+    fs.mkdirSync(path.dirname(rootsLink.targetDir), { recursive: true });
+    fs.symlinkSync(outside, rootsLink.targetDir, "dir");
+    expect(runStreaming(rootsLink, { targetDir: `${rootsLink.targetDir}/`, logger: logger() })).toMatchObject({
+      status: "retired",
+      changed: false,
+      filesRemoved: 0,
+      dirRemoved: false,
+    });
+    expect(fs.readFileSync(outsideFile, "utf8")).toBe("keep");
+
+    // Trailing slash on a symlinked tmpRoot must NOT follow the symlink.
+    const rootsTmpLink = makeRoots();
+    const realTmp = path.join(rootsTmpLink.base, "real-tmp");
+    fs.mkdirSync(realTmp, { recursive: true, mode: 0o700 });
+    fs.symlinkSync(rootsTmpLink.targetDir, path.join(realTmp, "session-archive-read-cache"), "dir");
+    fs.mkdirSync(path.dirname(rootsTmpLink.tmpRoot), { recursive: true });
+    fs.symlinkSync(realTmp, rootsTmpLink.tmpRoot, "dir");
+    expect(runStreaming(rootsTmpLink, { tmpRoot: `${rootsTmpLink.tmpRoot}/`, logger: logger() })).toMatchObject({
+      status: "retired",
+      changed: false,
+      linkRemoved: false,
+    });
+    expect(fs.lstatSync(path.join(realTmp, "session-archive-read-cache")).isSymbolicLink()).toBe(true);
+
+    // Trailing slash on a real targetDir still matches AlphaClaw's normalized symlink target.
+    const rootsNorm = makeRoots();
+    fs.mkdirSync(rootsNorm.tmpRoot, { recursive: true, mode: 0o700 });
+    fs.chmodSync(rootsNorm.tmpRoot, 0o700);
+    fs.symlinkSync(rootsNorm.targetDir, path.join(rootsNorm.tmpRoot, "session-archive-read-cache"), "dir");
+    expect(runStreaming(rootsNorm, { targetDir: `${rootsNorm.targetDir}/`, logger: logger() })).toMatchObject({
+      status: "retired",
+      changed: true,
+      linkRemoved: true,
+    });
+    expect(fs.existsSync(path.join(rootsNorm.tmpRoot, "session-archive-read-cache"))).toBe(false);
+  });
+
+  it("aborts tmpRoot cleanup with status aborted when tmpRoot changes mid-retirement and handles per-entry leftover rm errors", () => {
+    // 1. Mid-retirement tmpRoot identity swap aborts before unlinking link.
+    const rootsSwap = makeRoots();
+    fs.mkdirSync(rootsSwap.tmpRoot, { recursive: true, mode: 0o700 });
+    fs.chmodSync(rootsSwap.tmpRoot, 0o700);
+    const leftover = path.join(rootsSwap.tmpRoot, ".session-archive-read-cache-removing-1731142200000");
+    fs.mkdirSync(leftover, { recursive: true });
+    fs.symlinkSync(rootsSwap.targetDir, path.join(rootsSwap.tmpRoot, "session-archive-read-cache"), "dir");
+    const decoyTmp = path.join(rootsSwap.base, "decoy-tmp");
+    fs.mkdirSync(decoyTmp, { recursive: true, mode: 0o700 });
+    const decoyLink = path.join(decoyTmp, "session-archive-read-cache");
+    fs.symlinkSync(rootsSwap.targetDir, decoyLink, "dir");
+
+    let swappedTmp = false;
+    const swapFs = {
+      ...fs,
+      rmSync: (target, options) => {
+        fs.rmSync(target, options);
+        if (!swappedTmp && target === leftover) {
+          swappedTmp = true;
+          fs.renameSync(rootsSwap.tmpRoot, path.join(rootsSwap.base, "orig-tmp"));
+          fs.renameSync(decoyTmp, rootsSwap.tmpRoot);
+        }
+      },
+    };
+    const swapLog = logger();
+    const swapResult = runStreaming(rootsSwap, { fsImpl: swapFs, logger: swapLog });
+    expect(swapResult).toMatchObject({
+      status: "aborted",
+      reason: "tmp_root_changed",
+      removingDirsRemoved: 1,
+      linkRemoved: false,
+    });
+    expect(fs.lstatSync(path.join(rootsSwap.tmpRoot, "session-archive-read-cache")).isSymbolicLink()).toBe(true);
+    expect(swapLog.warn.mock.calls[0][0]).toContain("cleanup aborted");
+
+    // 2. Per-entry EACCES on one leftover removing dir still removes another leftover dir and reports failed.
+    const rootsErr = makeRoots();
+    fs.mkdirSync(rootsErr.tmpRoot, { recursive: true, mode: 0o700 });
+    fs.chmodSync(rootsErr.tmpRoot, 0o700);
+    const badLeftover = path.join(rootsErr.tmpRoot, ".session-archive-read-cache-removing-1731142200001");
+    const goodLeftover = path.join(rootsErr.tmpRoot, ".session-archive-read-cache-removing-1731142200002");
+    fs.mkdirSync(badLeftover, { recursive: true });
+    fs.mkdirSync(goodLeftover, { recursive: true });
+    const errFs = {
+      ...fs,
+      rmSync: (target, options) => {
+        if (target === badLeftover) throw Object.assign(new Error("denied"), { code: "EACCES" });
+        return fs.rmSync(target, options);
+      },
+    };
+    const errLog = logger();
+    const errResult = runStreaming(rootsErr, { fsImpl: errFs, logger: errLog });
+    expect(errResult).toMatchObject({
+      status: "failed",
+      error: "EACCES",
+      changed: true,
+      removingDirsRemoved: 1,
+    });
+    expect(fs.existsSync(badLeftover)).toBe(true);
+    expect(fs.existsSync(goodLeftover)).toBe(false);
+    expect(errLog.warn.mock.calls[0][0]).toContain("EACCES");
   });
 });
