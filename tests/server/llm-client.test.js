@@ -127,6 +127,55 @@ describe("server/llm-client", () => {
     expect("max_tokens" in body).toBe(false);
   });
 
+  it("falls through to gpt-5.6-sol on the same OpenAI key when gpt-6.3-astra is unavailable, but skips OpenAI on 401", async () => {
+    const fallbackFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse({ error: { message: "model not found" } }, { ok: false, status: 404 }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({ choices: [{ message: { content: "from sol fallback" } }] }),
+      );
+    const fallbackClient = createFrontierLlmClient({
+      env: { OPENAI_API_KEY: "sk-oai" },
+      fetchImpl: fallbackFetch,
+    });
+
+    const fallbackResult = await fallbackClient.complete({ system: "sys", prompt: "p" });
+    expect(fallbackResult).toMatchObject({
+      ok: true,
+      provider: "openai",
+      model: "gpt-5.6-sol",
+      text: "from sol fallback",
+    });
+    expect(fallbackFetch).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(fallbackFetch.mock.calls[0][1].body).model).toBe("gpt-6.3-astra");
+    expect(JSON.parse(fallbackFetch.mock.calls[1][1].body).model).toBe("gpt-5.6-sol");
+
+    const authFailFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse({ error: { message: "invalid api key" } }, { ok: false, status: 401 }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          candidates: [{ content: { parts: [{ text: "from gemini" }] } }],
+        }),
+      );
+    const authFailClient = createFrontierLlmClient({
+      env: { OPENAI_API_KEY: "bad-oai", GEMINI_API_KEY: "g-key" },
+      fetchImpl: authFailFetch,
+    });
+
+    const authFailResult = await authFailClient.complete({ system: "sys", prompt: "p" });
+    expect(authFailResult).toMatchObject({
+      ok: true,
+      provider: "google",
+      text: "from gemini",
+    });
+    expect(authFailFetch).toHaveBeenCalledTimes(2);
+  });
+
   it("reaches Gemini with the key in a header, never the URL", async () => {
     const fetchImpl = vi.fn(async () =>
       jsonResponse({

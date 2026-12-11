@@ -90,35 +90,44 @@ describe("frontend/model-config", () => {
 
   it("features GPT-6.3 Astra ahead of older Astra rows when listed in the catalog", async () => {
     const modelConfig = await loadModelConfig();
+    const row = (id, label) => ({ key: id, label });
     const with63 = modelConfig.getFeaturedModels([
-      { key: "openai/gpt-6-astra", label: "GPT-6 Astra" },
-      { key: "openai/gpt-6.2-astra", label: "GPT-6.2 Astra" },
-      { key: "openai/gpt-6.3-astra", label: "gpt-6.3-astra" },
+      row("openai/gpt-6-astra", "GPT-6 Astra"),
+      row("openai/gpt-6.2-astra", "GPT-6.2 Astra"),
+      row("openai/gpt-6.3-astra", "gpt-6.3-astra"),
     ]);
-    expect(with63).toEqual([
-      expect.objectContaining({
-        key: "openai/gpt-6.3-astra",
-        featuredLabel: "GPT-6.3 Astra",
-      }),
+    expect(with63.map((entry) => [entry.key, entry.featuredLabel])).toEqual([
+      ["openai/gpt-6.3-astra", "GPT-6.3 Astra"],
     ]);
 
     const with62 = modelConfig.getFeaturedModels([
-      { key: "openai/gpt-6-astra", label: "GPT-6 Astra" },
-      { key: "openai/gpt-6.2-astra", label: "gpt-6.2-astra" },
+      row("openai/gpt-6-astra", "GPT-6 Astra"),
+      row("openai/gpt-6.2-astra", "gpt-6.2-astra"),
     ]);
-    expect(with62).toEqual([
-      expect.objectContaining({
-        key: "openai/gpt-6.2-astra",
-        featuredLabel: "GPT-6.2 Astra",
-      }),
+    expect(with62.map((entry) => [entry.key, entry.featuredLabel])).toEqual([
+      ["openai/gpt-6.2-astra", "GPT-6.2 Astra"],
     ]);
 
-    for (const [key, label] of [
+    const withCodex62 = modelConfig.getFeaturedModels([
+      row("openai-codex/gpt-6.2-astra", "gpt-6.2-astra"),
+    ]);
+    expect(withCodex62.map((entry) => [entry.key, entry.featuredLabel])).toEqual([
+      ["openai-codex/gpt-6.2-astra", "GPT-6.2 Astra"],
+    ]);
+
+    const withCodex63 = modelConfig.getFeaturedModels([
+      row("openai-codex/gpt-6.3-astra", "gpt-6.3-astra"),
+    ]);
+    expect(withCodex63.map((entry) => [entry.key, entry.featuredLabel])).toEqual([
+      ["openai-codex/gpt-6.3-astra", "GPT-6.3 Astra"],
+    ]);
+
+    for (const [id, label] of [
       ["openai/gpt-6.3-astra", "GPT-6.3 Astra"],
       ["openai/gpt-6.2-astra", "GPT-6.2 Astra"],
     ]) {
-      expect(modelConfig.getFriendlyModelLabel(key)).toBe(label);
-      expect(modelConfig.getOnboardingModelProvider({ modelKey: key })).toBe("openai-codex");
+      expect(modelConfig.getFriendlyModelLabel(id)).toBe(label);
+      expect(modelConfig.getOnboardingModelProvider({ modelKey: id })).toBe("openai-codex");
     }
   });
 
