@@ -120,6 +120,28 @@ describe("onboarding/validation", () => {
     }
   });
 
+  it("accepts gpt-6.3-astra and gpt-6.2-astra with Codex OAuth or an OpenAI API key", () => {
+    for (const modelKey of ["openai/gpt-6.3-astra", "openai/gpt-6.2-astra"]) {
+      const oauthRes = validateOnboardingInput({
+        vars: kBaseVars(),
+        modelKey,
+        resolveModelProvider: kResolveProvider,
+        hasCodexOauthProfile: () => true,
+      });
+      expect(oauthRes.ok).toBe(true);
+      expect(oauthRes.data.selectedProvider).toBe("openai-codex");
+
+      const apiKeyRes = validateOnboardingInput({
+        vars: [...kBaseVars(), { key: "OPENAI_API_KEY", value: "sk-test-123" }],
+        modelKey,
+        resolveModelProvider: kResolveProvider,
+        hasCodexOauthProfile: () => false,
+      });
+      expect(apiKeyRes.ok).toBe(true);
+      expect(apiKeyRes.data.selectedProvider).toBe("openai-codex");
+    }
+  });
+
   it("accepts GPT-5.6 Codex tiers with Codex OAuth", () => {
     for (const modelKey of [
       "openai/gpt-5.6-sol",

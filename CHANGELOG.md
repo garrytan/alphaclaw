@@ -5,6 +5,14 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.392] - 2026-12-11
+
+OpenAI's GPT-6.3 Astra model is now priced accurately across usage accounting and recognized in the Setup UI model picker and Codex OAuth allowlist when exposed by the live catalog.
+
+### Added
+- **GPT-6.3 Astra pricing and cache-read accuracy:** Added `openai:gpt-6.3-astra` ($8 input / $40 output / $0.40 cache read per MTok) to the canonical usage pricing contract (`2026-12-11.v1`) and the local static fallback pricing table so GPT-6.3 Astra turns bill accurately before OpenClaw's bundled manifest ships it. Preserved historical `openai:gpt-6.2-astra` and `openai:gpt-6-astra` rows and corrected `openai:gpt-6-astra`'s missing `cache_read` rate to $1.00/MTok.
+- **Setup UI & Codex OAuth catalog support for GPT-6.3 Astra:** Added `openai/gpt-6.3-astra` (and `openai/gpt-6.2-astra`) friendly display labels, Codex OAuth onboarding acceptance, and featured Astra slot ordering (`gpt-6.3-astra -> gpt-6.2-astra -> gpt-6-astra`) when listed in the live OpenClaw model catalog.
+
 ## [0.10.391] - 2026-12-11
 
 OpenClaw 2026.11.10 and newer no longer get a stale `/tmp/openclaw/session-archive-read-cache` symlink on every launch, legacy plaintext transcript copies on the data volume are cleaned up automatically, and OpenClaw Doctor no longer shows a persistent symlink-refusal warning (#546, thanks @exGeni).

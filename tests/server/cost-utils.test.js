@@ -436,4 +436,76 @@ describe("server/cost-utils openclaw dist pricing scraper", () => {
     expect(breakdown.cacheReadCost).toBeCloseTo(0.8 * 0.1, 8);
     expect(breakdown.totalCost).toBeCloseTo(0.08, 8);
   });
+
+  it("prices gpt-6.3-astra (and historical Astra generations) via static fallback when absent from manifests", () => {
+    patchOpenclawResolution(null);
+    const costUtils = loadFreshCostUtils();
+
+    const astra63 = costUtils.deriveCostBreakdown({
+      provider: "openai",
+      model: "openai/gpt-6.3-astra",
+      inputTokens: 1_000_000,
+      outputTokens: 500_000,
+      cacheReadTokens: 2_000_000,
+      cacheWriteTokens: 0,
+    });
+    expect(astra63.pricingFound).toBe(true);
+    expect(astra63.inputCost).toBeCloseTo(8, 8);
+    expect(astra63.outputCost).toBeCloseTo(20, 8);
+    expect(astra63.cacheReadCost).toBeCloseTo(0.8, 8);
+    expect(astra63.totalCost).toBeCloseTo(28.8, 8);
+
+    const astra62 = costUtils.deriveCostBreakdown({
+      provider: "openai",
+      model: "gpt-6.2-astra",
+      inputTokens: 1_000_000,
+      outputTokens: 500_000,
+      cacheReadTokens: 2_000_000,
+    });
+    expect(astra62.pricingFound).toBe(true);
+    expect(astra62.totalCost).toBeCloseTo(28.8, 8);
+
+    const astra60 = costUtils.deriveCostBreakdown({
+      provider: "openai",
+      model: "gpt-6-astra",
+      inputTokens: 1_000_000,
+      outputTokens: 500_000,
+      cacheReadTokens: 2_000_000,
+    });
+    expect(astra60.pricingFound).toBe(true);
+    expect(astra60.cacheReadCost).toBeCloseTo(2, 8);
+    expect(astra60.totalCost).toBeCloseTo(37, 8);
+
+    const astraCodex = costUtils.deriveCostBreakdown({
+      provider: "openai-codex",
+      model: "gpt-6.3-astra",
+      inputTokens: 1_000_000,
+    });
+    expect(astraCodex.pricingFound).toBe(true);
+    expect(astraCodex.totalCost).toBeCloseTo(8, 8);
+
+    const astraUnqualified = costUtils.deriveCostBreakdown({
+      provider: "",
+      model: "gpt-6.3-astra",
+      inputTokens: 1_000_000,
+    });
+    expect(astraUnqualified.pricingFound).toBe(true);
+    expect(astraUnqualified.totalCost).toBeCloseTo(8, 8);
+
+    // Non-OpenAI providers must not inherit direct OpenAI Astra fallback rates.
+    for (const [provider, model] of [
+      ["openrouter", "openai/gpt-6.3-astra"],
+      ["", "openrouter/openai/gpt-6.3-astra"],
+      ["ollama", "gpt-6.3-astra"],
+      ["", "ollama/gpt-6.3-astra"],
+    ]) {
+      const skipped = costUtils.deriveCostBreakdown({
+        provider,
+        model,
+        inputTokens: 1_000_000,
+      });
+      expect(skipped.pricingFound, provider + ":" + model).toBe(false);
+      expect(skipped.totalCost, provider + ":" + model).toBe(0);
+    }
+  });
 });

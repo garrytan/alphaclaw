@@ -88,6 +88,49 @@ describe("frontend/model-config", () => {
     }
   });
 
+  it("features GPT-6.3 Astra ahead of older Astra rows when listed in the catalog", async () => {
+    const modelConfig = await loadModelConfig();
+    const row = (id, label) => ({ key: id, label });
+    const with63 = modelConfig.getFeaturedModels([
+      row("openai/gpt-6-astra", "GPT-6 Astra"),
+      row("openai/gpt-6.2-astra", "GPT-6.2 Astra"),
+      row("openai/gpt-6.3-astra", "gpt-6.3-astra"),
+    ]);
+    expect(with63.map((entry) => [entry.key, entry.featuredLabel])).toEqual([
+      ["openai/gpt-6.3-astra", "GPT-6.3 Astra"],
+    ]);
+
+    const with62 = modelConfig.getFeaturedModels([
+      row("openai/gpt-6-astra", "GPT-6 Astra"),
+      row("openai/gpt-6.2-astra", "gpt-6.2-astra"),
+    ]);
+    expect(with62.map((entry) => [entry.key, entry.featuredLabel])).toEqual([
+      ["openai/gpt-6.2-astra", "GPT-6.2 Astra"],
+    ]);
+
+    const withCodex62 = modelConfig.getFeaturedModels([
+      row("openai-codex/gpt-6.2-astra", "gpt-6.2-astra"),
+    ]);
+    expect(withCodex62.map((entry) => [entry.key, entry.featuredLabel])).toEqual([
+      ["openai-codex/gpt-6.2-astra", "GPT-6.2 Astra"],
+    ]);
+
+    const withCodex63 = modelConfig.getFeaturedModels([
+      row("openai-codex/gpt-6.3-astra", "gpt-6.3-astra"),
+    ]);
+    expect(withCodex63.map((entry) => [entry.key, entry.featuredLabel])).toEqual([
+      ["openai-codex/gpt-6.3-astra", "GPT-6.3 Astra"],
+    ]);
+
+    for (const [id, label] of [
+      ["openai/gpt-6.3-astra", "GPT-6.3 Astra"],
+      ["openai/gpt-6.2-astra", "GPT-6.2 Astra"],
+    ]) {
+      expect(modelConfig.getFriendlyModelLabel(id)).toBe(label);
+      expect(modelConfig.getOnboardingModelProvider({ modelKey: id })).toBe("openai-codex");
+    }
+  });
+
   it("does not offer openai/gpt-5.6-ultra, which the pinned OpenClaw cannot route", async () => {
     const modelConfig = await loadModelConfig();
     const catalog = modelConfig.withAlwaysAvailableModels([]);
