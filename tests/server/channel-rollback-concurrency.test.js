@@ -13,6 +13,14 @@ const { createTelegramGroups, readState } = require("../../lib/server/telegram-g
 
 const readJson = (filePath) => JSON.parse(fs.readFileSync(filePath, "utf8"));
 const toEnvMap = (vars) => Object.fromEntries(vars.map(({ key, value }) => [key, value]));
+const waitUntil = async (predicate, { timeoutMs = 2000, intervalMs = 10 } = {}) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  return predicate();
+};
 
 describe("channel-create scoped rollback and concurrent mutation safety (GST-6073)", () => {
   let tmpDir;
@@ -379,19 +387,14 @@ describe("channel-create scoped rollback and concurrent mutation safety (GST-607
     expect(cfgB.plugins.entries.telegram.enabled).toBe(true);
   });
 
-  it("failing clickclack guided setup rolls back ONLY clickclack plugin entries on both spawn throw and bind failure while preserving concurrent edits", async () => {
-    fs.writeFileSync(
-      configPath,
-      JSON.stringify(
-        {
-          agents: { list: [{ id: "main", default: true }] },
-          plugins: { allow: ["telegram", "memory-core"], entries: { telegram: { enabled: true } } },
-        },
-        null,
-        2,
-      ),
-    );
+  it("failing clickclack guided setup rolls back ONLY clickclack plugin entries on spawn throw, non-ok exit, and bind failure while preserving concurrent edits and marking incomplete rollback on corrupt config", async () => {
+    const baseCfg = {
+      agents: { list: [{ id: "main", default: true }] },
+      plugins: { allow: ["telegram", "memory-core"], entries: { telegram: { enabled: true } } },
+    };
 
+    // 1. Spawn throw preserves concurrent config key.
+    fs.writeFileSync(configPath, JSON.stringify(baseCfg, null, 2));
     const serviceThrow = createAgentsService({
       fs,
       OPENCLAW_DIR: openclawDir,
@@ -418,11 +421,116 @@ describe("channel-create scoped rollback and concurrent mutation safety (GST-607
         setupValue: "cc-secret-code",
       }),
     ).rejects.toThrow("spawn ENOENT");
+    expect(readJson(configPath)).toMatchObject({
+      plugins: { allow: ["telegram", "memory-core"], entries: { telegram: { enabled: true } } },
+      gateway: { keepConcurrent: 1 },
+    });
 
-    const cfgAfterThrow = readJson(configPath);
-    expect(cfgAfterThrow.plugins.allow).toEqual(["telegram", "memory-core"]);
-    expect(cfgAfterThrow.plugins.entries).toEqual({ telegram: { enabled: true } });
-    expect(cfgAfterThrow.gateway).toEqual({ keepConcurrent: 1 });
+    // 2. Non-ok runStreamed result preserves concurrent config key and marks rollback incomplete if config turned corrupt.
+    fs.writeFileSync(configPath, JSON.stringify(baseCfg, null, 2));
+    const serviceNotOk = createAgentsService({
+      fs,
+      OPENCLAW_DIR: openclawDir,
+      readEnvFile: () => [],
+      writeEnvFile: () => {},
+      reloadEnv: () => {},
+      restartGateway: async () => {},
+      clawCmd: vi.fn(async () => ({ ok: true, stdout: "", stderr: "" })),
+      runStream: {
+        runStreamed: vi.fn(async () => {
+          const live = readJson(configPath);
+          live.gateway = { keepConcurrent: 2 };
+          fs.writeFileSync(configPath, JSON.stringify(live, null, 2));
+          return { ok: false, code: 1, tail: "code expired", timedOut: false };
+        }),
+      },
+    });
+    const notOkErr = await serviceNotOk
+      .createChannelAccount({
+        provider: "clickclack",
+        accountId: "default",
+        name: "ClickClack",
+        agentId: "main",
+        setupValue: "cc-secret-code",
+      })
+      .catch((caught) => caught);
+    expect(notOkErr.message).toMatch(/expired|rejected/i);
+    expect(notOkErr.rollback).toBeUndefined();
+    expect(readJson(configPath)).toMatchObject({
+      plugins: { allow: ["telegram", "memory-core"], entries: { telegram: { enabled: true } } },
+      gateway: { keepConcurrent: 2 },
+    });
+
+    fs.writeFileSync(configPath, JSON.stringify(baseCfg, null, 2));
+    const serviceCorruptNotOk = createAgentsService({
+      fs,
+      OPENCLAW_DIR: openclawDir,
+      readEnvFile: () => [],
+      writeEnvFile: () => {},
+      reloadEnv: () => {},
+      restartGateway: async () => {},
+      clawCmd: vi.fn(async () => ({ ok: true, stdout: "", stderr: "" })),
+      runStream: {
+        runStreamed: vi.fn(async () => {
+          fs.writeFileSync(configPath, "{ broken");
+          return { ok: false, code: 1, tail: "code expired", timedOut: false };
+        }),
+      },
+    });
+    const corruptErr = await serviceCorruptNotOk
+      .createChannelAccount({
+        provider: "clickclack",
+        accountId: "default",
+        name: "ClickClack",
+        agentId: "main",
+        setupValue: "cc-secret-code",
+      })
+      .catch((caught) => caught);
+    expect(corruptErr.rollback).toBe("incomplete");
+
+    // 3. Bind failure removes clickclack account & plugin entries while preserving concurrent config edits.
+    fs.writeFileSync(configPath, JSON.stringify(baseCfg, null, 2));
+    const serviceBindFail = createAgentsService({
+      fs,
+      OPENCLAW_DIR: openclawDir,
+      readEnvFile: () => [],
+      writeEnvFile: () => {},
+      reloadEnv: () => {},
+      restartGateway: async () => {},
+      clawCmd: vi.fn(async (cmd) => {
+        if (String(cmd).startsWith("agents bind")) {
+          const live = readJson(configPath);
+          live.gateway = { keepConcurrent: 3 };
+          fs.writeFileSync(configPath, JSON.stringify(live, null, 2));
+          return { ok: false, stdout: "", stderr: "bind failed" };
+        }
+        return { ok: true, stdout: "", stderr: "" };
+      }),
+      runStream: {
+        runStreamed: vi.fn(async () => {
+          const live = readJson(configPath);
+          live.channels = { clickclack: { enabled: true, token: "cc-tok" } };
+          fs.writeFileSync(configPath, JSON.stringify(live, null, 2));
+          return { ok: true, code: 0, tail: "", timedOut: false };
+        }),
+      },
+    });
+    await expect(
+      serviceBindFail.createChannelAccount({
+        provider: "clickclack",
+        accountId: "default",
+        name: "ClickClack",
+        agentId: "main",
+        setupValue: "cc-secret-code",
+      }),
+    ).rejects.toThrow("bind failed");
+    const cfgAfterBind = readJson(configPath);
+    expect(cfgAfterBind.channels).toBeUndefined();
+    expect(cfgAfterBind.plugins).toEqual({
+      allow: ["telegram", "memory-core"],
+      entries: { telegram: { enabled: true } },
+    });
+    expect(cfgAfterBind.gateway).toEqual({ keepConcurrent: 3 });
   });
 
   it("serializes concurrent channel create, PATCH /api/env, telegramGroups.setPolicy, and PUT /api/channels/accounts with zero lost updates and zero deadlock under shared gatewayLifecycleLock", async () => {
@@ -692,36 +800,34 @@ describe("channel-create scoped rollback and concurrent mutation safety (GST-607
     const releaseMutation = await mutationLock.acquire();
     try {
       const payload = JSON.stringify({ key: "OPENAI_API_KEY", value: "sk-aborted" });
-      await new Promise((resolve) => {
-        const req = http.request({
-          host: "127.0.0.1",
-          port,
-          path: "/api/env",
-          method: "PATCH",
-          headers: {
-            "content-type": "application/json",
-            "content-length": Buffer.byteLength(payload),
-          },
-        });
-        req.on("error", () => {});
-        req.write(payload);
-        req.end();
-        setTimeout(() => {
-          req.destroy();
-          resolve();
-        }, 60);
+      const req = http.request({
+        host: "127.0.0.1",
+        port,
+        path: "/api/env",
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          "content-length": Buffer.byteLength(payload),
+        },
       });
+      req.on("error", () => {});
+      req.write(payload);
+      req.end();
 
-      // Wait briefly for disconnect cleanup to evict the waiter.
-      await new Promise((resolve) => setTimeout(resolve, 60));
-      expect(gatewayLifecycleLock.getActiveOperation()).toBeNull();
+      // Wait until the handler has actually acquired gatewayLifecycleLock and queued on mutationLock.
+      expect(
+        await waitUntil(() => gatewayLifecycleLock.getActiveOperation()?.kind === "env_sync"),
+      ).toBe(true);
+      req.destroy();
+
+      // Disconnect cleanup must evict the waiter and release gatewayLifecycleLock.
+      expect(await waitUntil(() => gatewayLifecycleLock.getActiveOperation() === null)).toBe(true);
 
       releaseMutation();
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(await waitUntil(() => !mutationLock.isHeld())).toBe(true);
 
       expect(writeEnvFile).not.toHaveBeenCalled();
       expect(toEnvMap(envStore).OPENAI_API_KEY).toBe("sk-original");
-      expect(mutationLock.isHeld()).toBe(false);
     } finally {
       releaseMutation();
       await new Promise((resolve) => server.close(resolve));
@@ -926,6 +1032,266 @@ describe("channel-create scoped rollback and concurrent mutation safety (GST-607
     });
     await expect(envRoutesStrict.setEnvKey({ query: {} }, "K", "v")).rejects.toThrow(/EACCES/);
     expect(writeFailClosed).not.toHaveBeenCalled();
+  });
+
+  it("failing channel add does not reactivate previously disabled channel/plugin entries and cleans disabled provider shells", async () => {
+    // Case A: Pre-existing accounts.default with plugin & provider disabled — failed add of alerts must restore disabled state.
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify(
+        {
+          agents: { list: [{ id: "main", default: true }] },
+          channels: {
+            telegram: {
+              enabled: false,
+              defaultAccount: "default",
+              accounts: {
+                default: { botToken: "${TELEGRAM_BOT_TOKEN}", dmPolicy: "pairing" },
+              },
+            },
+          },
+          plugins: {
+            allow: ["memory-core"],
+            entries: { telegram: { enabled: false } },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    let envStore = [{ key: "TELEGRAM_BOT_TOKEN", value: "111:default" }];
+    const serviceDisabled = createAgentsService({
+      fs,
+      OPENCLAW_DIR: openclawDir,
+      readEnvFile: () => envStore.map((e) => ({ ...e })),
+      writeEnvFile: (next) => {
+        envStore = next.map(({ key, value }) => ({ key, value }));
+      },
+      reloadEnv: vi.fn(),
+      restartGateway: vi.fn(async () => {}),
+      clawCmd: vi.fn(async (cmd) => {
+        if (String(cmd).startsWith("agents bind")) {
+          return { ok: false, stdout: "", stderr: "bind failed" };
+        }
+        return { ok: true, stdout: "", stderr: "" };
+      }),
+    });
+    const errA = await serviceDisabled
+      .createChannelAccount({
+        provider: "telegram",
+        accountId: "alerts",
+        name: "Alerts",
+        agentId: "main",
+        token: "222:alerts",
+      })
+      .catch((caught) => caught);
+    expect(errA.rollback).toBe("restored");
+    const cfgA = readJson(configPath);
+    expect(cfgA.channels.telegram.enabled).toBe(false);
+    expect(cfgA.channels.telegram.accounts.alerts).toBeUndefined();
+    expect(cfgA.channels.telegram.accounts.default).toBeDefined();
+    expect(cfgA.plugins.entries.telegram.enabled).toBe(false);
+    expect(cfgA.plugins.allow).toEqual(["memory-core"]);
+
+    // Case B: Pre-existing disabled provider shell { enabled: false } — failed default add must strip top-level default fields and stay disabled.
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify(
+        {
+          agents: { list: [{ id: "main", default: true }] },
+          channels: { telegram: { enabled: false } },
+          plugins: { allow: ["memory-core"], entries: { telegram: { enabled: false } } },
+        },
+        null,
+        2,
+      ),
+    );
+    let envStoreB = [];
+    const serviceShell = createAgentsService({
+      fs,
+      OPENCLAW_DIR: openclawDir,
+      readEnvFile: () => envStoreB.map((e) => ({ ...e })),
+      writeEnvFile: (next) => {
+        envStoreB = next.map(({ key, value }) => ({ key, value }));
+      },
+      reloadEnv: vi.fn(),
+      restartGateway: vi.fn(async () => {}),
+      clawCmd: vi.fn(async (cmd) => {
+        if (String(cmd).startsWith("channels add")) {
+          const live = readJson(configPath);
+          live.channels.telegram.enabled = true;
+          live.channels.telegram.botToken = "${TELEGRAM_BOT_TOKEN}";
+          live.channels.telegram.name = "Telegram";
+          fs.writeFileSync(configPath, JSON.stringify(live, null, 2));
+          return { ok: false, stdout: "", stderr: "telegram add failed" };
+        }
+        return { ok: true, stdout: "", stderr: "" };
+      }),
+    });
+    const errB = await serviceShell
+      .createChannelAccount({
+        provider: "telegram",
+        accountId: "default",
+        name: "Telegram",
+        agentId: "main",
+        token: "111:new",
+      })
+      .catch((caught) => caught);
+    expect(errB.rollback).toBe("restored");
+    const cfgB = readJson(configPath);
+    expect(cfgB.channels.telegram).toEqual({ enabled: false });
+    expect(cfgB.plugins.entries.telegram.enabled).toBe(false);
+    expect(cfgB.plugins.allow).toEqual(["memory-core"]);
+  });
+
+  it("withEnvLock bounds mutationLock wait with 409 operation_in_progress and immediately releases gatewayLifecycleLock", async () => {
+    const mutationLock = createAsyncMutex();
+    const gatewayLifecycleLock = createGatewayLifecycleLock({ leaseMs: 30_000 });
+    const writeEnvFile = vi.fn();
+    const app = express();
+    app.use(express.json());
+    registerEnvRoutes({
+      app,
+      readEnvFile: () => [{ key: "OPENAI_API_KEY", value: "sk-old" }],
+      writeEnvFile,
+      reloadEnv: vi.fn(() => true),
+      kKnownVars: [{ key: "OPENAI_API_KEY", label: "OpenAI", group: "ai", hint: "" }],
+      kKnownKeys: new Set(["OPENAI_API_KEY"]),
+      syncChannelConfig: vi.fn(async () => {}),
+      isOnboarded: () => true,
+      restartRequiredState: { markRequired: vi.fn(), hasReason: () => false },
+      gatewayLifecycleLock,
+      mutationLock,
+      lifecycleLockWaitMs: 60,
+    });
+
+    const releaseMutation = await mutationLock.acquire();
+    try {
+      const res = await request(app)
+        .patch("/api/env")
+        .send({ key: "OPENAI_API_KEY", value: "sk-blocked" });
+      expect(res.status).toBe(409);
+      expect(res.body).toMatchObject({ ok: false, code: "operation_in_progress" });
+      expect(writeEnvFile).not.toHaveBeenCalled();
+      expect(gatewayLifecycleLock.getActiveOperation()).toBeNull();
+    } finally {
+      releaseMutation();
+    }
+  });
+
+  it("updateChannelAccount reverts rotated .env token when openclaw.json write fails", () => {
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify(
+        {
+          agents: { list: [{ id: "main", default: true }] },
+          channels: {
+            telegram: {
+              enabled: true,
+              accounts: { default: { name: "Bot", botToken: "${TELEGRAM_BOT_TOKEN}" } },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    let envStore = [
+      { key: "OPENAI_API_KEY", value: "sk-keep" },
+      { key: "TELEGRAM_BOT_TOKEN", value: "111:old" },
+    ];
+    const writeEnvFile = vi.fn((next) => {
+      envStore = next.map(({ key, value }) => ({ key, value }));
+      // Corrupt openclaw.json right after the token rotation write so updateOpenclawConfig throws.
+      if (writeEnvFile.mock.calls.length === 1) {
+        fs.writeFileSync(configPath, "{ corrupt");
+      }
+    });
+    const service = createAgentsService({
+      fs,
+      OPENCLAW_DIR: openclawDir,
+      readEnvFile: () => envStore.map((e) => ({ ...e })),
+      writeEnvFile,
+      reloadEnv: vi.fn(),
+      restartGateway: vi.fn(async () => {}),
+      clawCmd: vi.fn(async () => ({ ok: true, stdout: "", stderr: "" })),
+    });
+
+    expect(() =>
+      service.updateChannelAccount({
+        provider: "telegram",
+        accountId: "default",
+        name: "Renamed",
+        agentId: "main",
+        token: "111:rotated",
+      }),
+    ).toThrow(/Refusing to overwrite/);
+    expect(toEnvMap(envStore)).toEqual({
+      OPENAI_API_KEY: "sk-keep",
+      TELEGRAM_BOT_TOKEN: "111:old",
+    });
+  });
+
+  it("deleteChannelAccount preflights .env readability before irreversible removal and completes config cleanup on secondary .env error", async () => {
+    const baseCfg = {
+      agents: { list: [{ id: "main", default: true }] },
+      channels: {
+        telegram: {
+          enabled: true,
+          accounts: { default: { name: "Bot", botToken: "${TELEGRAM_BOT_TOKEN}" } },
+        },
+      },
+      plugins: { entries: { telegram: { enabled: true } } },
+      bindings: [{ agentId: "main", match: { channel: "telegram", accountId: "default" } }],
+    };
+
+    // 1. Unreadable .env BEFORE delete fails closed before calling channels remove CLI.
+    fs.writeFileSync(configPath, JSON.stringify(baseCfg, null, 2));
+    const clawCmdFailFast = vi.fn(async () => ({ ok: true, stdout: "", stderr: "" }));
+    const serviceFailFast = createAgentsService({
+      fs,
+      OPENCLAW_DIR: openclawDir,
+      readEnvFile: () => [],
+      readEnvFileStrict: () => {
+        throw Object.assign(new Error("EACCES: cannot read .env"), { code: "EACCES" });
+      },
+      writeEnvFile: vi.fn(),
+      reloadEnv: vi.fn(),
+      restartGateway: vi.fn(async () => {}),
+      clawCmd: clawCmdFailFast,
+    });
+    await expect(
+      serviceFailFast.deleteChannelAccount({ provider: "telegram", accountId: "default" }),
+    ).rejects.toThrow(/EACCES/);
+    expect(clawCmdFailFast).not.toHaveBeenCalled();
+    expect(readJson(configPath).channels.telegram.accounts.default).toBeDefined();
+
+    // 2. If .env becomes unreadable AFTER irreversible channels remove, config/plugin/pairing cleanup still runs and reports envCleanupFailed.
+    fs.writeFileSync(configPath, JSON.stringify(baseCfg, null, 2));
+    let strictCalls = 0;
+    const serviceMidFail = createAgentsService({
+      fs,
+      OPENCLAW_DIR: openclawDir,
+      readEnvFile: () => [],
+      readEnvFileStrict: () => {
+        strictCalls += 1;
+        if (strictCalls === 1) return [{ key: "TELEGRAM_BOT_TOKEN", value: "111:old" }];
+        throw Object.assign(new Error("EIO: disk error"), { code: "EIO" });
+      },
+      writeEnvFile: vi.fn(),
+      reloadEnv: vi.fn(),
+      restartGateway: vi.fn(async () => {}),
+      clawCmd: vi.fn(async () => ({ ok: true, stdout: "", stderr: "" })),
+    });
+    const deleteRes = await serviceMidFail.deleteChannelAccount({
+      provider: "telegram",
+      accountId: "default",
+    });
+    expect(deleteRes).toMatchObject({ ok: true, envCleanupFailed: true });
+    const afterDelete = readJson(configPath);
+    expect(afterDelete.channels.telegram).toBeUndefined();
+    expect(afterDelete.bindings).toEqual([]);
+    expect(afterDelete.plugins.entries.telegram.enabled).toBe(false);
   });
 
   it("updateEnvFile fails closed when .env is unreadable and never truncates the file", async () => {
