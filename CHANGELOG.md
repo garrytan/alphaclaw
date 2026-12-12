@@ -5,6 +5,15 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.393] - 2026-12-12
+
+Failed channel additions no longer overwrite concurrent Envars, Telegram group rules, or sibling channel changes on rollback, and concurrent channel, Envars, and Telegram group writes are now serialized without deadlocking.
+
+### Fixed
+- **Scoped channel-create rollback:** Rolling back a failed channel creation (Telegram, Discord, Slack, WhatsApp, or guided ClickClack) now undoes only the exact `.env` keys, `channels.<provider>.accounts.<id>` entry, plugin allowlist/enablement delta, and binding that the failed attempt wrote, inside locked `updateEnvFile` / `updateOpenclawConfig` mutations. Unrelated Envars saves, Telegram group policies, sibling accounts, and operator config keys written concurrently now survive intact.
+- **Fail-closed strict readers on channel and env write/rollback paths:** `updateEnvFile`, channel create/update/delete, `PUT /api/env`, and `setEnvKey` now read `.env` strictly (`readEnvFileStrict`) so unreadable `.env` files fail closed instead of rewriting empty arrays, and channel routes translate corrupt `openclaw.json` refusals into `503 config_unreadable` without overwriting raw bytes.
+- **Cross-endpoint mutation serialization without deadlock:** Channel account mutations, Envars writes (`PUT/PATCH /api/env` and secret-drop `setEnvKey`), and Telegram group policy / blocked-senders saves now share an abort-aware async mutation mutex (`gatewayLifecycleLock -> boxLock -> mutationLock -> single file lock`), releasing `mutationLock` before gateway restarts and locking `group-rules.json` read-modify-writes with `withFileLockSync`.
+
 ## [0.10.392] - 2026-12-11
 
 OpenAI's GPT-6.3 Astra model is now priced accurately across usage accounting and recognized in the Setup UI model picker and Codex OAuth allowlist when exposed by the live catalog.

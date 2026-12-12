@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  buildChannelDeleteEnvCleanupFailedMessage,
   buildChannelDeletePairingRowsFailedMessage,
   describeChannelDeleteOutcome,
   kChannelDeleteRestartFailedSentence,
@@ -74,12 +75,50 @@ describe("frontend/channel-delete-outcome", () => {
     expect(both.message).toContain(kChannelDeleteRestartFailedSentence);
   });
 
+  it("envCleanupFailed is an ERROR naming the reason and manual remedy, and composes with pairing and restart failures", () => {
+    const envOnly = describeChannelDeleteOutcome({
+      ok: true,
+      envCleanupFailed: true,
+      envCleanupError: "EIO: disk error",
+    });
+    expect(envOnly.level).toBe("error");
+    expect(envOnly.restartRequired).toBe(false);
+    expect(envOnly.message).toBe(
+      buildChannelDeleteEnvCleanupFailedMessage("EIO: disk error"),
+    );
+    expect(envOnly.message).toContain("EIO: disk error");
+    expect(envOnly.message).toContain("Remove the stale token from .env manually");
+    expect(
+      describeChannelDeleteOutcome({ ok: true, envCleanupFailed: true }).message,
+    ).toContain("(unknown error)");
+
+    const allThree = describeChannelDeleteOutcome({
+      ok: true,
+      pairingRowsCleanupFailed: true,
+      pairingRowsCleanupError: "sqlite busy",
+      envCleanupFailed: true,
+      envCleanupError: "EACCES",
+      gatewayRestartFailed: true,
+    });
+    expect(allThree.level).toBe("error");
+    expect(allThree.restartRequired).toBe(true);
+    expect(allThree.message).toContain("sqlite busy");
+    expect(allThree.message).toContain("EACCES");
+    expect(allThree.message).toContain(kChannelDeleteRestartFailedSentence);
+  });
+
   it("only literal `true` flags count — a truthy string or the pairing error alone never changes the verdict", () => {
     expect(
       describeChannelDeleteOutcome({ ok: true, pairingRowsCleanupFailed: "yes" }).level,
     ).toBe("success");
     expect(
       describeChannelDeleteOutcome({ ok: true, pairingRowsCleanupError: "stale" }).level,
+    ).toBe("success");
+    expect(
+      describeChannelDeleteOutcome({ ok: true, envCleanupFailed: "yes" }).level,
+    ).toBe("success");
+    expect(
+      describeChannelDeleteOutcome({ ok: true, envCleanupError: "stale" }).level,
     ).toBe("success");
   });
 });
