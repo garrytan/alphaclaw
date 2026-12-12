@@ -340,9 +340,118 @@ describe("onboarding strict .env fail-closed behavior", () => {
         expect(fs.readFileSync(harness.envFilePath).equals(beforeBytes)).toBe(true);
         expect(harness.reloadEnv).not.toHaveBeenCalled();
         expect(fs.existsSync(path.join(harness.constants.OPENCLAW_DIR, "openclaw.json"))).toBe(false);
+        expect(fs.existsSync(path.join(tempImportDir, "openclaw.json"))).toBe(true);
+
+        // Once .env is readable again, retrying the exact same import/apply request succeeds.
+        const retryRes = await request(harness.app).post("/api/onboard/import/apply").send({
+          tempDir: tempImportDir,
+          githubToken: "fixture-val",
+          githubRepo: "fixture/work",
+          approvedSecrets: [],
+          skipSecretExtraction: true,
+        });
+        expect(retryRes.status).toBe(200);
+        expect(retryRes.body.ok).toBe(true);
+        expect(harness.envMod.readEnvFileStrict()).toEqual([
+          { key: "UNRELATED_PREFERENCE", value: "fixture-keep" },
+          { key: "GITHUB_TOKEN", value: "fixture-val" },
+          { key: "GITHUB_WORKSPACE_REPO", value: "fixture/work" },
+        ]);
+        expect(harness.reloadEnv).toHaveBeenCalledTimes(1);
       } finally {
         fs.rmSync(tempImportDir, { recursive: true, force: true });
       }
+    }
+  });
+
+  it("refuses import/apply without env updates, importMode onboard, and throwing/non-array custom strict readers", async () => {
+    // 1. import/apply with no env updates still fails closed on unreadable .env without promoting or deleting tempDir.
+    const noEnvDir = fs.mkdtempSync(path.join(tmpDir, "import-noenv-"));
+    const noEnvHarness = createRealEnvHarness(noEnvDir);
+    fs.writeFileSync(noEnvHarness.envFilePath, "UNRELATED_PREFERENCE=fixture-keep\n", { mode: 0o600 });
+    const tempImportDir = fs.mkdtempSync(path.join(os.tmpdir(), "alphaclaw-import-noenv-"));
+    try {
+      fs.writeFileSync(path.join(tempImportDir, "openclaw.json"), JSON.stringify({ channels: {} }));
+      const realRead = fs.readFileSync.bind(fs);
+      const spy = vi.spyOn(fs, "readFileSync").mockImplementation((target, ...rest) => {
+        if (path.resolve(String(target)) === path.resolve(noEnvHarness.envFilePath)) {
+          throw Object.assign(new Error("EIO: read failed"), { code: "EIO" });
+        }
+        return realRead(target, ...rest);
+      });
+      const res = await request(noEnvHarness.app).post("/api/onboard/import/apply").send({
+        tempDir: tempImportDir,
+        approvedSecrets: [],
+        skipSecretExtraction: true,
+      });
+      spy.mockRestore();
+      expect(res.status).toBe(503);
+      expect(res.body).toMatchObject({ ok: false, code: "config_unreadable", sourceCode: "ENV_FILE_UNREADABLE" });
+      expect(fs.existsSync(path.join(noEnvHarness.constants.OPENCLAW_DIR, "openclaw.json"))).toBe(false);
+      expect(fs.existsSync(path.join(tempImportDir, "openclaw.json"))).toBe(true);
+    } finally {
+      fs.rmSync(tempImportDir, { recursive: true, force: true });
+    }
+
+    // 2. importMode onboard with existing openclaw.json fails closed before normalizeImportedConfig runs.
+    const importOnboardDir = fs.mkdtempSync(path.join(tmpDir, "import-onboard-"));
+    const importHarness = createRealEnvHarness(importOnboardDir);
+    fs.writeFileSync(importHarness.envFilePath, "UNRELATED_PREFERENCE=fixture-keep\n", { mode: 0o600 });
+    fs.mkdirSync(importHarness.constants.OPENCLAW_DIR, { recursive: true });
+    const openclawJsonPath = path.join(importHarness.constants.OPENCLAW_DIR, "openclaw.json");
+    const rawOpenclaw = JSON.stringify({ gateway: { auth: { token: "fixture-raw-token" } } });
+    fs.writeFileSync(openclawJsonPath, rawOpenclaw);
+    const realRead2 = fs.readFileSync.bind(fs);
+    const spy2 = vi.spyOn(fs, "readFileSync").mockImplementation((target, ...rest) => {
+      if (path.resolve(String(target)) === path.resolve(importHarness.envFilePath)) {
+        throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+      }
+      return realRead2(target, ...rest);
+    });
+    const importRes = await request(importHarness.app)
+      .post("/api/onboard")
+      .send({ ...makePayload(), importMode: true });
+    spy2.mockRestore();
+    expect(importRes.status).toBe(503);
+    expect(importRes.body).toMatchObject({ ok: false, code: "config_unreadable", sourceCode: "ENV_FILE_UNREADABLE" });
+    expect(fs.readFileSync(openclawJsonPath, "utf8")).toBe(rawOpenclaw);
+
+    // 3. Custom throwing or non-array readEnvFileStrict fails closed as ENV_FILE_UNREADABLE without writing.
+    const { registerOnboardingRoutes } = require("../../lib/server/routes/onboarding");
+    for (const reader of [
+      () => {
+        throw Object.assign(new Error("EIO: injected"), { code: "EIO" });
+      },
+      () => null,
+    ]) {
+      const writeSpy = vi.fn();
+      const reloadSpy = vi.fn();
+      const customApp = express();
+      customApp.use(express.json());
+      registerOnboardingRoutes({
+        app: customApp,
+        fs,
+        constants: importHarness.constants,
+        shellCmd: vi.fn(async () => ""),
+        execFileCmd: vi.fn(async () => ""),
+        gatewayEnv: () => ({}),
+        readEnvFile: () => [],
+        readEnvFileStrict: reader,
+        writeEnvFile: writeSpy,
+        reloadEnv: reloadSpy,
+        resolveGithubRepoUrl,
+        resolveModelProvider,
+        hasCodexOauthProfile: () => true,
+        authProfiles: {},
+        ensureGatewayProxyConfig: vi.fn(),
+        getBaseUrl: () => "http://localhost:3000",
+        runOnboardedBootSequence: vi.fn(),
+      });
+      const customRes = await request(customApp).post("/api/onboard").send(makePayload());
+      expect(customRes.status).toBe(503);
+      expect(customRes.body).toMatchObject({ ok: false, code: "config_unreadable", sourceCode: "ENV_FILE_UNREADABLE" });
+      expect(writeSpy).not.toHaveBeenCalled();
+      expect(reloadSpy).not.toHaveBeenCalled();
     }
   });
 
