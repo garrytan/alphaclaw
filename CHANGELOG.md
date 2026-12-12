@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.394] - 2026-12-12
+
+Onboarding now fails closed instead of overwriting existing `.env` settings when an existing `.env` file cannot be read.
+
+### Fixed
+- **Fail-closed strict `.env` updates during onboarding:** `POST /api/onboard` and `POST /api/onboard/import/apply` now read and update `.env` through strict, locked read-modify-write helpers (`readEnvFileStrict`, `updateEnvFile`, and the shared `mutationLock`). First-time absence (`ENOENT`) still starts from an empty baseline, while real read errors (`EIO`, `EACCES`, etc.) throw `EnvFileReadError` (`ENV_FILE_UNREADABLE`) and return `503 config_unreadable` without modifying `.env`, calling `reloadEnv()`, promoting imported files, or running downstream repository and CLI steps.
+
 ## [0.10.393] - 2026-12-12
 
 Failed channel additions no longer overwrite concurrent Envars, Telegram group rules, or sibling channel changes on rollback, and concurrent channel, Envars, and Telegram group writes are now serialized without deadlocking.

@@ -93,6 +93,24 @@ describe("utils/config-unreadable (fail-closed refusal vocabulary, PR 7)", () =>
     expect(body.hint).toContain("do not edit SQLite as JSON");
   });
 
+  it("describes .env read failures without instructing operators to edit JSON or leaking paths", () => {
+    const err = Object.assign(new Error("EIO: /fixture-root/.env read failed"), {
+      code: "ENV_FILE_UNREADABLE",
+      filePath: "/fixture-root/.env",
+    });
+    const body = configUnreadableEnvelope(err);
+    expect(body).toMatchObject({
+      ok: false,
+      code: "config_unreadable",
+      sourceCode: "ENV_FILE_UNREADABLE",
+      file: ".env",
+    });
+    expect(body.error).toContain("will not rewrite .env");
+    expect(body.error).not.toMatch(/JSON/i);
+    expect(body.hint).not.toMatch(/JSON/i);
+    expect(JSON.stringify(body)).not.toMatch(/fixture-root/);
+  });
+
   it("sendIfConfigUnreadable answers 503 by default, honors a caller status, and ignores other errors", () => {
     const err = Object.assign(new Error("x"), { code: "TOPIC_REGISTRY_UNREADABLE" });
     const res = makeRes();

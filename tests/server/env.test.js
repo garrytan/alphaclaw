@@ -528,4 +528,35 @@ describe("server/env", { retry: 0 }, () => {
     vi.advanceTimersByTime(1000);
     expect(process.env.OPENAI_API_KEY).toBeUndefined();
   });
+
+  it("readEnvFileStrict distinguishes ENOENT from EIO/EACCES and updateEnvFile preserves bytes on read failure", () => {
+    const env = loadEnvModule(tmpDir);
+    expect(env.readEnvFileStrict()).toEqual([]);
+
+    const envPath = path.join(tmpDir, ".env");
+    fs.writeFileSync(envPath, "UNRELATED_PREFERENCE=fixture-keep\n", { mode: 0o600 });
+    const beforeBytes = fs.readFileSync(envPath);
+    const realReadFileSync = fs.readFileSync.bind(fs);
+
+    for (const errCode of ["EIO", "EACCES"]) {
+      const readSpy = vi.spyOn(fs, "readFileSync").mockImplementation((target, ...rest) => {
+        if (path.resolve(String(target)) === path.resolve(envPath)) {
+          throw Object.assign(new Error(errCode + ": simulated read failure"), { code: errCode });
+        }
+        return realReadFileSync(target, ...rest);
+      });
+      let caught = null;
+      try {
+        env.updateEnvFile((vars) => [...vars, { key: "NEW_SETTING", value: "fixture-val" }]);
+      } catch (error) {
+        caught = error;
+      } finally {
+        readSpy.mockRestore();
+      }
+      expect(caught).toBeInstanceOf(env.EnvFileReadError);
+      expect(caught?.code).toBe("ENV_FILE_UNREADABLE");
+      expect(caught?.errnoCode).toBe(errCode);
+      expect(fs.readFileSync(envPath).equals(beforeBytes)).toBe(true);
+    }
+  });
 });
