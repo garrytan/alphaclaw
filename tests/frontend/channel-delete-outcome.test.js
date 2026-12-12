@@ -107,7 +107,7 @@ describe("frontend/channel-delete-outcome", () => {
     expect(allThree.message).toContain(kChannelDeleteRestartFailedSentence);
   });
 
-  it("only literal `true` flags count — a truthy string or error strings alone never change the verdict", () => {
+  it("only literal `true` flags count — a truthy string or the pairing error alone never changes the verdict", () => {
     expect(
       describeChannelDeleteOutcome({ ok: true, pairingRowsCleanupFailed: "yes" }).level,
     ).toBe("success");
