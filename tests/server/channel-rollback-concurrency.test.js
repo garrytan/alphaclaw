@@ -1413,7 +1413,7 @@ describe("channel-create scoped rollback and concurrent mutation safety (GST-607
     expect(failRes.body.ok).toBe(false);
     expect(failWriteEnv).not.toHaveBeenCalled();
 
-    let liveEnv = [{ key: "OPENAI_API_KEY", value: "sk-old" }];
+    let liveEnv = [{ key: "OPENAI_API_KEY", value: "old-val" }];
     let firstStrictRead = true;
     const okApp = express();
     okApp.use(express.json());
@@ -1425,7 +1425,7 @@ describe("channel-create scoped rollback and concurrent mutation safety (GST-607
         if (firstStrictRead) {
           firstStrictRead = false;
           // Simulate a concurrent channel creation adding TELEGRAM_BOT_TOKEN between pre-check and write.
-          liveEnv = [...liveEnv, { key: "TELEGRAM_BOT_TOKEN", value: "999:concurrent" }];
+          liveEnv = [...liveEnv, { key: "TELEGRAM_BOT_TOKEN", value: "999:bot" }];
         }
         return snapshot;
       },
@@ -1441,11 +1441,11 @@ describe("channel-create scoped rollback and concurrent mutation safety (GST-607
     });
     const okRes = await request(okApp)
       .put("/api/env")
-      .send({ vars: [{ key: "OPENAI_API_KEY", value: "sk-updated" }] });
+      .send({ vars: [{ key: "OPENAI_API_KEY", value: "new-val" }] });
     expect(okRes.status).toBe(200);
     expect(Object.fromEntries(liveEnv.map((e) => [e.key, e.value]))).toEqual({
-      OPENAI_API_KEY: "sk-updated",
-      TELEGRAM_BOT_TOKEN: "999:concurrent",
+      OPENAI_API_KEY: "new-val",
+      TELEGRAM_BOT_TOKEN: "999:bot",
     });
   });
 
