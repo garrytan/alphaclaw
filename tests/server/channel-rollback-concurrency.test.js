@@ -1171,7 +1171,11 @@ describe("channel-create scoped rollback and concurrent mutation safety (GST-607
         .patch("/api/env")
         .send({ key: "OPENAI_API_KEY", value: "sk-blocked" });
       expect(res.status).toBe(409);
-      expect(res.body).toMatchObject({ ok: false, code: "operation_in_progress" });
+      expect(res.body).toMatchObject({
+        ok: false,
+        code: "operation_in_progress",
+        activeOperation: null,
+      });
       expect(writeEnvFile).not.toHaveBeenCalled();
       expect(gatewayLifecycleLock.getActiveOperation()).toBeNull();
     } finally {
@@ -1266,7 +1270,7 @@ describe("channel-create scoped rollback and concurrent mutation safety (GST-607
     expect(clawCmdFailFast).not.toHaveBeenCalled();
     expect(readJson(configPath).channels.telegram.accounts.default).toBeDefined();
 
-    // 2. If .env becomes unreadable AFTER irreversible channels remove, config/plugin/pairing cleanup still runs and reports envCleanupFailed.
+    // 2. If .env becomes unreadable AFTER irreversible channels remove, config/plugin/pairing cleanup still runs and then throws so the UI never displays a clean success toast.
     fs.writeFileSync(configPath, JSON.stringify(baseCfg, null, 2));
     let strictCalls = 0;
     const serviceMidFail = createAgentsService({
@@ -1283,15 +1287,124 @@ describe("channel-create scoped rollback and concurrent mutation safety (GST-607
       restartGateway: vi.fn(async () => {}),
       clawCmd: vi.fn(async () => ({ ok: true, stdout: "", stderr: "" })),
     });
-    const deleteRes = await serviceMidFail.deleteChannelAccount({
-      provider: "telegram",
-      accountId: "default",
-    });
-    expect(deleteRes).toMatchObject({ ok: true, envCleanupFailed: true });
+    await expect(
+      serviceMidFail.deleteChannelAccount({
+        provider: "telegram",
+        accountId: "default",
+      }),
+    ).rejects.toThrow(/removing its .env token failed.*EIO/);
     const afterDelete = readJson(configPath);
     expect(afterDelete.channels.telegram).toBeUndefined();
     expect(afterDelete.bindings).toEqual([]);
     expect(afterDelete.plugins.entries.telegram.enabled).toBe(false);
+  });
+
+  it("secret-drop applier aborts before writing OpenClaw secret store when setEnvKey hits mutation_lock_timeout", async () => {
+    const { createSecretDropApplier } = require("../../lib/server/secret-drop/apply");
+    const mutationLock = createAsyncMutex();
+    const envRoutes = registerEnvRoutes({
+      app: express(),
+      readEnvFile: () => [],
+      writeEnvFile: vi.fn(),
+      reloadEnv: vi.fn(() => true),
+      kKnownVars: [],
+      kKnownKeys: new Set(),
+      syncChannelConfig: vi.fn(async () => {}),
+      isOnboarded: () => true,
+      restartRequiredState: { markRequired: vi.fn(), hasReason: () => false },
+      mutationLock,
+      lifecycleLockWaitMs: 30,
+    });
+
+    const openclawCalls = [];
+    const applier = createSecretDropApplier({
+      setEnvKey: (req, key, value) => envRoutes.setEnvKey(req, key, value),
+      readEnvFile: () => [],
+      readOpenclawConfig: () => ({}),
+      resolveEnvKeyReach: () => "gateway_env",
+      gatewayEnv: () => ({}),
+      execFileCmd: vi.fn(async (_cmd, args) => {
+        openclawCalls.push(args);
+        if (args.includes("list")) return "[]";
+        return JSON.stringify({ ok: true });
+      }),
+    });
+
+    const release = await mutationLock.acquire();
+    try {
+      const result = await applier.apply({
+        req: { query: {} },
+        name: "TEST_SECRET_KEY",
+        rawValue: "secret-val",
+      });
+      expect(result).toMatchObject({
+        status: "failed",
+        code: "mutation_lock_timeout",
+        stores: { env: false, store: false },
+      });
+      // Dry-run ran before lock; actual store set (without --dry-run) must NOT run.
+      const realStoreWrites = openclawCalls.filter(
+        (args) => args.includes("set") && !args.includes("--dry-run"),
+      );
+      expect(realStoreWrites).toEqual([]);
+    } finally {
+      release();
+    }
+  });
+
+  it("rollbackChannelCreate preserves concurrent non-account provider settings while still reverting plugin allowlist and stripping orphaned default credentials", async () => {
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify(
+        {
+          agents: { list: [{ id: "main", default: true }] },
+          plugins: { allow: ["memory-core"] },
+        },
+        null,
+        2,
+      ),
+    );
+    let envStore = [];
+    const service = createAgentsService({
+      fs,
+      OPENCLAW_DIR: openclawDir,
+      readEnvFile: () => envStore.map((e) => ({ ...e })),
+      writeEnvFile: (next) => {
+        envStore = next.map(({ key, value }) => ({ key, value }));
+      },
+      reloadEnv: vi.fn(),
+      restartGateway: vi.fn(async () => {}),
+      clawCmd: vi.fn(async (cmd) => {
+        if (String(cmd).startsWith("channels add")) {
+          const live = readJson(configPath);
+          // Concurrent non-account setting (groups) + failed default botToken:
+          live.channels = {
+            telegram: {
+              enabled: true,
+              botToken: "${TELEGRAM_BOT_TOKEN}",
+              groups: { "-100999": { enabled: false } },
+            },
+          };
+          fs.writeFileSync(configPath, JSON.stringify(live, null, 2));
+          return { ok: false, stdout: "", stderr: "add failed" };
+        }
+        return { ok: true, stdout: "", stderr: "" };
+      }),
+    });
+
+    await expect(
+      service.createChannelAccount({
+        provider: "telegram",
+        accountId: "default",
+        name: "Telegram",
+        agentId: "main",
+        token: "111:abc",
+      }),
+    ).rejects.toThrow("add failed");
+
+    const cfg = readJson(configPath);
+    expect(cfg.channels.telegram).toEqual({ groups: { "-100999": { enabled: false } } });
+    expect(cfg.plugins).toEqual({ allow: ["memory-core"] });
   });
 
   it("updateEnvFile fails closed when .env is unreadable and never truncates the file", async () => {
