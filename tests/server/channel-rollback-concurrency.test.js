@@ -1270,7 +1270,7 @@ describe("channel-create scoped rollback and concurrent mutation safety (GST-607
     expect(clawCmdFailFast).not.toHaveBeenCalled();
     expect(readJson(configPath).channels.telegram.accounts.default).toBeDefined();
 
-    // 2. If .env becomes unreadable AFTER irreversible channels remove, config/plugin/pairing cleanup still runs and then throws so the UI never displays a clean success toast.
+    // 2. If .env becomes unreadable AFTER irreversible channels remove, config/plugin/pairing cleanup still runs and delete returns ok: true with additive envCleanupFailed/envCleanupError flags so the UI refreshes the account list and renders an error toast without dropping restart or pairing flags.
     fs.writeFileSync(configPath, JSON.stringify(baseCfg, null, 2));
     let strictCalls = 0;
     const serviceMidFail = createAgentsService({
@@ -1287,12 +1287,15 @@ describe("channel-create scoped rollback and concurrent mutation safety (GST-607
       restartGateway: vi.fn(async () => {}),
       clawCmd: vi.fn(async () => ({ ok: true, stdout: "", stderr: "" })),
     });
-    await expect(
-      serviceMidFail.deleteChannelAccount({
-        provider: "telegram",
-        accountId: "default",
-      }),
-    ).rejects.toThrow(/removing its .env token failed.*EIO/);
+    const midFailResult = await serviceMidFail.deleteChannelAccount({
+      provider: "telegram",
+      accountId: "default",
+    });
+    expect(midFailResult).toMatchObject({
+      ok: true,
+      envCleanupFailed: true,
+      envCleanupError: expect.stringContaining("EIO"),
+    });
     const afterDelete = readJson(configPath);
     expect(afterDelete.channels.telegram).toBeUndefined();
     expect(afterDelete.bindings).toEqual([]);
@@ -1350,6 +1353,100 @@ describe("channel-create scoped rollback and concurrent mutation safety (GST-607
     } finally {
       release();
     }
+
+    // box_locked (from box-lock.js) and ELOCKTIMEOUT (from .env.lock) must also abort before writing the secret store.
+    for (const code of ["box_locked", "ELOCKTIMEOUT"]) {
+      const storeCalls = [];
+      const lockApplier = createSecretDropApplier({
+        setEnvKey: async () => {
+          throw Object.assign(new Error(`busy (${code})`), { code });
+        },
+        readEnvFile: () => [],
+        readOpenclawConfig: () => ({}),
+        resolveEnvKeyReach: () => "gateway_env",
+        gatewayEnv: () => ({}),
+        execFileCmd: vi.fn(async (_cmd, args) => {
+          storeCalls.push(args);
+          if (args.includes("list")) return "[]";
+          return JSON.stringify({ ok: true });
+        }),
+      });
+      const lockResult = await lockApplier.apply({
+        req: { query: {} },
+        name: "TEST_SECRET_KEY",
+        rawValue: "secret-val",
+      });
+      expect(lockResult).toMatchObject({
+        status: "failed",
+        code,
+        stores: { env: false, store: false },
+      });
+      const writes = storeCalls.filter(
+        (args) => args.includes("set") && !args.includes("--dry-run"),
+      );
+      expect(writes).toEqual([]);
+    }
+  });
+
+  it("PUT /api/env fails closed on unreadable .env and preserves concurrently added managed channel tokens", async () => {
+    const failApp = express();
+    failApp.use(express.json());
+    const failWriteEnv = vi.fn();
+    registerEnvRoutes({
+      app: failApp,
+      readEnvFile: () => [],
+      readEnvFileStrict: () => {
+        throw Object.assign(new Error("EACCES: cannot read .env"), { code: "EACCES" });
+      },
+      writeEnvFile: failWriteEnv,
+      reloadEnv: vi.fn(() => true),
+      kKnownVars: [],
+      kKnownKeys: new Set(),
+      syncChannelConfig: vi.fn(async () => {}),
+      isOnboarded: () => true,
+      restartRequiredState: { markRequired: vi.fn(), hasReason: () => false },
+    });
+    const failRes = await request(failApp)
+      .put("/api/env")
+      .send({ vars: [{ key: "OPENAI_API_KEY", value: "sk-new" }] });
+    expect(failRes.status).toBe(500);
+    expect(failRes.body.ok).toBe(false);
+    expect(failWriteEnv).not.toHaveBeenCalled();
+
+    let liveEnv = [{ key: "OPENAI_API_KEY", value: "sk-old" }];
+    let firstStrictRead = true;
+    const okApp = express();
+    okApp.use(express.json());
+    registerEnvRoutes({
+      app: okApp,
+      readEnvFile: () => liveEnv.map((e) => ({ ...e })),
+      readEnvFileStrict: () => {
+        const snapshot = liveEnv.map((e) => ({ ...e }));
+        if (firstStrictRead) {
+          firstStrictRead = false;
+          // Simulate a concurrent channel creation adding TELEGRAM_BOT_TOKEN between pre-check and write.
+          liveEnv = [...liveEnv, { key: "TELEGRAM_BOT_TOKEN", value: "999:concurrent" }];
+        }
+        return snapshot;
+      },
+      writeEnvFile: (next) => {
+        liveEnv = next.map(({ key, value }) => ({ key, value }));
+      },
+      reloadEnv: vi.fn(() => true),
+      kKnownVars: [],
+      kKnownKeys: new Set(),
+      syncChannelConfig: vi.fn(async () => {}),
+      isOnboarded: () => true,
+      restartRequiredState: { markRequired: vi.fn(), hasReason: () => false },
+    });
+    const okRes = await request(okApp)
+      .put("/api/env")
+      .send({ vars: [{ key: "OPENAI_API_KEY", value: "sk-updated" }] });
+    expect(okRes.status).toBe(200);
+    expect(Object.fromEntries(liveEnv.map((e) => [e.key, e.value]))).toEqual({
+      OPENAI_API_KEY: "sk-updated",
+      TELEGRAM_BOT_TOKEN: "999:concurrent",
+    });
   });
 
   it("rollbackChannelCreate preserves concurrent non-account provider settings while still reverting plugin allowlist and stripping orphaned default credentials", async () => {
