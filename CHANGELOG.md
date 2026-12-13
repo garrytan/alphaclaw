@@ -12,6 +12,14 @@ Stopping an exited Claude Code rescue session and starting a replacement while d
 ### Fixed
 - **Serialize stale rescue worker reap against replacement tmux sessions (GST-6781):** Background tmux cleanup in `lib/server/claude-code-local/index.js` (`watchForUrl` exit/auth-gate/untrusted-workspace watchers and `checkSessionLiveness`) now captures the death screen outside the lifecycle lock, acquires the shared `runExclusive("reap")` start/stop lock before killing by shared session name, and re-verifies object-bound session identity, active/non-disposed state, and live tmux pane PID (`session === expectedSession && session.generation === gen` and matching `panePid`) immediately after the capture await and right before `tmux.killSession` (preserving any cross-process replacement session and its `state.json`). Normal redacted death-screen capture, agent-redacted status views, and stop/restart flows remain unchanged.
 
+## [0.10.397] - 2026-12-13
+
+First-run setup now serializes overlapping onboarding and import-promotion requests so double-clicks or multiple open tabs cannot run setup twice or overwrite each other's model selection.
+
+### Fixed
+- **In-process onboarding admission lock:** `POST /api/onboard` and `POST /api/onboard/import/apply` now acquire a synchronous in-process admission lock before touching shared `onboardingProgress`, `.env`, workspace files, or OpenClaw commands, releasing it strictly in `finally`. Overlapping setup or import-apply submissions receive `409` (`onboarding_in_progress`: `"Setup is already in progress"`) without clobbering active progress or running `openclaw onboard`, model selection, initial `git-sync`, or gateway boot a second time; sequential requests after completion still return `"Already onboarded"`, and retries immediately after a failed attempt succeed cleanly.
+- **Initial git-push failure test coverage:** Updated the onboarding initial-push failure test to reject the real `execFileCmd` `alphaclaw git-sync` call instead of the unused `shellCmd` stub and assert that the error-handling branch runs while setup still completes.
+
 ## [0.10.396] - 2026-12-13
 
 Gateway restarts requested via API, agent-admin CLI, relay owner threads, or automated channel mutations now default to queueing until OpenClaw finishes active work and chat has been quiet, coalesce duplicate requests, honor a spawn-verified unchanged-config cooldown, and record honest 4-part caller/executor attribution.
