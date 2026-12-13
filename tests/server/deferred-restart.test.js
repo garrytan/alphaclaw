@@ -2529,17 +2529,53 @@ describe("state-matrix & review regression coverage (Pass 1 fixes)", () => {
     const stAsk = await request(appAsk).get("/api/restart-status");
     expect(stAsk.body.deferredRestart?.lastCheck?.blockedBy).toEqual(["graceful_ask_unavailable"]);
 
-    // 6. clearRestartRequiredFlag leaves flag intact on lock timeout instead of unlinking unlocked
+    // 6. Failed or interrupted timed (mode:"at") restarts settle terminally without stranding schedule_conflict,
+    // and running (committed) timed restarts let covered idle joins attach cleanly.
+    const dirAtFail = trackTemp("timed-fail-terminal-");
+    const storeAtFail = createRestartIntentStore({ intentFilePath: path.join(dirAtFail, kRestartIntentFileName), now: () => nowAt, getBootId: () => "boot-at-1" });
+    const sch1 = storeAtFail.scheduleTimedIntent({ at: nowAt + 5000, reasonRevision: 1, requestedBy: { principal: "session_owner", source: "api" } });
+    expect(sch1.ok).toBe(true);
+    const comm1 = storeAtFail.commitActiveIntent({ expectedQueueId: sch1.intent.queueId, operationId: "op-at-1", committedReasonRevision: 1, executedBy: { principal: "scheduler", source: "scheduler:scheduled_restart", trigger: "scheduled" } });
+    expect(comm1.ok).toBe(true);
+    const joinRunningAt = storeAtFail.admitIdleIntent({ quietMs: 600_000, reasonRevision: 1, requestedBy: { principal: "agent", source: "api" } });
+    expect(joinRunningAt.ok).toBe(true);
+    expect(joinRunningAt.attached).toBe(true);
+    const failAt = storeAtFail.settleCommittedFailure({ operationId: "op-at-1", code: "ready_timeout", message: "timed out" });
+    expect(failAt.settled).toBe(true);
+    expect(failAt.suspended).toBe(false);
+    expect(storeAtFail.getActiveIntent()).toBeNull();
+    expect(storeAtFail.lookupByQueueId({ queueId: sch1.intent.queueId, isAdmin: true })?.receipt?.status).toBe("failed");
+    const afterAtFail = storeAtFail.admitIdleIntent({ quietMs: 600_000, reasonRevision: 2, requestedBy: { principal: "agent", source: "api" } });
+    expect(afterAtFail.ok).toBe(true);
+    // Interrupted committed mode:"at" on AlphaClaw reboot also settles terminally
+    const sch2 = storeAtFail.scheduleTimedIntent({ at: nowAt + 5000, reasonRevision: 2, requestedBy: { principal: "session_owner", source: "api" } });
+    storeAtFail.commitActiveIntent({ expectedQueueId: sch2.intent.queueId, operationId: "op-at-2", committedReasonRevision: 2, executedBy: { principal: "scheduler", source: "scheduler:scheduled_restart", trigger: "scheduled" } });
+    const storeAtReboot = createRestartIntentStore({ intentFilePath: path.join(dirAtFail, kRestartIntentFileName), now: () => nowAt + 10_000, getBootId: () => "boot-at-2" });
+    storeAtReboot.reconcileOnBoot({ lastRestartRecord: null, lastOperationRecord: null });
+    expect(storeAtReboot.getActiveIntent()).toBeNull();
+    expect(storeAtReboot.lookupByQueueId({ queueId: sch2.intent.queueId, isAdmin: true })?.receipt?.status).toBe("interrupted");
+
+    // 7. clearRestartRequiredFlag leaves flag intact under real lock contention (fresh .lock file)
     const flagDir = trackTemp("flag-lock-");
     const flagPath = path.join(flagDir, "flag.json");
     const { writeRestartRequiredFlag, clearRestartRequiredFlag, readRestartRequiredFlag } = require("../../lib/server/restart-required-flag");
     writeRestartRequiredFlag({ flagPath, reason: "env_vars_changed", source: "test" });
-    const lockedFs = {
+    const lockFile = `${flagPath}.lock`;
+    fs.writeFileSync(lockFile, String(process.pid));
+    const fastLockFs = {
       ...fs,
-      mkdirSync: () => { const e = new Error("busy"); e.code = "EEXIST"; throw e; },
-      statSync: () => ({ mtimeMs: Date.now() }),
+      openSync: (p, flags, mode) => {
+        if (String(p) === lockFile) {
+          const e = new Error("lock busy");
+          e.code = "EEXIST";
+          throw e;
+        }
+        return fs.openSync(p, flags, mode);
+      },
+      statSync: (p) => (String(p) === lockFile ? { mtimeMs: Date.now() + 60_000 } : fs.statSync(p)),
     };
-    expect(clearRestartRequiredFlag({ fsModule: lockedFs, flagPath })).toBe(false);
+    expect(clearRestartRequiredFlag({ fsModule: fastLockFs, flagPath })).toBe(false);
     expect(readRestartRequiredFlag({ flagPath })?.reason).toBe("env_vars_changed");
+    try { fs.unlinkSync(lockFile); } catch {}
   });
 });
