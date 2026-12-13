@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.398] - 2026-12-13
+
+Deferred idle gateway restarts no longer stall forever when recurring cron updates or cross-session deliveries post into a human Telegram topic faster than the quiet window.
+
+### Fixed
+- **Idle restart quiet checks ignore background-only topic updates:** When OpenClaw mirrors a cron completion or cross-session delivery into a human topic, it advances that topic's activity timestamp even though no person spoke. AlphaClaw now inspects the recent transcript of any topic inside the quiet window and discounts the bump only when the transcript reaches before the quiet window and every recent entry is a verified OpenClaw background artifact matching the topic's timestamp. Foreground replies, delayed human turns, silent commands, short post-reset transcripts, truncated tails, future timestamps, and read errors all stay blocking so active human conversations are never interrupted.
+
 ## [0.10.397] - 2026-12-13
 
 First-run setup now serializes overlapping onboarding and import-promotion requests so double-clicks or multiple open tabs cannot run setup twice or overwrite each other's model selection.

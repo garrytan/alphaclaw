@@ -28,6 +28,9 @@ const { describeExecutingBuild } = require("../../lib/server/openclaw-build");
 const { withOpenclawStartupEnv } = require("../../lib/server/openclaw-runtime-env");
 const {
   computeSessionActivityTimestamp,
+  extractTranscriptMessageTimestampMs,
+  isOpenClawBackgroundArtifactMessage,
+  kTranscriptTailLimit,
   readDeferredRestartProbe,
 } = require("../../lib/server/gateway-activity");
 const { callGateway } = require("../../lib/server/gateway-call");
@@ -264,7 +267,19 @@ describeLive("live: deferred idle-restart preflight & sessions.list RPC contract
         }
         expect(keys.indexOf(kNewActive), JSON.stringify({ keys, tsList })).toBeLessThan(keys.indexOf(kOldPinned));
 
-        // readDeferredRestartProbe with full 600_000ms quiet window now blocks on recent_human_activity!
+        // Live proof of OpenClaw 2026.12.4 sessions.get transcript-tail contract:
+        // 1. Newly created session has an empty transcript ({ messages: [] }), so
+        //    readDeferredRestartProbe fails closed and blocks with recent_human_activity.
+        const emptyTail = await callGateway(
+          clawCmd,
+          "sessions.get",
+          { key: kNewActive, limit: kTranscriptTailLimit },
+          { timeoutMs: 15_000 },
+        );
+        expect(emptyTail.ok, JSON.stringify(emptyTail)).toBe(true);
+        expect(Array.isArray(emptyTail.body?.messages), JSON.stringify(emptyTail.body)).toBe(true);
+        expect(emptyTail.body.messages).toEqual([]);
+
         const busyProbe = await readDeferredRestartProbe(
           {
             clawCmd,
@@ -279,6 +294,98 @@ describeLive("live: deferred idle-restart preflight & sessions.list RPC contract
         expect(busyProbe.blockedBy, JSON.stringify(busyProbe)).toContain("recent_human_activity");
         expect(busyProbe.lastHumanInteractionAt).toBeGreaterThan(0);
         expect(busyProbe.quietRemainingMs).toBeGreaterThan(0);
+
+        // 2. Inject a real gateway assistant message and confirm sessions.get returns
+        //    { messages: [...] } preserving role, provider, model, numeric ms timestamp,
+        //    and __openclaw.seq, and that gateway-injected is NOT misclassified as a
+        //    background-result/delivery-mirror artifact.
+        const injected = await callGateway(
+          clawCmd,
+          "chat.inject",
+          { sessionKey: kNewActive, message: "live transcript contract verification" },
+          { timeoutMs: 15_000 },
+        );
+        expect(injected.ok, JSON.stringify(injected)).toBe(true);
+
+        const populatedTail = await callGateway(
+          clawCmd,
+          "sessions.get",
+          { key: kNewActive, limit: kTranscriptTailLimit },
+          { timeoutMs: 15_000 },
+        );
+        expect(populatedTail.ok, JSON.stringify(populatedTail)).toBe(true);
+        expect(Array.isArray(populatedTail.body?.messages), JSON.stringify(populatedTail.body)).toBe(true);
+        expect(populatedTail.body.messages.length).toBeGreaterThanOrEqual(1);
+        const liveMsg = populatedTail.body.messages[populatedTail.body.messages.length - 1];
+        expect(liveMsg.role).toBe("assistant");
+        expect(liveMsg.provider).toBe("openclaw");
+        expect(liveMsg.model).toBe("gateway-injected");
+        expect(typeof liveMsg.timestamp).toBe("number");
+        const expectedLiveTs = Math.max(
+          liveMsg.timestamp,
+          Number(liveMsg.__openclaw?.recordTimestampMs) || 0,
+        );
+        expect(extractTranscriptMessageTimestampMs(liveMsg)).toBe(expectedLiveTs);
+        expect(liveMsg.__openclaw?.seq).toBe(1);
+        expect(isOpenClawBackgroundArtifactMessage(liveMsg)).toBe(false);
+
+        const postInjectProbe = await readDeferredRestartProbe(
+          {
+            clawCmd,
+            isGatewayRunning: async () => true,
+            isOnboarded: () => true,
+            getChatActivityCounts: () => ({ live: 0 }),
+          },
+          { quietMs: 600_000, timeoutMs: 30_000 },
+        );
+        expect(postInjectProbe.available, JSON.stringify(postInjectProbe)).toBe(true);
+        expect(postInjectProbe.quiet, JSON.stringify(postInjectProbe)).toBe(false);
+        expect(postInjectProbe.blockedBy, JSON.stringify(postInjectProbe)).toContain("recent_human_activity");
+
+        // 3. Reset the same session key and inject a fresh post-reset message; confirm
+        //    readDeferredRestartProbe stays fail-closed (never discounts a post-reset short tail).
+        const resetRes = await callGateway(
+          clawCmd,
+          "sessions.reset",
+          { key: kNewActive, reason: "reset" },
+          { timeoutMs: 15_000 },
+        );
+        expect(resetRes.ok, JSON.stringify(resetRes)).toBe(true);
+
+        const postResetInject = await callGateway(
+          clawCmd,
+          "chat.inject",
+          { sessionKey: kNewActive, message: "post-reset contract check" },
+          { timeoutMs: 15_000 },
+        );
+        expect(postResetInject.ok, JSON.stringify(postResetInject)).toBe(true);
+
+        const postResetTail = await callGateway(
+          clawCmd,
+          "sessions.get",
+          { key: kNewActive, limit: kTranscriptTailLimit },
+          { timeoutMs: 15_000 },
+        );
+        expect(postResetTail.ok, JSON.stringify(postResetTail)).toBe(true);
+        expect(Array.isArray(postResetTail.body?.messages)).toBe(true);
+        expect(postResetTail.body.messages.length).toBeGreaterThanOrEqual(1);
+        expect(postResetTail.body.messages.length).toBeLessThanOrEqual(2);
+        expect(postResetTail.body.messages[0]?.__openclaw?.seq).toBe(1);
+        expect(JSON.stringify(postResetTail.body.messages)).toContain("post-reset contract check");
+        expect(JSON.stringify(postResetTail.body.messages)).not.toContain("live transcript contract verification");
+
+        const postResetProbe = await readDeferredRestartProbe(
+          {
+            clawCmd,
+            isGatewayRunning: async () => true,
+            isOnboarded: () => true,
+            getChatActivityCounts: () => ({ live: 0 }),
+          },
+          { quietMs: 600_000, timeoutMs: 30_000 },
+        );
+        expect(postResetProbe.available, JSON.stringify(postResetProbe)).toBe(true);
+        expect(postResetProbe.quiet, JSON.stringify(postResetProbe)).toBe(false);
+        expect(postResetProbe.blockedBy, JSON.stringify(postResetProbe)).toContain("recent_human_activity");
       } finally {
         if (!child.killed) {
           try {
