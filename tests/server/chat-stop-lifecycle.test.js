@@ -570,7 +570,10 @@ describe("server/chat stop lifecycle", () => {
     await browser.waitFor((m) => m.type === "pong" && m.ts === 1, "post-list pong");
 
     expect(harness.requests.filter((f) => f.method === "chat.send")).toHaveLength(0);
-    expect(abortRequests(harness)).toHaveLength(0);
+    // Session-wide stop still forwards chat.abort in case an untracked/foreign
+    // run is active on the gateway, while emitting only ONE terminal to the sender.
+    await waitUntil(() => abortRequests(harness).length === 1, "untracked-run fallback abort");
+    expect(abortRequests(harness)[0].params).toEqual({ sessionKey: "agent:main:main" });
     expect(
       browser.messages.filter(
         (m) => m.type === "ack" || m.type === "started",
@@ -655,6 +658,7 @@ describe("server/chat stop lifecycle", () => {
       let heldList = null;
       harness.onRequest = (frame) => {
         if (frame.method === "sessions.list") heldList = frame;
+        if (frame.method === "chat.abort") harness.respond(frame.id, {});
       };
       const service = kit.createService(harness, {
         chatRunsStore: store,
@@ -743,12 +747,14 @@ describe("server/chat stop lifecycle", () => {
       ).toMatchObject({ status: "running", runId: "run-keep" });
     }
 
-    // (d) Cross-tab stop settles sender with send-failed and stopping tab with done, and unproven retry:true stays unknown_outcome.
+    // (d) Cross-tab stop settles sender with send-failed and stopping tab with done (after abort),
+    //     and unproven retry:true fails immediately as unknown_outcome without waiting on policy or suppressing stop abort.
     {
       const harness = await kit.startGatewayHarness();
       let heldList = null;
       harness.onRequest = (frame) => {
         if (frame.method === "sessions.list") heldList = frame;
+        if (frame.method === "chat.abort") harness.respond(frame.id, {});
       };
       const service = kit.createService(harness, {
         chatRunsStore: store,
@@ -784,29 +790,45 @@ describe("server/chat stop lifecycle", () => {
         reason: "stopped",
         stopped: true,
       });
+      expect(abortRequests(harness).map((f) => f.params)).toContainEqual({
+        sessionKey: "s-cross-tab",
+      });
 
-      // Unproven retry:true stopped during cold sessions.list must NOT claim notSubmitted:true.
+      // Unproven retry:true on a read-only session during cold sessions.list must fail immediately
+      // with unknown_outcome (notSubmitted:false), never read_only_session(notSubmitted:true),
+      // and a subsequent stop must still abort the session.
+      const roSession = "agent:main:relay-capy-ro";
       senderTab.send({
         type: "message",
         clientMsgId: "cm-retry-missing",
-        sessionKey: "st-retry",
+        sessionKey: roSession,
         content: "ambiguous retry",
         retry: true,
       });
-      senderTab.send({ type: "stop", sessionKey: "st-retry" });
-      const retryStopped = await senderTab.waitFor(
+      const retryFailed = await senderTab.waitFor(
         (m) => m.type === "send-failed" && m.clientMsgId === "cm-retry-missing",
-        "retry stop stays unknown_outcome",
+        "unproven retry fails immediately",
       );
-      expect(retryStopped).toMatchObject({
+      expect(retryFailed).toMatchObject({
         code: "unknown_outcome",
         retryable: false,
         notSubmitted: false,
       });
+      senderTab.send({ type: "stop", sessionKey: roSession });
+      await senderTab.waitFor(
+        (m) => m.type === "done" && m.sessionKey === roSession,
+        "stop after unproven retry still aborts",
+      );
+      expect(abortRequests(harness).map((f) => f.params)).toContainEqual({
+        sessionKey: roSession,
+      });
 
       const listSettled = service.listSessionRows();
       harness.respond(heldList.id, {
-        sessions: [{ key: "s-cross-tab" }, { key: "st-retry" }],
+        sessions: [
+          { key: "s-cross-tab" },
+          { key: roSession, deliveryContext: { channel: "telegram" } },
+        ],
       });
       await listSettled;
       senderTab.send({ type: "ping", ts: 3 });
@@ -948,6 +970,7 @@ describe("server/chat stop lifecycle", () => {
         return;
       }
       if (frame.method === "chat.abort") harness.respond(frame.id, {});
+      if (frame.method === "chat.history") harness.respond(frame.id, { messages: [] });
     };
     browser.send({
       type: "message",
@@ -971,8 +994,314 @@ describe("server/chat stop lifecycle", () => {
     await browser.waitFor((m) => m.type === "started" && m.runId === "run-d", "started run D");
     const abortsBeforeEmptyLateC = abortRequests(harness).length;
     harness.respond(heldSendC.id, {});
+    // Drain the gateway socket via a real RPC round-trip before asserting zero orphan abort.
+    await service.fetchHistory("st-successor");
+    expect(abortRequests(harness)).toHaveLength(abortsBeforeEmptyLateC);
     emitLifecycleEnd(harness, "run-d");
     await browser.waitFor((m) => m.type === "done" && m.runId === "run-d", "run D complete");
-    expect(abortRequests(harness)).toHaveLength(abortsBeforeEmptyLateC);
+  });
+
+  it("re-checks live claim state on pending stop and handles concurrent active runs, safe retries, policy errors, duplicates, legacy frames, and abort failures", async () => {
+    const { createSendService } = require("../../lib/server/chat/send-service");
+    const { createRunRegistry } = require("../../lib/server/chat/run-registry");
+
+    const storeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "chat-stop-edges-"));
+    cleanups.push(() => fs.rmSync(storeRoot, { recursive: true, force: true }));
+    const store = createDurableTestStore({ cleanups, rootDir: storeRoot });
+
+    // (a) Staggered duplicate clientMsgId: ws1 finishes policy and claims/starts cm-dup while
+    //     ws2 is still awaiting policy; Stop must NOT tell ws2 notSubmitted:true.
+    {
+      const registry = createRunRegistry();
+      const framesA = [];
+      const framesB = [];
+      const wsA = { id: "A" };
+      const wsB = { id: "B" };
+      const aborts = [];
+      let policyCall = 0;
+      const gates = [Promise.withResolvers(), Promise.withResolvers()];
+      const sendGate = Promise.withResolvers();
+      const emit = (ws, frame) => {
+        if (ws === wsA) framesA.push(frame);
+        else if (ws === wsB) framesB.push(frame);
+      };
+      const svc = createSendService({
+        registry,
+        store,
+        sendJson: emit,
+        sendStream: (rec, frame) => {
+          for (const ws of rec.sockets) emit(ws, frame);
+        },
+        sendControl: (rec, frame) => {
+          for (const ws of rec.sockets) emit(ws, frame);
+        },
+        log: () => {},
+        getSessionPolicy: async () => {
+          const gate = gates[policyCall++];
+          await gate.promise;
+          return { readOnly: false };
+        },
+        requestGateway: async (method, params, _ms, opts) => {
+          if (method === "chat.abort") {
+            aborts.push(params);
+            return {};
+          }
+          opts?.onFrameWritten?.();
+          await sendGate.promise;
+          return { runId: "run-dup-1" };
+        },
+      });
+
+      const pA = svc.handleMessage({
+        ws: wsA,
+        payload: { sessionKey: "st-dup", clientMsgId: "cm-dup", content: "hi" },
+      });
+      const pB = svc.handleMessage({
+        ws: wsB,
+        payload: { sessionKey: "st-dup", clientMsgId: "cm-dup", content: "hi" },
+      });
+      gates[0].resolve();
+      await waitUntil(() => framesA.some((f) => f.type === "ack"), "wsA claimed cm-dup");
+
+      // Stop arrives while wsA holds the live record and wsB is still awaiting policy.
+      await svc.handleStop({ ws: wsB, payload: { sessionKey: "st-dup" } });
+      expect(framesB).toContainEqual(
+        expect.objectContaining({
+          type: "send-failed",
+          clientMsgId: "cm-dup",
+          code: "unknown_outcome",
+          notSubmitted: false,
+        }),
+      );
+      expect(aborts).toEqual([{ sessionKey: "st-dup" }]);
+
+      gates[1].resolve();
+      sendGate.resolve();
+      await Promise.all([pA, pB]);
+    }
+
+    // (b) Terminal replay on staggered duplicate: ws1 already completed cm-done while ws2 awaits
+    //     policy; Stop replays the stored terminal to ws2 instead of claiming notSubmitted:true.
+    {
+      const registry = createRunRegistry();
+      const framesB = [];
+      const wsB = { id: "B-term" };
+      const gate = Promise.withResolvers();
+      const svc = createSendService({
+        registry,
+        store,
+        sendJson: (_ws, frame) => framesB.push(frame),
+        sendStream: () => {},
+        sendControl: () => {},
+        log: () => {},
+        getSessionPolicy: async () => {
+          await gate.promise;
+          return { readOnly: false };
+        },
+        requestGateway: async () => ({}),
+      });
+      const pB = svc.handleMessage({
+        ws: wsB,
+        payload: { sessionKey: "st-term", clientMsgId: "cm-term", content: "done" },
+      });
+      store.claimSend({ sessionKey: "st-term", clientMsgId: "cm-term", messageId: "m-t" });
+      store.markRunning({ sessionKey: "st-term", clientMsgId: "cm-term", runId: "r-t" });
+      store.markTerminal({
+        sessionKey: "st-term",
+        clientMsgId: "cm-term",
+        status: "done",
+        confidence: "confirmed",
+        runId: "r-t",
+      });
+      await svc.handleStop({ ws: wsB, payload: { sessionKey: "st-term" } });
+      expect(framesB).toContainEqual(
+        expect.objectContaining({ type: "ack", clientMsgId: "cm-term" }),
+      );
+      expect(framesB).toContainEqual(
+        expect.objectContaining({ type: "done", runId: "r-t", reason: "complete" }),
+      );
+      expect(framesB.some((f) => f.type === "send-failed")).toBe(false);
+      gate.resolve();
+      await pB;
+    }
+
+    // (c) Safe retry:true after durable error/not_submitted row, policy rejection after stop,
+    //     duplicate same-socket dedupe, legacy pending stop, and active-record scoped vs unscoped stop.
+    {
+      const registry = createRunRegistry();
+      const sent = [];
+      const ws1 = { id: "1" };
+      const ws2 = { id: "2" };
+      const aborts = [];
+      const sends = [];
+      const gates = new Map();
+      const getGate = (k) => {
+        if (!gates.has(k)) gates.set(k, Promise.withResolvers());
+        return gates.get(k);
+      };
+      const emit = (ws, frame) => sent.push({ ws, frame });
+      const svc = createSendService({
+        registry,
+        store,
+        sendJson: emit,
+        sendStream: (rec, frame) => {
+          for (const ws of rec.sockets) emit(ws, frame);
+        },
+        sendControl: (rec, frame) => {
+          for (const ws of rec.sockets) emit(ws, frame);
+        },
+        log: () => {},
+        getSessionPolicy: async (key) => {
+          await getGate(key).promise;
+          if (key === "st-throw") throw new Error("policy exploded");
+          return { readOnly: false };
+        },
+        requestGateway: async (method, params) => {
+          if (method === "chat.abort") {
+            aborts.push(params);
+            if (params.sessionKey === "st-abort-fail") throw new Error("gateway down");
+            return {};
+          }
+          sends.push(params);
+          return { runId: `run-${params.idempotencyKey}` };
+        },
+      });
+
+      // Seed a durable error/not_submitted row, then stop a retry:true during policy wait.
+      store.claimSend({ sessionKey: "st-safe", clientMsgId: "cm-safe", messageId: "m-s" });
+      store.markTerminal({
+        sessionKey: "st-safe",
+        clientMsgId: "cm-safe",
+        status: "error",
+        notSubmitted: true,
+      });
+      const pSafe = svc.handleMessage({
+        ws: ws1,
+        payload: { sessionKey: "st-safe", clientMsgId: "cm-safe", content: "retry", retry: true },
+      });
+      await svc.handleStop({ ws: ws1, payload: { sessionKey: "st-safe" } });
+      getGate("st-safe").resolve();
+      await pSafe;
+      expect(
+        sent.filter((e) => e.frame.clientMsgId === "cm-safe").map((e) => e.frame),
+      ).toEqual([
+        expect.objectContaining({
+          type: "send-failed",
+          code: "stopped",
+          retryable: false,
+          notSubmitted: true,
+        }),
+      ]);
+
+      // Policy rejection after stop must swallow the throw cleanly without a second error.
+      const pThrow = svc.handleMessage({
+        ws: ws1,
+        payload: { sessionKey: "st-throw", clientMsgId: "cm-throw", content: "hi" },
+      });
+      await svc.handleStop({ ws: ws1, payload: { sessionKey: "st-throw" } });
+      getGate("st-throw").resolve();
+      await expect(pThrow).resolves.toBeUndefined();
+      expect(sent.filter((e) => e.frame.sessionKey === "st-throw")).toHaveLength(1);
+
+      // Duplicate same-socket clientMsgId during policy wait emits ONE send-failed.
+      const pDup1 = svc.handleMessage({
+        ws: ws1,
+        payload: { sessionKey: "st-same", clientMsgId: "cm-same", content: "hi" },
+      });
+      const pDup2 = svc.handleMessage({
+        ws: ws1,
+        payload: { sessionKey: "st-same", clientMsgId: "cm-same", content: "hi" },
+      });
+      await svc.handleStop({ ws: ws1, payload: { sessionKey: "st-same" } });
+      getGate("st-same").resolve();
+      await Promise.all([pDup1, pDup2]);
+      expect(
+        sent.filter((e) => e.frame.clientMsgId === "cm-same"),
+      ).toHaveLength(1);
+
+      // Legacy (no clientMsgId) pending send emits a plain error frame on stop.
+      const sessionKey = "st-old";
+      const pLegacy = svc.handleMessage({
+        ws: ws1,
+        payload: { sessionKey, content: "old client" },
+      });
+      await svc.handleStop({ ws: ws1, payload: { sessionKey } });
+      getGate(sessionKey).resolve();
+      await pLegacy;
+      expect(sent.filter((e) => e.frame.sessionKey === sessionKey).map((e) => e.frame)).toEqual([
+        expect.objectContaining({
+          type: "error",
+          sessionKey,
+        }),
+      ]);
+
+      // Active run + pending admission on same session: targeted stop (with runId) leaves
+      // pending admission untouched; unscoped stop cancels pending admission AND stops active run.
+      getGate("st-mix").resolve();
+      await svc.handleMessage({
+        ws: ws1,
+        payload: { sessionKey: "st-mix", clientMsgId: "cm-active-1", content: "run 1" },
+      });
+      gates.set("st-mix", Promise.withResolvers());
+      const pPendingScoped = svc.handleMessage({
+        ws: ws2,
+        payload: { sessionKey: "st-mix", clientMsgId: "cm-pend-scoped", content: "run 2" },
+      });
+      await svc.handleStop({
+        ws: ws1,
+        payload: { sessionKey: "st-mix", runId: "run-cm-active-1" },
+      });
+      // Pending admission was NOT canceled by the runId-scoped stop; resolving policy hits session_busy.
+      expect(
+        sent.some((e) => e.frame.clientMsgId === "cm-pend-scoped"),
+      ).toBe(false);
+      getGate("st-mix").resolve();
+      await pPendingScoped;
+      expect(
+        sent.find((e) => e.frame.clientMsgId === "cm-pend-scoped")?.frame,
+      ).toMatchObject({ type: "send-failed", code: "session_busy", retryable: true });
+
+      // Unscoped stop with an active run + a pending admission cancels the pending admission AND stops the active run.
+      getGate("st-mix2").resolve();
+      await svc.handleMessage({
+        ws: ws1,
+        payload: { sessionKey: "st-mix2", clientMsgId: "cm-active-2", content: "run 1" },
+      });
+      gates.set("st-mix2", Promise.withResolvers());
+      const pPendingUnscoped = svc.handleMessage({
+        ws: ws2,
+        payload: { sessionKey: "st-mix2", clientMsgId: "cm-pend-unscoped", content: "run 2" },
+      });
+      await svc.handleStop({ ws: ws2, payload: { sessionKey: "st-mix2" } });
+      expect(
+        sent.find((e) => e.frame.clientMsgId === "cm-pend-unscoped")?.frame,
+      ).toMatchObject({ type: "send-failed", code: "stopped", notSubmitted: true });
+      expect(
+        sent.some((e) => e.ws === ws1 && e.frame.type === "stopping" && e.frame.sessionKey === "st-mix2"),
+      ).toBe(true);
+      getGate("st-mix2").resolve();
+      await pPendingUnscoped;
+
+      // Cross-tab stop propagates abort failure instead of falsely sending done:stopped to ws2.
+      const pAbortFail = svc.handleMessage({
+        ws: ws1,
+        payload: { sessionKey: "st-abort-fail", clientMsgId: "cm-af", content: "hi" },
+      });
+      await expect(
+        svc.handleStop({ ws: ws2, payload: { sessionKey: "st-abort-fail" } }),
+      ).rejects.toThrow("gateway down");
+      expect(sent.find((e) => e.ws === ws1 && e.frame.clientMsgId === "cm-af")?.frame).toMatchObject({
+        type: "send-failed",
+        code: "stopped",
+        notSubmitted: true,
+      });
+      expect(
+        sent.some((e) => e.ws === ws2 && e.frame.sessionKey === "st-abort-fail" && e.frame.type === "done"),
+      ).toBe(false);
+      getGate("st-abort-fail").resolve();
+      await pAbortFail;
+
+      expect(sends.map((p) => p.idempotencyKey)).toEqual(["cm-active-1", "cm-active-2"]);
+    }
   });
 });
