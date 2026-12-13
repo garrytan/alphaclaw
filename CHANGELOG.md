@@ -12,6 +12,29 @@ The gateway reap e2e test no longer flakes with an 8-second pidfile timeout when
 ### Fixed
 - **Stop ephemeral port collisions and silent startup timeouts in `tests/server/e2e-gateway-reap.test.js` (GST-6816):** Replaced the unprobed random port in Linux's ephemeral range (`39000-40999`, which caused `worker.js` to crash with `EADDRINUSE` under parallel Vitest runs) with a probed `acquirePort()` helper below the ephemeral range (`29000-32767`), wrote fixture pidfiles atomically, propagated the worker exit code through the launcher shim, added early-exit detection with captured child stderr/stdout and pidfile diagnostics in `pollUntil`, and raised the default startup wait headroom from `8000ms` to `20000ms`.
 
+## [0.10.405] - 2026-12-13
+
+Successful gateway restarts and restart-child recoveries no longer drop pending restart reminders when a second same-code setting edit or CLI restart flag lands after spawn.
+
+### Fixed
+- **Per-reason revision snapshots and cross-process flag preservation on restart completion:** `lib/server/restart-required-state.js` and `lib/server/restart-required-flag.js` now snapshot per-reason revisions (`reasonRevisionsSnapshot`) alongside `reasonsSnapshot` at `beginRestart` and `updateOperationCoverage`, adopt pending cross-process CLI flags before overwriting or clearing reasons in `markRequired`, `completeRestart`, `clearSyntheticReason`, `checkAndClearIfRecovered`, and attributable `markRecovered`, guard async down-probes against mid-probe revision bumps and restart lifecycle transitions, verify legacy `markedAt` and `writeId` identities under the file lock in `clearRestartRequiredFlag`, and persist `lastSeenFlagIdentity` in `alphaclaw-restart-reasons.json`. Same-code re-marks and new same-code CLI flags written during a restart now survive completion and store reload, while unmodified reasons and flags still clear cleanly.
+
+## [0.10.404] - 2026-12-13
+
+Startup now fences gateway launch against lifecycle lease expiry and server shutdown across every port probe, pre-launch sweep, and spawn boundary so a superseded or shutting-down boot never spawns a competing gateway or marks startup ready.
+
+### Fixed
+- **Boot gateway launch ownership and shutdown fencing:** `runOnboardedBootSequence` now threads its ownership/abort predicate and cancellation signal through `startGateway` into `requestGatewayLaunch`, tracks the async boot launch inside its lifecycle cleanup barrier (`bootOperation.runWriter`), and refuses to mark `bootPhase` as `ready` or pass a stale child handle when ownership is lost or shutdown cancels boot.
+- **Post-probe shutdown and ownership rechecks before sweeps and spawn:** `requestGatewayLaunch` now cancels launch TCP probes on abort and rechecks both global shutdown (`isGatewayWaitsAborted()`) and caller ownership (`shouldAbort?.()`) immediately after the final `isGatewayRunning()` port probe before running pre-launch sweeps/config mutations and again immediately before detached `openclaw gateway run` spawn, while preserving normal TCP probing for bare `isGatewayRunning()` callers during shutdown stop ladders.
+
+## [0.10.403] - 2026-12-13
+
+AlphaClaw's managed bootstrap rules file (`hooks/bootstrap/AGENTS.md`) is now roughly 1,350–1,405 characters smaller across default and full-featured installs, leaving more room in the agent's always-on system prompt without dropping or weakening any safety, git, relay, cron, webhook, or admin rule.
+
+### Changed
+- **Compact managed bootstrap rules templates and injectors:** Tightened prose and removed wording duplication in `lib/setup/core-prompts/AGENTS.md`, `lib/setup/core-prompts/TOOLS.md`, and `lib/server/onboarding/workspace.js` (git rules, Telegram topic pointer, and Google Workspace note) while keeping every operational gate, security/relay approval boundary, `setsid` cron daemon rule, unlaunched-promise rule, persistent-storage rule, git fast-forward/writer/credential-helper rule, secret-drop rule, webhook transform convention, machine resource summary, and admin stanza intact.
+- **Tightened bootstrap size regression caps:** Lowered the enforced rules-file ceilings in `tests/server/bootstrap-protected-clauses.test.js` from 6,200 to 5,000 characters (default + machine profile) and from 7,300 to 6,000 characters (full git-writer + admin + Telegram + `gog-cli` variant), and added raw-template and default-variant size-budget assertions so future edits cannot silently bloat injected context.
+
 ## [0.10.402] - 2026-12-13
 
 Deleting a webhook whose transform directory is temporarily locked no longer aborts request-log cleanup, git sync, or the restart banner, and retrying cleanup removes the leftover directory without risking a recreated webhook. Webhook write endpoints also return `503 config_unreadable` when `openclaw.json` cannot be parsed.
