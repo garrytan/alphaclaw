@@ -3,7 +3,12 @@ const request = require("supertest");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { createMcpWatch, classifyMcpFailure } = require("../../lib/server/mcp-watch");
+const {
+  createMcpWatch,
+  classifyMcpFailure,
+  kDefaultEventCooldownMs,
+  kDefaultMaxEventsPerWindow,
+} = require("../../lib/server/mcp-watch");
 const { createNotifyOutbox } = require("../../lib/server/notify-outbox");
 const { createUpgradeNotifier } = require("../../lib/server/upgrade-notifier");
 const { createMcpReader, kProbeCommand } = require("../../lib/server/box-status/mcp");
@@ -265,13 +270,14 @@ describe("MCP watch", () => {
     for (const l of realAuthLines) watch.observeGatewayOutput(l);
     await flush();
     expect(notify).toHaveBeenCalledTimes(realAuthLines.length);
-    // Repeat failures still record durable watchdog events while deduping DMs.
+    // Immediate identical repeat failures are rate-limited for DB inserts while deduping DMs and keeping live counts.
     const beforeEvents = insertEvent.mock.calls.length;
     watch.observeGatewayOutput(realAuthLines[0]);
     watch.observeGatewayOutput(realAuthLines[0]);
     await flush();
     expect(notify).toHaveBeenCalledTimes(realAuthLines.length);
-    expect(insertEvent.mock.calls.length).toBe(beforeEvents + 2);
+    expect(insertEvent.mock.calls.length).toBe(beforeEvents);
+    expect(watch.getState().servers.find((s) => s.name === "oc-401")?.counts.start_failed).toBe(3);
     notify.mockClear();
 
     // A connector used by a 15-minute task failing past grace (>10m after first failure) must still alert once.
@@ -333,6 +339,244 @@ describe("MCP watch", () => {
     await flush();
     expect(notify).toHaveBeenCalledTimes(1);
     expect(notify.mock.calls[0][0]).toContain('MCP server "srv-live" failed to start');
+  });
+
+  it("rate-limits high-frequency repeated identical failures per server while keeping /api/box/mcp live state and coalescing retry timestamps", async () => {
+    // 200 rapid repeats with OpenClaw's rotating "retry after <ISO>" timestamps -> 1 DB insert, 1 DM, 200 live counts.
+    for (let i = 0; i < 200; i += 1) {
+      now += 1_000;
+      const retryAt = new Date(now + 15_000).toISOString();
+      watch.observeGatewayOutput(
+        `[bundle-mcp] failed to start server "docs" (/nonexistent/docs-mcp): spawn /nonexistent/docs-mcp ENOENT; server unavailable; retry after ${retryAt}. Check server reachability or reload MCP after fixing it.\n`,
+      );
+    }
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(insertEvent).toHaveBeenCalledTimes(1);
+    expect(insertEvent.mock.calls[0][0].details).toEqual({
+      server: "docs",
+      message: expect.stringContaining("spawn /nonexistent/docs-mcp ENOENT"),
+    });
+    expect(insertEvent.mock.calls[0][0].details.suppressedRepeats).toBeUndefined();
+
+    // /api/box/mcp reader still sees accurate live counts and the latest failure message.
+    const reader = createMcpReader({
+      readConfig: () => ({ mcp: { servers: { docs: { command: "/nonexistent/docs-mcp" } } } }),
+      watch,
+      nowFn: () => now,
+    });
+    const boxView = await reader.read();
+    expect(boxView.failing).toBe(1);
+    expect(boxView.servers[0]).toMatchObject({
+      name: "docs",
+      failing: true,
+      lastError: { kind: "start_failed", thisLaunch: true, message: expect.stringContaining(new Date(now + 15_000).toISOString()) },
+    });
+    expect(watch.getState().servers.find((s) => s.name === "docs")?.counts.start_failed).toBe(200);
+
+    // Once cooldown elapses, a fresh failure records again with the suppressed repeat count.
+    now += kDefaultEventCooldownMs;
+    const afterCooldownRetry = new Date(now + 15_000).toISOString();
+    watch.observeGatewayOutput(
+      `[bundle-mcp] failed to start server "docs" (/nonexistent/docs-mcp): spawn /nonexistent/docs-mcp ENOENT; server unavailable; retry after ${afterCooldownRetry}. Check server reachability or reload MCP after fixing it.\n`,
+    );
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(insertEvent).toHaveBeenCalledTimes(2);
+    expect(insertEvent.mock.calls[1][0].details).toMatchObject({
+      server: "docs",
+      suppressed: "already_alerted",
+      suppressedRepeats: 199,
+    });
+
+    // Startup-grace transient repeats throttle during grace, then immediately record on escalation to alert.
+    const graceEvents = [];
+    const graceNotify = vi.fn(async () => ({ ok: true }));
+    let t = Date.parse("2026-10-25T13:00:00Z");
+    const graceWatch = createMcpWatch({ notify: graceNotify, insertEvent: (e) => graceEvents.push(e), now: () => t });
+    graceWatch.onGatewayLaunch({ generation: 1, launchedAt: t });
+    graceWatch.onGatewayReady({ generation: 1, readyAt: t });
+    for (let i = 0; i < 20; i += 1) {
+      t += 5_000;
+      graceWatch.observeGatewayOutput(
+        `[bundle-mcp] failed to start server "grace-srv" (http https://mcp.example.invalid/g): connect ECONNREFUSED 127.0.0.1:4100 (req 550e8400-e29b-41d4-a716-4466554400${String(i).padStart(2, "0")})\n`,
+      );
+    }
+    await flush();
+    expect(graceNotify).toHaveBeenCalledTimes(0);
+    expect(graceEvents).toHaveLength(1);
+    expect(graceEvents[0].details.suppressed).toBe("startup_grace");
+
+    // Past 120s grace (still inside 5m DB cooldown): persists -> alerts immediately AND records DB escalation with suppressedRepeats.
+    t += 30_000; // t = +130s from launch
+    graceWatch.observeGatewayOutput(
+      '[bundle-mcp] failed to start server "grace-srv" (http https://mcp.example.invalid/g): connect ECONNREFUSED 127.0.0.1:4100 (req 6ba7b810-9dad-11d1-80b4-00c04fd430c8)\n',
+    );
+    await flush();
+    expect(graceNotify).toHaveBeenCalledTimes(1);
+    expect(graceEvents).toHaveLength(2);
+    expect(graceEvents[1].details.suppressed).toBeUndefined();
+    expect(graceEvents[1].details.suppressedRepeats).toBe(19);
+
+    // Further repeats after alert are rate-limited again.
+    t += 5_000;
+    graceWatch.observeGatewayOutput(
+      '[bundle-mcp] failed to start server "grace-srv" (http https://mcp.example.invalid/g): connect ECONNREFUSED 127.0.0.1:4100 (req 7ba7b810-9dad-11d1-80b4-00c04fd430c9)\n',
+    );
+    await flush();
+    expect(graceNotify).toHaveBeenCalledTimes(1);
+    expect(graceEvents).toHaveLength(2);
+  });
+
+  it("records distinct servers and changed error signatures immediately while hard-bounding oscillating and unique-message floods", async () => {
+    // Distinct servers failing simultaneously both record immediately.
+    watch.observeGatewayOutput('[bundle-mcp] failed to start server "srv-a" (http https://mcp.example.invalid/a): connect ECONNREFUSED 127.0.0.1:4100\n');
+    watch.observeGatewayOutput('[bundle-mcp] failed to start server "srv-b" (http https://mcp.example.invalid/b): connect ECONNREFUSED 127.0.0.1:4100\n');
+    await flush();
+    expect(insertEvent).toHaveBeenCalledTimes(2);
+
+    // Changed error reasons and kinds for the same server record immediately (with no cross-signature suppressedRepeats).
+    watch.observeGatewayOutput('[bundle-mcp] failed to start server "srv-a" (http https://mcp.example.invalid/a): connect ECONNREFUSED 127.0.0.1:4100\n');
+    expect(insertEvent).toHaveBeenCalledTimes(2); // identical repeat throttled
+    watch.observeGatewayOutput('[bundle-mcp] failed to start server "srv-a" (http https://mcp.example.invalid/a): HTTP 403 Forbidden\n');
+    watch.observeGatewayOutput('[bundle-mcp] failed to start server "srv-a" (http https://mcp.example.invalid/a): HTTP 502 Bad Gateway\n');
+    watch.observeGatewayOutput('[bundle-mcp] connection resolver for server "srv-a" failed with resolver timeout\n');
+    await flush();
+    expect(insertEvent).toHaveBeenCalledTimes(5);
+    expect(notify).toHaveBeenCalledTimes(1); // HTTP 403 triggered immediate auth alert once
+    expect(insertEvent.mock.calls[2][0].details.suppressedRepeats).toBeUndefined();
+    expect(insertEvent.mock.calls[3][0].details.suppressedRepeats).toBeUndefined();
+    expect(insertEvent.mock.calls[4][0].status).toBe("resolver_failed");
+
+    // Oscillating A / B / A / B storm for one server stays bounded to 2 DB rows (one per signature) within cooldown.
+    const oscStart = insertEvent.mock.calls.length;
+    for (let i = 0; i < 40; i += 1) {
+      now += 1_000;
+      const err = i % 2 === 0 ? "connect ECONNREFUSED 127.0.0.1:4500" : "connect ETIMEDOUT 127.0.0.1:4500";
+      watch.observeGatewayOutput(`[bundle-mcp] failed to start server "srv-osc" (http https://mcp.example.invalid/o): ${err}\n`);
+    }
+    await flush();
+    expect(insertEvent.mock.calls.length - oscStart).toBe(2);
+
+    // Pathological unique-message flood for one server is hard-bounded to kDefaultMaxEventsPerWindow per cooldown window.
+    const stormStart = insertEvent.mock.calls.length;
+    for (let i = 0; i < 50; i += 1) {
+      now += 1_000;
+      watch.observeGatewayOutput(`[bundle-mcp] failed to start server "srv-storm" (http https://mcp.example.invalid/s): unique upstream error #${i}\n`);
+    }
+    await flush();
+    expect(insertEvent.mock.calls.length - stormStart).toBe(kDefaultMaxEventsPerWindow);
+
+    // After the cooldown window rolls over, the next failure records and reports the dropped count.
+    now += kDefaultEventCooldownMs;
+    watch.observeGatewayOutput('[bundle-mcp] failed to start server "srv-storm" (http https://mcp.example.invalid/s): unique upstream error #999\n');
+    await flush();
+    expect(insertEvent.mock.calls.length - stormStart).toBe(kDefaultMaxEventsPerWindow + 1);
+    expect(insertEvent.mock.calls.at(-1)[0].details).toMatchObject({
+      server: "srv-storm",
+      rateLimitedEvents: 50 - kDefaultMaxEventsPerWindow,
+    });
+
+    // Failing or absent notifier still retries notify per #551 while bounding DB inserts.
+    const failNotify = vi.fn(async () => ({ ok: false, reason: "transport_down" }));
+    const failEvents = [];
+    const failWatch = createMcpWatch({ notify: failNotify, insertEvent: (e) => failEvents.push(e), now: () => now });
+    failWatch.onGatewayLaunch({ generation: 1 });
+    for (let i = 0; i < 5; i += 1) {
+      failWatch.observeGatewayOutput('[bundle-mcp] failed to start server "srv-retry-dm" (http https://mcp.example.invalid/r): HTTP 401 Unauthorized\n');
+      await flush();
+    }
+    expect(failNotify).toHaveBeenCalledTimes(5);
+    expect(failEvents).toHaveLength(1);
+  });
+
+  it("resets DB rate-limiting on server recovery, gateway exit, or new launch while respecting generation/PID fencing", async () => {
+    const events = [];
+    const fencedNotify = vi.fn(async () => ({ ok: true }));
+    let t = Date.parse("2026-10-25T14:00:00Z");
+    const fencedWatch = createMcpWatch({ notify: fencedNotify, insertEvent: (e) => events.push(e), now: () => t });
+    fencedWatch.onGatewayLaunch({ generation: 2, rootPid: 200, launchedAt: t });
+    fencedWatch.onGatewayReady({ generation: 2, readyAt: t + 1_000 });
+
+    // First failure records; immediate repeat is throttled.
+    t += 5_000;
+    const line = '[bundle-mcp] failed to start server "srv-life" (http https://mcp.example.invalid/l): HTTP 403 Forbidden\n';
+    fencedWatch.observeGatewayOutput(line);
+    fencedWatch.observeGatewayOutput(line);
+    await flush();
+    expect(events).toHaveLength(1);
+
+    // Stale-generation exit/launch, mismatched-PID exit, and same-launch ready announcement must NOT clear rate-limiting.
+    t += 2_000;
+    fencedWatch.onGatewayExit({ generation: 1, pid: 100 });
+    fencedWatch.onGatewayExit({ pid: 999 });
+    fencedWatch.onGatewayLaunch({ generation: 1, rootPid: 100 });
+    fencedWatch.onGatewayLaunch({ generation: 2, rootPid: 200 });
+    fencedWatch.observeGatewayOutput(line);
+    await flush();
+    expect(events).toHaveLength(1);
+
+    // Recovery ("closed" or "recycled") clears that server's rate-limit bucket so a fresh failure records immediately.
+    t += 2_000;
+    fencedWatch.observeGatewayOutput('[bundle-mcp] server "srv-life" closed; next request reconnects\n');
+    fencedWatch.observeGatewayOutput(line);
+    await flush();
+    expect(events).toHaveLength(2);
+    expect(events[1].details.suppressedRepeats).toBeUndefined();
+
+    t += 2_000;
+    fencedWatch.observeGatewayOutput(line);
+    expect(events).toHaveLength(2); // throttled again after post-recovery record
+    fencedWatch.observeGatewayOutput('[bundle-mcp] recycling server "srv-life" after repeated timeouts\n');
+    fencedWatch.observeGatewayOutput(line);
+    await flush();
+    expect(events).toHaveLength(3);
+
+    // Verified current-generation gateway exit clears rate-limiting.
+    t += 2_000;
+    fencedWatch.onGatewayExit({ generation: 2, pid: 200 });
+    fencedWatch.observeGatewayOutput(line);
+    await flush();
+    expect(events).toHaveLength(4);
+
+    // New gateway launch generation clears rate-limiting and alerts.
+    t += 2_000;
+    fencedWatch.onGatewayLaunch({ generation: 3, rootPid: 300, launchedAt: t });
+    fencedWatch.observeGatewayOutput(line);
+    await flush();
+    expect(events).toHaveLength(5);
+    expect(fencedNotify).toHaveBeenCalledTimes(2);
+
+    // Steady-state post-grace transient blip -> 2nd failure escalates immediately to alert + DB row within cooldown.
+    t += 200_000;
+    const steadyLine = '[bundle-mcp] failed to start server "srv-steady" (http https://mcp.example.invalid/st): HTTP 502 Bad Gateway\n';
+    fencedWatch.observeGatewayOutput(steadyLine);
+    t += 10_000;
+    fencedWatch.observeGatewayOutput(steadyLine);
+    t += 10_000;
+    fencedWatch.observeGatewayOutput(steadyLine);
+    await flush();
+    const steadyEvents = events.filter((e) => e.details?.server === "srv-steady");
+    expect(steadyEvents).toHaveLength(2);
+    expect(steadyEvents[0].details.suppressed).toBe("transient_retry_pending");
+    expect(steadyEvents[1].details.suppressed).toBeUndefined();
+    expect(fencedNotify).toHaveBeenCalledTimes(3);
+
+    // Disabling cooldown via eventCooldownMs: 0 preserves per-line recording, and a backward clock jump never wedges.
+    const zeroEvents = [];
+    const zeroWatch = createMcpWatch({ insertEvent: (e) => zeroEvents.push(e), now: () => t, eventCooldownMs: 0 });
+    zeroWatch.observeGatewayOutput(line);
+    zeroWatch.observeGatewayOutput(line);
+    expect(zeroEvents).toHaveLength(2);
+
+    let clock = 10_000_000;
+    const clockEvents = [];
+    const clockWatch = createMcpWatch({ insertEvent: (e) => clockEvents.push(e), now: () => clock });
+    clockWatch.observeGatewayOutput(line);
+    clock -= 5_000; // NTP step backwards
+    clockWatch.observeGatewayOutput(line);
+    expect(clockEvents).toHaveLength(2);
+    clockWatch.stop();
   });
 
   it("never throws when the notifier or the ledger does", async () => {

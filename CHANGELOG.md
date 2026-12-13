@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.408] - 2026-12-13
+
+A broken MCP server retrying in a loop can no longer flood the watchdog events database with identical failure rows, while first failures, error changes, alerts, and live `/api/box/mcp` status still update right away.
+
+### Fixed
+- **Rate-limit repeated `mcp_server_failed` watchdog DB inserts:** `lib/server/mcp-watch.js` now coalesces repeated identical failure signatures per MCP server within a bounded 5-minute cooldown window (`kDefaultEventCooldownMs`, normalizing dynamic ISO timestamps and UUIDs such as OpenClaw's `retry after <ISO>` backoff lines) and caps per-server inserts per window (`kDefaultMaxEventsPerWindow = 10`) inside a memory-bounded per-server map. First failures, distinct servers, changed error kinds/reasons, escalations from startup-grace or pending-retry suppression to an alert, and failures after cooldown expiry, server recovery (`closed`/`recycled`), verified gateway exit, or a new launch generation continue to record immediately (including `suppressedRepeats` / `rateLimitedEvents` counts when repeats were coalesced), while preserving `#551` alerting, generation/PID fencing, and live `/api/box/mcp` counters.
+
 ## [0.10.407] - 2026-12-13
 
 Cancelling a Doctor boot or repair run while AlphaClaw is checking for a stale gateway lock now aborts and reaps the helper process cleanly instead of launching a detached lock-recovery command during shutdown.
