@@ -305,6 +305,36 @@ describe("MCP watch", () => {
     expect(notify).toHaveBeenCalledTimes(1);
   });
 
+  it("ignores stale-generation gateway exits and launches so a draining predecessor never opens a bogus grace window", async () => {
+    const notify = vi.fn(async () => ({ ok: true }));
+    let now = 5_000_000;
+    const watch = createMcpWatch({ notify, now: () => now, startupGraceMs: 120_000 });
+    watch.onGatewayLaunch({ generation: 2, rootPid: 200, launchedAt: now });
+    watch.onGatewayReady({ generation: 2, readyAt: now + 1_000 });
+
+    // Move past startup grace on gen 2 and record a first transient failure.
+    now += 200_000;
+    watch.observeGatewayOutput(
+      '[bundle-mcp] failed to start server "srv-live" (http https://mcp.example.invalid/live): connect ECONNREFUSED\n',
+    );
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(0);
+
+    // Delayed drain exit from older gen 1 (and stale gen 1 launch) must be ignored.
+    now += 1_000;
+    watch.onGatewayExit({ generation: 1, pid: 100 });
+    watch.onGatewayLaunch({ generation: 1, rootPid: 100 });
+
+    // Second failure on live gen 2 still alerts immediately (neither suppressed by bogus grace nor wiped).
+    now += 5_000;
+    watch.observeGatewayOutput(
+      '[bundle-mcp] failed to start server "srv-live" (http https://mcp.example.invalid/live): connect ECONNREFUSED\n',
+    );
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][0]).toContain('MCP server "srv-live" failed to start');
+  });
+
   it("never throws when the notifier or the ledger does", async () => {
     const failing = createMcpWatch({ notify: async () => { throw new Error("down"); }, insertEvent: () => { throw new Error("db"); } });
     expect(() => failing.observeGatewayOutput('bundle-mcp: failed to start server "x" (y): z\n')).not.toThrow();

@@ -433,7 +433,15 @@ describe("WD-27944 synthetic replay: quiet-mode memory trends, delivery accounti
         }
         return { ok: true, sent: 1 };
       });
-      const outbox = createNotifyOutbox({ openclawDir: dir, nowFn: () => nowRef.now, logger: kSilentLogger });
+      const abandonedEvents = [];
+      const outbox = createNotifyOutbox({
+        openclawDir: dir,
+        nowFn: () => nowRef.now,
+        logger: kSilentLogger,
+        insertEvent: (ev) => {
+          if (ev?.eventType === "notification_abandoned") abandonedEvents.push(ev);
+        },
+      });
       const upgradeNotifier = createUpgradeNotifier({
         notifier: { notify: fanout, sendToTarget: vi.fn() },
         outbox,
@@ -470,6 +478,21 @@ describe("WD-27944 synthetic replay: quiet-mode memory trends, delivery accounti
       // Flush abandons the queued opening alert deterministically and emits onSettled("abandoned").
       await upgradeNotifier.flush();
       expect(outbox.listEvents()[0].abandonedAt).toBeTruthy();
+      expect(fanout).toHaveBeenCalledTimes(1);
+      expect(abandonedEvents).toHaveLength(1);
+
+      // Keeping the episode open across more 60s ticks must NOT re-enqueue or
+      // trigger a retry/abandonment storm.
+      for (let i = 0; i < 3; i += 1) {
+        nowRef.now = kStartMs + tick * kMinMs;
+        vi.setSystemTime(nowRef.now);
+        harness.readMemorySample.mockReturnValue(workerSample({ rssMb: 100 + 5 * tick, nowMs: nowRef.now }));
+        await harness.watchdog.checkMemoryTrend();
+        await upgradeNotifier.flush();
+        tick += 1;
+      }
+      expect(fanout).toHaveBeenCalledTimes(1);
+      expect(abandonedEvents).toHaveLength(1);
 
       // Transport recovers and episode clears -> must NOT send an orphan green DM.
       abandonOpens = false;
@@ -612,6 +635,121 @@ describe("WD-27944 synthetic replay: quiet-mode memory trends, delivery accounti
       await pipeline.upgradeNotifier.flush();
       expect(pipeline.fanout).toHaveBeenCalledTimes(1);
       expect(pipeline.fanout.mock.calls[0][0]).toContain("🟡 Gateway memory rising steadily");
+    }
+
+    // 2g: Escalating to high pressure while a low-pressure verbose warning is STILL pending
+    //     in outbox backoff (before flush) retires the verbose warning and delivers only -latched-high.
+    {
+      delete process.env.WATCHDOG_NOTIFICATIONS_QUIET;
+      const nowRef = { now: kStartMs };
+      const pipeline = createRealNotificationPipeline({ nowRef });
+      tempDirs.push(pipeline.dir);
+      const harness = createMemoryReplayHarness({
+        nowRef,
+        notifier: pipeline.upgradeNotifier,
+        settings: { enabled: true, autoRestart: false, effectiveAutoRestart: false, budgetMb: 1000, maxRestartsPerDay: 2 },
+        memoryNoticeHoldMs: 0,
+        memoryMonitorConfig: kFastMonitorConfig,
+      });
+      tempDirs.push(harness.dir);
+      harness.watchdog.onGatewayLaunch({ pid: 4242, startedAt: kStartMs });
+
+      let tick = 0;
+      while (harness.watchdog.getMemoryTrend().state !== "leak_suspected") {
+        if (tick > 40) throw new Error("never latched leak_suspected");
+        nowRef.now = kStartMs + tick * kMinMs;
+        vi.setSystemTime(nowRef.now);
+        harness.readMemorySample.mockReturnValue(
+          workerSample({ rssMb: 300 + 20 * tick, nowMs: nowRef.now }),
+        );
+        await harness.watchdog.checkMemoryTrend();
+        tick += 1;
+      }
+      // Do NOT flush yet: verbose warning is still pending in the outbox.
+      // Escalate to 82% of 1000 MB budget -> must retire pending verbose warning and queue -latched-high.
+      nowRef.now = kStartMs + tick * kMinMs;
+      vi.setSystemTime(nowRef.now);
+      harness.readMemorySample.mockReturnValue(workerSample({ rssMb: 820, nowMs: nowRef.now }));
+      await harness.watchdog.checkMemoryTrend();
+      await pipeline.upgradeNotifier.flush();
+      expect(pipeline.fanout).toHaveBeenCalledTimes(1);
+      expect(pipeline.outbox.listEvents().some((e) => e.id.endsWith("-latched") && e.suppressedAt != null)).toBe(true);
+      expect(pipeline.outbox.listEvents().some((e) => e.id.endsWith("-latched-high") && e.deliveredAt != null)).toBe(true);
+    }
+
+    // 2h: Dropping an episode without a cleared transition (rssBasis switch) retires its pending warning.
+    {
+      delete process.env.WATCHDOG_NOTIFICATIONS_QUIET;
+      const nowRef = { now: kStartMs };
+      const pipeline = createRealNotificationPipeline({ nowRef });
+      tempDirs.push(pipeline.dir);
+      const harness = createMemoryReplayHarness({
+        nowRef,
+        notifier: pipeline.upgradeNotifier,
+        settings: { enabled: true, autoRestart: false, effectiveAutoRestart: false, budgetMb: null, maxRestartsPerDay: 2 },
+        memoryNoticeHoldMs: 0,
+        memoryMonitorConfig: kFastMonitorConfig,
+      });
+      tempDirs.push(harness.dir);
+      harness.watchdog.onGatewayLaunch({ pid: 4242, startedAt: kStartMs });
+
+      let tick = 0;
+      while (harness.watchdog.getMemoryTrend().state !== "leak_suspected") {
+        if (tick > 40) throw new Error("never latched leak_suspected");
+        nowRef.now = kStartMs + tick * kMinMs;
+        vi.setSystemTime(nowRef.now);
+        harness.readMemorySample.mockReturnValue(workerSample({ rssMb: 100 + 5 * tick, nowMs: nowRef.now }));
+        await harness.watchdog.checkMemoryTrend();
+        tick += 1;
+      }
+      // Basis changes (container vs worker) -> episode drops without a cleared transition.
+      nowRef.now = kStartMs + tick * kMinMs;
+      vi.setSystemTime(nowRef.now);
+      harness.readMemorySample.mockReturnValue({
+        ...workerSample({ rssMb: 100 + 5 * tick, nowMs: nowRef.now }),
+        rssBasis: "container",
+        memoryMeasure: "container_cgroup",
+        containerLimitBytes: 1000 * kMb,
+        cgroupUsedBytes: 250 * kMb,
+      });
+      await harness.watchdog.checkMemoryTrend();
+      await pipeline.upgradeNotifier.flush();
+      expect(pipeline.fanout).toHaveBeenCalledTimes(0);
+    }
+
+    // 2i: Concurrent outbox retire() during an in-flight failed deliver() preserves suppressedAt
+    //     and never resurrects the retired entry as abandoned on the next flush.
+    {
+      const nowRef = { now: kStartMs };
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wd-outbox-retire-race-"));
+      tempDirs.push(dir);
+      const abandonedEvents = [];
+      const settled = [];
+      const outbox = createNotifyOutbox({
+        openclawDir: dir,
+        nowFn: () => nowRef.now,
+        logger: kSilentLogger,
+        insertEvent: (ev) => {
+          if (ev?.eventType === "notification_abandoned") abandonedEvents.push(ev);
+        },
+      });
+      outbox.onSettled((id, outcome) => settled.push([id, outcome]));
+      outbox.enqueue({ id: "memory-ep-race-latched", message: "rising steadily", eventType: "memory" });
+      let resolveDeliver = null;
+      const inFlightFlush = outbox.flush({
+        deliver: () => new Promise((resolve) => { resolveDeliver = resolve; }),
+      });
+      await flushMicrotasks();
+      expect(outbox.retire((id) => id === "memory-ep-race-latched")).toBe(1);
+      resolveDeliver({ ok: false, reason: "transient_timeout" });
+      await inFlightFlush;
+      const stored = outbox.listEvents().find((e) => e.id === "memory-ep-race-latched");
+      expect(stored.suppressedAt).toBeTruthy();
+      expect(stored.abandonedAt).toBeNull();
+      nowRef.now += 60 * kMinMs;
+      await outbox.flush({ deliver: async () => ({ ok: true }) });
+      expect(abandonedEvents).toHaveLength(0);
+      expect(settled).toEqual([["memory-ep-race-latched", "suppressed"]]);
     }
   });
 
