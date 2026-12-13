@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.401] - 2026-12-13
+
+Successful gateway restarts and post-failure recoveries no longer drop pending restart reminders when a second same-code setting edit or CLI restart flag lands after spawn.
+
+### Fixed
+- **Per-reason revision snapshots and cross-process flag preservation on restart completion:** `lib/server/restart-required-state.js` now snapshots per-reason revisions (`reasonRevisionsSnapshot`) alongside `reasonsSnapshot` at `beginRestart` and `updateOperationCoverage`, adopts pending cross-process CLI flags before clearing reasons in `completeRestart` and attributable `markRecovered`, distinguishes absent vs. unobserved vs. seen flag identities (and persists `lastSeenFlagIdentity` in `alphaclaw-restart-reasons.json`), and treats legacy flags without positive `seq`/`writeId` using their `legacy:<code>:<markedAt>` identity rather than colliding on `0:`. Same-code re-marks and new same-code CLI flags written during a restart now survive completion and store reload, while unmodified reasons and flags still clear cleanly.
+
 ## [0.10.396] - 2026-12-13
 
 Gateway restarts requested via API, agent-admin CLI, relay owner threads, or automated channel mutations now default to queueing until OpenClaw finishes active work and chat has been quiet, coalesce duplicate requests, honor a spawn-verified unchanged-config cooldown, and record honest 4-part caller/executor attribution.
