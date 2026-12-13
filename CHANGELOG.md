@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.408] - 2026-12-13
+
+Config edits saved while the watchdog is cold-booting a replacement gateway now keep their pending restart reminder instead of being cleared as already applied.
+
+### Fixed
+- **Forward the gateway spawn timestamp on `watchdog_repair` recovery:** `lib/server/watchdog.js` now captures `payload.launchedAt` (the managed child's spawn time) in `onGatewayLaunch` and forwards it to `onRestartFailureRecovered` -> `restartRequiredState.markRecovered` instead of the later listening timestamp (`state.gatewayStartedAt`), falling back to the current managed launch's `startedAt` only when `payload.launchedAt` is absent or invalid and resetting launch timestamps across exit, expected-restart, stop, and adopted-takeover transitions.
+
 ## [0.10.407] - 2026-12-13
 
 Cancelling a Doctor boot or repair run while AlphaClaw is checking for a stale gateway lock now aborts and reaps the helper process cleanly instead of launching a detached lock-recovery command during shutdown.

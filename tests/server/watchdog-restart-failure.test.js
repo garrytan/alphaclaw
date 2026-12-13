@@ -7,6 +7,7 @@ const {
   kRestartFailureNoteTtlMs,
 } = require("../../lib/server/watchdog");
 const { createWatchdogIncidentTracker } = require("../../lib/server/watchdog-incidents");
+const { createRestartRequiredState } = require("../../lib/server/restart-required-state");
 
 // Bug #137 — the failed-restart handoff: the route files ONE note
 // (noteRestartFailure) after a restart ends with the gateway actually down;
@@ -161,6 +162,7 @@ const createHarness = ({
 };
 
 const openIncidentDbs = [];
+const tempDirs = [];
 
 const kPersistedPause = {
   at: 1788681900000,
@@ -183,6 +185,9 @@ describe("watchdog failed-restart handoff (bug #137)", () => {
     for (const { db, rootDir } of openIncidentDbs.splice(0)) {
       db.closeWatchdogDb?.();
       fs.rmSync(rootDir, { recursive: true, force: true });
+    }
+    for (const dir of tempDirs.splice(0)) {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
     vi.useRealTimers();
     vi.restoreAllMocks();
@@ -1070,6 +1075,344 @@ describe("watchdog failed-restart handoff (bug #137)", () => {
       h.control.healthy = false;
       await h.watchdog.runHealthCheck({ source: "health_timer" });
       expect(openCause(h)).toMatchObject({ cause: "restart_stop_failed", by: null, corroborated: false });
+    });
+  });
+
+  describe("recovery launchedAt propagation through markRecovered", () => {
+    const makeRestartState = ({ now = () => Date.now() } = {}) => {
+      const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "watchdog-rrs-"));
+      tempDirs.push(stateDir);
+      let flag = null;
+      return createRestartRequiredState({
+        isGatewayRunning: async () => true,
+        stateDir,
+        now,
+        flagStore: {
+          read: () => (flag ? { ...flag } : null),
+          write: (reason, source) => {
+            flag = { reason, source, markedAt: now(), seq: (flag?.seq || 0) + 1, writeId: `w-${(flag?.seq || 0) + 1}` };
+            return { ...flag };
+          },
+          clear: () => {
+            flag = null;
+            return true;
+          },
+        },
+      });
+    };
+
+    it("preserves cold-boot config edits saved after watchdog_repair spawns (payload.launchedAt) and before listening (startedAt), while clearing pre-spawn edits", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(100_000);
+      const store = makeRestartState();
+      const h = createHarness({
+        onRestartFailureRecovered: ({ operationId, by, launchedAt, at }) => {
+          store.markRecovered({ operationId, by, launchedAt, at });
+        },
+      });
+
+      // Two restart-required edits before the failed user restart.
+      store.markRequired("env_vars_changed");
+      store.markRequired("webhooks");
+      store.markRequired("telegram_actions_enabled");
+      const { operationId } = store.beginRestart();
+      store.completeRestart({ operationId, ok: false, errorSummary: "stop failed", code: "stop_failed" });
+      await h.failUserRestart();
+      h.watchdog.noteRestartFailure({ operationId, code: "stop_failed", gatewayDown: true });
+
+      // Watchdog repair initiates its planned cold restart.
+      h.watchdog.onExpectedRestart({ expiresAt: Date.now() + 60_000 });
+
+      // Gateway spawns at 105 s.
+      const spawnedAt = 105_000;
+      vi.setSystemTime(spawnedAt);
+      // Edit landing at the exact spawn millisecond must stay pending (>= launchFloor).
+      store.markRequired("telegram_actions_enabled");
+
+      // Cold boot takes 7 s; a same-code edit lands at 108 s (after spawn, before listening).
+      vi.setSystemTime(108_000);
+      store.markRequired("env_vars_changed");
+
+      // Gateway begins listening at 112 s and reports both startedAt (listening) and launchedAt (spawn).
+      const listeningAt = 112_000;
+      vi.setSystemTime(listeningAt);
+      h.watchdog.onGatewayLaunch({
+        startedAt: listeningAt,
+        launchedAt: spawnedAt,
+        pid: 500,
+        rootPid: 500,
+        generation: 7,
+        supervision: "managed",
+      });
+      // Idempotent redelivery from notifyGatewayLaunch after /readyz must not clobber launchedAt.
+      vi.setSystemTime(113_000);
+      h.watchdog.onGatewayLaunch({
+        startedAt: 113_000,
+        launchedAt: spawnedAt,
+        pid: 500,
+        rootPid: 500,
+        generation: 7,
+        supervision: "managed",
+      });
+
+      h.control.healthy = true;
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(store.getLastRestartOperation()?.recovered).toEqual({
+        by: "watchdog_repair",
+        at: 113_000,
+        launchedAt: spawnedAt,
+        changesLive: true,
+      });
+      const snapshot = await store.getSnapshot();
+      expect(snapshot.restartRequired).toBe(true);
+      // webhooks (100_000 < 105_000) cleared; exact-spawn and cold-boot edits survive.
+      expect(snapshot.reasons.map((r) => r.code).sort()).toEqual([
+        "env_vars_changed",
+        "telegram_actions_enabled",
+      ]);
+      h.watchdog.stop();
+    });
+
+    it("clears edits made strictly before watchdog_repair spawns (including edits after the failed restart)", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(100_000);
+      const store = makeRestartState();
+      const h = createHarness({
+        onRestartFailureRecovered: ({ operationId, by, launchedAt, at }) => {
+          store.markRecovered({ operationId, by, launchedAt, at });
+        },
+      });
+
+      store.markRequired("env_vars_changed");
+      const { operationId } = store.beginRestart();
+      vi.setSystemTime(101_000);
+      store.completeRestart({ operationId, ok: false, errorSummary: "stop failed", code: "stop_failed" });
+      await h.failUserRestart();
+      h.watchdog.noteRestartFailure({ operationId, code: "stop_failed", gatewayDown: true });
+
+      // A second same-code edit lands at 103 s, strictly before watchdog_repair spawns at 105 s.
+      vi.setSystemTime(103_000);
+      store.markRequired("env_vars_changed");
+
+      h.watchdog.onExpectedRestart({ expiresAt: Date.now() + 60_000 });
+      const spawnedAt = 105_000;
+      const listeningAt = 112_000;
+      vi.setSystemTime(listeningAt);
+      h.watchdog.onGatewayLaunch({
+        startedAt: listeningAt,
+        launchedAt: spawnedAt,
+        pid: 501,
+        rootPid: 501,
+        generation: 8,
+        supervision: "managed",
+      });
+
+      h.control.healthy = true;
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(store.getLastRestartOperation()?.recovered).toEqual({
+        by: "watchdog_repair",
+        at: listeningAt,
+        launchedAt: spawnedAt,
+        changesLive: true,
+      });
+      const snapshot = await store.getSnapshot();
+      expect(snapshot.restartRequired).toBe(false);
+      expect(snapshot.reasons).toEqual([]);
+      h.watchdog.stop();
+    });
+
+    it("falls back safely to startedAt when payload.launchedAt is omitted or invalid, without leaking an earlier launch's launchedAt", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(100_000);
+      const hook = vi.fn();
+      const h = createHarness({ onRestartFailureRecovered: hook });
+
+      // Prior managed launch sets launchedAt = 101_000.
+      h.watchdog.onGatewayLaunch({
+        startedAt: 102_000,
+        launchedAt: 101_000,
+        pid: 100,
+        rootPid: 100,
+        generation: 1,
+      });
+      await flushMicrotasks();
+
+      // New watchdog_repair launch omits launchedAt: must fall back to its own startedAt (112_000), not stale 101_000.
+      await h.failUserRestart();
+      h.watchdog.noteRestartFailure({ operationId: "op-omit", code: "stop_failed", gatewayDown: true });
+      h.watchdog.onExpectedRestart({ expiresAt: Date.now() + 60_000 });
+      vi.setSystemTime(112_000);
+      h.watchdog.onGatewayLaunch({ startedAt: 112_000, pid: 200, rootPid: 200, generation: 2 });
+      h.control.healthy = true;
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(hook).toHaveBeenLastCalledWith({
+        operationId: "op-omit",
+        code: "stop_failed",
+        by: "watchdog_repair",
+        launchedAt: 112_000,
+        at: 112_000,
+      });
+
+      // Invalid payload.launchedAt values (0, negative, NaN, boolean, string) also fall back to startedAt.
+      for (const [idx, badValue] of [0, -5, Number.NaN, true, "105000"].entries()) {
+        await h.failUserRestart();
+        const opId = `op-bad-${idx}`;
+        h.watchdog.noteRestartFailure({ operationId: opId, code: "stop_failed", gatewayDown: true });
+        h.watchdog.onExpectedRestart({ expiresAt: Date.now() + 60_000 });
+        const startedAt = 120_000 + idx * 1_000;
+        vi.setSystemTime(startedAt);
+        h.watchdog.onGatewayLaunch({
+          startedAt,
+          launchedAt: badValue,
+          pid: 300 + idx,
+          rootPid: 300 + idx,
+          generation: 10 + idx,
+        });
+        h.control.healthy = true;
+        await vi.advanceTimersByTimeAsync(0);
+        expect(hook).toHaveBeenLastCalledWith({
+          operationId: opId,
+          code: "stop_failed",
+          by: "watchdog_repair",
+          launchedAt: startedAt,
+          at: startedAt,
+        });
+      }
+      h.watchdog.stop();
+    });
+
+    it("enriches launchedAt on idempotent redelivery, ignores stale launch generations, and preserves launchedAt across stale predecessor exits", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(100_000);
+      const hook = vi.fn();
+      const h = createHarness({ onRestartFailureRecovered: hook });
+
+      await h.failUserRestart();
+      h.watchdog.noteRestartFailure({ operationId: "op-enrich", code: "stop_failed", gatewayDown: true });
+      h.watchdog.onExpectedRestart({ expiresAt: Date.now() + 60_000 });
+
+      // First notice omits launchedAt; idempotent redelivery for the same (generation, rootPid) supplies it.
+      vi.setSystemTime(112_000);
+      h.watchdog.onGatewayLaunch({ startedAt: 112_000, pid: 500, rootPid: 500, generation: 5 });
+      h.watchdog.onGatewayLaunch({
+        startedAt: 113_000,
+        launchedAt: 105_000,
+        pid: 500,
+        rootPid: 500,
+        generation: 5,
+      });
+      // Stale predecessor launch (older generation) and stale predecessor exit must not overwrite or wipe 105_000.
+      h.watchdog.onGatewayLaunch({
+        startedAt: 109_000,
+        launchedAt: 101_000,
+        pid: 400,
+        rootPid: 400,
+        generation: 4,
+      });
+      h.watchdog.onGatewayExit({ pid: 400, expectedExit: true, generation: 4, code: 0 });
+
+      h.control.healthy = true;
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(hook).toHaveBeenCalledTimes(1);
+      expect(hook).toHaveBeenCalledWith({
+        operationId: "op-enrich",
+        code: "stop_failed",
+        by: "watchdog_repair",
+        launchedAt: 105_000,
+        at: 112_000,
+      });
+      h.watchdog.stop();
+    });
+
+    it("resets launch timestamps across exit, expected restart, and adopted takeover so dead predecessors never poison later recoveries", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(100_000);
+      const store = makeRestartState();
+      const hook = vi.fn(({ operationId, by, launchedAt, at }) => {
+        store.markRecovered({ operationId, by, launchedAt, at });
+      });
+      const h = createHarness({ onRestartFailureRecovered: hook });
+
+      // 1. Gateway #1 launches at 101_000 / 102_000.
+      h.watchdog.onGatewayLaunch({
+        startedAt: 102_000,
+        launchedAt: 101_000,
+        pid: 100,
+        rootPid: 100,
+        generation: 1,
+      });
+      await flushMicrotasks();
+
+      // User saves an edit at 104_000 and starts a restart; Gateway #1 exits and Gateway #2 hits ready_timeout without firing onGatewayLaunch.
+      vi.setSystemTime(104_000);
+      store.markRequired("env_vars_changed");
+      const { operationId } = store.beginRestart();
+      store.updateOperationCoverage({ operationId });
+      h.control.healthy = false;
+      h.watchdog.onExpectedRestart({ expiresAt: Date.now() + 60_000, supersedes: "user" });
+      h.watchdog.onGatewayExit({ pid: 100, expectedExit: true, generation: 1, code: 0 });
+      await flushMicrotasks();
+      h.watchdog.onExpectedRestartSettled();
+      await flushMicrotasks();
+      vi.setSystemTime(110_000);
+      store.completeRestart({ operationId, ok: false, errorSummary: "ready timeout", code: "ready_timeout" });
+      h.watchdog.noteRestartFailure({ operationId, code: "ready_timeout", gatewayDown: false });
+
+      // Gateway #2 finishes booting and answers healthy -> restart_child must NOT receive dead Gateway #1's 101_000/102_000.
+      vi.setSystemTime(115_000);
+      h.control.healthy = true;
+      await h.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+
+      expect(hook).toHaveBeenCalledTimes(1);
+      expect(hook).toHaveBeenCalledWith({
+        operationId,
+        code: "ready_timeout",
+        by: "restart_child",
+        launchedAt: null,
+        at: 115_000,
+      });
+      expect((await store.getSnapshot()).restartRequired).toBe(false);
+      h.watchdog.stop();
+
+      // 2. Adopted takeover while running clears prior managed launchedAt so it never leaks.
+      const hook2 = vi.fn();
+      const h2 = createHarness({ onRestartFailureRecovered: hook2 });
+      vi.setSystemTime(200_000);
+      h2.watchdog.onGatewayLaunch({
+        startedAt: 202_000,
+        launchedAt: 201_000,
+        pid: 600,
+        rootPid: 600,
+        generation: 1,
+      });
+      await flushMicrotasks();
+      vi.setSystemTime(210_000);
+      h2.watchdog.onGatewayLaunch({
+        startedAt: 210_000,
+        launchedAt: 209_000,
+        pid: null,
+        rootPid: 900,
+        generation: null,
+        supervision: "adopted",
+      });
+      h2.watchdog.noteRestartFailure({ operationId: "op-adopted", code: "launch_failed", gatewayDown: false });
+      h2.control.healthy = true;
+      await h2.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+
+      expect(hook2).toHaveBeenCalledWith({
+        operationId: "op-adopted",
+        code: "launch_failed",
+        by: "unknown",
+        launchedAt: null,
+        at: 210_000,
+      });
+      h2.watchdog.stop();
     });
   });
 });
