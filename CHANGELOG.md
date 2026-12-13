@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.406] - 2026-12-13
+
+The gateway reap e2e test no longer flakes with an 8-second pidfile timeout when another parallel test is already using the random port it chose.
+
+### Fixed
+- **Stop ephemeral port collisions and silent startup timeouts in `tests/server/e2e-gateway-reap.test.js` (GST-6816):** Replaced the unprobed random port in Linux's ephemeral range (`39000-40999`, which caused `worker.js` to crash with `EADDRINUSE` under parallel Vitest runs) with a probed `acquirePort()` helper below the ephemeral range (`29000-32767`), wrote fixture pidfiles atomically, propagated the worker exit code through the launcher shim, added early-exit detection with captured child stderr/stdout and pidfile diagnostics in `pollUntil`, and raised the default startup wait headroom from `8000ms` to `20000ms`.
+
 ## [0.10.405] - 2026-12-13
 
 Successful gateway restarts and restart-child recoveries no longer drop pending restart reminders when a second same-code setting edit or CLI restart flag lands after spawn.
