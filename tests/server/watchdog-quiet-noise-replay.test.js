@@ -503,6 +503,45 @@ describe("WD-27944 synthetic replay: quiet-mode memory trends, delivery accounti
       expect(sent.some((m) => m.includes("🟡 Gateway memory rising steadily"))).toBe(true);
     }
 
+    // 4a-ii. Stale high heap stays suppressed in quiet mode, while mid-episode escalation to fresh heap >=70% or high container pressure >=75% alerts once.
+    {
+      const nowRef = { now: kStartMs };
+      const pipeline = createRealNotificationPipeline({ nowRef });
+      tempDirs.push(pipeline.dir);
+      const harness = createMemoryReplayHarness({
+        nowRef,
+        notifier: pipeline.upgradeNotifier,
+        settings: { enabled: true, autoRestart: false, effectiveAutoRestart: false, budgetMb: null, maxRestartsPerDay: 2 },
+        memoryNoticeHoldMs: 0,
+        memoryMonitorConfig: kFastMonitorConfig,
+      });
+      tempDirs.push(harness.dir);
+      harness.watchdog.onGatewayLaunch({ pid: 4242, startedAt: kStartMs });
+      // Rising low-pressure RSS with STALE heap at 80% -> suppressed in quiet mode.
+      for (let i = 0; i < 12; i += 1) {
+        nowRef.now = kStartMs + i * kMinMs;
+        vi.setSystemTime(nowRef.now);
+        const sample = workerSample({ rssMb: 1000 + i * 25, nowMs: nowRef.now });
+        sample.heap = { status: "stale", atMs: nowRef.now - 3600_000, usedBytes: 800 * kMb, limitBytes: 1000 * kMb };
+        harness.readMemorySample.mockReturnValue(sample);
+        await harness.watchdog.checkMemoryTrend();
+      }
+      await pipeline.upgradeNotifier.flush();
+      expect(pipeline.fanout).toHaveBeenCalledTimes(0);
+
+      // Same episode escalates to fresh V8 heap at 75% -> fires 1 warning DM in quiet mode.
+      nowRef.now = kStartMs + 12 * kMinMs;
+      vi.setSystemTime(nowRef.now);
+      harness.readMemorySample.mockReturnValue(
+        workerSample({ rssMb: 1320, nowMs: nowRef.now, heapUsedMb: 750, heapLimitMb: 1000 }),
+      );
+      await harness.watchdog.checkMemoryTrend();
+      await pipeline.upgradeNotifier.flush();
+      const sent = pipeline.fanout.mock.calls.map(([msg]) => msg);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toContain("🟡 Gateway memory rising steadily");
+    }
+
     // 4b. Critical memory, mitigation restart, and brake all fire in quiet mode (and green clear stays suppressed).
     {
       const nowRef = { now: kStartMs };

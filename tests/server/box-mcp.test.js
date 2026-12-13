@@ -116,6 +116,46 @@ describe("MCP watch", () => {
     expect(notify).toHaveBeenCalledTimes(2);
   });
 
+  it("avoids false-matching ports/timestamps/durations as auth errors, alerts on sparse persistent failures (>10m apart), and resets after recovery", async () => {
+    // Ports (:403, :4030), ISO timestamps (:04:03), and durations (403ms) must stay transient inside grace.
+    now += 10_000;
+    watch.observeGatewayOutput(
+      '[bundle-mcp] failed to start server "connector-port" (http https://mcp.example.invalid/p): connect ECONNREFUSED 127.0.0.1:4030 (port :403) at 2026-11-01T00:04:03Z after 403ms\n',
+    );
+    await flush();
+    expect(notify).not.toHaveBeenCalled();
+
+    // A connector used by a 15-minute task failing past grace (>10m after first failure) must still alert once.
+    now += 15 * 60_000;
+    watch.observeGatewayOutput(
+      '[bundle-mcp] failed to start server "connector-cron" (http https://mcp.example.invalid/cron): fetch failed: connect ECONNREFUSED 127.0.0.1:4100\n',
+    );
+    await flush();
+    expect(notify).not.toHaveBeenCalled();
+
+    now += 15 * 60_000;
+    watch.observeGatewayOutput(
+      '[bundle-mcp] failed to start server "connector-cron" (http https://mcp.example.invalid/cron): fetch failed: connect ECONNREFUSED 127.0.0.1:4100\n',
+    );
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][0]).toContain('MCP server "connector-cron" failed to start');
+
+    // A closed/recycled event proves the server ran, clearing unresolved transient state so a later single blip stays quiet.
+    now += 60_000;
+    watch.observeGatewayOutput(
+      '[bundle-mcp] failed to start server "connector-recovered" (http https://mcp.example.invalid/r): ECONNRESET\n',
+    );
+    now += 60_000;
+    watch.observeGatewayOutput('[bundle-mcp] server "connector-recovered" closed; next request reconnects\n');
+    now += 60_000;
+    watch.observeGatewayOutput(
+      '[bundle-mcp] failed to start server "connector-recovered" (http https://mcp.example.invalid/r): ECONNRESET\n',
+    );
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(1);
+  });
+
   it("never throws when the notifier or the ledger does", async () => {
     const failing = createMcpWatch({ notify: async () => { throw new Error("down"); }, insertEvent: () => { throw new Error("db"); } });
     expect(() => failing.observeGatewayOutput('bundle-mcp: failed to start server "x" (y): z\n')).not.toThrow();
