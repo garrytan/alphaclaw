@@ -5,13 +5,28 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.404] - 2026-12-13
+## [0.10.399] - 2026-12-13
 
 Settings toggles no longer revert to stale cached values after a successful save or overlapping probe read, and Home now refreshes channel accounts reliably when a channel add finishes while an earlier fetch was still in flight.
 
 ### Fixed
 - **Stale cache seed and overlapping read race in `useSavedSetting`:** Successful commits now invalidate the prior `api-cache` seed before `onSaved` runs (never caching partial PUT responses) and advance the save epoch on settlement while ignoring mutable-field and cache hydration from GETs started before or during an in-flight PUT, preserving non-mutable payload updates such as availability probes.
 - **Cold-key in-flight superseding and observer refresh in `markCacheStale`:** `markCacheStale` now bumps per-key generation and supersedes pre-mutation in-flight reads even on cold keys so stale channel-account responses cannot commit as fresh for 30s, and notifies active `useCachedFetch` observers (including Home's channel accounts view) to revalidate while preserving last-known rows on fetch failure.
+
+## [0.10.398] - 2026-12-13
+
+Deferred idle gateway restarts no longer stall forever when recurring cron updates or cross-session deliveries post into a human Telegram topic faster than the quiet window.
+
+### Fixed
+- **Idle restart quiet checks ignore background-only topic updates:** When OpenClaw mirrors a cron completion or cross-session delivery into a human topic, it advances that topic's activity timestamp even though no person spoke. AlphaClaw now inspects the recent transcript of any topic inside the quiet window and discounts the bump only when the transcript reaches before the quiet window and every recent entry is a verified OpenClaw background artifact matching the topic's timestamp. Foreground replies, delayed human turns, silent commands, short post-reset transcripts, truncated tails, future timestamps, and read errors all stay blocking so active human conversations are never interrupted.
+
+## [0.10.397] - 2026-12-13
+
+First-run setup now serializes overlapping onboarding and import-promotion requests so double-clicks or multiple open tabs cannot run setup twice or overwrite each other's model selection.
+
+### Fixed
+- **In-process onboarding admission lock:** `POST /api/onboard` and `POST /api/onboard/import/apply` now acquire a synchronous in-process admission lock before touching shared `onboardingProgress`, `.env`, workspace files, or OpenClaw commands, releasing it strictly in `finally`. Overlapping setup or import-apply submissions receive `409` (`onboarding_in_progress`: `"Setup is already in progress"`) without clobbering active progress or running `openclaw onboard`, model selection, initial `git-sync`, or gateway boot a second time; sequential requests after completion still return `"Already onboarded"`, and retries immediately after a failed attempt succeed cleanly.
+- **Initial git-push failure test coverage:** Updated the onboarding initial-push failure test to reject the real `execFileCmd` `alphaclaw git-sync` call instead of the unused `shellCmd` stub and assert that the error-handling branch runs while setup still completes.
 
 ## [0.10.396] - 2026-12-13
 
