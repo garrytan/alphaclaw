@@ -355,6 +355,16 @@ closed record (`recovered { by, at, launchedAt, changesLive }`) and clears only
 attributable, pre-launch snapshot reasons. While a fresh failed restart stands
 unrecovered (≤ 15 min) the legacy down→up heuristic is held. The record also
 keeps the streamed step `timeline` (≤ 32 + `timelineOmitted`; admin-only).
+**v0.10.409:** `watchdog_repair` forwards the managed child's spawn timestamp
+(`launchedAt`, falling back to the current managed launch's `startedAt` only
+when absent or invalid, rather than listening time) and requires a live
+`managed` generation with a valid positive finite numeric `launchedAt` both in
+`watchdog.js` and in `markRecovered` (failing closed to `unknown` /
+`changesLive: false` when the child exited, was replaced by an adopted or
+detached process, or lacks a valid `launchedAt`, omitting `launchedAt` from
+`record.recovered`); untransferred `ready_timeout` (`restart_child`)
+attribution likewise invalidates to `unknown` if the timed-out child exits or
+an adopted or detached gateway takes over.
 
 **v0.10.85 (ALPH-27).** A managed launch that reaches `/readyz` ready applied
 every restart-required reason recorded before its spawn: `gateway run`
@@ -412,7 +422,7 @@ second-signal path.
 | crash-loop counting | exit-based (`crashTimestamps`, 3-in-300s) | **probe-inferred**: TCP down→up cycles counted as estimated crashes |
 | health (wedged-but-TCP-up) | `/health` probe: 30s cadence while ≥1 SSE client connected, 120s baseline otherwise (env-tunable backstop); immediate debounced re-probes on TCP up/down transitions, on `waitForGatewayReady` success, and at every operation end (`allowDuringOperation: true, allowAutoRepair: false` — operation-end probes are resync-only: letting them start another repair would chain repair → probe → repair with no timer gap while the gateway is down; the mid-operation skip at `watchdog.js:708` stays); degraded retries back off 5s→30s (env-tunable initial/cap, deployment-env only) and suppress the 30s connected cadence while the loop is armed or in flight | same probe cadence — probes are the only signal |
 | pid / uptime | child pid (`gatewayPid` = launcher/root, `servingPid` = worker resolved from /proc); uptime from launch | **implemented (v0.9.75):** boot around an already-running gateway discovers the serving identity (`resolveServingIdentity()` — the tree root whose cmdline matches the serving-only pattern `gateway run` / `gateway --force` / `openclaw-gateway`, its worker, and the root's `/proc/<pid>/stat` start ticks) and the watchdog stores it as `servingPid` / `servingRootPid` / `servingStartTicks` with `supervisionMode: "adopted"`; `gatewayPid` stays `null` (it remains the "AlphaClaw spawned it" signal). Zero or more than one candidate root → identity `null`, `supervisionMode: "detached"` (today's behaviour). Uptime resets on observed launch |
-| identity fence | launch payloads carry `generation` (module counter, `++` at every spawn) and `rootPid`; a payload with a lower generation than the serving one is ignored, an equal `(generation, rootPid)` is idempotent (may enrich the worker pid); an exit with a lower generation is `stalePredecessor` and never re-arms the crash window | the memory tick re-reads the root's start ticks before every sample — a mismatch is pid reuse: `no_gateway`, identity cleared, one `serving_identity_lost` row; exit events are unavailable, so the fence is start-ticks only |
+| identity fence | launch payloads carry `generation` (module counter, `++` at every spawn), `rootPid`, `supervision`, and `startTicks`; a payload with a lower generation than the serving one is ignored, and an equal `(supervisionMode, generation, rootPid)` with matching or unset `startTicks` is idempotent (may backfill the worker pid, `startTicks`, `gatewayPid`, and managed launch timestamps; a mode transition such as `adopted → managed` or a recycled PID with different `startTicks` is not idempotent, including on pending-replacement snapshot takeover); an exit with a lower generation is `stalePredecessor` and never re-arms the crash window | the memory tick re-reads the root's start ticks before every sample — a mismatch is pid reuse: `no_gateway`, identity cleared, one `serving_identity_lost` row; exit events are unavailable, so the fence is start-ticks only |
 
 `supervision` in the reducer output is three-valued from v0.9.75: `managed` (live child handle), `adopted` (`supervisionMode === "adopted"` — identity discovered, health and memory monitored, exit events unavailable) and `detached` (no handle, no identity). The "estimated" detail fires for adopted AND detached.
 
