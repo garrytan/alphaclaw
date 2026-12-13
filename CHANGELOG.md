@@ -5,6 +5,14 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.400] - 2026-12-13
+
+Stopping a Chat message while AlphaClaw is still checking whether the session is writable now cancels the send before it reaches the gateway, and late cleanup of a stopped send no longer aborts a newer message already running in the same session.
+
+### Fixed
+- **Cancel pending Chat sends stopped during cold session-policy lookup:** `lib/server/chat/send-service.js` now tracks joinable pending admissions per session before awaiting `getSessionPolicy` (`sessions.list`). Reconnecting retries attach to an in-flight pending admission so the new socket keeps the live stream and Stop control; a session-wide Stop cancels pending admissions immediately, revokes any prior `not_submitted` retry authorization in `lib/server/db/chat-runs/index.js` so a disconnected sender cannot auto-dispatch on reconnect (while still allowing explicit manual resend), re-verifies live registry/SQLite claim state before settling each sender once without enabling automatic retry, prevents `store.claimSend` or `chat.send` from dispatching once `sessions.list` resolves, and still honors session-wide `chat.abort` for untracked gateway runs.
+- **Scope late orphan cleanup `chat.abort` to the stopped `runId`:** When a stopped send's `chat.send` RPC resolves after its run record has already finalized (such as after the unconfirmed stop timer expires and a queued follow-up message starts), orphan cleanup now passes `{ sessionKey, runId }` to `chat.abort` instead of issuing a session-wide abort that could interrupt the active successor run.
+
 ## [0.10.399] - 2026-12-13
 
 Settings toggles no longer revert to stale cached values after a successful save or overlapping probe read, and Home now refreshes channel accounts reliably when a channel add finishes while an earlier fetch was still in flight.
