@@ -2075,9 +2075,10 @@ describe("state-matrix & review regression coverage (Pass 1 fixes)", () => {
     const restartGateway = vi.fn(async () => {
       attempts += 1;
       if (attempts === 1) {
-        throw new GatewayStopError("stop_refused", "Graceful restart ask refused before drain", {
-          reason: "ask_refused",
+        throw new GatewayStopError("stop_refused", "Graceful restart ask refused: busy turn in progress", {
+          reason: "ask_refused_busy",
           signalled: false,
+          requeueable: true,
         });
       }
       return { ok: true, durationMs: 150, downtimeMs: 40, how: "graceful", generation: 2 };
@@ -2124,6 +2125,79 @@ describe("state-matrix & review regression coverage (Pass 1 fixes)", () => {
     expect(intentStore.getActiveIntent()).toBeNull();
     expect(intentStore.lookupByQueueId({ queueId: queued.body.queueId, isAdmin: true })?.receipt?.status).toBe("succeeded");
     expect(restartGateway).toHaveBeenCalledTimes(2);
+
+    // Permanent non-requeueable stop_refused suspends immediately instead of looping every 30s
+    const dirPerm = trackTemp("perm-stop-refused-");
+    const storePerm = createRestartIntentStore({ intentFilePath: path.join(dirPerm, kRestartIntentFileName), now: () => nowMs, getBootId: () => "boot-1" });
+    const rrsPerm = createRestartRequiredState({ isGatewayRunning: async () => true, now: () => nowMs, stateDir: dirPerm, flagStore: { read: () => null, write: () => null, clear: () => {} } });
+    const appPerm = express();
+    appPerm.use(express.json());
+    appPerm.use((req, _res, next) => { req.alphaclawIdentity = { kind: "legacy", role: "admin" }; next(); });
+    const { restartScheduler: schedPerm } = registerSystemRoutes({
+      app: appPerm,
+      OPENCLAW_DIR: dirPerm,
+      kKnownVars: [],
+      kReservedVars: [],
+      isOnboarded: () => true,
+      isGatewayRunning: async () => true,
+      inspectGatewayPresence: async () => ({ state: "running" }),
+      restartGateway: vi.fn(async () => {
+        throw new GatewayStopError("stop_refused", "Graceful restart ask unavailable (no_lsof)", { reason: "no_lsof", signalled: false, requeueable: false });
+      }),
+      restartRequiredState: rrsPerm,
+      restartIntentStore: storePerm,
+      managedDir: dirPerm,
+      gatewayLifecycleLock: createGatewayLifecycleLock({ leaseMs: 60_000 }),
+      readGatewayRpc: async (method) => (method === "gateway.restart.preflight" ? { safe: true, counts: { totalActive: 0 }, blockers: [] } : { sessions: [], total: 0 }),
+      getChatActivityCounts: () => ({ live: 0 }),
+      restartScheduleTimers: { now: () => nowMs, setTimer: () => ({ unref() {} }), clearTimer: () => {} },
+      agentSessionsCacheTtlMs: 0,
+    });
+    cleanupFns.push(() => schedPerm.beginDrain());
+    const qPerm = await request(appPerm).post("/api/gateway/restart").send({});
+    expect(qPerm.status).toBe(202);
+    await schedPerm.runTick();
+    expect(storePerm.getActiveIntent()?.state).toBe("suspended_failed");
+
+    // Production watchdog health/lifecycle/readiness & ISO lastExit.at disable cooldown
+    const dirWd = trackTemp("wd-cooldown-");
+    const storeWd = createRestartIntentStore({ intentFilePath: path.join(dirWd, kRestartIntentFileName), now: () => nowMs, getBootId: () => "boot-1" });
+    const rrsWd = createRestartRequiredState({ isGatewayRunning: async () => true, now: () => nowMs, stateDir: dirWd, flagStore: { read: () => null, write: () => null, clear: () => {} } });
+    storeWd.onVerifiedManagedLaunch({
+      operationId: "op-wd",
+      coveredReasonRevision: 0,
+      spawnGeneration: 1,
+      spawnBootId: "boot-1",
+      effectiveInputsHash: "hash-1",
+    });
+    nowMs += 10_000;
+    const baseEvalArgs = {
+      intentStore: storeWd,
+      restartRequiredState: rrsWd,
+      cooldownMs: 300_000,
+      now: () => nowMs,
+      inspectGatewayPresence: async () => ({ state: "running" }),
+      getBootId: () => "boot-1",
+      getManagedGatewayGeneration: () => 1,
+      computeCurrentLaunchInputsHash: () => "hash-1",
+    };
+    const { checkRestartCooldown } = require("../../lib/server/deferred-restart-service");
+    expect((await checkRestartCooldown({ ...baseEvalArgs, watchdog: { getStatus: () => ({ health: "degraded", lifecycle: "running", readiness: "ready" }) } })).hit).toBe(false);
+    expect((await checkRestartCooldown({ ...baseEvalArgs, watchdog: { getStatus: () => ({ health: "healthy", lifecycle: "restarting", readiness: "ready" }) } })).hit).toBe(false);
+    expect((await checkRestartCooldown({ ...baseEvalArgs, watchdog: { getStatus: () => ({ health: "healthy", lifecycle: "running", readiness: "failed" }) } })).hit).toBe(false);
+    expect((await checkRestartCooldown({ ...baseEvalArgs, watchdog: { getStatus: () => ({ health: "healthy", lifecycle: "running", readiness: "ready", lastExit: { at: new Date(nowMs - 1000).toISOString() } }) } })).hit).toBe(false);
+    expect((await checkRestartCooldown({ ...baseEvalArgs, watchdog: { getStatus: () => ({ health: "healthy", lifecycle: "running", readiness: "ready", lastExit: { at: new Date(nowMs - 60_000).toISOString() } }) } })).hit).toBe(true);
+
+    // Timed schedule exposes queueId header & /api/restart-status exposes scheduleQueueId while preserving 2-key schedule
+    restartRequiredState.markRequired("env_vars_changed");
+    const schedAt = new Date(nowMs + 600_000).toISOString();
+    const postSched = await request(app).post("/api/gateway/restart/schedule").send({ at: schedAt });
+    expect(postSched.status, JSON.stringify(postSched.body)).toBe(200);
+    expect(Object.keys(postSched.body.schedule).sort()).toEqual(["at", "createdAt"]);
+    expect(postSched.headers["x-alphaclaw-restart-queue-id"]).toMatch(/^rq_/);
+    const statusSched = await request(app).get("/api/restart-status");
+    expect(statusSched.body.scheduleQueueId).toBe(postSched.headers["x-alphaclaw-restart-queue-id"]);
+    expect(Object.keys(statusSched.body.schedule).sort()).toEqual(["at", "createdAt"]);
   });
 
   it("allows human admin emergency when:now on corrupt intent file, blocks human members with 403, requires queueId to cancel idle, and preserves flag seq identity", async () => {
