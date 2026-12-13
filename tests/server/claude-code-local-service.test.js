@@ -860,6 +860,272 @@ describe("claude-code-local service", () => {
       expect(snapshot.state).toBe("error");
       expect(snapshot.error.code).toBe("spawn_failed");
     });
+
+    it("does not let a stale exit watcher kill a replacement tmux session after a slow death-screen capture", async () => {
+      const driver = createFakeDriver();
+      const fsModule = createFakeFs();
+      fsModule.dirs.add("/proc/5252");
+
+      let workerCount = 0;
+      let activeWorker = 0;
+      let workerBBuffer = "worker B booting…";
+      const kills = [];
+      let heldOnce = false;
+      const deathCaptureEntered = Promise.withResolvers();
+      const releaseDeathCapture = Promise.withResolvers();
+
+      driver.newSession.mockImplementation(async () => {
+        workerCount += 1;
+        activeWorker = workerCount;
+        driver.state.sessionAlive = true;
+        driver.state.panePid = workerCount === 1 ? 4242 : 5252;
+        // Worker A dies right away under remain-on-exit; worker B stays live.
+        driver.state.paneDead = workerCount === 1;
+        return { code: 0, stdout: "", stderr: "" };
+      });
+      driver.capturePane.mockImplementation(async ({ lines }) => {
+        if (lines === 200 && !heldOnce) {
+          heldOnce = true;
+          deathCaptureEntered.resolve();
+          return releaseDeathCapture.promise;
+        }
+        if (!driver.state.sessionAlive) return null;
+        return activeWorker === 2 ? workerBBuffer : "";
+      });
+      driver.killSession.mockImplementation(async () => {
+        kills.push({ killedWorker: activeWorker });
+        activeWorker = 0;
+        driver.state.sessionAlive = false;
+        return { ok: true };
+      });
+
+      const { service } = createService({ driver, fsModule });
+      await service.refreshProbes({ force: true });
+      const first = await service.startSession({ confirmed: true, source: "click" });
+      expect(first).toMatchObject({ ok: true, status: "starting" });
+
+      await deathCaptureEntered.promise;
+
+      const stopped = await service.stopSession();
+      expect(stopped).toEqual({ ok: true });
+      const second = await service.startSession({ confirmed: true, source: "click" });
+      expect(second).toMatchObject({ ok: true, status: "starting" });
+      expect(activeWorker).toBe(2);
+      const killsAfterBStart = kills.length;
+
+      releaseDeathCapture.resolve("stale worker A crash trace");
+      await flush(60);
+
+      expect(kills.slice(killsAfterBStart)).toEqual([]);
+      expect(kills.some((entry) => entry.killedWorker === 2)).toBe(false);
+      expect(activeWorker).toBe(2);
+      expect(driver.state.sessionAlive).toBe(true);
+
+      workerBBuffer = "https://claude.ai/code/sess_workerB12345\n";
+      await flush(60);
+      const snapshot = service.getStatusSnapshot();
+      expect(snapshot.state).toBe("running");
+      expect(snapshot.sessionUrl).toMatch(/^\/rescue\/[0-9a-f]{64}$/);
+      expect(
+        service.resolveRescueRedirect(snapshot.sessionUrl.slice("/rescue/".length)),
+      ).toBe("https://claude.ai/code/sess_workerB12345");
+      service.dispose();
+    });
+
+    it("does not let a stale liveness reaper kill a replacement tmux session after a slow death-screen capture", async () => {
+      const driver = createFakeDriver();
+      const fsModule = createFakeFs();
+      fsModule.dirs.add("/proc/5252");
+
+      let workerCount = 0;
+      let activeWorker = 0;
+      const kills = [];
+      let holdNextDeathCapture = false;
+      const deathCaptureEntered = Promise.withResolvers();
+      const releaseDeathCapture = Promise.withResolvers();
+
+      driver.newSession.mockImplementation(async () => {
+        workerCount += 1;
+        activeWorker = workerCount;
+        driver.state.sessionAlive = true;
+        driver.state.panePid = workerCount === 1 ? 4242 : 5252;
+        driver.state.paneDead = false;
+        return { code: 0, stdout: "", stderr: "" };
+      });
+      driver.capturePane.mockImplementation(async ({ lines }) => {
+        if (lines === 200 && holdNextDeathCapture) {
+          holdNextDeathCapture = false;
+          deathCaptureEntered.resolve();
+          return releaseDeathCapture.promise;
+        }
+        return driver.state.sessionAlive ? driver.state.buffer : null;
+      });
+      driver.killSession.mockImplementation(async () => {
+        kills.push({ killedWorker: activeWorker });
+        activeWorker = 0;
+        driver.state.sessionAlive = false;
+        return { ok: true };
+      });
+
+      const { service } = createService({ driver, fsModule });
+      await service.refreshProbes({ force: true });
+      await service.startSession({ confirmed: true, source: "click" });
+      driver.state.buffer = "https://claude.ai/code/sess_workerA12345\n";
+      await flush(60);
+      expect(service.getStatusSnapshot().state).toBe("running");
+      expect(activeWorker).toBe(1);
+
+      // Worker A dies while running; hold its liveness-reaper death-screen capture.
+      driver.state.paneDead = true;
+      holdNextDeathCapture = true;
+      const livenessPromise = service.checkSessionLiveness();
+      await deathCaptureEntered.promise;
+
+      const stopped = await service.stopSession();
+      expect(stopped).toEqual({ ok: true });
+      driver.state.buffer = "https://claude.ai/code/sess_workerB67890\n";
+      const second = await service.startSession({ confirmed: true, source: "click" });
+      expect(second).toMatchObject({ ok: true, status: "starting" });
+      await flush(60);
+      const bSnapshot = service.getStatusSnapshot();
+      expect(bSnapshot.state).toBe("running");
+      const bToken = bSnapshot.sessionUrl.slice("/rescue/".length);
+      expect(activeWorker).toBe(2);
+      const killsAfterBStart = kills.length;
+
+      releaseDeathCapture.resolve("stale worker A death screen");
+      await livenessPromise;
+      await flush(20);
+
+      expect(kills.slice(killsAfterBStart)).toEqual([]);
+      expect(kills.some((entry) => entry.killedWorker === 2)).toBe(false);
+      expect(activeWorker).toBe(2);
+      expect(driver.state.sessionAlive).toBe(true);
+      expect(service.getStatusSnapshot().state).toBe("running");
+      expect(service.resolveRescueRedirect(bToken)).toBe(
+        "https://claude.ai/code/sess_workerB67890",
+      );
+      service.dispose();
+    });
+
+    it("serializes background reap killSession against start/stop and preserves redacted death-screen capture", async () => {
+      const driver = createFakeDriver();
+      const fsModule = createFakeFs();
+      fsModule.dirs.add("/proc/5252");
+
+      const killEntered = Promise.withResolvers();
+      const releaseKill = Promise.withResolvers();
+      let holdNextKill = false;
+      const origKill = driver.killSession.getMockImplementation();
+      driver.killSession.mockImplementation(async (args) => {
+        if (holdNextKill) {
+          holdNextKill = false;
+          killEntered.resolve();
+          await releaseKill.promise;
+        }
+        return origKill(args);
+      });
+
+      const { service } = createService({
+        env: { SETUP_PASSWORD: "top-secret-password" },
+        driver,
+        fsModule,
+      });
+      await service.refreshProbes({ force: true });
+      await service.startSession({ confirmed: true, source: "click" });
+      driver.state.buffer = "https://claude.ai/code/sess_workerA12345\n";
+      await flush(60);
+      expect(service.getStatusSnapshot().state).toBe("running");
+
+      driver.state.paneDead = true;
+      driver.state.buffer = "fatal panic SETUP_PASSWORD=top-secret-password";
+      holdNextKill = true;
+      const livenessPromise = service.checkSessionLiveness();
+      await killEntered.promise;
+
+      // While destructive tmux kill is running, start/stop must observe busy.
+      const busyStart = await service.startSession({ confirmed: true, source: "click" });
+      expect(busyStart).toMatchObject({ ok: false, code: "busy" });
+      const busyStop = await service.stopSession();
+      expect(busyStop).toMatchObject({ ok: false, code: "busy" });
+      expect(driver.newSession).toHaveBeenCalledTimes(1);
+
+      releaseKill.resolve();
+      await livenessPromise;
+
+      expect(service.getStatusSnapshot().state).toBe("ready");
+      const tail = await service.getTail();
+      expect(tail.ok).toBe(true);
+      expect(tail.tail).toContain("fatal panic");
+      expect(tail.tail).not.toContain("top-secret-password");
+
+      driver.state.paneDead = false;
+      driver.state.panePid = 5252;
+      const restarted = await service.startSession({ confirmed: true, source: "click" });
+      expect(restarted).toMatchObject({ ok: true, status: "starting" });
+      service.dispose();
+    });
+
+    it("does not let a stale auth-gate watcher kill a replacement tmux session after a slow capture", async () => {
+      const driver = createFakeDriver();
+      const fsModule = createFakeFs();
+      fsModule.dirs.add("/proc/5252");
+
+      let workerCount = 0;
+      let activeWorker = 0;
+      const kills = [];
+      let heldOnce = false;
+      const deathCaptureEntered = Promise.withResolvers();
+      const releaseDeathCapture = Promise.withResolvers();
+
+      driver.newSession.mockImplementation(async () => {
+        workerCount += 1;
+        activeWorker = workerCount;
+        driver.state.sessionAlive = true;
+        driver.state.panePid = workerCount === 1 ? 4242 : 5252;
+        driver.state.paneDead = false;
+        return { code: 0, stdout: "", stderr: "" };
+      });
+      driver.capturePane.mockImplementation(async ({ lines }) => {
+        if (lines === 200 && !heldOnce) {
+          heldOnce = true;
+          deathCaptureEntered.resolve();
+          return releaseDeathCapture.promise;
+        }
+        return driver.state.sessionAlive ? driver.state.buffer : null;
+      });
+      driver.killSession.mockImplementation(async () => {
+        kills.push({ killedWorker: activeWorker });
+        activeWorker = 0;
+        driver.state.sessionAlive = false;
+        return { ok: true };
+      });
+
+      const { service } = createService({ driver, fsModule });
+      await service.refreshProbes({ force: true });
+      await service.startSession({ confirmed: true, source: "click" });
+      driver.state.buffer =
+        "Error: You must be logged in to use Remote Control.\nRemote Control is only available with claude.ai subscriptions.";
+      await deathCaptureEntered.promise;
+
+      expect(await service.stopSession()).toEqual({ ok: true });
+      driver.state.buffer = "https://claude.ai/code/sess_workerB99999\n";
+      const second = await service.startSession({ confirmed: true, source: "click" });
+      expect(second).toMatchObject({ ok: true, status: "starting" });
+      await flush(60);
+      expect(service.getStatusSnapshot().state).toBe("running");
+      const killsAfterBStart = kills.length;
+
+      releaseDeathCapture.resolve("stale auth gate tail");
+      await flush(60);
+
+      expect(kills.slice(killsAfterBStart)).toEqual([]);
+      expect(kills.some((entry) => entry.killedWorker === 2)).toBe(false);
+      expect(activeWorker).toBe(2);
+      expect(driver.state.sessionAlive).toBe(true);
+      expect(service.getStatusSnapshot().state).toBe("running");
+      service.dispose();
+    });
   });
 
   describe("script(1) hosting fallback", () => {
