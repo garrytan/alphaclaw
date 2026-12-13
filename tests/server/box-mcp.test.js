@@ -579,6 +579,117 @@ describe("MCP watch", () => {
     clockWatch.stop();
   });
 
+  it("preserves alert escalation after window-cap exhaustion, coalesces timestamps crossing kMaxMessageChars, and enforces LRU/uncapped options", async () => {
+    // 1. Exhaust maxEventsPerWindow with distinct startup-grace errors, then escalate past grace -> alert DB row still records (+1 bounded allowance).
+    const capEvents = [];
+    const capNotify = vi.fn(async () => ({ ok: true }));
+    let t = Date.parse("2026-10-25T15:00:00Z");
+    const capWatch = createMcpWatch({ notify: capNotify, insertEvent: (e) => capEvents.push(e), now: () => t });
+    capWatch.onGatewayLaunch({ generation: 1, launchedAt: t });
+    capWatch.onGatewayReady({ generation: 1, readyAt: t });
+    for (let i = 0; i < kDefaultMaxEventsPerWindow + 3; i += 1) {
+      t += 2_000;
+      capWatch.observeGatewayOutput(
+        `[bundle-mcp] failed to start server "srv-cap-esc" (http https://mcp.example.invalid/c): transient startup failure #${i}\n`,
+      );
+    }
+    await flush();
+    expect(capNotify).toHaveBeenCalledTimes(0);
+    expect(capEvents).toHaveLength(kDefaultMaxEventsPerWindow);
+    expect(capEvents.every((e) => e.details.suppressed === "startup_grace")).toBe(true);
+
+    // Advance past 120s grace (still inside 5m DB cooldown): escalation records immediately with rateLimitedEvents: 3 and no suppressed tag.
+    t += 120_000;
+    const escalatedLine =
+      '[bundle-mcp] failed to start server "srv-cap-esc" (http https://mcp.example.invalid/c): transient startup failure #0\n';
+    capWatch.observeGatewayOutput(escalatedLine);
+    await flush();
+    expect(capNotify).toHaveBeenCalledTimes(1);
+    expect(capEvents).toHaveLength(kDefaultMaxEventsPerWindow + 1);
+    expect(capEvents.at(-1).details.suppressed).toBeUndefined();
+    expect(capEvents.at(-1).details.rateLimitedEvents).toBe(3);
+
+    // Subsequent repeats of the alerted signature throttle into suppressedRepeats (not rateLimitedEvents) and stay capped.
+    t += 5_000;
+    capWatch.observeGatewayOutput(escalatedLine);
+    capWatch.observeGatewayOutput(escalatedLine);
+    await flush();
+    expect(capEvents).toHaveLength(kDefaultMaxEventsPerWindow + 1);
+    t += kDefaultEventCooldownMs;
+    capWatch.observeGatewayOutput(escalatedLine);
+    await flush();
+    expect(capEvents).toHaveLength(kDefaultMaxEventsPerWindow + 2);
+    expect(capEvents.at(-1).details).toMatchObject({
+      server: "srv-cap-esc",
+      suppressed: "already_alerted",
+      suppressedRepeats: 2,
+    });
+    expect(capEvents.at(-1).details.rateLimitedEvents).toBeUndefined();
+
+    // Unique-message alert storm with failing notifier stays strictly bounded to maxEventsPerWindow + 1 per window.
+    const stormEvents = [];
+    const stormWatch = createMcpWatch({
+      notify: async () => ({ ok: false, reason: "down" }),
+      insertEvent: (e) => stormEvents.push(e),
+      now: () => t,
+    });
+    stormWatch.onGatewayLaunch({ generation: 1, launchedAt: t });
+    for (let i = 0; i < 20; i += 1) {
+      t += 1_000;
+      stormWatch.observeGatewayOutput(
+        `[bundle-mcp] failed to start server "srv-alert-storm" (http https://mcp.example.invalid/s): HTTP 403 Forbidden variant #${i}\n`,
+      );
+    }
+    await flush();
+    expect(stormEvents).toHaveLength(kDefaultMaxEventsPerWindow);
+
+    // 2. Long error whose rotating "retry after <ISO>" timestamp straddles the 300-char kMaxMessageChars boundary still coalesces to 1 row.
+    const longEvents = [];
+    const longWatch = createMcpWatch({
+      insertEvent: (e) => longEvents.push(e),
+      getSecrets: () => ["sk-live-secret-value"],
+      now: () => t,
+    });
+    longWatch.onGatewayLaunch({ generation: 1, launchedAt: t });
+    const longPrefix = "connect failed on upstream gateway: " + "a".repeat(235) + "; retry after ";
+    for (let i = 0; i < 15; i += 1) {
+      t += 1_000;
+      const retryAt = new Date(t + 15_000).toISOString();
+      longWatch.observeGatewayOutput(
+        `[bundle-mcp] failed to start server "srv-long-ts" (http https://mcp.example.invalid/l): ${longPrefix}${retryAt}. Check reachability sk-live-secret-value\n`,
+      );
+    }
+    await flush();
+    expect(longEvents).toHaveLength(1);
+    expect(JSON.stringify(longEvents)).not.toContain("sk-live-secret-value");
+
+    // 3. maxEventsPerWindow: 0 disables the window cap while keeping signature cooldown active and LRU eviction bounded to 16 signatures.
+    const lruEvents = [];
+    const lruWatch = createMcpWatch({
+      insertEvent: (e) => lruEvents.push(e),
+      now: () => t,
+      maxEventsPerWindow: 0,
+    });
+    lruWatch.onGatewayLaunch({ generation: 1, launchedAt: t });
+    for (let i = 0; i < 17; i += 1) {
+      t += 1_000;
+      lruWatch.observeGatewayOutput(
+        `[bundle-mcp] failed to start server "srv-lru" (http https://mcp.example.invalid/lru): distinct failure #${i}\n`,
+      );
+    }
+    expect(lruEvents).toHaveLength(17);
+    // Repeat of #16 (newest, still in 16-slot LRU) is throttled within cooldown.
+    lruWatch.observeGatewayOutput(
+      '[bundle-mcp] failed to start server "srv-lru" (http https://mcp.example.invalid/lru): distinct failure #16\n',
+    );
+    expect(lruEvents).toHaveLength(17);
+    // Repeat of #0 (oldest, evicted past 16 slots) records again immediately within cooldown.
+    lruWatch.observeGatewayOutput(
+      '[bundle-mcp] failed to start server "srv-lru" (http https://mcp.example.invalid/lru): distinct failure #0\n',
+    );
+    expect(lruEvents).toHaveLength(18);
+  });
+
   it("never throws when the notifier or the ledger does", async () => {
     const failing = createMcpWatch({ notify: async () => { throw new Error("down"); }, insertEvent: () => { throw new Error("db"); } });
     expect(() => failing.observeGatewayOutput('bundle-mcp: failed to start server "x" (y): z\n')).not.toThrow();
