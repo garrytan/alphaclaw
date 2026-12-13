@@ -542,6 +542,76 @@ describe("WD-27944 synthetic replay: quiet-mode memory trends, delivery accounti
       expect(sent[0]).toContain("🟡 Gateway memory rising steadily");
     }
 
+    // 4a-iii. High container pressure (>=75%) with low fresh heap and no budget alerts in quiet mode.
+    {
+      const nowRef = { now: kStartMs };
+      const pipeline = createRealNotificationPipeline({ nowRef });
+      tempDirs.push(pipeline.dir);
+      const harness = createMemoryReplayHarness({
+        nowRef,
+        notifier: pipeline.upgradeNotifier,
+        settings: { enabled: true, autoRestart: false, effectiveAutoRestart: false, budgetMb: null, maxRestartsPerDay: 2 },
+        memoryNoticeHoldMs: 0,
+        memoryMonitorConfig: kFastMonitorConfig,
+      });
+      tempDirs.push(harness.dir);
+      harness.watchdog.onGatewayLaunch({ pid: 4242, startedAt: kStartMs });
+      for (let i = 0; i < 12; i += 1) {
+        nowRef.now = kStartMs + i * kMinMs;
+        vi.setSystemTime(nowRef.now);
+        harness.readMemorySample.mockReturnValue(
+          workerSample({
+            rssMb: 500 + i * 25,
+            nowMs: nowRef.now,
+            heapUsedMb: 200,
+            heapLimitMb: 4096,
+            cgroupUsedMb: 760 + i * 5,
+            containerLimitMb: 1000,
+          }),
+        );
+        await harness.watchdog.checkMemoryTrend();
+      }
+      await pipeline.upgradeNotifier.flush();
+      const sent = pipeline.fanout.mock.calls.map(([msg]) => msg);
+      expect(sent.some((m) => m.includes("🟡 Gateway memory rising steadily"))).toBe(true);
+    }
+
+    // 4a-iv. Brief critical episode clearing inside memoryNoticeHoldMs stays silent in quiet mode (spiked-and-recovered is verbose).
+    {
+      const nowRef = { now: kStartMs };
+      const pipeline = createRealNotificationPipeline({ nowRef });
+      tempDirs.push(pipeline.dir);
+      const harness = createMemoryReplayHarness({
+        nowRef,
+        notifier: pipeline.upgradeNotifier,
+        settings: { enabled: true, autoRestart: false, effectiveAutoRestart: false, budgetMb: 400, maxRestartsPerDay: 2 },
+        memoryNoticeHoldMs: 10 * kMinMs,
+        memoryMonitorConfig: kFastMonitorConfig,
+      });
+      tempDirs.push(harness.dir);
+      harness.watchdog.onGatewayLaunch({ pid: 4242, startedAt: kStartMs });
+      let tick = 0;
+      while (harness.watchdog.getMemoryTrend().state !== "critical") {
+        if (tick > 20) throw new Error("never reached critical");
+        nowRef.now = kStartMs + tick * kMinMs;
+        vi.setSystemTime(nowRef.now);
+        harness.readMemorySample.mockReturnValue(
+          workerSample({ rssMb: 370 + tick * 6, nowMs: nowRef.now, heapUsedMb: 900, heapLimitMb: 1000 }),
+        );
+        await harness.watchdog.checkMemoryTrend();
+        tick += 1;
+      }
+      // Drop back to normal well before the 10-minute hold expires.
+      nowRef.now = kStartMs + (tick + 1) * kMinMs;
+      vi.setSystemTime(nowRef.now);
+      harness.readMemorySample.mockReturnValue(
+        workerSample({ rssMb: 80, nowMs: nowRef.now, heapUsedMb: 50, heapLimitMb: 1000 }),
+      );
+      await harness.watchdog.checkMemoryTrend();
+      await pipeline.upgradeNotifier.flush();
+      expect(pipeline.fanout).toHaveBeenCalledTimes(0);
+    }
+
     // 4b. Critical memory, mitigation restart, and brake all fire in quiet mode (and green clear stays suppressed).
     {
       const nowRef = { now: kStartMs };

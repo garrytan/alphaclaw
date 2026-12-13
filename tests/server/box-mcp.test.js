@@ -114,16 +114,37 @@ describe("MCP watch", () => {
     watch.observeGatewayOutput('[bundle-mcp] failed to start server "connector-auth" (http https://mcp.example.invalid/auth): HTTP 401 Unauthorized\n');
     await flush();
     expect(notify).toHaveBeenCalledTimes(2);
+
+    // Passing bootId includes the boot discriminator in the outbox id so process restarts don't collide on genKey=1.
+    const bootNotify = vi.fn(async () => ({ ok: true }));
+    const bootWatch = createMcpWatch({ notify: bootNotify, insertEvent, now: () => now, bootId: "boot-abc" });
+    bootWatch.onGatewayLaunch({ generation: 1 });
+    bootWatch.onGatewayReady({ readyAt: new Date(now).toISOString() });
+    bootWatch.observeGatewayOutput('[bundle-mcp] failed to start server "connector-auth" (http https://mcp.example.invalid/auth): HTTP 403 Forbidden\n');
+    await flush();
+    expect(bootNotify).toHaveBeenCalledWith(expect.any(String), {
+      eventType: "mcp_server_failed",
+      id: "mcp-connector-auth-boot-abc-1",
+    });
   });
 
   it("avoids false-matching ports/timestamps/durations as auth errors, alerts on sparse persistent failures (>10m apart), and resets after recovery", async () => {
-    // Ports (:403, :4030), ISO timestamps (:04:03), and durations (403ms) must stay transient inside grace.
+    // Ports (:403, :4030), pids (pid 401), line numbers (line 403,), ISO timestamps (:04:03), and durations (403ms) must stay transient inside grace.
     now += 10_000;
     watch.observeGatewayOutput(
-      '[bundle-mcp] failed to start server "connector-port" (http https://mcp.example.invalid/p): connect ECONNREFUSED 127.0.0.1:4030 (port :403) at 2026-11-01T00:04:03Z after 403ms\n',
+      '[bundle-mcp] failed to start server "connector-port" (http https://mcp.example.invalid/p): connect ECONNREFUSED 127.0.0.1:4030 (pid 401) line 403, port :403 at 2026-11-01T00:04:03Z after 403ms\n',
     );
     await flush();
     expect(notify).not.toHaveBeenCalled();
+
+    // Bare colon start_failed lines (no "(target)" wrapper) keep nested "(HTTP 401)" intact and alert immediately.
+    watch.observeGatewayOutput(
+      '[bundle-mcp] failed to start server "connector-colon": Error POSTing to endpoint (HTTP 401): bad request\n',
+    );
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][0]).toContain("HTTP 401");
+    notify.mockClear();
 
     // A connector used by a 15-minute task failing past grace (>10m after first failure) must still alert once.
     now += 15 * 60_000;
