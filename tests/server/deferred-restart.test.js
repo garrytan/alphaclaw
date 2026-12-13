@@ -38,6 +38,7 @@ const mkTempDir = (prefix = "alphaclaw-deferred-") =>
   fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 
 const tempDirs = [];
+const cleanupFns = [];
 const trackTemp = (prefix) => {
   const dir = mkTempDir(prefix);
   tempDirs.push(dir);
@@ -45,6 +46,12 @@ const trackTemp = (prefix) => {
 };
 
 afterEach(() => {
+  while (cleanupFns.length) {
+    const fn = cleanupFns.pop();
+    try {
+      fn();
+    } catch {}
+  }
   while (tempDirs.length) {
     const dir = tempDirs.pop();
     try {
@@ -509,6 +516,10 @@ describe("POST /api/gateway/restart deferred idle default, coalescing, idempoten
 
     const savedCooldown = process.env.ALPHACLAW_RESTART_COOLDOWN_SECONDS;
     process.env.ALPHACLAW_RESTART_COOLDOWN_SECONDS = String(cooldownSeconds);
+    cleanupFns.push(() => {
+      if (savedCooldown === undefined) delete process.env.ALPHACLAW_RESTART_COOLDOWN_SECONDS;
+      else process.env.ALPHACLAW_RESTART_COOLDOWN_SECONDS = savedCooldown;
+    });
     const { requestGatewayRestart, restartScheduler } = registerSystemRoutes({
       app,
       OPENCLAW_DIR: dir,
@@ -533,12 +544,12 @@ describe("POST /api/gateway/restart deferred idle default, coalescing, idempoten
       getChatActivityCounts: () => ({ live: 0 }),
       getManagedGatewayGeneration: () => managedGen,
       computeCurrentLaunchInputsHash: () => currentHash,
+      readLastRestartRecord: () => lastRestartStore.read(),
       getBootId: () => "boot-test",
       restartScheduleTimers: { now: () => nowMs, setTimer, clearTimer },
       agentSessionsCacheTtlMs: 0,
     });
-    if (savedCooldown === undefined) delete process.env.ALPHACLAW_RESTART_COOLDOWN_SECONDS;
-    else process.env.ALPHACLAW_RESTART_COOLDOWN_SECONDS = savedCooldown;
+    cleanupFns.push(() => restartScheduler?.beginDrain?.());
 
     return {
       app,
@@ -1162,5 +1173,609 @@ describe("automated channel deferral (D1), relay guard, and CLI strict response 
       stderrSpy.mockRestore();
       await new Promise((r) => server.close(r));
     }
+  });
+
+  it("CLI accepts already_restarted with null operationId (post-boot/watchdog cooldown)", async () => {
+    const tokenStore = require("../../lib/server/agent-admin/token-store");
+    const dir = trackTemp("cli-cool-null-");
+    const openclawDir = path.join(dir, ".openclaw");
+    fs.mkdirSync(openclawDir, { recursive: true });
+    tokenStore.ensureToken({ openclawDir });
+
+    const server = http.createServer((_req, res) => {
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ ok: true, status: "already_restarted", alreadyRestarted: true, operationId: null }));
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const stdoutSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const port = String(server.address().port);
+      const code = await runAdminCommand({
+        rootDir: dir,
+        argv: ["POST", "/api/gateway/restart", "--port", port, "--json"],
+      });
+      expect(code).toBe(0);
+    } finally {
+      stdoutSpy.mockRestore();
+      stderrSpy.mockRestore();
+      await new Promise((r) => server.close(r));
+    }
+  });
+});
+
+describe("state-matrix & review regression coverage (Pass 1 fixes)", () => {
+  it("idle × applied_by_other_launch: settles pre-spawn reasons, keeps post-spawn reasons queued, preserves same-launch cooldown metadata", () => {
+    const dir = trackTemp("applied-by-other-");
+    let clock = 1_700_000_000_000;
+    const store = createRestartIntentStore({
+      intentFilePath: path.join(dir, kRestartIntentFileName),
+      now: () => clock,
+      getBootId: () => "boot-1",
+    });
+    const rrs = createRestartRequiredState({
+      isGatewayRunning: async () => true,
+      now: () => clock,
+      stateDir: dir,
+      flagStore: { read: () => null, write: () => null, clear: () => {} },
+    });
+    rrs.setOnAppliedByLaunch(({ by, generation, coveredReasonRevision, hasUncoveredReasons, effectiveInputsHash }) => {
+      store.onVerifiedManagedLaunch({
+        by,
+        coveredReasonRevision,
+        hasUncoveredReasons,
+        spawnGeneration: generation,
+        spawnBootId: "boot-1",
+        effectiveInputsHash,
+      });
+    });
+
+    // Case A: Launch spawned BEFORE edit -> post-spawn idle intent MUST remain queued!
+    const earlyLaunchAt = clock;
+    clock += 5_000;
+    rrs.markRequired("env_vars_changed");
+    const postSpawn = store.admitIdleIntent({
+      quietMs: 600_000,
+      reasonRevision: rrs.getReasonRevision(),
+      requestedBy: { principal: "agent", source: "agent:restart" },
+    });
+    rrs.markAppliedByLaunch({
+      launchedAt: earlyLaunchAt,
+      generation: 2,
+      effectiveInputsHash: "hash-early",
+    });
+    expect(store.getActiveIntent()?.queueId).toBe(postSpawn.intent.queueId);
+
+    // Case B: Launch spawned AFTER edit -> settles idle intent as applied_by_other!
+    clock += 5_000;
+    const coveringLaunchAt = clock;
+    rrs.markAppliedByLaunch({
+      launchedAt: coveringLaunchAt,
+      generation: 3,
+      effectiveInputsHash: "hash-cover",
+    });
+    expect(store.getActiveIntent()).toBeNull();
+    const lookup = store.lookupByQueueId({ queueId: postSpawn.intent.queueId, isAdmin: true });
+    expect(lookup?.receipt?.status).toBe("applied_by_other");
+
+    // Case C: Duplicate verification for the same boot+generation preserves richer operationId & hash.
+    store.commitImmediateIntent({
+      operationId: "op-rich-1",
+      reasonRevision: rrs.getReasonRevision(),
+      requestedBy: { principal: "session_owner", source: "api:restart" },
+      executedBy: { principal: "session_owner", source: "api:restart", trigger: "immediate" },
+    });
+    store.settleCommittedSuccess({
+      operationId: "op-rich-1",
+      spawnGeneration: 4,
+      spawnBootId: "boot-1",
+      effectiveInputsHash: "hash-rich-4",
+      coveredReasonRevision: 5,
+    });
+    store.onVerifiedManagedLaunch({
+      operationId: null,
+      spawnGeneration: 4,
+      spawnBootId: "boot-1",
+      effectiveInputsHash: null,
+      coveredReasonRevision: 1,
+    });
+    expect(store.getLastVerifiedLaunch()).toMatchObject({
+      operationId: "op-rich-1",
+      effectiveInputsHash: "hash-rich-4",
+      coveredReasonRevision: 5,
+      spawnGeneration: 4,
+    });
+  });
+
+  it("at × dismiss cancels timed schedule while idle × dismiss preserves idle queue", async () => {
+    const dir = trackTemp("dismiss-at-");
+    let nowMs = 1_700_000_000_000;
+    const intentStore = createRestartIntentStore({
+      intentFilePath: path.join(dir, kRestartIntentFileName),
+      now: () => nowMs,
+      getBootId: () => "boot-1",
+    });
+    const restartRequiredState = createRestartRequiredState({
+      isGatewayRunning: async () => true,
+      now: () => nowMs,
+      stateDir: dir,
+      flagStore: { read: () => null, write: () => null, clear: () => {} },
+    });
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.alphaclawIdentity = { kind: "legacy", role: "admin" };
+      next();
+    });
+    const { restartScheduler } = registerSystemRoutes({
+      app,
+      OPENCLAW_DIR: dir,
+      kKnownVars: [],
+      kReservedVars: [],
+      isOnboarded: () => true,
+      isGatewayRunning: async () => true,
+      restartGateway: vi.fn(async () => ({ ok: true })),
+      restartRequiredState,
+      restartIntentStore: intentStore,
+      managedDir: dir,
+      restartScheduleTimers: { now: () => nowMs, setTimer: () => ({ unref() {} }), clearTimer: () => {} },
+      agentSessionsCacheTtlMs: 0,
+    });
+    cleanupFns.push(() => restartScheduler.beginDrain());
+
+    restartRequiredState.markRequired("env_vars_changed");
+    const scheduled = await request(app)
+      .post("/api/gateway/restart/schedule")
+      .send({ at: new Date(nowMs + 3_600_000).toISOString() });
+    expect(scheduled.status).toBe(200);
+    expect(intentStore.getActiveIntent()?.mode).toBe("at");
+
+    const dismissAt = await request(app).post("/api/restart-status/dismiss");
+    expect(dismissAt.status).toBe(200);
+    expect(intentStore.getActiveIntent()).toBeNull();
+    expect(dismissAt.body.restartRequired).toBe(false);
+
+    // Replacing a synthetic-only idle intent with a timed schedule transfers synthetic reason so banner stays visible.
+    const idleRes = await request(app).post("/api/gateway/restart").send({});
+    expect(idleRes.status).toBe(202);
+    const sched2 = await request(app)
+      .post("/api/gateway/restart/schedule")
+      .send({ at: new Date(nowMs + 3_600_000).toISOString() });
+    expect(sched2.status).toBe(200);
+    const statusAfterReplace = await request(app).get("/api/restart-status");
+    expect(statusAfterReplace.body.restartRequired).toBe(true);
+    expect(statusAfterReplace.body.schedule?.at).toBe(nowMs + 3_600_000);
+  });
+
+  it("idle × post_commit_failure suspends intent without retry and refuses follow-up idle POST with 409", async () => {
+    const dir = trackTemp("post-commit-fail-");
+    let nowMs = 1_700_000_000_000;
+    const intentStore = createRestartIntentStore({
+      intentFilePath: path.join(dir, kRestartIntentFileName),
+      now: () => nowMs,
+      getBootId: () => "boot-1",
+    });
+    const restartRequiredState = createRestartRequiredState({
+      isGatewayRunning: async () => true,
+      now: () => nowMs,
+      stateDir: dir,
+      flagStore: { read: () => null, write: () => null, clear: () => {} },
+    });
+    const restartGateway = vi.fn(async () => {
+      throw new Error("gateway exited during start");
+    });
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.alphaclawIdentity = { kind: "legacy", role: "admin" };
+      next();
+    });
+    const { restartScheduler } = registerSystemRoutes({
+      app,
+      OPENCLAW_DIR: dir,
+      kKnownVars: [],
+      kReservedVars: [],
+      isOnboarded: () => true,
+      isGatewayRunning: async () => true,
+      inspectGatewayPresence: async () => ({ state: "running" }),
+      restartGateway,
+      restartRequiredState,
+      restartIntentStore: intentStore,
+      managedDir: dir,
+      gatewayLifecycleLock: createGatewayLifecycleLock({ leaseMs: 60_000 }),
+      readGatewayRpc: async (method) =>
+        method === "gateway.restart.preflight"
+          ? { safe: true, counts: { totalActive: 0 }, blockers: [] }
+          : { sessions: [], total: 0 },
+      getChatActivityCounts: () => ({ live: 0 }),
+      restartScheduleTimers: { now: () => nowMs, setTimer: () => ({ unref() {} }), clearTimer: () => {} },
+      agentSessionsCacheTtlMs: 0,
+    });
+    cleanupFns.push(() => restartScheduler.beginDrain());
+
+    const q = await request(app).post("/api/gateway/restart").send({});
+    expect(q.status).toBe(202);
+    await restartScheduler.runTick();
+
+    const active = intentStore.getActiveIntent();
+    expect(active?.state).toBe("suspended_failed");
+    expect(active?.failure?.operationId).toBeTruthy();
+    expect(restartGateway).toHaveBeenCalledTimes(1);
+
+    // Next scheduler tick must NOT retry a suspended_failed intent.
+    await restartScheduler.runTick();
+    expect(restartGateway).toHaveBeenCalledTimes(1);
+
+    const followUp = await request(app).post("/api/gateway/restart").send({});
+    expect(followUp.status).toBe(409);
+    expect(followUp.body.code).toBe("restart_suspended_failed");
+  });
+
+  it("now × boot_reconcile settles unverified to interrupted and verified via lastRestartStore.read() directly to succeeded with finishedAt", () => {
+    const dir = trackTemp("now-boot-reconcile-");
+    const filePath = path.join(dir, kRestartIntentFileName);
+
+    // Case 1: unverified immediate intent -> interrupted receipt, activeIntent null
+    const storeA = createRestartIntentStore({ intentFilePath: filePath, getBootId: () => "boot-A" });
+    const c1 = storeA.commitImmediateIntent({
+      operationId: "op-now-unverified",
+      reasonRevision: 1,
+      requestedBy: { principal: "session_owner", source: "api:restart" },
+      executedBy: { principal: "session_owner", source: "api:restart", trigger: "immediate" },
+    });
+    const storeB = createRestartIntentStore({ intentFilePath: filePath, getBootId: () => "boot-B" });
+    storeB.reconcileOnBoot({ lastRestartRecord: null, lastOperationRecord: null });
+    expect(storeB.getActiveIntent()).toBeNull();
+    expect(storeB.lookupByQueueId({ queueId: c1.intent.queueId, isAdmin: true })?.receipt?.status).toBe("interrupted");
+
+    // Case 2: verified via lastRestartStore.read() direct shape (no .lastRestart wrapper)
+    const finishedAt = Date.now() - 5_000;
+    const boxStore = createLastRestartStore({ managedDir: dir, bootId: "boot-B", nowFn: () => finishedAt });
+    boxStore.recorder.requested({
+      opId: "op-box-verified",
+      source: "api:restart",
+      reason: "test",
+      restartClass: "routine",
+    });
+    boxStore.recorder.finished({
+      opId: "op-box-verified",
+      outcome: "ready",
+      durationMs: 3000,
+      downtimeMs: 1200,
+      how: "sigterm",
+    });
+    const c2 = storeB.commitImmediateIntent({
+      operationId: "op-box-verified",
+      reasonRevision: 2,
+      requestedBy: { principal: "session_owner", source: "api:restart" },
+      executedBy: { principal: "session_owner", source: "api:restart", trigger: "immediate" },
+    });
+    const storeC = createRestartIntentStore({ intentFilePath: filePath, getBootId: () => "boot-C" });
+    storeC.reconcileOnBoot({ lastRestartRecord: boxStore.read(), lastOperationRecord: null });
+    expect(storeC.getActiveIntent()).toBeNull();
+    const rec = storeC.lookupByQueueId({ queueId: c2.intent.queueId, isAdmin: true })?.receipt;
+    expect(rec?.status).toBe("succeeded");
+    expect(rec?.completedAt).toBe(finishedAt);
+  });
+
+  it("when:now override during checking supersedes provisional hold (never 409) and runs only the override", async () => {
+    const dir = trackTemp("override-checking-");
+    let nowMs = 1_700_000_000_000;
+    const intentStore = createRestartIntentStore({
+      intentFilePath: path.join(dir, kRestartIntentFileName),
+      now: () => nowMs,
+      getBootId: () => "boot-1",
+    });
+    const restartRequiredState = createRestartRequiredState({
+      isGatewayRunning: async () => true,
+      now: () => nowMs,
+      stateDir: dir,
+      flagStore: { read: () => null, write: () => null, clear: () => {} },
+    });
+    let releasePrepare = null;
+    let enteredPrepare = null;
+    const prepareEntered = new Promise((r) => { enteredPrepare = r; });
+    const prepareGatewayLaunch = vi.fn(async () => {
+      enteredPrepare();
+      await new Promise((r) => { releasePrepare = r; });
+      return { ok: true };
+    });
+    const restartGateway = vi.fn(async () => ({ ok: true, durationMs: 200, downtimeMs: 50, how: "graceful", generation: 2 }));
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.alphaclawIdentity = { kind: "legacy", role: "admin" };
+      next();
+    });
+    const { restartScheduler } = registerSystemRoutes({
+      app,
+      OPENCLAW_DIR: dir,
+      kKnownVars: [],
+      kReservedVars: [],
+      isOnboarded: () => true,
+      isGatewayRunning: async () => true,
+      inspectGatewayPresence: async () => ({ state: "running" }),
+      restartGateway,
+      prepareGatewayLaunch,
+      restartRequiredState,
+      restartIntentStore: intentStore,
+      managedDir: dir,
+      gatewayLifecycleLock: createGatewayLifecycleLock({ leaseMs: 60_000 }),
+      readGatewayRpc: async (method) =>
+        method === "gateway.restart.preflight"
+          ? { safe: true, counts: { totalActive: 0 }, blockers: [] }
+          : { sessions: [], total: 0 },
+      getChatActivityCounts: () => ({ live: 0 }),
+      restartScheduleTimers: { now: () => nowMs, setTimer: () => ({ unref() {} }), clearTimer: () => {} },
+      agentSessionsCacheTtlMs: 0,
+    });
+    cleanupFns.push(() => restartScheduler.beginDrain());
+
+    const queued = await request(app).post("/api/gateway/restart").send({});
+    expect(queued.status).toBe(202);
+    const tickPromise = restartScheduler.runTick();
+    await prepareEntered;
+    expect(restartScheduler.getStatus().checking).toBe(true);
+
+    // Override while checking holds lifecycle lock — MUST succeed (202), NOT 409!
+    const override = await request(app).post("/api/gateway/restart?async=1").send({ when: "now" });
+    expect(override.status).toBe(202);
+    expect(override.body.status).toBe("started");
+
+    // Unblock provisional prepare — the superseded deferred cycle MUST NOT commit or run a second restart!
+    releasePrepare();
+    await tickPromise;
+    await vi.waitFor(() => expect(restartGateway).toHaveBeenCalledTimes(1));
+    expect(intentStore.lookupByQueueId({ queueId: queued.body.queueId, isAdmin: true })?.receipt?.status).toBe("superseded");
+  });
+
+  it("second when:now joining restartInFlight records its Idempotency-Key alias and refuses uncovered newer edits (409)", async () => {
+    const dir = trackTemp("attach-alias-");
+    let nowMs = 1_700_000_000_000;
+    const intentStore = createRestartIntentStore({
+      intentFilePath: path.join(dir, kRestartIntentFileName),
+      now: () => nowMs,
+      getBootId: () => "boot-1",
+    });
+    const restartRequiredState = createRestartRequiredState({
+      isGatewayRunning: async () => true,
+      now: () => nowMs,
+      stateDir: dir,
+      flagStore: { read: () => null, write: () => null, clear: () => {} },
+    });
+    let finishRestart = null;
+    const restartGateway = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          finishRestart = () => resolve({ ok: true, durationMs: 250, downtimeMs: 50, how: "graceful", generation: 2 });
+        }),
+    );
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.alphaclawIdentity = { kind: "legacy", role: "admin" };
+      next();
+    });
+    const { restartScheduler } = registerSystemRoutes({
+      app,
+      OPENCLAW_DIR: dir,
+      kKnownVars: [],
+      kReservedVars: [],
+      isOnboarded: () => true,
+      isGatewayRunning: async () => true,
+      restartGateway,
+      restartRequiredState,
+      restartIntentStore: intentStore,
+      managedDir: dir,
+      gatewayLifecycleLock: createGatewayLifecycleLock({ leaseMs: 60_000 }),
+      restartScheduleTimers: { now: () => nowMs, setTimer: () => ({ unref() {} }), clearTimer: () => {} },
+      agentSessionsCacheTtlMs: 0,
+    });
+    cleanupFns.push(() => restartScheduler.beginDrain());
+
+    restartRequiredState.markRequired("env_vars_changed");
+    const first = await request(app)
+      .post("/api/gateway/restart?async=1")
+      .set("Idempotency-Key", "now-k1")
+      .send({ when: "now" });
+    expect(first.status).toBe(202);
+
+    // Joiner with fresh Idempotency-Key before any new edit attaches and records alias!
+    const joiner = await request(app)
+      .post("/api/gateway/restart?async=1")
+      .set("Idempotency-Key", "now-k2")
+      .send({ when: "now" });
+    expect(joiner.status).toBe(202);
+    expect(joiner.body.attached).toBe(true);
+
+    const lookupJoiner = await request(app)
+      .get("/api/gateway/restart/requests")
+      .set("Idempotency-Key", "now-k2");
+    expect(lookupJoiner.status).toBe(202);
+    expect(lookupJoiner.body.operationId).toBe(first.body.operationId);
+
+    // Mark a NEW change while the restart is in flight -> a third joiner MUST get 409 restart_in_progress_uncovered!
+    nowMs += 2000;
+    restartRequiredState.markRequired("config_changed");
+    const uncovered = await request(app)
+      .post("/api/gateway/restart?async=1")
+      .set("Idempotency-Key", "now-k3")
+      .send({ when: "now" });
+    expect(uncovered.status).toBe(409);
+    expect(uncovered.body.code).toBe("restart_in_progress_uncovered");
+
+    finishRestart();
+    await vi.waitFor(() => expect(intentStore.getActiveIntent()).toBeNull());
+
+    // Retrying joiner's Idempotency-Key after completion replays succeeded without starting a second restart!
+    const replay = await request(app)
+      .post("/api/gateway/restart?async=1")
+      .set("Idempotency-Key", "now-k2")
+      .send({ when: "now" });
+    expect(replay.status).toBe(200);
+    expect(replay.body.status).toBe("succeeded");
+    expect(restartGateway).toHaveBeenCalledTimes(1);
+  });
+
+  it("recovers from transient settlement write failure without stranding committed state or rerunning restart", async () => {
+    const dir = trackTemp("settle-retry-");
+    const realStore = createRestartIntentStore({
+      intentFilePath: path.join(dir, kRestartIntentFileName),
+      getBootId: () => "boot-1",
+    });
+    let failOnce = true;
+    const flakyStore = {
+      ...realStore,
+      settleCommittedSuccess: (args) => {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("ENOSPC transient write error");
+        }
+        return realStore.settleCommittedSuccess(args);
+      },
+    };
+    const restartRequiredState = createRestartRequiredState({
+      isGatewayRunning: async () => true,
+      stateDir: dir,
+      flagStore: { read: () => null, write: () => null, clear: () => {} },
+    });
+    const restartGateway = vi.fn(async () => ({ ok: true, durationMs: 100, downtimeMs: 20, how: "graceful", generation: 2 }));
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.alphaclawIdentity = { kind: "legacy", role: "admin" };
+      next();
+    });
+    const { restartScheduler } = registerSystemRoutes({
+      app,
+      OPENCLAW_DIR: dir,
+      kKnownVars: [],
+      kReservedVars: [],
+      isOnboarded: () => true,
+      isGatewayRunning: async () => true,
+      restartGateway,
+      restartRequiredState,
+      restartIntentStore: flakyStore,
+      managedDir: dir,
+      gatewayLifecycleLock: createGatewayLifecycleLock({ leaseMs: 60_000 }),
+      agentSessionsCacheTtlMs: 0,
+    });
+    cleanupFns.push(() => restartScheduler.beginDrain());
+
+    const res = await request(app)
+      .post("/api/gateway/restart")
+      .set("Idempotency-Key", "flaky-settle-1")
+      .send({ when: "now" });
+    expect(res.status).toBe(200);
+    // Initial settlement write failed transiently so slot was still committed right after return
+    expect(realStore.getActiveIntent()?.state).toBe("committed");
+
+    // Next receipt lookup reconciles pending settlement cleanly without rerunning restartGateway!
+    const lookup = await request(app)
+      .get("/api/gateway/restart/requests")
+      .set("Idempotency-Key", "flaky-settle-1");
+    expect(lookup.status).toBe(200);
+    expect(lookup.body.status).toBe("succeeded");
+    expect(realStore.getActiveIntent()).toBeNull();
+    expect(restartGateway).toHaveBeenCalledTimes(1);
+  });
+
+  it("relay replay of paused or failed/cancelled intents returns 409 refusal (never 202 ok:true), and 64-char source tags preserve attribution", async () => {
+    const dir = trackTemp("relay-replay-");
+    let nowMs = 1_700_000_000_000;
+    const intentStore = createRestartIntentStore({
+      intentFilePath: path.join(dir, kRestartIntentFileName),
+      now: () => nowMs,
+      getBootId: () => "boot-1",
+    });
+    const restartRequiredState = createRestartRequiredState({
+      isGatewayRunning: async () => true,
+      now: () => nowMs,
+      stateDir: dir,
+      flagStore: { read: () => null, write: () => null, clear: () => {} },
+    });
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.alphaclawIdentity = { kind: "legacy", role: "admin" };
+      next();
+    });
+    const { requestGatewayRestart, restartScheduler } = registerSystemRoutes({
+      app,
+      OPENCLAW_DIR: dir,
+      kKnownVars: [],
+      kReservedVars: [],
+      isOnboarded: () => true,
+      isGatewayRunning: async () => true,
+      inspectGatewayPresence: async () => ({ state: "running" }),
+      restartGateway: vi.fn(async () => ({ ok: true })),
+      restartRequiredState,
+      restartIntentStore: intentStore,
+      managedDir: dir,
+      gatewayLifecycleLock: createGatewayLifecycleLock({ leaseMs: 60_000 }),
+      readGatewayRpc: async (method) =>
+        method === "gateway.restart.preflight"
+          ? { safe: true, counts: { totalActive: 0 }, blockers: [] }
+          : { sessions: [], total: 0 },
+      getChatActivityCounts: () => ({ live: 0 }),
+      restartScheduleTimers: { now: () => nowMs, setTimer: () => ({ unref() {} }), clearTimer: () => {} },
+      agentSessionsCacheTtlMs: 0,
+    });
+    cleanupFns.push(() => restartScheduler.beginDrain());
+
+    // Queue via relay, then cancel -> replaying same relay idempotencyKey MUST return 409 refusal!
+    const q1 = await requestGatewayRestart({
+      actor: "relay",
+      source: "relay:ALPH-85",
+      principal: "relay:ALPH-85",
+      when: "idle",
+      idempotencyKey: "relay:msg-cancel-1",
+    });
+    expect(q1.status).toBe("queued");
+    restartScheduler.cancel({ queueId: q1.queueId });
+
+    const replayCancelled = await requestGatewayRestart({
+      actor: "relay",
+      source: "relay:ALPH-85",
+      principal: "relay:ALPH-85",
+      when: "idle",
+      idempotencyKey: "relay:msg-cancel-1",
+    });
+    expect(replayCancelled.refusal?.statusCode).toBe(409);
+    expect(replayCancelled.refusal?.body?.ok).toBe(false);
+
+    // Queue via relay, suspend via prelaunch_refused -> replaying MUST return 409 refusal (not queued)!
+    const q2 = await requestGatewayRestart({
+      actor: "relay",
+      source: "relay:ALPH-85",
+      principal: "relay:ALPH-85",
+      when: "idle",
+      idempotencyKey: "relay:msg-refused-2",
+    });
+    intentStore.suspendPrelaunchRefused({
+      expectedQueueId: q2.queueId,
+      code: "required_plugins_missing",
+      message: "Required plugin missing",
+    });
+    const replayPaused = await requestGatewayRestart({
+      actor: "relay",
+      source: "relay:ALPH-85",
+      principal: "relay:ALPH-85",
+      when: "idle",
+      idempotencyKey: "relay:msg-refused-2",
+    });
+    expect(replayPaused.refusal?.statusCode).toBe(409);
+    expect(replayPaused.refusal?.body?.code).toBe("restart_prelaunch_refused");
+
+    // 64-character source tag is preserved verbatim without collapsing to generic restart tag.
+    restartScheduler.cancel({ queueId: q2.queueId });
+    const longSource = "deploy-pipeline-with-a-long-valid-identifier-tag-up-to-64-chars1";
+    expect(longSource.length).toBe(64);
+    const tagged = await request(app)
+      .post("/api/gateway/restart")
+      .send({ source: longSource });
+    expect(tagged.status).toBe(202);
+    expect(tagged.body.requestedBy?.source).toBe(`api:${longSource}`);
   });
 });

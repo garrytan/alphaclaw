@@ -150,6 +150,19 @@ describe("frontend/deferred-restart UI, API protocol v2 & R159 toast floor", () 
     const memberTree = renderBanner({ visible: true });
     expect(textOf(memberTree)).toContain("Waiting 6h+");
     expect(collect(memberTree).filter((n) => n.type === ActionButton)).toEqual([]);
+
+    // Active timed schedule remains visible even when restartRequired is false
+    const schedModel = buildGlobalBannerModel({
+      shell: {
+        restartRequired: false,
+        restartReasons: [],
+        restartSchedule: { at: Date.now() + 3_600_000, createdAt: Date.now() },
+        canControlRestarts: true,
+      },
+      visible: false,
+    });
+    expect(schedModel?.kind).toBe("required");
+    expect(schedModel?.schedule?.at).toBeTruthy();
   });
 
   it("sends X-AlphaClaw-Restart-Protocol: 2 and X-AlphaClaw-Client: setup-ui on restartGatewayAsync and enforces F12 notStarted", async () => {
