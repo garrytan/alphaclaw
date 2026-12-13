@@ -1987,4 +1987,267 @@ describe("state-matrix & review regression coverage (Pass 1 fixes)", () => {
       how: "sigterm",
     });
   });
+
+  it("stops sessions.list pagination early past the quiet cutoff (prevents >5k archived-session activity_truncated stall) and skips repeated WS timeout after CLI fallback", async () => {
+    const now = 1_700_000_000_000;
+    const sessionField = "key";
+    const oldCronRows = Array.from({ length: 200 }, (_, i) => ({
+      [sessionField]: `agent:main:cron:job-${i}`,
+      lastInteractionAt: now - (20 + i) * 60_000,
+      archivedAt: now - (15 + i) * 60_000,
+    }));
+    const rpcMethods = [];
+    const readGatewayRpc = vi.fn(async (method) => {
+      rpcMethods.push(method);
+      if (method === "sessions.list") {
+        // Simulates a large box with 10,000+ archived rows (hasMore: true, nextOffset: 200)
+        return { sessions: oldCronRows, hasMore: true, nextOffset: 200 };
+      }
+      if (method === "gateway.restart.preflight") {
+        return { safe: true, counts: { totalActive: 0 }, blockers: [] };
+      }
+      throw new Error("unexpected " + method);
+    });
+
+    const probe = await readDeferredRestartProbe(
+      {
+        readGatewayRpc,
+        inspectGatewayPresence: async () => ({ state: "running" }),
+        isGatewayRunning: async () => true,
+        isOnboarded: () => true,
+        getChatActivityCounts: () => ({ live: 0 }),
+        nowMs: () => now,
+      },
+      { quietMs: 10 * 60_000 },
+    );
+    expect(probe.quiet).toBe(true);
+    expect(probe.truncated).toBe(false);
+    expect(probe.blockedBy).toEqual([]);
+    // Stopped on page 1 instead of paging 25 times into >5,000 archived rows!
+    expect(rpcMethods).toEqual(["sessions.list", "gateway.restart.preflight"]);
+
+    // When WS fails on sessions.list and CLI fallback succeeds, preflight skips WS and goes straight to CLI.
+    const wsFail = vi.fn(async () => {
+      throw new Error("ws disconnected");
+    });
+    const cliCalls = [];
+    const clawCmd = vi.fn(async (cmd) => {
+      cliCalls.push(cmd);
+      if (cmd.includes("sessions.list")) {
+        return { ok: true, stdout: JSON.stringify({ sessions: oldCronRows, hasMore: false }) };
+      }
+      return { ok: true, stdout: JSON.stringify({ safe: true, counts: { totalActive: 0 }, blockers: [] }) };
+    });
+    const cliProbe = await readDeferredRestartProbe(
+      {
+        readGatewayRpc: wsFail,
+        clawCmd,
+        inspectGatewayPresence: async () => ({ state: "running" }),
+        isGatewayRunning: async () => true,
+        isOnboarded: () => true,
+        getChatActivityCounts: () => ({ live: 0 }),
+        nowMs: () => now,
+      },
+      { quietMs: 10 * 60_000 },
+    );
+    expect(cliProbe.quiet).toBe(true);
+    // WS was attempted only once (for sessions.list), then skipped for preflight!
+    expect(wsFail).toHaveBeenCalledTimes(1);
+    expect(cliCalls.length).toBe(2);
+  });
+
+  it("requeues deferred idle intent to waiting on pre-stop stop_refused busy race instead of permanent suspended_failed", async () => {
+    const dir = trackTemp("requeue-stop-refused-");
+    let nowMs = Date.now();
+    const intentStore = createRestartIntentStore({
+      intentFilePath: path.join(dir, kRestartIntentFileName),
+      now: () => nowMs,
+      getBootId: () => "boot-1",
+    });
+    const restartRequiredState = createRestartRequiredState({
+      isGatewayRunning: async () => true,
+      now: () => nowMs,
+      stateDir: dir,
+      flagStore: { read: () => null, write: () => null, clear: () => {} },
+    });
+    const { GatewayStopError } = require("../../lib/server/gateway");
+    let attempts = 0;
+    const restartGateway = vi.fn(async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new GatewayStopError("stop_refused", "Graceful restart ask refused before drain", {
+          reason: "ask_refused",
+          signalled: false,
+        });
+      }
+      return { ok: true, durationMs: 150, downtimeMs: 40, how: "graceful", generation: 2 };
+    });
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.alphaclawIdentity = { kind: "legacy", role: "admin" };
+      next();
+    });
+    const { restartScheduler } = registerSystemRoutes({
+      app,
+      OPENCLAW_DIR: dir,
+      kKnownVars: [],
+      kReservedVars: [],
+      isOnboarded: () => true,
+      isGatewayRunning: async () => true,
+      inspectGatewayPresence: async () => ({ state: "running" }),
+      restartGateway,
+      restartRequiredState,
+      restartIntentStore: intentStore,
+      managedDir: dir,
+      gatewayLifecycleLock: createGatewayLifecycleLock({ leaseMs: 60_000 }),
+      readGatewayRpc: async (method) =>
+        method === "gateway.restart.preflight"
+          ? { safe: true, counts: { totalActive: 0 }, blockers: [] }
+          : { sessions: [], total: 0 },
+      getChatActivityCounts: () => ({ live: 0 }),
+      restartScheduleTimers: { now: () => nowMs, setTimer: () => ({ unref() {} }), clearTimer: () => {} },
+      agentSessionsCacheTtlMs: 0,
+    });
+    cleanupFns.push(() => restartScheduler.beginDrain());
+
+    const queued = await request(app).post("/api/gateway/restart").send({});
+    expect(queued.status).toBe(202);
+    await restartScheduler.runTick();
+
+    // First attempt refused before stop (signalled=false) -> returned cleanly to waiting, NOT suspended_failed!
+    expect(intentStore.getActiveIntent()?.state).toBe("waiting");
+    expect(intentStore.getActiveIntent()?.queueId).toBe(queued.body.queueId);
+
+    // Next quiet tick retries and succeeds cleanly!
+    await restartScheduler.runTick();
+    expect(intentStore.getActiveIntent()).toBeNull();
+    expect(intentStore.lookupByQueueId({ queueId: queued.body.queueId, isAdmin: true })?.receipt?.status).toBe("succeeded");
+    expect(restartGateway).toHaveBeenCalledTimes(2);
+  });
+
+  it("allows human admin emergency when:now on corrupt intent file, blocks human members with 403, requires queueId to cancel idle, and preserves flag seq identity", async () => {
+    const dir = trackTemp("corrupt-bypass-member-");
+    const intentPath = path.join(dir, kRestartIntentFileName);
+    fs.writeFileSync(intentPath, "{not valid json!!!", { mode: 0o600 });
+    const intentStore = createRestartIntentStore({ intentFilePath: intentPath, getBootId: () => "boot-1" });
+    const restartRequiredState = createRestartRequiredState({
+      isGatewayRunning: async () => true,
+      stateDir: dir,
+    });
+    const restartGateway = vi.fn(async () => ({ ok: true, durationMs: 100, downtimeMs: 25, how: "graceful", generation: 2 }));
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      if (req.headers["x-role"] === "member") {
+        req.alphaclawIdentity = { kind: "member", role: "member", memberId: "m-1" };
+      } else {
+        req.alphaclawIdentity = { kind: "legacy", role: "admin" };
+      }
+      next();
+    });
+    const { restartScheduler } = registerSystemRoutes({
+      app,
+      OPENCLAW_DIR: dir,
+      kKnownVars: [],
+      kReservedVars: [],
+      isOnboarded: () => true,
+      isGatewayRunning: async () => true,
+      restartGateway,
+      restartRequiredState,
+      restartIntentStore: intentStore,
+      managedDir: dir,
+      gatewayLifecycleLock: createGatewayLifecycleLock({ leaseMs: 60_000 }),
+      agentSessionsCacheTtlMs: 0,
+    });
+    cleanupFns.push(() => restartScheduler.beginDrain());
+
+    // Member gets 403 admin_required on POST /api/gateway/restart, POST schedule, DELETE schedule
+    expect((await request(app).post("/api/gateway/restart").set("x-role", "member").send({ when: "now" })).status).toBe(403);
+    expect((await request(app).post("/api/gateway/restart/schedule").set("x-role", "member").send({ at: new Date(Date.now() + 60_000).toISOString() })).status).toBe(403);
+    expect((await request(app).delete("/api/gateway/restart/schedule").set("x-role", "member")).status).toBe(403);
+
+    // Corrupt intent store fails closed (503) for idle queue, but allows human admin emergency when:now!
+    const idleCorrupt = await request(app).post("/api/gateway/restart").send({});
+    expect(idleCorrupt.status).toBe(503);
+    const emergencyNow = await request(app).post("/api/gateway/restart").send({ when: "now" });
+    expect(emergencyNow.status).toBe(200);
+    expect(restartGateway).toHaveBeenCalledTimes(1);
+
+    // Unqualified DELETE /api/gateway/restart/schedule refuses 409 queue_id_required over an active idle intent
+    const dir2 = trackTemp("unqual-cancel-");
+    const store2 = createRestartIntentStore({ intentFilePath: path.join(dir2, kRestartIntentFileName), getBootId: () => "b1" });
+    const rrs2 = createRestartRequiredState({ isGatewayRunning: async () => true, stateDir: dir2 });
+    const app2 = express();
+    app2.use(express.json());
+    app2.use((req, _res, next) => { req.alphaclawIdentity = { kind: "legacy", role: "admin" }; next(); });
+    const { restartScheduler: sched2 } = registerSystemRoutes({
+      app: app2,
+      OPENCLAW_DIR: dir2,
+      kKnownVars: [],
+      kReservedVars: [],
+      isOnboarded: () => true,
+      isGatewayRunning: async () => true,
+      restartGateway: vi.fn(async () => ({ ok: true })),
+      restartRequiredState: rrs2,
+      restartIntentStore: store2,
+      managedDir: dir2,
+      agentSessionsCacheTtlMs: 0,
+    });
+    cleanupFns.push(() => sched2.beginDrain());
+    const qIdle = await request(app2).post("/api/gateway/restart").send({});
+    expect(qIdle.status).toBe(202);
+    const badDel = await request(app2).delete("/api/gateway/restart/schedule");
+    expect(badDel.status).toBe(409);
+    expect(badDel.body.code).toBe("queue_id_required");
+    expect(store2.getActiveIntent()?.queueId).toBe(qIdle.body.queueId);
+
+    // Flag write + adoptPersistedFlag does NOT double-bump revision on AlphaClaw's own write!
+    const flagDir = trackTemp("flag-id-");
+    const flagPath = path.join(flagDir, "flag.json");
+    const { writeRestartRequiredFlag, readRestartRequiredFlag, clearRestartRequiredFlag } = require("../../lib/server/restart-required-flag");
+    const rrsFlag = createRestartRequiredState({
+      isGatewayRunning: async () => true,
+      stateDir: flagDir,
+      flagStore: {
+        read: () => readRestartRequiredFlag({ flagPath }),
+        write: (reason, source) => writeRestartRequiredFlag({ flagPath, reason, source }),
+        clear: (opts) => clearRestartRequiredFlag({ flagPath, ...(opts || {}) }),
+      },
+    });
+    const rev1 = rrsFlag.markRequired("env_vars_changed");
+    expect(rrsFlag.getReasonRevision()).toBe(rev1);
+    expect(rrsFlag.getReasonRevision()).toBe(rev1);
+  });
+
+  it("CLI admin.js reports unknown_after_send without hanging when server destroys socket mid-response", async () => {
+    const tokenStore = require("../../lib/server/agent-admin/token-store");
+    const dir = trackTemp("cli-abort-");
+    const openclawDir = path.join(dir, ".openclaw");
+    fs.mkdirSync(openclawDir, { recursive: true });
+    tokenStore.ensureToken({ openclawDir });
+
+    const server = http.createServer((_req, res) => {
+      res.writeHead(202, { "Content-Type": "application/json", "Content-Length": "120" });
+      res.write('{"ok":true,"stat');
+      res.destroy();
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const chunks = [];
+    const stdoutSpy = vi.spyOn(process.stdout, "write").mockImplementation((s) => { chunks.push(String(s)); return true; });
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation((s) => { chunks.push(String(s)); return true; });
+    try {
+      const port = String(server.address().port);
+      const code = await runAdminCommand({
+        rootDir: dir,
+        argv: ["POST", "/api/gateway/restart", "--port", port, "--json"],
+      });
+      expect(code).toBe(1);
+      expect(chunks.join("")).toContain("unknown_after_send");
+    } finally {
+      stdoutSpy.mockRestore();
+      stderrSpy.mockRestore();
+      await new Promise((r) => server.close(r));
+    }
+  });
 });
