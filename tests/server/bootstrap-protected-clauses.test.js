@@ -67,8 +67,8 @@ const kAnchors = [
   {
     id: "P17",
     text: () =>
-      "- **No unlaunched follow-up promises:** Never claim unlaunched work is running or about to run in a final reply unless you launched an async/background job (with handle/PID) or called a tool this turn (plans explicitly awaiting user sign-off are fine); " +
-      "report only completed results and state plainly what remains unrun.",
+      "- **No unlaunched follow-up promises:** Never claim unlaunched work is running or about to run in a final reply unless you launched an async/background job (with handle/PID) or issue a tool call now (plans explicitly awaiting user sign-off are fine); " +
+      "otherwise report only completed results and state plainly what remains unrun.",
   },
   { id: "P3", text: () => "`/tmp` and other temp directories are not durable" },
   {
