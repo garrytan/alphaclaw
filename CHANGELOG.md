@@ -5,6 +5,14 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.404] - 2026-12-13
+
+Startup now fences gateway launch against lifecycle lease expiry and server shutdown across every port probe, pre-launch sweep, and spawn boundary so a superseded or shutting-down boot never spawns a competing gateway or marks startup ready.
+
+### Fixed
+- **Boot gateway launch ownership and shutdown fencing:** `runOnboardedBootSequence` now threads its ownership/abort predicate and cancellation signal through `startGateway` into `requestGatewayLaunch`, tracks the async boot launch inside its lifecycle cleanup barrier (`bootOperation.runWriter`), and refuses to mark `bootPhase` as `ready` or pass a stale child handle when ownership is lost or shutdown cancels boot.
+- **Post-probe shutdown and ownership rechecks before sweeps and spawn:** `requestGatewayLaunch` now cancels launch TCP probes on abort and rechecks both global shutdown (`isGatewayWaitsAborted()`) and caller ownership (`shouldAbort?.()`) immediately after the final `isGatewayRunning()` port probe before running pre-launch sweeps/config mutations and again immediately before detached `openclaw gateway run` spawn, while preserving normal TCP probing for bare `isGatewayRunning()` callers during shutdown stop ladders.
+
 ## [0.10.403] - 2026-12-13
 
 AlphaClaw's managed bootstrap rules file (`hooks/bootstrap/AGENTS.md`) is now roughly 1,350–1,405 characters smaller across default and full-featured installs, leaving more room in the agent's always-on system prompt without dropping or weakening any safety, git, relay, cron, webhook, or admin rule.

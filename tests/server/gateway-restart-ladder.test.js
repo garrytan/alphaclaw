@@ -271,6 +271,15 @@ const installWorld = (world) => {
   childProcess.spawn = vi.fn((file, args, options) => {
     if (args?.[0] === "gateway" && args?.[1] === "run") return world.spawnGateway(world.nextRunOptions || {});
     if (args?.[0] === "gateway" && args?.[1] === "restart") return world.spawnRestartCli(args);
+    if (args?.[0] === "plugins" && args?.[1] === "list") {
+      const child = world.makeChild(9999);
+      queueMicrotask(() => {
+        child.stdout.emit("data", Buffer.from(JSON.stringify({ plugins: [] })));
+        child.emit("exit", 0, null);
+        child.emit("close", 0, null);
+      });
+      return child;
+    }
     throw new Error(`unexpected spawn ${file} ${args?.join(" ")}`);
   });
   childProcess.execFile = vi.fn((file, args, opts, cb) => cb(null, "", ""));
@@ -553,10 +562,10 @@ describe("stop ladder + cold restart (v0.10.0)", () => {
         ? JSON.stringify({ channels: { telegram: { enabled: true }, discord: { enabled: true } } })
         : originalReadFileSync(target, ...rest),
     );
-    childProcess.execFile.mockClear();
+    childProcess.spawn.mockClear();
     const { error } = await runRestart({}, 5000);
     expect(error).toBeNull();
-    const preflights = childProcess.execFile.mock.calls.filter(([, args]) => args?.[0] === "plugins");
+    const preflights = childProcess.spawn.mock.calls.filter(([, args]) => args?.[0] === "plugins");
     expect(preflights).toHaveLength(1);
     fs.readdirSync = require("fs").readdirSync;
   });
@@ -1481,6 +1490,36 @@ describe("stop ladder + cold restart (v0.10.0)", () => {
       expect(inPlaceErr).toBeNull();
       expect(inPlaceRes?.how).toBe("sigterm");
       expect(world.alive(fresh.workerPid)).toBe(false);
+    });
+
+    it("preserves signalled and stopEvidence when signal aborts after stop on the reapplyOpenclawPackageAfterStop path", async () => {
+      await bootManaged(gateway, world);
+      const controller = new AbortController();
+      const spawnedBefore = world.spawned.filter((sp) => sp.kind === "gateway").length;
+      const { error } = await runRestart(
+        {
+          skipPrepare: true,
+          prepared: { reapplyOpenclawPackageAfterStop: true },
+          signal: controller.signal,
+          onStep: (ev) => {
+            if (ev?.step === "stopping" && ev?.status === "done") {
+              controller.abort("lease_expired");
+            }
+          },
+        },
+        6000,
+      );
+      expect(error).toMatchObject({
+        name: "GatewayRestartError",
+        evidence: expect.objectContaining({
+          aborted: true,
+          code: "aborted",
+          phase: "launch",
+          signalled: true,
+          stopEvidence: expect.any(Object),
+        }),
+      });
+      expect(world.spawned.filter((sp) => sp.kind === "gateway")).toHaveLength(spawnedBefore);
     });
   });
 
