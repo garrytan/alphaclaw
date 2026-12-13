@@ -751,6 +751,27 @@ describe("WD-27944 synthetic replay: quiet-mode memory trends, delivery accounti
       expect(abandonedEvents).toHaveLength(0);
       expect(settled).toEqual([["memory-ep-race-latched", "suppressed"]]);
     }
+
+    // 2j: createUpgradeNotifier handles an outbox omitting maxAttempts using kNotifyOutboxMaxAttempts.
+    {
+      const nowRef = { now: kStartMs };
+      const stubOutbox = {
+        enqueue: vi.fn((ev) => ({ ...ev, attempts: 0 })),
+        flush: vi.fn(async () => ({ delivered: 0, pending: 0 })),
+      };
+      const notifier = createUpgradeNotifier({
+        notifier: { notify: vi.fn(async () => ({ ok: true, sent: 1 })), sendToTarget: vi.fn() },
+        outbox: stubOutbox,
+        operatorsStore: { read: () => ({ notifications: { preferredChannel: null, adminTargets: [] } }) },
+        logger: kSilentLogger,
+        nowFn: () => nowRef.now,
+      });
+      const queued = await notifier.notify("hello", { eventType: "memory", id: "stub-1" });
+      expect(queued).toEqual({ ok: true, queued: true, id: "stub-1" });
+      stubOutbox.enqueue.mockReturnValueOnce({ id: "stub-2", message: "hello", attempts: 100 });
+      const exhausted = await notifier.notify("hello", { eventType: "memory", id: "stub-2" });
+      expect(exhausted).toEqual({ ok: false, skipped: true, reason: "abandoned", id: "stub-2" });
+    }
   });
 
   it("3. verbose mode: delivered opening trend warning uses memory_growth_trend and clears cleanly once", async () => {
