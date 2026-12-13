@@ -636,7 +636,7 @@ describe("server/gateway restart drills (e2e)", () => {
     const app = createApp(harness.deps);
     const sseHandler = captureOperationsSseHandler(harness.operationEvents);
 
-    const res = await request(app).post("/api/gateway/restart?async=1");
+    const res = await request(app).post("/api/gateway/restart?async=1").send({ when: "now" });
     expect(res.status).toBe(202);
     expect(res.body.ok).toBe(true);
     const { operationId } = res.body;
@@ -739,7 +739,7 @@ describe("server/gateway restart drills (e2e)", () => {
     vi.useFakeTimers();
     let client = null;
     try {
-      const res = await request(app).post("/api/gateway/restart?async=1");
+      const res = await request(app).post("/api/gateway/restart?async=1").send({ when: "now" });
       expect(res.status).toBe(202);
       const { operationId } = res.body;
       client = openSseClient(sseHandler, operationId);
@@ -872,7 +872,7 @@ describe("server/gateway restart drills (e2e)", () => {
     vi.useFakeTimers();
     let client = null;
     try {
-      const res = await request(app).post("/api/gateway/restart?async=1");
+      const res = await request(app).post("/api/gateway/restart?async=1").send({ when: "now" });
       expect(res.status).toBe(202);
       const { operationId } = res.body;
       client = openSseClient(sseHandler, operationId);
@@ -970,7 +970,7 @@ describe("server/gateway restart drills (e2e)", () => {
     const harness = createDrillHarness({ fake });
     const app = createApp(harness.deps);
 
-    const first = await request(app).post("/api/gateway/restart?async=1");
+    const first = await request(app).post("/api/gateway/restart?async=1").send({ when: "now" });
     expect(first.status).toBe(202);
     const { operationId } = first.body;
 
@@ -980,9 +980,9 @@ describe("server/gateway restart drills (e2e)", () => {
 
     // A second POST attaches to the running operation instead of starting a
     // competing restart.
-    const second = await request(app).post("/api/gateway/restart?async=1");
+    const second = await request(app).post("/api/gateway/restart?async=1").send({ when: "now" });
     expect(second.status).toBe(202);
-    expect(second.body).toEqual({ ok: true, attached: true, operationId });
+    expect(second.body).toMatchObject({ ok: true, attached: true, operationId, status: "running", restartStatus: "running" });
 
     // A watchdog-style timer path must SKIP while the restart holds the
     // shared lifecycle lock — never queue behind it.
@@ -992,9 +992,9 @@ describe("server/gateway restart drills (e2e)", () => {
     expect(harness.gatewayLifecycleLock.tryAcquire("repair")).toBeNull();
 
     // A third POST joins the same running restart too.
-    const third = await request(app).post("/api/gateway/restart?async=1");
+    const third = await request(app).post("/api/gateway/restart?async=1").send({ when: "now" });
     expect(third.status).toBe(202);
-    expect(third.body).toEqual({ ok: true, attached: true, operationId });
+    expect(third.body).toMatchObject({ ok: true, attached: true, operationId, status: "running", restartStatus: "running" });
 
     // Mid-restart status shows the single active operation.
     const midStatus = await request(app).get("/api/restart-status");
@@ -1024,7 +1024,7 @@ describe("server/gateway restart drills (e2e)", () => {
 
     // With no restart to attach to, another lifecycle operation gates a NEW
     // restart with a typed 409 instead of queueing it.
-    const blocked = await request(app).post("/api/gateway/restart?async=1");
+    const blocked = await request(app).post("/api/gateway/restart?async=1").send({ when: "now" });
     expect(blocked.status).toBe(409);
     expect(blocked.body.ok).toBe(false);
     expect(blocked.body.code).toBe("operation_in_progress");
@@ -1088,7 +1088,7 @@ describe("server/gateway restart drills (e2e)", () => {
     const app = createApp(harness.deps);
     const sseHandler = captureOperationsSseHandler(harness.operationEvents);
 
-    const res = await request(app).post("/api/gateway/restart?async=1");
+    const res = await request(app).post("/api/gateway/restart?async=1").send({ when: "now" });
     expect(res.status).toBe(202);
     const { operationId } = res.body;
 
@@ -1146,7 +1146,7 @@ describe("server/gateway restart drills (e2e)", () => {
       const releaseHold = await harness.gatewayLifecycleLock.acquire("apply", {
         leaseMs: 60 * 60_000,
       });
-      const res = await request(app).post("/api/gateway/restart?async=1");
+      const res = await request(app).post("/api/gateway/restart?async=1").send({ when: "now" });
       expect(res.status).toBe(409);
       expect(res.body.code).toBe("operation_in_progress");
       expect(harness.restartRequiredState.getActiveRestartOperation()).toBeNull();
@@ -1157,7 +1157,7 @@ describe("server/gateway restart drills (e2e)", () => {
       releaseHold();
       await vi.advanceTimersByTimeAsync(30_000);
       expect(harness.restartRequiredState.getLastRestartOperation()).toBeNull();
-      const retry = await request(app).post("/api/gateway/restart?async=1");
+      const retry = await request(app).post("/api/gateway/restart?async=1").send({ when: "now" });
       expect(retry.status).toBe(202);
       const { operationId } = retry.body;
       await vi.advanceTimersByTimeAsync(30_000);
@@ -1518,7 +1518,7 @@ describe("server/gateway restart drills (e2e)", () => {
           ],
           code: 1,
         };
-        const res = await request(app).post("/api/gateway/restart?async=1");
+        const res = await request(app).post("/api/gateway/restart?async=1").send({ when: "now" });
         expect(res.status).toBe(202);
         const { operationId } = res.body;
         await vi.advanceTimersByTimeAsync(5_000);

@@ -561,7 +561,7 @@ describe("server/routes/system", () => {
     expect(envBeforeRestart.status).toBe(200);
     expect(envBeforeRestart.body.restartRequired).toBe(true);
 
-    const restart = await request(app).post("/api/gateway/restart");
+    const restart = await request(app).post("/api/gateway/restart").send({ when: "now" });
     expect(restart.status).toBe(200);
     expect(restart.body).toEqual(
       expect.objectContaining({ ok: true, restartRequired: false }),
@@ -3272,9 +3272,9 @@ describe("server/routes/system", () => {
     });
     const app = createApp(deps);
 
-    const res = await request(app).post("/api/gateway/restart?async=1");
+    const res = await request(app).post("/api/gateway/restart?async=1").send({ when: "now" });
     expect(res.status).toBe(202);
-    expect(res.body).toEqual({ ok: true, operationId: "op-1" });
+    expect(res.body).toMatchObject({ ok: true, operationId: "op-1" });
     expect(deps.operationEvents.createOperation).toHaveBeenCalledWith({
       type: "gateway_restart",
       operationId: "op-1",
@@ -3332,13 +3332,13 @@ describe("server/routes/system", () => {
     );
     const app = createApp(deps);
 
-    const first = request(app).post("/api/gateway/restart?async=1");
+    const first = request(app).post("/api/gateway/restart?async=1").send({ when: "now" });
     const firstRes = await first;
     expect(firstRes.status).toBe(202);
 
-    const second = await request(app).post("/api/gateway/restart?async=1");
+    const second = await request(app).post("/api/gateway/restart?async=1").send({ when: "now" });
     expect(second.status).toBe(202);
-    expect(second.body).toEqual({
+    expect(second.body).toMatchObject({
       ok: true,
       attached: true,
       operationId: "op-2",
@@ -3365,7 +3365,7 @@ describe("server/routes/system", () => {
     expect(idle.status).toBe(409);
     expect(idle.body.code).toBe("no_matching_restart");
 
-    expect((await request(app).post("/api/gateway/restart?async=1")).status).toBe(202);
+    expect((await request(app).post("/api/gateway/restart?async=1").send({ when: "now" })).status).toBe(202);
     await vi.waitFor(() => expect(deps.restartGateway).toHaveBeenCalledTimes(1));
     expect(options.source).toBe("api:restart");
     expect(options.shouldExpedite()).toBe(false);
@@ -3491,7 +3491,7 @@ describe("server/routes/system", () => {
 
       const cancelled = await request(app).delete("/api/gateway/restart/schedule");
       expect(cancelled.status).toBe(200);
-      expect(cancelled.body).toEqual({ ok: true, cancelled: true, schedule: null });
+      expect(cancelled.body).toMatchObject({ ok: true, cancelled: true, schedule: null, status: "cancelled" });
       expect(scheduleTimers.live()).toEqual([]);
       const status = await request(app).get("/api/restart-status");
       expect(status.body.schedule).toBeNull();
@@ -3515,11 +3515,11 @@ describe("server/routes/system", () => {
       const app = express();
       app.use(express.json());
       const { requestGatewayRestart } = registerSystemRoutes({ app, agentSessionsCacheTtlMs: 0, ...deps });
-      const started = requestGatewayRestart({ actor: "relay", source: "relay:TEST-1", reason: "relay_message=501" });
-      expect(started).toEqual({ operationId: expect.any(String) });
+      const started = await requestGatewayRestart({ actor: "relay", source: "relay:TEST-1", reason: "relay_message=501", when: "now" });
+      expect(started).toMatchObject({ operationId: expect.any(String), status: "started" });
       await vi.waitFor(() => expect(deps.restartGateway).toHaveBeenCalledTimes(1));
       expect(options).toEqual(expect.objectContaining({ source: "relay:TEST-1", reason: "actor=relay relay_message=501", opId: started.operationId }));
-      expect(requestGatewayRestart({ actor: "relay", source: "relay:TEST-2", reason: "relay_message=502" })).toEqual({ operationId: started.operationId, attached: true });
+      expect(await requestGatewayRestart({ actor: "relay", source: "relay:TEST-2", reason: "relay_message=502", when: "now" })).toMatchObject({ operationId: started.operationId, attached: true });
       release();
       await vi.waitFor(() =>
         expect(deps.watchdog.recordOperationEvent).toHaveBeenCalledWith(
@@ -3528,7 +3528,7 @@ describe("server/routes/system", () => {
       );
       expect(deps.restartGateway).toHaveBeenCalledTimes(1);
       deps.isOnboarded = () => false;
-      const notOnboarded = registerSystemRoutes({ app: express(), agentSessionsCacheTtlMs: 0, ...deps }).requestGatewayRestart({ actor: "relay", source: "relay:TEST-1", reason: "x" });
+      const notOnboarded = await registerSystemRoutes({ app: express(), agentSessionsCacheTtlMs: 0, ...deps }).requestGatewayRestart({ actor: "relay", source: "relay:TEST-1", reason: "x" });
       expect(notOnboarded.refusal).toEqual(expect.objectContaining({ statusCode: 400, body: expect.objectContaining({ code: "not_onboarded" }) }));
     });
   });
@@ -3559,10 +3559,11 @@ describe("server/routes/system", () => {
       deps.operationEvents.publish.mock.calls
         .filter(([, evt]) => evt?.event === "step")
         .map(([, evt]) => `${evt.data.name}:${evt.data.status}`);
-    const send = (path) =>
+    const send = (path, body = { when: "now" }) =>
       new Promise((resolve, reject) => {
         request(app)
           .post(path)
+          .send(body)
           .end((err, res) => (err ? reject(err) : resolve(res)));
       });
     return { deps, app, stepEvents, send };
@@ -3699,13 +3700,13 @@ describe("server/routes/system", () => {
       doc: "docs/designs/required-plugins.md#hold",
     } : null);
     const app = createApp(h.deps);
-    const res = await request(app).post("/api/gateway/restart");
+    const res = await request(app).post("/api/gateway/restart").send({ when: "now" });
     expect(res.status).toBe(409);
     expect(res.body).toMatchObject({ ok: false, code: "required_plugins_hold", ids: ["guard-a"], recovery: "Ask a human." });
     expect(h.deps.restartGateway).not.toHaveBeenCalled();
     expect(h.deps.restartRequiredState.beginRestart).not.toHaveBeenCalled();
     held = false;
-    const next = await request(app).post("/api/gateway/restart");
+    const next = await request(app).post("/api/gateway/restart").send({ when: "now" });
     expect(next.status).toBe(200);
     expect(h.deps.restartGateway).toHaveBeenCalledTimes(1);
   });
@@ -3760,7 +3761,7 @@ describe("server/routes/system", () => {
     deps.restartGateway = vi.fn(async () => ({ durationMs: 5 }));
     const app = createApp(deps);
 
-    const res = await request(app).post("/api/gateway/restart");
+    const res = await request(app).post("/api/gateway/restart").send({ when: "now" });
     expect(res.status).toBe(200);
     expect(res.body).toEqual(
       expect.objectContaining({ ok: true, operationId: "op-hold-free" }),
@@ -3798,7 +3799,7 @@ describe("server/routes/system", () => {
       });
       const app = createApp(deps);
 
-      const res = await request(app).post("/api/gateway/restart");
+      const res = await request(app).post("/api/gateway/restart").send({ when: "now" });
       expect(res.status).toBe(500);
       // The sync body carries the user sentence in `error` and the technical
       // summary in `detail` (same envelope as the SSE failure event).
@@ -3837,6 +3838,8 @@ describe("server/routes/system", () => {
       gatewayRunning: true,
       reasons: [],
       schedule: null,
+      deferredRestart: null,
+      capabilities: { canControlRestarts: false },
       activeOperation: null,
       lastOperation: null,
     });
@@ -3876,14 +3879,14 @@ describe("server/routes/system", () => {
     deps.isOnboarded.mockReturnValue(false);
     const app = createApp(deps);
 
-    const notOnboardedRes = await request(app).post("/api/gateway/restart");
+    const notOnboardedRes = await request(app).post("/api/gateway/restart").send({ when: "now" });
     expect(notOnboardedRes.status).toBe(400);
-    expect(notOnboardedRes.body).toEqual({ ok: false, error: "Not onboarded" });
+    expect(notOnboardedRes.body).toMatchObject({ ok: false, code: "not_onboarded", error: "Not onboarded", status: 400 });
     expect(deps.restartGateway).not.toHaveBeenCalled();
 
     deps.isOnboarded.mockReturnValue(true);
     deps.restartGateway.mockRejectedValueOnce(new Error("restart blew up"));
-    const failRes = await request(app).post("/api/gateway/restart");
+    const failRes = await request(app).post("/api/gateway/restart").send({ when: "now" });
     expect(failRes.status).toBe(500);
     expect(failRes.body).toEqual(
       expect.objectContaining({ ok: false, code: "restart_failed", error: "Restart failed.", detail: "restart blew up" }),
@@ -3895,7 +3898,7 @@ describe("server/routes/system", () => {
     deps.restartRequiredState.getSnapshot.mockRejectedValueOnce(
       new Error("snapshot store offline"),
     );
-    const snapshotFailRes = await request(app).post("/api/gateway/restart");
+    const snapshotFailRes = await request(app).post("/api/gateway/restart").send({ when: "now" });
     expect(snapshotFailRes.status).toBe(500);
     expect(snapshotFailRes.body).toEqual(
       expect.objectContaining({
@@ -3940,13 +3943,13 @@ describe("server/routes/system", () => {
     };
 
     const firstRes = createRes();
-    await handler({ query: { async: "1" } }, firstRes);
+    await handler({ query: { async: "1" }, body: { when: "now" } }, firstRes);
     expect(firstRes.statusCode).toBe(202);
 
     // A second synchronous click joins the active restart (never a competing
     // one) and must surface that operation's failure as its own 500.
     const secondRes = createRes();
-    const secondPending = handler({ query: {} }, secondRes);
+    const secondPending = handler({ query: {}, body: { when: "now" } }, secondRes);
     rejectRestart();
     await secondPending;
 
@@ -4083,7 +4086,7 @@ describe("server/routes/system", () => {
     deps.restartGateway = vi.fn(async () => ({ durationMs: 900, downtimeMs: 350 }));
     const app = createApp(deps);
 
-    const okRes = await request(app).post("/api/gateway/restart");
+    const okRes = await request(app).post("/api/gateway/restart").send({ when: "now" });
     expect(okRes.status).toBe(200);
     expect(deps.watchdog.recordOperationEvent).toHaveBeenCalledWith({
       kind: "gateway_restart",
@@ -4110,7 +4113,7 @@ describe("server/routes/system", () => {
         new Error("bind failed for token hush-hush-value"),
       );
 
-      const failRes = await request(app).post("/api/gateway/restart");
+      const failRes = await request(app).post("/api/gateway/restart").send({ when: "now" });
       expect(failRes.status).toBe(500);
       // The failure event carries the REDACTED message, never the secret.
       expect(deps.watchdog.recordOperationEvent).toHaveBeenCalledWith({
@@ -4175,7 +4178,7 @@ describe("server/routes/system", () => {
     });
     const app = createApp(deps);
 
-    const res = await request(app).post("/api/gateway/restart");
+    const res = await request(app).post("/api/gateway/restart").send({ when: "now" });
 
     // Sync callers see the failure, never a 200 over a gateway that did not
     // restart — with the user sentence (a COUNT, never pids), the class, and
@@ -4280,7 +4283,7 @@ describe("server/routes/system", () => {
       recheck: { scheduled: false, delaysMs: [] },
       settled: { status: "stopped", reason: null },
     }));
-    await request(createApp(deps)).post("/api/gateway/restart");
+    await request(createApp(deps)).post("/api/gateway/restart").send({ when: "now" });
     expect(deps.restartRequiredState.patchRestartOperation).toHaveBeenCalledWith({
       operationId: "op-late", recovery: { status: "stopped", reason: null },
     });
@@ -4328,7 +4331,7 @@ describe("server/routes/system", () => {
       operationId: "op-refused",
       error: new GatewayStopError("stop_refused", "Port 18789 is held by a process that is not the gateway (pid 4242)", { listeners: [4242] }),
     });
-    const res = await request(createApp(deps)).post("/api/gateway/restart");
+    const res = await request(createApp(deps)).post("/api/gateway/restart").send({ when: "now" });
     expect(res.status).toBe(500);
     expect(res.body).toMatchObject({
       code: "stop_refused",
@@ -4352,7 +4355,7 @@ describe("server/routes/system", () => {
         stderrTail: ["Another gateway (pid 9) already owns this state directory; refusing to run automatic startup migrations", "Error: config invalid: gateway.port must be a number"],
       }),
     });
-    const launchRes = await request(createApp(launch)).post("/api/gateway/restart");
+    const launchRes = await request(createApp(launch)).post("/api/gateway/restart").send({ when: "now" });
     expect(launchRes.status).toBe(500);
     expect(launchRes.body.code).toBe("launch_failed");
     expect(launchRes.body.error).toMatch(/^The old gateway stopped, but OpenClaw didn't start\. .*config invalid/);
@@ -4362,7 +4365,7 @@ describe("server/routes/system", () => {
       operationId: "op-timeout",
       error: new GatewayRestartError("OpenClaw did not become ready within 300s", { code: "ready_timeout", budgetMs: 300000, stderrTail: [] }),
     });
-    const timeoutRes = await request(createApp(timeout)).post("/api/gateway/restart");
+    const timeoutRes = await request(createApp(timeout)).post("/api/gateway/restart").send({ when: "now" });
     expect(timeoutRes.body).toMatchObject({ code: "ready_timeout", budgetMs: 300000, error: "OpenClaw started but wasn't ready in time." });
     expect(timeout.operationEvents.fail).toHaveBeenCalledWith("op-timeout", expect.objectContaining({ code: "ready_timeout", budgetMs: 300000 }));
     expect(timeout.restartRequiredState.completeRestart).toHaveBeenCalledWith(expect.objectContaining({ code: "ready_timeout", budgetMs: 300000 }));
@@ -4371,7 +4374,7 @@ describe("server/routes/system", () => {
       operationId: "op-aborted",
       error: new GatewayRestartError("Gateway restart aborted by caller before launch", { aborted: true, reason: "aborted_by_caller" }),
     });
-    const abortedRes = await request(createApp(aborted)).post("/api/gateway/restart");
+    const abortedRes = await request(createApp(aborted)).post("/api/gateway/restart").send({ when: "now" });
     expect(abortedRes.body.code).toBe("aborted");
     expect(aborted.notify).not.toHaveBeenCalled();
   });
@@ -4385,7 +4388,7 @@ describe("server/routes/system", () => {
       }),
     });
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const res = await request(createApp(deps)).post("/api/gateway/restart");
+    const res = await request(createApp(deps)).post("/api/gateway/restart").send({ when: "now" });
     expect(res.status).toBe(500);
     expect(res.body.code).toBe("stop_failed");
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("restart-failure notification failed: telegram down"));
@@ -4406,7 +4409,7 @@ describe("server/routes/system", () => {
     deps.getBaseUrl = vi.fn(() => {
       throw new TypeError("Cannot read properties of undefined (reading 'headers')");
     });
-    const res = await request(createApp(deps)).post("/api/gateway/restart").set("x-forwarded-host", "ops.example.net");
+    const res = await request(createApp(deps)).post("/api/gateway/restart").set("x-forwarded-host", "ops.example.net").send({ when: "now" });
     expect(res.status).toBe(500);
     expect(deps.getBaseUrl).toHaveBeenCalledWith(expect.objectContaining({ headers: expect.any(Object) }));
     expect(deps.notify).toHaveBeenCalledTimes(1);
@@ -4421,7 +4424,7 @@ describe("server/routes/system", () => {
       error: new GatewayStopError("stop_failed", "the gateway did not exit after SIGKILL (pid 1 still alive)"),
     });
     deps.getBaseUrl = vi.fn((req) => `https://${req.headers["x-forwarded-host"]}`);
-    const res = await request(createApp(deps)).post("/api/gateway/restart").set("x-forwarded-host", "ops.example.net");
+    const res = await request(createApp(deps)).post("/api/gateway/restart").set("x-forwarded-host", "ops.example.net").send({ when: "now" });
     expect(res.status).toBe(500);
     const [message] = deps.notify.mock.calls[0];
     expect(message).toContain("[View logs](https://ops.example.net/#/watchdog)");
@@ -4448,7 +4451,7 @@ describe("server/routes/system", () => {
       try {
         const deps = hardenedDeps({ operationId: `op-x8-${_label.replace(/\W+/g, "")}`, baseUrl });
         deps.resolveSetupUrl = vi.fn(() => "");
-        const res = await request(createApp(deps)).post("/api/gateway/restart");
+        const res = await request(createApp(deps)).post("/api/gateway/restart").send({ when: "now" });
         expect(res.status).toBe(500);
         expect(deps.notify).toHaveBeenCalledTimes(1);
         const [message] = deps.notify.mock.calls[0];
@@ -4476,7 +4479,7 @@ describe("server/routes/system", () => {
       getActiveOperation: vi.fn(() => null),
     };
     const app = createApp(deps);
-    const res = await request(app).post("/api/gateway/restart");
+    const res = await request(app).post("/api/gateway/restart").send({ when: "now" });
     expect(res.status).toBe(500);
     expect(notify).toHaveBeenCalledTimes(1);
     expect(release).toHaveBeenCalledTimes(1);
@@ -4484,7 +4487,7 @@ describe("server/routes/system", () => {
     // notification is still pending.
     deps.restartRequiredState.beginRestart.mockReturnValue({ operationId: "op-after", reasonsSnapshot: [] });
     deps.restartGateway.mockResolvedValueOnce({ ok: true, durationMs: 5, downtimeMs: 2 });
-    const second = await request(app).post("/api/gateway/restart");
+    const second = await request(app).post("/api/gateway/restart").send({ when: "now" });
     expect(second.status).toBe(200);
     releaseNotify?.({ ok: true });
   });
@@ -4492,7 +4495,7 @@ describe("server/routes/system", () => {
   it("a successful restart result carrying ok:true is unchanged: record ok with how, no notification", async () => {
     const deps = failureDeps({ operationId: "op-fine", error: new Error("unused") });
     deps.restartGateway = vi.fn(async () => ({ ok: true, durationMs: 5, downtimeMs: 2, how: "graceful" }));
-    const res = await request(createApp(deps)).post("/api/gateway/restart");
+    const res = await request(createApp(deps)).post("/api/gateway/restart").send({ when: "now" });
     expect(res.status).toBe(200);
     expect(deps.restartRequiredState.completeRestart).toHaveBeenCalledWith(
       expect.objectContaining({ operationId: "op-fine", ok: true, how: "graceful" }),
@@ -4506,7 +4509,7 @@ describe("server/routes/system", () => {
       operationId: "op-never-ready",
       error: new GatewayRestartError("Gateway did not become ready within 300s", { stderrTail: ["boot: listen EADDRINUSE"] }),
     });
-    const res = await request(createApp(deps)).post("/api/gateway/restart");
+    const res = await request(createApp(deps)).post("/api/gateway/restart").send({ when: "now" });
     expect(res.status).toBe(500);
     expect(res.body).toMatchObject({ code: "restart_failed", error: "Restart failed." });
     expect(deps.operationEvents.fail).toHaveBeenCalledWith("op-never-ready", expect.objectContaining({ code: "restart_failed" }));
@@ -4546,7 +4549,7 @@ describe("server/routes/system", () => {
     }));
     const app = createApp(deps);
 
-    const res = await request(app).post("/api/gateway/restart");
+    const res = await request(app).post("/api/gateway/restart").send({ when: "now" });
 
     expect(res.status).toBe(500);
     expect(res.body.detail).toContain("reported failure without throwing");
@@ -4587,7 +4590,7 @@ describe("server/routes/system", () => {
     deps.restartGateway = vi.fn(async () => ({ durationMs: 1 }));
     const app = createApp(deps);
 
-    const res = await request(app).post("/api/gateway/restart");
+    const res = await request(app).post("/api/gateway/restart").send({ when: "now" });
 
     expect(res.status).toBe(200);
     // The suppression window forwarded to the watchdog is the operation
@@ -4977,7 +4980,7 @@ describe("server/routes/system operator box lock", () => {
       );
     });
     const app = createApp(deps);
-    const res = await request(app).post("/api/gateway/restart");
+    const res = await request(app).post("/api/gateway/restart").send({ when: "now" });
     expect(res.status).toBe(409);
     expect(res.body).toMatchObject({
       ok: false,

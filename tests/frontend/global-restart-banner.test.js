@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+vi.mock("preact/compat", () => ({ createPortal: (children) => children }));
+
 // Collect-only hook harness (see gateway-card.test.js).
 vi.mock("preact/hooks", () => {
   const harness = { slots: [], cursor: 0, effects: [] };

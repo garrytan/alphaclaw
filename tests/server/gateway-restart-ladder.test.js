@@ -1392,6 +1392,98 @@ describe("stop ladder + cold restart (v0.10.0)", () => {
     expect(world.alive(second.workerPid)).toBe(false);
   });
 
+  describe("requireGracefulAsk (deferred idle restarts)", () => {
+    it("unwinds expectedExitPids and marks requeueable:true on UNKNOWN+admitting rollback, and requeueable:false on explicit REJECTED", async () => {
+      const exits = [];
+      gateway.setGatewayExitHandler((payload) => exits.push(payload));
+      const { launcherPid, workerPid } = await bootManaged(gateway, world);
+
+      world.restartCli = "unknown_dropped";
+      const { error: transientErr } = await runRestart(
+        { ladder: { ...ladder, requireGracefulAsk: true } },
+        gateway.gatewayStopAskBudgetMs(3000) + 4000,
+      );
+      expect(transientErr).toMatchObject({
+        name: "GatewayStopError",
+        code: "stop_refused",
+        requeueable: true,
+        evidence: expect.objectContaining({
+          reason: "ask_refused_transient",
+          signalled: false,
+          requeueable: true,
+        }),
+      });
+      const cliPids = new Set(world.spawned.filter((sp) => sp.kind === "restart").map((sp) => sp.pid));
+      expect(world.signals.filter(([pid, sig]) => (sig === "SIGTERM" || sig === "SIGKILL") && !cliPids.has(pid))).toEqual([]);
+      expect(world.alive(workerPid)).toBe(true);
+
+      world.restartCli = "rejected";
+      const { error: rejectedErr } = await runRestart(
+        { ladder: { ...ladder, requireGracefulAsk: true } },
+        gateway.gatewayStopAskBudgetMs(3000) + 4000,
+      );
+      expect(rejectedErr).toMatchObject({
+        name: "GatewayStopError",
+        code: "stop_refused",
+        requeueable: false,
+        evidence: expect.objectContaining({
+          reason: "ask_refused",
+          signalled: false,
+          requeueable: false,
+        }),
+      });
+      const cliPidsAfter = new Set(world.spawned.filter((sp) => sp.kind === "restart").map((sp) => sp.pid));
+      expect(world.signals.filter(([pid, sig]) => (sig === "SIGTERM" || sig === "SIGKILL") && !cliPidsAfter.has(pid))).toEqual([]);
+
+      // Unrelated crash afterward must NOT be misclassified as an expected exit!
+      world.exit(launcherPid, 1);
+      await vi.advanceTimersByTimeAsync(600);
+      expect(exits.at(-1)?.expectedExit).toBe(false);
+    });
+
+    it("keeps expectedExitPids and sets signalled:true when drain expires after CLI exits (unknown_draining), and still SIGTERMs on in_place restart", async () => {
+      const exits = [];
+      gateway.setGatewayExitHandler((payload) => exits.push(payload));
+      const { launcherPid } = await bootManaged(gateway, world);
+
+      world.restartCli = "unknown_draining";
+      world.drainExitMs = null;
+      const { error: drainErr } = await runRestart(
+        { ladder: { ...ladder, requireGracefulAsk: true } },
+        gateway.gatewayStopAskBudgetMs(3000) + 4000,
+      );
+      expect(drainErr).toMatchObject({
+        name: "GatewayStopError",
+        code: "stop_refused",
+        requeueable: false,
+        evidence: expect.objectContaining({
+          reason: "ask_did_not_settle",
+          signalled: true,
+          requeueable: false,
+        }),
+      });
+      const cliPids = new Set(world.spawned.filter((sp) => sp.kind === "restart").map((sp) => sp.pid));
+      expect(world.signals.filter(([pid, sig]) => (sig === "SIGTERM" || sig === "SIGKILL") && !cliPids.has(pid))).toEqual([]);
+
+      // Late exit from the draining gateway stays booked as expected.
+      world.exit(launcherPid, 0);
+      await vi.advanceTimersByTimeAsync(600);
+      expect(exits.at(-1)?.expectedExit).toBe(true);
+
+      // Fresh gateway: in_place fallback MUST still escalate through SIGTERM!
+      world.readyState = "ready";
+      const fresh = await bootManaged(gateway, world);
+      world.restartCli = "in_place";
+      const { value: inPlaceRes, error: inPlaceErr } = await runRestart(
+        { ladder: { ...ladder, requireGracefulAsk: true, askGraceMs: 60_000 } },
+        6000,
+      );
+      expect(inPlaceErr).toBeNull();
+      expect(inPlaceRes?.how).toBe("sigterm");
+      expect(world.alive(fresh.workerPid)).toBe(false);
+    });
+  });
+
   it("the retired machinery is gone: no --force launch, no CLI stop, no incumbent verdict, no supervisor adoption, no stop-force capability", () => {
     for (const name of [
       "runGatewayCmd",

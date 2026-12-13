@@ -5,6 +5,16 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.396] - 2026-12-13
+
+Gateway restarts requested via API, agent-admin CLI, relay owner threads, or automated channel mutations now default to queueing until OpenClaw finishes active work and chat has been quiet, coalesce duplicate requests, honor a spawn-verified unchanged-config cooldown, and record honest 4-part caller/executor attribution.
+
+### Added
+- **Deferred idle-queued gateway restarts (`when: "idle"` default):** `POST /api/gateway/restart` now defaults to `when: "idle"` (fast `202 Accepted` backed by a `0600` atomic `alphaclaw-restart-intent.json` store, unified with timed `POST /api/gateway/restart/schedule`), waiting for `0` observable active work (`gateway.restart.preflight` run last, paginated `sessions.list` with `archived: "all"` and `sortBy: "activity"`, and local chat-bridge counts) plus a configurable quiet window (`ALPHACLAW_DEFERRED_RESTART_QUIET_MINUTES`, default `10`m, deployment-env only). Never silently escalates to a forced restart on timer expiry; warns after 6 hours.
+- **Duplicate coalescing, idempotent receipts & spawn-verified cooldown:** Concurrent and sequential idle restart requests coalesce into one queued intent with principal- and digest-scoped `Idempotency-Key` replay, pre-POST `GET /api/gateway/restart/requests` header lookup (`Idempotency-Key` / `X-AlphaClaw-Confirm-Id`), and owner-scoped `GET /api/gateway/restart/requests/:queueId`. A strict 5-check spawn-verified cooldown (`ALPHACLAW_RESTART_COOLDOWN_SECONDS`, default `300`s, deployment-env only) returns `200 already_restarted` when a recent verified restart already loaded identical launch inputs and pending reasons.
+- **Honest 4-part attribution & automated channel deferral:** Persisted restart records, `GET /api/box/restart`, and logs now distinguish `requestedBy` (`principal`, `reportedClient`, `source`), `executedBy`, and `trigger` without trusting spoofable browser headers. Agent callers and automated channel mutations defer to `when: "idle"`, while human admins retain explicit `when: "now"` / `force: true` overrides with confirmation in the Setup UI.
+- **Setup UI, Relay & CLI updates:** Updated the Setup UI restart banner, Gateway card, Box status card, and toast reading-time duration floor with `X-AlphaClaw-Restart-Protocol: 2` stale-tab protection; updated relay-guard, `alphaclaw admin` (`--idempotency-key`, `--confirm-id`, strict JSON schema validation on restart endpoints), and `alphaclaw-admin` skills.
+
 ## [0.10.395] - 2026-12-12
 
 Quiet notification mode no longer pages operators for low-pressure memory growth trends, orphan green memory-recovery notices, or transient MCP connector startup blips, while keeping all critical alerts and actionable auth/permission errors intact.
