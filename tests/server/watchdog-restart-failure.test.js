@@ -1531,7 +1531,128 @@ describe("watchdog failed-restart handoff (bug #137)", () => {
         launchedAt: 305_000,
         at: 310_000,
       });
+      // Snapshot takeover must update gatewayPid to the replacement (700), so a later
+      // expectedExit for 700 is NOT dropped as stalePredecessor and clears gatewayLaunchedAt.
+      expect(hB.watchdog.getStatus().gatewayPid).toBe(700);
+      hB.watchdog.onGatewayExit({ pid: 700, expectedExit: true, generation: 8, code: 0 });
+      vi.setSystemTime(370_000);
+      hB.watchdog.noteRestartFailure({ operationId: "op-snap-post-exit", code: "ready_timeout", gatewayDown: false });
+      hB.control.healthy = true;
+      await hB.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+      expect(hookB).toHaveBeenLastCalledWith({
+        operationId: "op-snap-post-exit",
+        code: "ready_timeout",
+        by: "restart_child",
+        launchedAt: null,
+        at: 370_000,
+      });
       hB.watchdog.stop();
+
+      // (c) Reused rootPid with bumped generation OR changed startTicks (when generation is null),
+      // plus same-identity else-branch launchedAt backfill when gatewayLaunchedAt is null.
+      const hookC = vi.fn();
+      let launchGenC = 7;
+      const hC = createHarness({
+        onRestartFailureRecovered: hookC,
+        getLaunchGeneration: () => launchGenC,
+        discoverServingIdentity: () => ({ rootPid: 500, workerPid: 501, workerVerified: true, startTicks: 222 }),
+        resolveGatewayReadyzUrl: () => "http://127.0.0.1:18789/readyz",
+        requestGatewayLaunch: vi.fn(async () => {
+          launchGenC = 8;
+          return { outcome: "launch_requested", pid: 500, generation: 8, launchedAt: 405_000 };
+        }),
+      });
+      hC.watchdog.onGatewayLaunch({
+        startedAt: 112_000,
+        launchedAt: 105_000,
+        pid: 500,
+        rootPid: 500,
+        startTicks: 111,
+        generation: 7,
+      });
+      await flushMicrotasks();
+      hC.control.healthy = false;
+      await hC.watchdog.triggerRepair();
+      await flushMicrotasks();
+      hC.watchdog.noteRestartFailure({ operationId: "op-pid-reuse-gen", code: "stop_failed", gatewayDown: false });
+      vi.setSystemTime(410_000);
+      hC.control.healthy = true;
+      hC.control.readyzFailing = [];
+      await hC.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+      expect(hookC).toHaveBeenLastCalledWith({
+        operationId: "op-pid-reuse-gen",
+        code: "stop_failed",
+        by: "unknown",
+        launchedAt: 405_000,
+        at: 410_000,
+      });
+      hC.watchdog.stop();
+
+      // Reused rootPid with generation: null detected via startTicks change, plus same-identity else-branch backfill.
+      const hookD = vi.fn();
+      let ticksD = 333;
+      let nextLaunchD = { outcome: "launch_requested", pid: 500, generation: null, launchedAt: 505_000 };
+      const hD = createHarness({
+        onRestartFailureRecovered: hookD,
+        discoverServingIdentity: () => ({ rootPid: 500, workerPid: 501, workerVerified: true, startTicks: ticksD }),
+        resolveGatewayReadyzUrl: () => "http://127.0.0.1:18789/readyz",
+        requestGatewayLaunch: vi.fn(async () => nextLaunchD),
+      });
+      hD.watchdog.onGatewayLaunch({
+        startedAt: 112_000,
+        launchedAt: 105_000,
+        pid: 500,
+        rootPid: 500,
+        startTicks: 111,
+        generation: null,
+      });
+      await flushMicrotasks();
+      hD.control.healthy = false;
+      await hD.watchdog.triggerRepair();
+      await flushMicrotasks();
+      hD.watchdog.noteRestartFailure({ operationId: "op-pid-reuse-ticks", code: "stop_failed", gatewayDown: false });
+      vi.setSystemTime(510_000);
+      hD.control.healthy = true;
+      hD.control.readyzFailing = [];
+      await hD.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+      expect(hookD).toHaveBeenLastCalledWith({
+        operationId: "op-pid-reuse-ticks",
+        code: "stop_failed",
+        by: "unknown",
+        launchedAt: 505_000,
+        at: 510_000,
+      });
+
+      // Same-identity else-branch backfill: gatewayLaunchedAt is null, same (rootPid, generation, startTicks).
+      hD.watchdog.onGatewayLaunch({
+        startedAt: 520_000,
+        pid: 500,
+        rootPid: 500,
+        startTicks: 333,
+        generation: 12,
+      });
+      await flushMicrotasks();
+      nextLaunchD = { outcome: "launch_requested", pid: 500, generation: 12, launchedAt: 515_000 };
+      hD.control.healthy = false;
+      await hD.watchdog.triggerRepair();
+      await flushMicrotasks();
+      hD.watchdog.noteRestartFailure({ operationId: "op-same-id-backfill", code: "stop_failed", gatewayDown: false });
+      vi.setSystemTime(525_000);
+      hD.control.healthy = true;
+      hD.control.readyzFailing = [];
+      await hD.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+      expect(hookD).toHaveBeenLastCalledWith({
+        operationId: "op-same-id-backfill",
+        code: "stop_failed",
+        by: "unknown",
+        launchedAt: 515_000,
+        at: 525_000,
+      });
+      hD.watchdog.stop();
     });
 
     it("clears launch timestamps on standalone exit, skips idempotent enrichment while restarting, and clears on detached launch, stop, and detached start", async () => {
