@@ -122,6 +122,7 @@ const driveLowPressureTrendEpisode = async ({
   slopeMbPerHour = 1965,
   holdTicks = 12,
   clearAfter = true,
+  onBeforeClear = null,
 }) => {
   const rampTicks = 65; // 65 min >= 60 min window, >= 24 samples
   const stepMb = slopeMbPerHour / 60; // ~32.75 MB/min
@@ -137,6 +138,7 @@ const driveLowPressureTrendEpisode = async ({
     await harness.watchdog.checkMemoryTrend();
     tMs += kMinMs;
   }
+  if (typeof onBeforeClear === "function") await onBeforeClear();
   if (clearAfter) {
     // Drop > 10% below peak so monitor emits a clean "cleared" transition.
     const settledMb = Math.round(peakMb * 0.78);
@@ -465,9 +467,9 @@ describe("WD-27944 synthetic replay: quiet-mode memory trends, delivery accounti
         await harness.watchdog.checkMemoryTrend();
         tick += 1;
       }
-      // Flush abandons the queued opening alert deterministically.
+      // Flush abandons the queued opening alert deterministically and emits onSettled("abandoned").
       await upgradeNotifier.flush();
-      expect(outbox.getDeliveryStatus(outbox.listEvents()[0].id)).toBe("abandoned");
+      expect(outbox.listEvents()[0].abandonedAt).toBeTruthy();
 
       // Transport recovers and episode clears -> must NOT send an orphan green DM.
       abandonOpens = false;
@@ -481,6 +483,135 @@ describe("WD-27944 synthetic replay: quiet-mode memory trends, delivery accounti
         msg.includes("Gateway memory back to normal"),
       );
       expect(greenClears).toHaveLength(0);
+    }
+
+    // 2e: Episode clear retires a pending opening warning in backoff (no stale post-recovery DM)
+    //     and NEVER blocks checkMemoryTrend() while an unrelated outbox send is stalled in flight.
+    {
+      delete process.env.WATCHDOG_NOTIFICATIONS_QUIET;
+      const nowRef = { now: kStartMs };
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wd-quiet-nonblock-"));
+      tempDirs.push(dir);
+      let releaseSlowSend = null;
+      const fanout = vi.fn(async (msg) => {
+        if (msg.includes("unrelated slow notice")) {
+          await new Promise((resolve) => { releaseSlowSend = () => resolve({ ok: true, sent: 1 }); });
+          return { ok: true, sent: 1 };
+        }
+        if (msg.includes("rising steadily")) {
+          return { ok: false, reason: "transient_503" };
+        }
+        return { ok: true, sent: 1 };
+      });
+      const outbox = createNotifyOutbox({ openclawDir: dir, nowFn: () => nowRef.now, logger: kSilentLogger });
+      const upgradeNotifier = createUpgradeNotifier({
+        notifier: { notify: fanout, sendToTarget: vi.fn() },
+        outbox,
+        operatorsStore: { read: () => ({ notifications: { preferredChannel: null, adminTargets: [] } }) },
+        logger: kSilentLogger,
+        nowFn: () => nowRef.now,
+      });
+      const harness = createMemoryReplayHarness({
+        nowRef,
+        notifier: upgradeNotifier,
+        settings: { enabled: true, autoRestart: false, effectiveAutoRestart: false, budgetMb: null, maxRestartsPerDay: 2 },
+        memoryNoticeHoldMs: 5 * kMinMs,
+        memoryMonitorConfig: kFastMonitorConfig,
+      });
+      tempDirs.push(harness.dir);
+      harness.watchdog.onGatewayLaunch({ pid: 4242, startedAt: kStartMs });
+
+      let tick = 0;
+      while (harness.watchdog.getMemoryTrend().state !== "leak_suspected") {
+        if (tick > 40) throw new Error("never latched leak_suspected");
+        nowRef.now = kStartMs + tick * kMinMs;
+        vi.setSystemTime(nowRef.now);
+        harness.readMemorySample.mockReturnValue(workerSample({ rssMb: 100 + 5 * tick, nowMs: nowRef.now }));
+        await harness.watchdog.checkMemoryTrend();
+        tick += 1;
+      }
+      for (let i = 0; i < 6; i += 1) {
+        nowRef.now = kStartMs + tick * kMinMs;
+        vi.setSystemTime(nowRef.now);
+        harness.readMemorySample.mockReturnValue(workerSample({ rssMb: 100 + 5 * tick, nowMs: nowRef.now }));
+        await harness.watchdog.checkMemoryTrend();
+        tick += 1;
+      }
+      // First flush fails transiently -> opening warning sits in retry backoff.
+      await upgradeNotifier.flush();
+      // Start an unrelated stalled send in flight on the shared outbox.
+      await upgradeNotifier.notify("unrelated slow notice", { eventType: "info", id: "slow-1" });
+      const stalledFlush = upgradeNotifier.flush();
+      await flushMicrotasks();
+
+      // Clear episode while stalledFlush is still hanging -> checkMemoryTrend MUST NOT stall,
+      // and subsequent ticks MUST continue sampling!
+      const callsBeforeClear = harness.readMemorySample.mock.calls.length;
+      nowRef.now = kStartMs + tick * kMinMs;
+      vi.setSystemTime(nowRef.now);
+      harness.readMemorySample.mockReturnValue(workerSample({ rssMb: 60, nowMs: nowRef.now }));
+      await harness.watchdog.checkMemoryTrend();
+      tick += 1;
+      nowRef.now = kStartMs + tick * kMinMs;
+      vi.setSystemTime(nowRef.now);
+      harness.readMemorySample.mockReturnValue(workerSample({ rssMb: 60, nowMs: nowRef.now }));
+      await harness.watchdog.checkMemoryTrend();
+      expect(harness.readMemorySample.mock.calls.length).toBe(callsBeforeClear + 2);
+
+      // Release slow send and advance past backoff -> retired opening warning must NOT deliver stale,
+      // and zero orphan green clears are sent.
+      releaseSlowSend?.();
+      await stalledFlush;
+      nowRef.now += 10 * kMinMs;
+      await upgradeNotifier.flush();
+      const warningAttemptsAfterClear = fanout.mock.calls.filter(([msg]) => msg.includes("rising steadily"));
+      expect(warningAttemptsAfterClear).toHaveLength(1);
+      expect(fanout.mock.calls.some(([msg]) => msg.includes("Gateway memory back to normal"))).toBe(false);
+    }
+
+    // 2f: Queued low-pressure verbose warning suppressed after switching to quiet mode (or still pending)
+    //     does NOT block a later high-pressure (>=75% budget) escalation alert in the same episode.
+    {
+      delete process.env.WATCHDOG_NOTIFICATIONS_QUIET;
+      const nowRef = { now: kStartMs };
+      const pipeline = createRealNotificationPipeline({ nowRef });
+      tempDirs.push(pipeline.dir);
+      const harness = createMemoryReplayHarness({
+        nowRef,
+        notifier: pipeline.upgradeNotifier,
+        settings: { enabled: true, autoRestart: false, effectiveAutoRestart: false, budgetMb: 1000, maxRestartsPerDay: 2 },
+        memoryNoticeHoldMs: 0,
+        memoryMonitorConfig: kFastMonitorConfig,
+      });
+      tempDirs.push(harness.dir);
+      harness.watchdog.onGatewayLaunch({ pid: 4242, startedAt: kStartMs });
+
+      let tick = 0;
+      while (harness.watchdog.getMemoryTrend().state !== "leak_suspected") {
+        if (tick > 40) throw new Error("never latched leak_suspected");
+        nowRef.now = kStartMs + tick * kMinMs;
+        vi.setSystemTime(nowRef.now);
+        harness.readMemorySample.mockReturnValue(
+          workerSample({ rssMb: 300 + 20 * tick, nowMs: nowRef.now }),
+        );
+        await harness.watchdog.checkMemoryTrend();
+        tick += 1;
+      }
+      // Switch to quiet mode before the queued verbose low-pressure warning flushes -> outbox suppresses it.
+      process.env.WATCHDOG_NOTIFICATIONS_QUIET = "true";
+      await pipeline.upgradeNotifier.flush();
+      expect(pipeline.fanout).toHaveBeenCalledTimes(0);
+
+      // Same episode climbs to 82% of 1000 MB budget -> MUST escalate and deliver the high-pressure alert!
+      nowRef.now = kStartMs + tick * kMinMs;
+      vi.setSystemTime(nowRef.now);
+      harness.readMemorySample.mockReturnValue(
+        workerSample({ rssMb: 820, nowMs: nowRef.now }),
+      );
+      await harness.watchdog.checkMemoryTrend();
+      await pipeline.upgradeNotifier.flush();
+      expect(pipeline.fanout).toHaveBeenCalledTimes(1);
+      expect(pipeline.fanout.mock.calls[0][0]).toContain("🟡 Gateway memory rising steadily");
     }
   });
 
@@ -510,6 +641,7 @@ describe("WD-27944 synthetic replay: quiet-mode memory trends, delivery accounti
       startOffsetMs: 2 * kHourMs,
       peakMb: 5553,
       clearAfter: true,
+      onBeforeClear: () => pipeline.upgradeNotifier.flush(),
     });
 
     await pipeline.upgradeNotifier.flush();
