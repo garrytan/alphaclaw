@@ -208,6 +208,7 @@ The owner hears, on every admin notification target (Telegram, Slack, webhooks),
 
 - The engine has no host flag, so it also listens on non-loopback addresses at its internal port. Every route but `/health` needs a key and anonymous create is off; the page warns. Upstream `--host` is a follow-up.
 - The relay guard is a tool policy inside the gateway, not an OS sandbox: it trusts OpenClaw to run `before_tool_call` for every tool call (core, MCP and `tool_search`), which the live test checks against the pinned OpenClaw.
+- **Deferred idle restarts from owner threads:** `/relay/internal/gateway-restart` routes through AlphaClaw's durable `when: "idle"` queue with idempotency key `relay:<message_id>` and `source: relay:<thread_code|agent>`, returning fast `202` inside the guard's 5s timeout so the current turn finishes and waits for the quiet window. Transport/parse failures after sending report `transport_uncertain` (`unknown_after_send`) instead of claiming nothing restarted.
 
 ## Tests
 
