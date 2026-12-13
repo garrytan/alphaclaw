@@ -1016,6 +1016,68 @@ describe("server/restart-required-state (failed-restart recovery truth, bug #137
     expect(flag?.writeId).toBe("c2");
   });
 
+  it("ignores a down probe started during restartInProgress or spanning a failed restart transition", async () => {
+    // 1. Mid-restart probe resolves false right after completeRestart({ ok: true }) preserves a post-spawn edit.
+    let resolveMidRestartProbe;
+    let callCount = 0;
+    const store = createRestartRequiredState({
+      isGatewayRunning: () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Promise((resolve) => {
+            resolveMidRestartProbe = resolve;
+          });
+        }
+        return Promise.resolve(true);
+      },
+      flagStore: nullFlagStore(),
+      stateDir: makeStateDir(),
+      now: () => 5000,
+    });
+    store.markRequired("env_vars_changed");
+    const { operationId } = store.beginRestart({ trigger: "manual" });
+    store.updateOperationCoverage({ operationId });
+    store.markRequired("env_vars_changed");
+    const inflightMidRestart = store.getSnapshot();
+    await new Promise((r) => setImmediate(r));
+    store.completeRestart({ operationId, ok: true });
+    resolveMidRestartProbe(false);
+    await inflightMidRestart;
+    const afterNextPoll = await store.getSnapshot();
+    expect(afterNextPoll.restartRequired).toBe(true);
+    expect(afterNextPoll.reasons.map((r) => r.code)).toEqual(["env_vars_changed"]);
+
+    // 2. Slow down-probe started before a failed restart does not latch across the restart transition.
+    let nowMs = 10_000;
+    let resolvePreFailProbe;
+    let callCount2 = 0;
+    const store2 = createRestartRequiredState({
+      isGatewayRunning: () => {
+        callCount2 += 1;
+        if (callCount2 === 1) {
+          return new Promise((resolve) => {
+            resolvePreFailProbe = resolve;
+          });
+        }
+        return Promise.resolve(true);
+      },
+      flagStore: nullFlagStore(),
+      stateDir: makeStateDir(),
+      now: () => nowMs,
+    });
+    store2.markRequired("config_changed");
+    const inflightPreFail = store2.getSnapshot();
+    await new Promise((r) => setImmediate(r));
+    const { operationId: op2 } = store2.beginRestart({ trigger: "manual" });
+    store2.completeRestart({ operationId: op2, ok: false, errorSummary: "boom" });
+    resolvePreFailProbe(false);
+    await inflightPreFail;
+    nowMs += 10 * 60 * 1000;
+    const afterHoldExpires = await store2.getSnapshot();
+    expect(afterHoldExpires.restartRequired).toBe(true);
+    expect(afterHoldExpires.reasons.map((r) => r.code)).toEqual(["config_changed"]);
+  });
+
   it("markRequired folds an unadopted cross-process CLI flag before overwriting the single-slot flag file", async () => {
     const dir = makeStateDir();
     const flagPath = path.join(dir, "alphaclaw-restart-required.json");
