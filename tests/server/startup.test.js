@@ -999,4 +999,59 @@ describe("server/startup", () => {
     expect(phaseDuringRelease).toBe("failed");
     expect(getBootPhase().phase).toBe("failed");
   });
+
+  it("holds the lifecycle cleanup barrier while syncChannelConfig runs and flips bootPhase to failed synchronously on lease expiry", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const lock = createGatewayLifecycleLock({ logger: { warn: vi.fn() } });
+      let resolveChannelSync;
+      let syncEntered;
+      const entered = new Promise((resolve) => {
+        syncEntered = resolve;
+      });
+      let successorHold = null;
+
+      const deps = createBootDeps({
+        acquireLifecycleLock: (kind, options) => lock.acquire(kind, { ...options, leaseMs: 40 }),
+        syncChannelConfig: vi.fn(async () => {
+          syncEntered();
+          await new Promise((resolve) => {
+            resolveChannelSync = resolve;
+          });
+        }),
+      });
+
+      const boot = runOnboardedBootSequence(deps);
+      await entered;
+
+      const successor = lock.acquire("restart").then((release) => {
+        successorHold = release;
+        return release;
+      });
+
+      await vi.advanceTimersByTimeAsync(50);
+
+      // Lease expiry synchronously transitions bootPhase to failed while the
+      // cleanup barrier still holds the lock until syncChannelConfig finishes.
+      expect(getBootPhase().phase).toBe("failed");
+      expect(lock.getActiveOperation()).toMatchObject({ kind: "boot", phase: "cleanup" });
+      expect(successorHold).toBeNull();
+
+      resolveChannelSync();
+      await boot;
+      const heldBySuccessor = await successor;
+      try {
+        // Successor restart sees bootPhase === "failed" and clears it to ready.
+        expect(getBootPhase().phase).toBe("failed");
+        setBootPhase("ready");
+        expect(getBootPhase()).toEqual({ phase: "ready", error: null });
+        expect(deps.startGateway).not.toHaveBeenCalled();
+      } finally {
+        await heldBySuccessor();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

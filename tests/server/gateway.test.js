@@ -3447,6 +3447,26 @@ describe("server/gateway restart behavior", () => {
       expect(fs.rmSync).not.toHaveBeenCalled();
     });
 
+    it("restartGateway aborts instead of stopping or spawning when shutdown fires before or during prepareGatewayLaunch", async () => {
+      childProcess.spawn = vi.fn(() => createChild());
+      fs.existsSync = vi.fn(() => false);
+      net.createConnection = vi.fn(() => createSocket(false));
+      delete require.cache[modulePath];
+      const gateway = require(modulePath);
+
+      gateway.abortGatewayWaits("shutdown");
+      await expect(
+        gateway.restartGateway(vi.fn(), { source: "test_shutdown" }),
+      ).rejects.toMatchObject({
+        name: "GatewayRestartError",
+        evidence: expect.objectContaining({
+          aborted: true,
+          reason: "shutdown",
+        }),
+      });
+      expect(childProcess.spawn).not.toHaveBeenCalled();
+    });
+
   });
 
   describe("prelaunch hook — ALPHACLAW_GATEWAY_PRELAUNCH_HOOK (WI-5.3, absorbs #4)", () => {
@@ -3533,26 +3553,54 @@ describe("server/gateway restart behavior", () => {
     });
 
     it("kills the hook process group immediately and returns false when the launch signal aborts", async () => {
-      const gateway = require(modulePath);
-      const killProcess = vi.fn();
-      const deps = hookDeps();
-      deps.execFile = vi.fn(() => ({ pid: 888 }));
-      const controller = new AbortController();
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        const { EventEmitter } = require("node:events");
+        const gateway = require(modulePath);
+        const killProcess = vi.fn();
+        const deps = hookDeps();
+        const child = Object.assign(new EventEmitter(), { pid: 888, exitCode: null, signalCode: null });
+        let groupAlive = true;
+        deps.execFile = vi.fn(() => child);
+        const controller = new AbortController();
 
-      const pending = gateway.runGatewayPrelaunchHook({
-        ...deps,
-        timeoutMs: 60_000,
-        graceMs: 60_000,
-        killProcess,
-        signal: controller.signal,
-      });
-      await new Promise((resolve) => setImmediate(resolve));
-      controller.abort("lease_expired");
+        let settled = false;
+        const pending = gateway
+          .runGatewayPrelaunchHook({
+            ...deps,
+            timeoutMs: 60_000,
+            graceMs: 60_000,
+            killProcess,
+            processGroupAlive: () => groupAlive,
+            groupPollMs: 5,
+            signal: controller.signal,
+          })
+          .then((res) => {
+            settled = true;
+            return res;
+          });
+        await new Promise((resolve) => setImmediate(resolve));
+        controller.abort("lease_expired");
 
-      await expect(pending).resolves.toBe(false);
-      expect(killProcess).toHaveBeenCalledWith(-888, "SIGKILL");
-      expect(killProcess).toHaveBeenCalledWith(888, "SIGKILL");
-      expect(deps.closeSync).toHaveBeenCalledWith(42);
+        expect(killProcess).toHaveBeenCalledWith(-888, "SIGKILL");
+        expect(killProcess).toHaveBeenCalledWith(888, "SIGKILL");
+        // Must wait for the killed child to exit and its process group to drain
+        // before closing fd or releasing callers.
+        await vi.advanceTimersByTimeAsync(15);
+        expect(settled).toBe(false);
+        expect(deps.closeSync).not.toHaveBeenCalled();
+
+        child.emit("exit", null, "SIGKILL");
+        await vi.advanceTimersByTimeAsync(15);
+        expect(settled).toBe(false);
+
+        groupAlive = false;
+        await vi.advanceTimersByTimeAsync(10);
+        await expect(pending).resolves.toBe(false);
+        expect(deps.closeSync).toHaveBeenCalledWith(42);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("redacts secret-shaped values in the hook's stdout/stderr before they reach the platform log", async () => {

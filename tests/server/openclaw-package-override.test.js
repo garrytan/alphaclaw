@@ -1711,15 +1711,119 @@ describe("a launch after something edited the applied files (GST-3061)", () => {
     expect(runReapply).toHaveBeenCalledTimes(2);
 
     const midController = new AbortController();
-    runReapply.mockImplementationOnce(async ({ signal }) => {
-      expect(signal).toBe(midController.signal);
-      midController.abort("lease_expired");
-      return { ok: false, detail: "aborted", aborted: true };
+    let releaseMidChild;
+    let observedChildSignal = null;
+    runReapply.mockImplementationOnce(({ signal }) => {
+      observedChildSignal = signal;
+      return new Promise((resolve) => {
+        releaseMidChild = resolve;
+      });
     });
-    await expect(
-      override.reapplyOpenclawPackageForLaunch({ ...args, signal: midController.signal }),
-    ).rejects.toMatchObject({ reason: "aborted" });
+    let soleWaiterSettled = false;
+    const soleWaiter = override
+      .reapplyOpenclawPackageForLaunch({ ...args, signal: midController.signal })
+      .catch((err) => {
+        soleWaiterSettled = true;
+        throw err;
+      });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(observedChildSignal).toBeInstanceOf(AbortSignal);
+    midController.abort("lease_expired");
+    expect(observedChildSignal.aborted).toBe(true);
+    await new Promise((resolve) => setImmediate(resolve));
+    // Sole waiter must wait for the killed child to exit before rejecting and
+    // freeing the reapplyInFlight slot.
+    expect(soleWaiterSettled).toBe(false);
+    releaseMidChild({ ok: false, detail: "aborted", aborted: true });
+    await expect(soleWaiter).rejects.toMatchObject({ reason: "aborted" });
     expect(runReapply).toHaveBeenCalledTimes(3);
+
+    // Concurrent waiters: when caller A aborts while live caller B is waiting
+    // on the same in-flight apply, A unblocks immediately without aborting the
+    // shared child or failing B.
+    const firstCtrl = new AbortController();
+    const secondCtrl = new AbortController();
+    let sharedSignal = null;
+    let releaseShared;
+    runReapply.mockImplementationOnce(({ signal }) => {
+      sharedSignal = signal;
+      return new Promise((resolve) => {
+        releaseShared = resolve;
+      });
+    });
+    const firstWaiter = override.reapplyOpenclawPackageForLaunch({ ...args, signal: firstCtrl.signal });
+    const secondWaiter = override.reapplyOpenclawPackageForLaunch({ ...args, signal: secondCtrl.signal });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(runReapply).toHaveBeenCalledTimes(4);
+    firstCtrl.abort("lease_expired");
+    await expect(firstWaiter).rejects.toMatchObject({ reason: "aborted" });
+    expect(sharedSignal.aborted).toBe(false);
+    releaseShared({ ok: true });
+    await expect(secondWaiter).rejects.toMatchObject({ reason: "missing", detail: "p.tgz" });
+  });
+
+  it("defaultRunReapply kills the process group on abort and waits for child exit and group drain before resolving", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const { EventEmitter } = require("node:events");
+      const preAborted = new AbortController();
+      preAborted.abort("lease_expired");
+      const unusedSpawn = vi.fn();
+      const fakeRoot = path.join(os.tmpdir(), "reapply-abort-test");
+      await expect(
+        override.defaultRunReapply({
+          installDir: path.join(fakeRoot, "i"),
+          managedDir: path.join(fakeRoot, "m"),
+          openclawDir: path.join(fakeRoot, "o"),
+          signal: preAborted.signal,
+          spawnImpl: unusedSpawn,
+        }),
+      ).resolves.toEqual({ ok: false, detail: "aborted", aborted: true });
+      expect(unusedSpawn).not.toHaveBeenCalled();
+
+      const child = Object.assign(new EventEmitter(), { pid: 7331 });
+      const killCalls = [];
+      const killProcess = vi.fn((pid, sig) => killCalls.push([pid, sig]));
+      let groupAlive = true;
+      const controller = new AbortController();
+      const removeListenerSpy = vi.spyOn(controller.signal, "removeEventListener");
+
+      let settled = false;
+      const pending = override
+        .defaultRunReapply({
+          installDir: path.join(fakeRoot, "i"),
+          managedDir: path.join(fakeRoot, "m"),
+          openclawDir: path.join(fakeRoot, "o"),
+          signal: controller.signal,
+          spawnImpl: vi.fn(() => child),
+          killProcess,
+          processGroupAlive: () => groupAlive,
+          groupPollMs: 5,
+        })
+        .then((res) => {
+          settled = true;
+          return res;
+        });
+
+      controller.abort("lease_expired");
+      expect(killCalls).toEqual([
+        [-7331, "SIGKILL"],
+        [7331, "SIGKILL"],
+      ]);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(settled).toBe(false);
+
+      child.emit("exit", null, "SIGKILL");
+      await vi.advanceTimersByTimeAsync(15);
+      expect(settled).toBe(false);
+
+      groupAlive = false;
+      await vi.advanceTimersByTimeAsync(10);
+      await expect(pending).resolves.toEqual({ ok: false, detail: "aborted", aborted: true });
+      expect(removeListenerSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a refused package check asks the server to re-arm the file watch; a passing one does not", () => {
