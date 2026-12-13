@@ -337,6 +337,37 @@ describeLive("live: deferred idle-restart preflight & sessions.list RPC contract
         expect(postInjectProbe.available, JSON.stringify(postInjectProbe)).toBe(true);
         expect(postInjectProbe.quiet, JSON.stringify(postInjectProbe)).toBe(false);
         expect(postInjectProbe.blockedBy, JSON.stringify(postInjectProbe)).toContain("recent_human_activity");
+
+        // 3. Reset the same session key and inject a fresh post-reset message; confirm
+        //    readDeferredRestartProbe stays fail-closed (never discounts a post-reset short tail).
+        const resetRes = await callGateway(
+          clawCmd,
+          "sessions.reset",
+          { key: kNewActive, reason: "reset" },
+          { timeoutMs: 15_000 },
+        );
+        expect(resetRes.ok, JSON.stringify(resetRes)).toBe(true);
+
+        const postResetInject = await callGateway(
+          clawCmd,
+          "chat.inject",
+          { sessionKey: kNewActive, message: "post-reset contract check" },
+          { timeoutMs: 15_000 },
+        );
+        expect(postResetInject.ok, JSON.stringify(postResetInject)).toBe(true);
+
+        const postResetProbe = await readDeferredRestartProbe(
+          {
+            clawCmd,
+            isGatewayRunning: async () => true,
+            isOnboarded: () => true,
+            getChatActivityCounts: () => ({ live: 0 }),
+          },
+          { quietMs: 600_000, timeoutMs: 30_000 },
+        );
+        expect(postResetProbe.available, JSON.stringify(postResetProbe)).toBe(true);
+        expect(postResetProbe.quiet, JSON.stringify(postResetProbe)).toBe(false);
+        expect(postResetProbe.blockedBy, JSON.stringify(postResetProbe)).toContain("recent_human_activity");
       } finally {
         if (!child.killed) {
           try {

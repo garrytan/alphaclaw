@@ -574,12 +574,19 @@ describe("gateway-activity", () => {
       expect(extractTranscriptMessageTimestampMs({ timestamp: 0 })).toBeNull();
       expect(extractTranscriptMessageTimestampMs({})).toBeNull();
 
-      // Fails closed on OpenClaw byte-cap truncation (__openclaw.seq > 1) even when < limit messages returned
+      // Fails closed whenever the returned tail does not strictly predate quietCutoffMs
+      // (covering post-reset replacement transcripts at seq 1, brand-new sessions, and byte-capped short tails)
       const byteTruncated = evaluateTranscriptTailForQuietWindow(
         [{ ...makeAutomationArtifact(kNow - 60_000), __openclaw: { seq: 42 } }],
-        { quietCutoffMs: kNow - kQuietMs, candidateTs: kNow - 60_000, sampleNow: kNow, limit: kTranscriptTailLimit },
+        { quietCutoffMs: kNow - kQuietMs, candidateTs: kNow - 60_000, sampleNow: kNow },
       );
-      expect(byteTruncated).toMatchObject({ discounted: false, reason: "tail_truncated" });
+      expect(byteTruncated).toMatchObject({ discounted: false, reason: "tail_does_not_predate_cutoff" });
+
+      const postResetShortTail = evaluateTranscriptTailForQuietWindow(
+        [{ ...makeAutomationArtifact(kNow - 60_000), __openclaw: { seq: 1 } }],
+        { quietCutoffMs: kNow - kQuietMs, candidateTs: kNow - 60_000, sampleNow: kNow },
+      );
+      expect(postResetShortTail).toMatchObject({ discounted: false, reason: "tail_does_not_predate_cutoff" });
 
       // Fails closed when no artifact actually exists inside [quietCutoffMs, now] (e.g. silent slash command)
       const noRecentArtifact = evaluateTranscriptTailForQuietWindow(
@@ -656,40 +663,29 @@ describe("gateway-activity", () => {
       expect(serialized).not.toContain("sensitive prompt text");
     });
 
-    it("discounts an artifact-only topic when the full short transcript or a tail reaching before quietCutoffMs has zero human turns", async () => {
-      const shortTopicKey = "agent:main:telegram:group:-100999:topic:77";
+    it("discounts an artifact-only topic whose tail reaches before quietCutoffMs, but fails closed on a short post-reset transcript inside the quiet window", async () => {
       const longCronTopicKey = "agent:main:telegram:group:-100999:topic:88";
+      const resetTopicKey = "agent:main:telegram:group:-100999:topic:77";
       const longTail = Array.from({ length: kTranscriptTailLimit }, (_, i) =>
         makeAutomationArtifact(kNow - (kTranscriptTailLimit - i) * 60_000),
       );
-      const readGatewayRpc = vi.fn(async (method, params) => {
-        if (method === "sessions.list") {
-          return {
-            sessions: [
-              makeRow(longCronTopicKey, { lastInteractionAt: kNow - 60_000 }),
-              makeRow(shortTopicKey, { lastInteractionAt: kNow - 2 * 60_000 }),
-            ],
-            hasMore: false,
-          };
-        }
-        if (method === "sessions.get") {
-          if (params.key === longCronTopicKey) return { messages: longTail };
-          if (params.key === shortTopicKey) {
-            return {
-              messages: [
-                { ...makeAutomationArtifact(kNow - 5 * 60_000), __openclaw: { seq: 1 } },
-                { ...makeDeliveryMirror(kNow - 2 * 60_000), __openclaw: { seq: 2 } },
-              ],
-            };
-          }
-        }
-        if (method === "gateway.restart.preflight") return kPreflightSafe;
-        throw new Error(`unexpected rpc ${method}`);
-      });
 
-      const probe = await readDeferredRestartProbe(
+      const quietProbe = await readDeferredRestartProbe(
         {
-          readGatewayRpc,
+          readGatewayRpc: async (method, params) => {
+            if (method === "sessions.list") {
+              return {
+                sessions: [makeRow(longCronTopicKey, { lastInteractionAt: kNow - 60_000 })],
+                hasMore: false,
+              };
+            }
+            if (method === "sessions.get") {
+              expect(params.key).toBe(longCronTopicKey);
+              return { messages: longTail };
+            }
+            if (method === "gateway.restart.preflight") return kPreflightSafe;
+            throw new Error(`unexpected rpc ${method}`);
+          },
           isGatewayRunning: async () => true,
           isOnboarded: () => true,
           getChatActivityCounts: () => ({ live: 0 }),
@@ -697,11 +693,49 @@ describe("gateway-activity", () => {
         },
         { quietMs: kQuietMs },
       );
+      expect(quietProbe.quiet).toBe(true);
+      expect(quietProbe.blockedBy).toEqual([]);
+      expect(quietProbe.lastHumanInteractionAt).toBeNull();
+      expect(quietProbe.quietRemainingMs).toBe(0);
 
-      expect(probe.quiet).toBe(true);
-      expect(probe.blockedBy).toEqual([]);
-      expect(probe.lastHumanInteractionAt).toBeNull();
-      expect(probe.quietRemainingMs).toBe(0);
+      // Post-reset / fresh replacement session with only 1-2 artifacts inside [quietCutoffMs, now]
+      // (seq: 1) MUST fail closed so a recent human turn + same-key reset cannot be masked.
+      const postResetProbe = await readDeferredRestartProbe(
+        {
+          readGatewayRpc: async (method, params) => {
+            if (method === "sessions.list") {
+              return {
+                sessions: [
+                  makeRow(resetTopicKey, {
+                    createdAt: kNow - 60 * 60_000,
+                    lastInteractionAt: kNow - 2 * 60_000,
+                  }),
+                ],
+                hasMore: false,
+              };
+            }
+            if (method === "sessions.get") {
+              expect(params.key).toBe(resetTopicKey);
+              return {
+                messages: [
+                  { ...makeAutomationArtifact(kNow - 2 * 60_000), __openclaw: { seq: 1 } },
+                ],
+              };
+            }
+            if (method === "gateway.restart.preflight") return kPreflightSafe;
+            throw new Error(`unexpected rpc ${method}`);
+          },
+          isGatewayRunning: async () => true,
+          isOnboarded: () => true,
+          getChatActivityCounts: () => ({ live: 0 }),
+          nowMs: () => kNow,
+        },
+        { quietMs: kQuietMs },
+      );
+      expect(postResetProbe.quiet).toBe(false);
+      expect(postResetProbe.blockedBy).toEqual(["recent_human_activity"]);
+      expect(postResetProbe.lastHumanInteractionAt).toBe(kNow - 2 * 60_000);
+      expect(postResetProbe.quietRemainingMs).toBe(8 * 60_000);
     });
 
     it("continues scanning past a discounted background-bumped topic (same-page and cross-page) and catches a real human DM sitting behind it", async () => {
