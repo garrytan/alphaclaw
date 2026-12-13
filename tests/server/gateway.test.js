@@ -35,6 +35,29 @@ const execFileFail = (props = {}) =>
     const error = Object.assign(new Error(props.message || "exec failed"), props);
     cb(error, props.stdout || "", props.stderr || "");
   });
+const { EventEmitter: ChildEventEmitter } = require("events");
+const spawnChildResult = ({ code = 0, signal = null, stdout = "", stderr = "", error = null, pid = 5432 } = {}) => {
+  const child = Object.assign(new ChildEventEmitter(), {
+    pid,
+    stdout: Object.assign(new ChildEventEmitter(), { destroy: vi.fn() }),
+    stderr: Object.assign(new ChildEventEmitter(), { destroy: vi.fn() }),
+    exitCode: null,
+    signalCode: null,
+  });
+  queueMicrotask(() => {
+    if (error) {
+      child.emit("error", error);
+      return;
+    }
+    if (stdout) child.stdout.emit("data", Buffer.from(stdout));
+    if (stderr) child.stderr.emit("data", Buffer.from(stderr));
+    child.exitCode = code;
+    child.signalCode = signal;
+    child.emit("exit", code, signal);
+    child.emit("close", code, signal);
+  });
+  return child;
+};
 
 const originalSpawn = childProcess.spawn;
 const originalExecSync = childProcess.execSync;
@@ -501,14 +524,17 @@ describe("server/gateway restart behavior", () => {
   });
 
   it("retries channel plugin preflight after cleaning stale install stages", async () => {
-    const firstError = new Error(
-      "ENOTEMPTY: directory not empty, rmdir '/app/node_modules/openclaw/dist/extensions/telegram/.openclaw-install-stage/node_modules/typebox/build/type/engine'",
-    );
-    const execFileMock = vi
+    const spawnMock = vi
       .fn()
-      .mockImplementationOnce((file, args, opts, cb) => cb(firstError, "", ""))
-      .mockImplementationOnce((file, args, opts, cb) => cb(null, "{}", ""));
-    childProcess.execFile = execFileMock;
+      .mockImplementationOnce(() =>
+        spawnChildResult({
+          code: 1,
+          stderr:
+            "ENOTEMPTY: directory not empty, rmdir '/app/node_modules/openclaw/dist/extensions/telegram/.openclaw-install-stage/node_modules/typebox/build/type/engine'",
+        }),
+      )
+      .mockImplementationOnce(() => spawnChildResult({ code: 0, stdout: "{}" }));
+    childProcess.spawn = spawnMock;
     fs.existsSync = vi.fn((targetPath) => targetPath === `${OPENCLAW_DIR}/openclaw.json`);
     fs.readFileSync = vi.fn((targetPath, ...args) => {
       if (targetPath === `${OPENCLAW_DIR}/openclaw.json`) {
@@ -543,20 +569,17 @@ describe("server/gateway restart behavior", () => {
 
     await gateway.prepareOpenclawChannelPlugins();
 
-    expect(execFileMock).toHaveBeenCalledTimes(2);
+    expect(spawnMock).toHaveBeenCalledTimes(2);
     for (const call of [1, 2]) {
-      expect(execFileMock).toHaveBeenNthCalledWith(
+      expect(spawnMock).toHaveBeenNthCalledWith(
         call,
         "openclaw",
         ["plugins", "list", "--json"],
-        {
+        expect.objectContaining({
           env: expect.any(Object),
-          timeout: 120000,
-          encoding: "utf8",
-          // Shutdown cancellation rides on this signal (abortGatewayWaits).
-          signal: expect.any(AbortSignal),
-        },
-        expect.any(Function),
+          detached: process.platform !== "win32",
+          stdio: ["ignore", "pipe", "pipe"],
+        }),
       );
     }
     expect(fs.rmSync).toHaveBeenCalledWith(
@@ -567,14 +590,14 @@ describe("server/gateway restart behavior", () => {
 
   it("memoizes only successful plugin preflights by desired plugin state", async () => {
     let configRaw = JSON.stringify({ channels: { telegram: { enabled: true } } });
-    const execFileMock = vi
+    const spawnMock = vi
       .fn()
       // First preflight fails for a non-install-stage reason.
-      .mockImplementationOnce((file, args, opts, cb) =>
-        cb(new Error("EAI_AGAIN registry.npmjs.org"), "", ""),
+      .mockImplementationOnce(() =>
+        spawnChildResult({ code: 1, stderr: "EAI_AGAIN registry.npmjs.org" }),
       )
-      .mockImplementation((file, args, opts, cb) => cb(null, "{}", ""));
-    childProcess.execFile = execFileMock;
+      .mockImplementation(() => spawnChildResult({ code: 0, stdout: "{}" }));
+    childProcess.spawn = spawnMock;
     fs.existsSync = vi.fn(
       (targetPath) => targetPath === `${OPENCLAW_DIR}/openclaw.json`,
     );
@@ -592,7 +615,7 @@ describe("server/gateway restart behavior", () => {
       skipped: false,
       failed: true,
     });
-    expect(execFileMock).toHaveBeenCalledTimes(1);
+    expect(spawnMock).toHaveBeenCalledTimes(1);
     expect(warnSpy).toHaveBeenCalledWith(
       expect.stringContaining("OpenClaw plugin preflight failed"),
     );
@@ -601,14 +624,14 @@ describe("server/gateway restart behavior", () => {
     expect(await gateway.prepareOpenclawChannelPlugins()).toEqual({
       skipped: false,
     });
-    expect(execFileMock).toHaveBeenCalledTimes(2);
+    expect(spawnMock).toHaveBeenCalledTimes(2);
 
     // Unchanged desired state after a success: the hash memo skips the whole
     // CLI boot — the seconds-vs-minutes restart-downtime path.
     expect(await gateway.prepareOpenclawChannelPlugins()).toEqual({
       skipped: true,
     });
-    expect(execFileMock).toHaveBeenCalledTimes(2);
+    expect(spawnMock).toHaveBeenCalledTimes(2);
 
     // Changing the enabled-channel set invalidates the memo.
     configRaw = JSON.stringify({
@@ -617,7 +640,7 @@ describe("server/gateway restart behavior", () => {
     expect(await gateway.prepareOpenclawChannelPlugins()).toEqual({
       skipped: false,
     });
-    expect(execFileMock).toHaveBeenCalledTimes(3);
+    expect(spawnMock).toHaveBeenCalledTimes(3);
   });
 
   it("does not treat auth-only openclaw config as onboarded", () => {
@@ -1781,14 +1804,18 @@ describe("server/gateway restart behavior", () => {
       return originalReadFileSync(targetPath, ...args);
     });
     fs.readdirSync = vi.fn(() => []);
-    childProcess.execFile = execFileOk("{}");
+    childProcess.spawn = vi.fn(() => spawnChildResult({ code: 0, stdout: "{}" }));
     delete require.cache[modulePath];
     const gateway = require(modulePath);
 
     expect(await gateway.prepareOpenclawChannelPlugins()).toEqual({
       skipped: false,
     });
-    expect(childProcess.execFile).toHaveBeenCalled();
+    expect(childProcess.spawn).toHaveBeenCalledWith(
+      "openclaw",
+      ["plugins", "list", "--json"],
+      expect.objectContaining({ detached: process.platform !== "win32" }),
+    );
   });
 
   it("reports channel status per account while preserving provider summary", () => {
@@ -3137,6 +3164,401 @@ describe("server/gateway restart behavior", () => {
       await expect(gateway.launchGatewayProcess()).rejects.toBe(boom);
     });
 
+    it.each([false, true])(
+      "suppresses pre-launch sweeps, config mutations, and detached spawn when shutdown fires during the final negative port probe (reconcileIncumbent=%s)",
+      async (reconcileIncumbent) => {
+        const snapshotSweep = require("../../lib/server/openclaw-snapshot-sweep");
+        const sqliteTmp = require("../../lib/server/gateway-sqlite-tmp");
+        const archiveCache = require("../../lib/server/openclaw-archive-read-cache");
+        const modelPolicy = require("../../lib/server/model-policy");
+        const modelDefaults = require("../../lib/server/providers/model-defaults");
+        const originals = {
+          snapshot: snapshotSweep.sweepAbandonedSnapshotCopies,
+          sqliteTmp: sqliteTmp.sweepGatewaySqliteTmpDir,
+          archiveCache: archiveCache.relocateOpenclawArchiveReadCache,
+          modelPolicy: modelPolicy.applyModelPolicyBeforeLaunch,
+          modelDefaults: modelDefaults.applyOwnedProviderThinkingDefaultsBeforeLaunch,
+        };
+        const sweeps = [];
+        snapshotSweep.sweepAbandonedSnapshotCopies = vi.fn(() => sweeps.push("snapshot"));
+        sqliteTmp.sweepGatewaySqliteTmpDir = vi.fn(() => sweeps.push("sqlite_tmp"));
+        archiveCache.relocateOpenclawArchiveReadCache = vi.fn(() => sweeps.push("archive_cache"));
+        modelPolicy.applyModelPolicyBeforeLaunch = vi.fn(() => sweeps.push("model_policy"));
+        modelDefaults.applyOwnedProviderThinkingDefaultsBeforeLaunch = vi.fn(() => sweeps.push("thinking_defaults"));
+        try {
+          childProcess.spawn = vi.fn(() => createChild());
+          fs.existsSync = vi.fn(() => false);
+          let probeCount = 0;
+          const targetProbe = reconcileIncumbent ? 2 : 1;
+          let gateway;
+          net.createConnection = vi.fn(() => {
+            probeCount += 1;
+            const currentProbe = probeCount;
+            const handlers = new Map();
+            const sock = {
+              setTimeout: vi.fn(),
+              destroy: vi.fn(),
+              on(event, handler) {
+                handlers.set(event, handler);
+                if (event === "error") {
+                  setImmediate(() => {
+                    if (currentProbe === targetProbe) {
+                      gateway.abortGatewayWaits("shutdown");
+                    }
+                    handlers.get("error")?.(new Error("ECONNREFUSED"));
+                  });
+                }
+                return this;
+              },
+            };
+            return sock;
+          });
+          delete require.cache[modulePath];
+          gateway = require(modulePath);
+          const onBeforeSpawn = vi.fn();
+
+          const result = await gateway.requestGatewayLaunch({
+            reconcileIncumbent,
+            onBeforeSpawn,
+          });
+
+          expect(probeCount).toBe(targetProbe);
+          expect(result).toEqual({
+            ...kOutcomeShape,
+            outcome: "launch_aborted",
+            detail: "shutdown",
+          });
+          expect(sweeps).toEqual([]);
+          expect(onBeforeSpawn).not.toHaveBeenCalled();
+          expect(childProcess.spawn).not.toHaveBeenCalled();
+          expect(gateway.getLaunchGeneration()).toBe(0);
+        } finally {
+          snapshotSweep.sweepAbandonedSnapshotCopies = originals.snapshot;
+          sqliteTmp.sweepGatewaySqliteTmpDir = originals.sqliteTmp;
+          archiveCache.relocateOpenclawArchiveReadCache = originals.archiveCache;
+          modelPolicy.applyModelPolicyBeforeLaunch = originals.modelPolicy;
+          modelDefaults.applyOwnedProviderThinkingDefaultsBeforeLaunch = originals.modelDefaults;
+        }
+      },
+    );
+
+    it.each([false, true])(
+      "suppresses pre-launch sweeps, config mutations, and detached spawn when ownership is lost during the final negative port probe (reconcileIncumbent=%s)",
+      async (reconcileIncumbent) => {
+        const snapshotSweep = require("../../lib/server/openclaw-snapshot-sweep");
+        const sqliteTmp = require("../../lib/server/gateway-sqlite-tmp");
+        const archiveCache = require("../../lib/server/openclaw-archive-read-cache");
+        const modelPolicy = require("../../lib/server/model-policy");
+        const modelDefaults = require("../../lib/server/providers/model-defaults");
+        const originals = {
+          snapshot: snapshotSweep.sweepAbandonedSnapshotCopies,
+          sqliteTmp: sqliteTmp.sweepGatewaySqliteTmpDir,
+          archiveCache: archiveCache.relocateOpenclawArchiveReadCache,
+          modelPolicy: modelPolicy.applyModelPolicyBeforeLaunch,
+          modelDefaults: modelDefaults.applyOwnedProviderThinkingDefaultsBeforeLaunch,
+        };
+        const sweeps = [];
+        snapshotSweep.sweepAbandonedSnapshotCopies = vi.fn(() => sweeps.push("snapshot"));
+        sqliteTmp.sweepGatewaySqliteTmpDir = vi.fn(() => sweeps.push("sqlite_tmp"));
+        archiveCache.relocateOpenclawArchiveReadCache = vi.fn(() => sweeps.push("archive_cache"));
+        modelPolicy.applyModelPolicyBeforeLaunch = vi.fn(() => sweeps.push("model_policy"));
+        modelDefaults.applyOwnedProviderThinkingDefaultsBeforeLaunch = vi.fn(() => sweeps.push("thinking_defaults"));
+        try {
+          childProcess.spawn = vi.fn(() => createChild());
+          fs.existsSync = vi.fn(() => false);
+          let probeCount = 0;
+          let ownershipLost = false;
+          const targetProbe = reconcileIncumbent ? 2 : 1;
+          net.createConnection = vi.fn(() => {
+            probeCount += 1;
+            const currentProbe = probeCount;
+            const handlers = new Map();
+            return {
+              setTimeout: vi.fn(),
+              destroy: vi.fn(),
+              on(event, handler) {
+                handlers.set(event, handler);
+                if (event === "error") {
+                  setImmediate(() => {
+                    if (currentProbe === targetProbe) {
+                      ownershipLost = true;
+                    }
+                    handlers.get("error")?.(new Error("ECONNREFUSED"));
+                  });
+                }
+                return this;
+              },
+            };
+          });
+          delete require.cache[modulePath];
+          const gateway = require(modulePath);
+          const onBeforeSpawn = vi.fn();
+
+          const result = await gateway.requestGatewayLaunch({
+            reconcileIncumbent,
+            shouldAbort: () => ownershipLost,
+            onBeforeSpawn,
+          });
+
+          expect(probeCount).toBe(targetProbe);
+          expect(result).toEqual({
+            ...kOutcomeShape,
+            outcome: "launch_aborted",
+            detail: "lease_expired",
+          });
+          expect(sweeps).toEqual([]);
+          expect(onBeforeSpawn).not.toHaveBeenCalled();
+          expect(childProcess.spawn).not.toHaveBeenCalled();
+          expect(gateway.getLaunchGeneration()).toBe(0);
+        } finally {
+          snapshotSweep.sweepAbandonedSnapshotCopies = originals.snapshot;
+          sqliteTmp.sweepGatewaySqliteTmpDir = originals.sqliteTmp;
+          archiveCache.relocateOpenclawArchiveReadCache = originals.archiveCache;
+          modelPolicy.applyModelPolicyBeforeLaunch = originals.modelPolicy;
+          modelDefaults.applyOwnedProviderThinkingDefaultsBeforeLaunch = originals.modelDefaults;
+        }
+      },
+    );
+
+    it("cancels a pending launch TCP probe immediately on signal abort while keeping bare isGatewayRunning functional during shutdown", async () => {
+      childProcess.spawn = vi.fn(() => createChild());
+      fs.existsSync = vi.fn(() => false);
+      const createdSockets = [];
+      let respondOpen = false;
+      net.createConnection = vi.fn(() => {
+        const sock = {
+          setTimeout: vi.fn(),
+          destroy: vi.fn(),
+          on(event, handler) {
+            if (respondOpen && event === "connect") {
+              setImmediate(handler);
+            }
+            return this;
+          },
+        };
+        createdSockets.push(sock);
+        return sock;
+      });
+      delete require.cache[modulePath];
+      const gateway = require(modulePath);
+      const controller = new AbortController();
+
+      const pending = gateway.requestGatewayLaunch({
+        reconcileIncumbent: false,
+        signal: controller.signal,
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(createdSockets).toHaveLength(1);
+      controller.abort("lease_expired");
+
+      const result = await pending;
+      expect(result).toEqual({
+        ...kOutcomeShape,
+        outcome: "launch_aborted",
+        detail: "lease_expired",
+      });
+      expect(createdSockets[0].destroy).toHaveBeenCalled();
+      expect(childProcess.spawn).not.toHaveBeenCalled();
+
+      // Bare isGatewayRunning() (used by stopGatewayLadder after abortGatewayWaits)
+      // must still probe the TCP port truthfully during shutdown.
+      gateway.abortGatewayWaits("shutdown");
+      respondOpen = true;
+      await expect(gateway.isGatewayRunning()).resolves.toBe(true);
+    });
+
+    it("startGateway aborts on shutdown during its port probe even when callers omit shouldAbort", async () => {
+      childProcess.spawn = vi.fn(() => createChild());
+      fs.existsSync = vi.fn((targetPath) => targetPath === kOnboardingMarkerPath);
+      let gateway;
+      net.createConnection = vi.fn(() => ({
+        setTimeout: vi.fn(),
+        destroy: vi.fn(),
+        on(event, handler) {
+          if (event === "error") {
+            setImmediate(() => {
+              gateway.abortGatewayWaits("shutdown");
+              handler(new Error("ECONNREFUSED"));
+            });
+          }
+          return this;
+        },
+      }));
+      delete require.cache[modulePath];
+      gateway = require(modulePath);
+      const onAborted = vi.fn();
+
+      await expect(gateway.startGateway({ onAborted })).resolves.toBeUndefined();
+      expect(onAborted).toHaveBeenCalledWith("shutdown");
+      expect(childProcess.spawn).not.toHaveBeenCalled();
+    });
+
+    it("startGateway around a running incumbent aborts notifyGatewayLaunch when ownership is lost during its port probe", async () => {
+      installFakeProc(kIncumbentTree);
+      childProcess.spawn = vi.fn(() => createChild());
+      fs.existsSync = vi.fn((targetPath) => targetPath === kOnboardingMarkerPath);
+      const controller = new AbortController();
+      let probeCount = 0;
+      net.createConnection = vi.fn(() => {
+        probeCount += 1;
+        const currentProbe = probeCount;
+        const sock = {
+          setTimeout: vi.fn(),
+          destroy: vi.fn(),
+          on(event, handler) {
+            if (currentProbe === 1 && event === "connect") {
+              setImmediate(handler);
+            }
+            if (currentProbe === 2 && event === "connect") {
+              // Abort during notifyGatewayLaunch's probe before connect fires:
+              // probe resolves false via probeSignal abort, and onAborted MUST still fire.
+              setImmediate(() => {
+                controller.abort("lease_expired");
+              });
+            }
+            return this;
+          },
+        };
+        return sock;
+      });
+      delete require.cache[modulePath];
+      const gateway = require(modulePath);
+      const launchHandler = vi.fn();
+      const onAborted = vi.fn();
+      gateway.setGatewayLaunchHandler(launchHandler);
+
+      await expect(
+        gateway.startGateway({
+          signal: controller.signal,
+          shouldAbort: () => controller.signal.aborted,
+          onAborted,
+        }),
+      ).resolves.toBeUndefined();
+
+      expect(probeCount).toBe(2);
+      expect(onAborted).toHaveBeenCalledWith("lease_expired");
+      expect(launchHandler).not.toHaveBeenCalled();
+      expect(childProcess.spawn).not.toHaveBeenCalled();
+      gateway.setGatewayLaunchHandler(null);
+    });
+
+    it("prepareOpenclawChannelPlugins aborts without retrying when shouldAbort flips true after an install-stage error", async () => {
+      let aborted = false;
+      const spawnMock = vi.fn(() => {
+        aborted = true;
+        return spawnChildResult({ code: 1, stderr: ".openclaw-install-stage-abc ENOENT" });
+      });
+      childProcess.spawn = spawnMock;
+      fs.existsSync = vi.fn(
+        (targetPath) => targetPath === `${OPENCLAW_DIR}/openclaw.json`,
+      );
+      fs.readFileSync = vi.fn((targetPath, ...args) => {
+        if (targetPath === `${OPENCLAW_DIR}/openclaw.json`) {
+          return JSON.stringify({ channels: { telegram: { enabled: true } } });
+        }
+        return originalReadFileSync(targetPath, ...args);
+      });
+      fs.readdirSync = vi.fn(() => []);
+      fs.rmSync = vi.fn();
+      delete require.cache[modulePath];
+      const gateway = require(modulePath);
+
+      const outcome = await gateway.prepareOpenclawChannelPlugins({
+        shouldAbort: () => aborted,
+      });
+
+      expect(outcome).toEqual({ skipped: false, aborted: true });
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+      expect(fs.rmSync).not.toHaveBeenCalled();
+    });
+
+    it("prepareOpenclawChannelPlugins waits for detached child exit before settling on abort", async () => {
+      const child = Object.assign(new ChildEventEmitter(), {
+        pid: 9441,
+        stdout: Object.assign(new ChildEventEmitter(), { destroy: vi.fn() }),
+        stderr: Object.assign(new ChildEventEmitter(), { destroy: vi.fn() }),
+      });
+      childProcess.spawn = vi.fn(() => child);
+      const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+      fs.existsSync = vi.fn(
+        (targetPath) => targetPath === `${OPENCLAW_DIR}/openclaw.json`,
+      );
+      fs.readFileSync = vi.fn((targetPath, ...args) => {
+        if (targetPath === `${OPENCLAW_DIR}/openclaw.json`) {
+          return JSON.stringify({ channels: { telegram: { enabled: true } } });
+        }
+        return originalReadFileSync(targetPath, ...args);
+      });
+      fs.readdirSync = vi.fn(() => []);
+      try {
+        delete require.cache[modulePath];
+        const gateway = require(modulePath);
+        const controller = new AbortController();
+        let settled = false;
+        const pending = gateway
+          .prepareOpenclawChannelPlugins({ signal: controller.signal })
+          .then((res) => {
+            settled = true;
+            return res;
+          });
+        await new Promise((resolve) => setImmediate(resolve));
+        controller.abort("lease_expired");
+        await new Promise((resolve) => setImmediate(resolve));
+        // Must NOT resolve aborted while the detached child is still alive.
+        expect(settled).toBe(false);
+        expect(killSpy).toHaveBeenCalledWith(-9441, "SIGTERM");
+        child.emit("exit", null, "SIGTERM");
+        await expect(pending).resolves.toEqual({ skipped: false, aborted: true });
+      } finally {
+        killSpy.mockRestore();
+      }
+    });
+
+    it("requestGatewayLaunch aborts before spawn if ownership is lost inside onBeforeSpawn", async () => {
+      childProcess.spawn = vi.fn(() => createChild());
+      fs.existsSync = vi.fn(() => false);
+      net.createConnection = vi.fn(() => createSocket(false));
+      delete require.cache[modulePath];
+      const gateway = require(modulePath);
+      const controller = new AbortController();
+
+      const result = await gateway.requestGatewayLaunch({
+        reconcileIncumbent: false,
+        signal: controller.signal,
+        onBeforeSpawn: () => {
+          controller.abort("lease_expired");
+        },
+      });
+
+      expect(result).toEqual({
+        ...kOutcomeShape,
+        outcome: "launch_aborted",
+        detail: "lease_expired",
+      });
+      expect(childProcess.spawn).not.toHaveBeenCalled();
+      expect(gateway.getLaunchGeneration()).toBe(0);
+    });
+
+    it("restartGateway aborts instead of stopping or spawning when shutdown fires before or during prepareGatewayLaunch", async () => {
+      childProcess.spawn = vi.fn(() => createChild());
+      fs.existsSync = vi.fn(() => false);
+      net.createConnection = vi.fn(() => createSocket(false));
+      delete require.cache[modulePath];
+      const gateway = require(modulePath);
+
+      gateway.abortGatewayWaits("shutdown");
+      await expect(
+        gateway.restartGateway(vi.fn(), { source: "test_shutdown" }),
+      ).rejects.toMatchObject({
+        name: "GatewayRestartError",
+        evidence: expect.objectContaining({
+          aborted: true,
+          reason: "shutdown",
+        }),
+      });
+      expect(childProcess.spawn).not.toHaveBeenCalled();
+    });
+
   });
 
   describe("prelaunch hook — ALPHACLAW_GATEWAY_PRELAUNCH_HOOK (WI-5.3, absorbs #4)", () => {
@@ -3220,6 +3642,130 @@ describe("server/gateway restart behavior", () => {
         expect.objectContaining({ timeout: 20, killSignal: "SIGKILL", detached: true }),
       );
       expect(deps.closeSync).toHaveBeenCalledWith(42);
+    });
+
+    it("kills the hook process group immediately and returns false when the launch signal aborts", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        const { EventEmitter } = require("node:events");
+        const gateway = require(modulePath);
+        const killProcess = vi.fn();
+        const deps = hookDeps({ execFile: null });
+        const child = Object.assign(new EventEmitter(), {
+          pid: 888,
+          stdout: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+          stderr: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+          exitCode: null,
+          signalCode: null,
+        });
+        let groupAlive = true;
+        deps.spawn = vi.fn(() => child);
+        const controller = new AbortController();
+
+        let settled = false;
+        const pending = gateway
+          .runGatewayPrelaunchHook({
+            ...deps,
+            timeoutMs: 20,
+            graceMs: 10,
+            killProcess,
+            processGroupAlive: () => groupAlive,
+            groupPollMs: 5,
+            signal: controller.signal,
+          })
+          .then((res) => {
+            settled = true;
+            return res;
+          });
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(deps.spawn).toHaveBeenCalledWith(
+          expect.any(String),
+          [],
+          expect.objectContaining({ detached: true }),
+        );
+        controller.abort("lease_expired");
+
+        expect(killProcess).toHaveBeenCalledWith(-888, "SIGKILL");
+        expect(killProcess).toHaveBeenCalledWith(888, "SIGKILL");
+        // Advance PAST timeoutMs + graceMs (30ms): hardTimer must NOT bypass
+        // exit + process-group drain while aborted child/group is still alive.
+        await vi.advanceTimersByTimeAsync(45);
+        expect(settled).toBe(false);
+        expect(deps.closeSync).not.toHaveBeenCalled();
+
+        child.emit("exit", null, "SIGKILL");
+        child.emit("close", null, "SIGKILL");
+        await vi.advanceTimersByTimeAsync(15);
+        expect(settled).toBe(false);
+
+        groupAlive = false;
+        await vi.advanceTimersByTimeAsync(10);
+        await expect(pending).resolves.toBe(false);
+        expect(deps.closeSync).toHaveBeenCalledWith(42);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("drains the hook process group and reports exec_failed (not timeout) when stdout overflows maxBuffer", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        const { EventEmitter } = require("node:events");
+        const gateway = require(modulePath);
+        vi.spyOn(console, "log").mockImplementation(() => {});
+        const killProcess = vi.fn();
+        const deps = hookDeps({ execFile: null });
+        const child = Object.assign(new EventEmitter(), {
+          pid: 889,
+          stdout: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+          stderr: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+          exitCode: null,
+          signalCode: null,
+        });
+        let groupAlive = true;
+        deps.spawn = vi.fn(() => child);
+
+        let settledError = null;
+        const pending = gateway
+          .runGatewayPrelaunchHook({
+            ...deps,
+            timeoutMs: 120_000,
+            graceMs: 50,
+            killProcess,
+            processGroupAlive: () => groupAlive,
+            groupPollMs: 5,
+          })
+          .catch((error) => {
+            settledError = error;
+            return error;
+          });
+        await new Promise((resolve) => setImmediate(resolve));
+
+        child.stdout.emit("data", "x".repeat(1024 * 1024 + 32));
+        expect(killProcess).toHaveBeenCalledWith(-889, "SIGKILL");
+        expect(killProcess).toHaveBeenCalledWith(889, "SIGKILL");
+
+        killProcess.mockClear();
+        child.emit("exit", null, "SIGKILL");
+        child.emit("close", null, "SIGKILL");
+        await vi.advanceTimersByTimeAsync(15);
+        expect(settledError).toBeNull();
+        expect(deps.closeSync).not.toHaveBeenCalled();
+        // After leader exit, group polling signals only the PGID, not child.pid.
+        expect(killProcess).toHaveBeenCalledWith(-889, "SIGKILL");
+        expect(killProcess).not.toHaveBeenCalledWith(889, "SIGKILL");
+
+        groupAlive = false;
+        await vi.advanceTimersByTimeAsync(10);
+        const error = await pending;
+        expect(error).toBeInstanceOf(gateway.GatewayPrelaunchHookError);
+        expect(error.code).toBe("exec_failed");
+        expect(error.message).toContain("ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
+        expect(error.message).not.toMatch(/timed out/);
+        expect(deps.closeSync).toHaveBeenCalledWith(42);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("redacts secret-shaped values in the hook's stdout/stderr before they reach the platform log", async () => {
@@ -3559,14 +4105,25 @@ describe("server/gateway restart behavior", () => {
       it("launchGatewayProcess AWAITS the hook (by fd, minimal env) before spawning and reports ran", async () => {
         pinFstatUid(0);
         const child = createChild();
-        childProcess.spawn = vi.fn(() => child);
         let releaseHook = null;
-        childProcess.execFile = vi.fn((file, args, opts, cb) => {
+        childProcess.spawn = vi.fn((file, args, opts) => {
           if (isHookExec(file)) {
-            releaseHook = () => cb(null, "hook-ran\n", "");
-            return;
+            const hookChild = Object.assign(new ChildEventEmitter(), {
+              pid: 9100,
+              stdout: Object.assign(new ChildEventEmitter(), { destroy: vi.fn() }),
+              stderr: Object.assign(new ChildEventEmitter(), { destroy: vi.fn() }),
+              exitCode: null,
+              signalCode: null,
+            });
+            releaseHook = () => {
+              hookChild.stdout.emit("data", Buffer.from("hook-ran\n"));
+              hookChild.exitCode = 0;
+              hookChild.emit("exit", 0, null);
+              hookChild.emit("close", 0, null);
+            };
+            return hookChild;
           }
-          cb(null, "", "");
+          return child;
         });
         fs.existsSync = vi.fn(() => false);
         delete require.cache[modulePath];
@@ -3577,16 +4134,18 @@ describe("server/gateway restart behavior", () => {
 
         const pending = gateway.launchGatewayProcess();
         await new Promise((resolve) => setImmediate(resolve));
-        // The hook is in flight: nothing has been spawned yet.
+        // The hook is in flight: the gateway has not been spawned yet.
         expect(typeof releaseHook).toBe("function");
-        expect(childProcess.spawn).not.toHaveBeenCalled();
-        const [execPath, execArgs, execOpts] = childProcess.execFile.mock.calls.find(
+        expect(
+          childProcess.spawn.mock.calls.filter(([file]) => file === "openclaw"),
+        ).toEqual([]);
+        const [execPath, execArgs, execOpts] = childProcess.spawn.mock.calls.find(
           ([file]) => isHookExec(file),
         );
         expect(execPath).toMatch(new RegExp(`^/proc/${process.pid}/fd/\\d+$`));
         expect(execArgs).toEqual([]);
         expect(execOpts.env).toEqual(gateway.minimalHookEnv());
-        expect(execOpts.timeout).toBe(120_000);
+        expect(execOpts.detached).toBe(true);
 
         releaseHook();
         expect(await pending).toBe(child);
@@ -3609,12 +4168,11 @@ describe("server/gateway restart behavior", () => {
 
       it("a cold restart aborts BEFORE stopping anything when the hook exits non-zero (named error surfaces to the caller)", async () => {
         pinFstatUid(0);
-        childProcess.spawn = vi.fn(() => createChild());
-        childProcess.execFile = vi.fn((file, args, opts, cb) => {
+        childProcess.spawn = vi.fn((file) => {
           if (isHookExec(file)) {
-            return cb(Object.assign(new Error("Command failed"), { code: 2 }), "", "no patch\n");
+            return spawnChildResult({ code: 2, stderr: "no patch\n" });
           }
-          return cb(null, "", "");
+          return createChild();
         });
         fs.existsSync = vi.fn(() => false);
         net.createConnection = vi.fn(() => createSocket(true));
@@ -3637,7 +4195,9 @@ describe("server/gateway restart behavior", () => {
         expect(
           childProcess.execFile.mock.calls.filter(([file]) => file === "openclaw"),
         ).toEqual([]);
-        expect(childProcess.spawn).not.toHaveBeenCalled();
+        expect(
+          childProcess.spawn.mock.calls.filter(([file]) => file === "openclaw"),
+        ).toEqual([]);
         expect(onStep).not.toHaveBeenCalled();
         expect(handler).toHaveBeenCalledWith(
           expect.objectContaining({ status: "failed", code: "nonzero_exit", site: "restart" }),
@@ -3656,7 +4216,7 @@ describe("server/gateway restart behavior", () => {
           childProcess.execFile = originalExecFile;
           fs.writeFileSync(
             hookFile,
-            '#!/bin/sh\necho "hook-ran home=$HOME keys=$(env | wc -l)"\nexit 0\n',
+            '#!/bin/sh\necho "hook-ran home=$HOME keys=$(env | wc -l) pid=$$ pgid=$(ps -o pgid= -p $$ | tr -d \" \")"\nexit 0\n',
             { mode: 0o755 },
           );
           delete require.cache[modulePath];
@@ -3669,6 +4229,9 @@ describe("server/gateway restart behavior", () => {
             .map(([text]) => String(text))
             .find((text) => text.includes("prelaunch hook stdout:"));
           expect(line).toContain(`hook-ran home=${ALPHACLAW_DIR}`);
+          const pidMatch = line.match(/pid=(\d+) pgid=(\d+)/);
+          expect(pidMatch).not.toBeNull();
+          expect(pidMatch[2]).toBe(pidMatch[1]);
           // Exactly the five projected keys reached the hook (sh adds PWD,
           // SHLVL and _ of its own, so the bound is small, not zero).
           const keys = Number(line.match(/keys=(\d+)/)[1]);
@@ -3731,11 +4294,9 @@ describe("server/gateway restart behavior", () => {
     });
 
     it("warns when plugin preflight fails for non-install-stage reasons", async () => {
-      childProcess.execFile = vi.fn((file, args, opts, cb) => {
-        const error = new Error("EAI_AGAIN registry.npmjs.org");
-        error.stderr = "network down";
-        cb(error, "", "");
-      });
+      childProcess.spawn = vi.fn(() =>
+        spawnChildResult({ code: 1, stderr: "network down" }),
+      );
       fs.existsSync = vi.fn(
         (targetPath) => targetPath === `${OPENCLAW_DIR}/openclaw.json`,
       );
@@ -3749,21 +4310,18 @@ describe("server/gateway restart behavior", () => {
 
       await gateway.prepareOpenclawChannelPlugins();
 
-      expect(childProcess.execFile).toHaveBeenCalledTimes(1);
+      expect(childProcess.spawn).toHaveBeenCalledTimes(1);
       expect(warnSpy).toHaveBeenCalledWith(
         expect.stringContaining("OpenClaw plugin preflight failed"),
       );
     });
 
     it("warns when the plugin preflight retry also fails", async () => {
-      childProcess.execFile = vi.fn((file, args, opts, cb) =>
-        cb(
-          new Error(
-            "ENOTEMPTY: directory not empty, rmdir '.openclaw-install-stage'",
-          ),
-          "",
-          "",
-        ),
+      childProcess.spawn = vi.fn(() =>
+        spawnChildResult({
+          code: 1,
+          stderr: "ENOTEMPTY: directory not empty, rmdir '.openclaw-install-stage'",
+        }),
       );
       fs.existsSync = vi.fn(
         (targetPath) => targetPath === `${OPENCLAW_DIR}/openclaw.json`,
@@ -3778,7 +4336,7 @@ describe("server/gateway restart behavior", () => {
 
       await gateway.prepareOpenclawChannelPlugins();
 
-      expect(childProcess.execFile).toHaveBeenCalledTimes(2);
+      expect(childProcess.spawn).toHaveBeenCalledTimes(2);
       expect(warnSpy).toHaveBeenCalledWith(
         expect.stringContaining("OpenClaw plugin preflight retry failed"),
       );

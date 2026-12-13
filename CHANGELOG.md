@@ -5,12 +5,43 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.401] - 2026-12-13
+## [0.10.405] - 2026-12-13
 
 Successful gateway restarts and restart-child recoveries no longer drop pending restart reminders when a second same-code setting edit or CLI restart flag lands after spawn.
 
 ### Fixed
 - **Per-reason revision snapshots and cross-process flag preservation on restart completion:** `lib/server/restart-required-state.js` and `lib/server/restart-required-flag.js` now snapshot per-reason revisions (`reasonRevisionsSnapshot`) alongside `reasonsSnapshot` at `beginRestart` and `updateOperationCoverage`, adopt pending cross-process CLI flags before overwriting or clearing reasons in `markRequired`, `completeRestart`, `clearSyntheticReason`, `checkAndClearIfRecovered`, and attributable `markRecovered`, guard async down-probes against mid-probe revision bumps and restart lifecycle transitions, verify legacy `markedAt` and `writeId` identities under the file lock in `clearRestartRequiredFlag`, and persist `lastSeenFlagIdentity` in `alphaclaw-restart-reasons.json`. Same-code re-marks and new same-code CLI flags written during a restart now survive completion and store reload, while unmodified reasons and flags still clear cleanly.
+
+## [0.10.404] - 2026-12-13
+
+Startup now fences gateway launch against lifecycle lease expiry and server shutdown across every port probe, pre-launch sweep, and spawn boundary so a superseded or shutting-down boot never spawns a competing gateway or marks startup ready.
+
+### Fixed
+- **Boot gateway launch ownership and shutdown fencing:** `runOnboardedBootSequence` now threads its ownership/abort predicate and cancellation signal through `startGateway` into `requestGatewayLaunch`, tracks the async boot launch inside its lifecycle cleanup barrier (`bootOperation.runWriter`), and refuses to mark `bootPhase` as `ready` or pass a stale child handle when ownership is lost or shutdown cancels boot.
+- **Post-probe shutdown and ownership rechecks before sweeps and spawn:** `requestGatewayLaunch` now cancels launch TCP probes on abort and rechecks both global shutdown (`isGatewayWaitsAborted()`) and caller ownership (`shouldAbort?.()`) immediately after the final `isGatewayRunning()` port probe before running pre-launch sweeps/config mutations and again immediately before detached `openclaw gateway run` spawn, while preserving normal TCP probing for bare `isGatewayRunning()` callers during shutdown stop ladders.
+
+## [0.10.403] - 2026-12-13
+
+AlphaClaw's managed bootstrap rules file (`hooks/bootstrap/AGENTS.md`) is now roughly 1,350–1,405 characters smaller across default and full-featured installs, leaving more room in the agent's always-on system prompt without dropping or weakening any safety, git, relay, cron, webhook, or admin rule.
+
+### Changed
+- **Compact managed bootstrap rules templates and injectors:** Tightened prose and removed wording duplication in `lib/setup/core-prompts/AGENTS.md`, `lib/setup/core-prompts/TOOLS.md`, and `lib/server/onboarding/workspace.js` (git rules, Telegram topic pointer, and Google Workspace note) while keeping every operational gate, security/relay approval boundary, `setsid` cron daemon rule, unlaunched-promise rule, persistent-storage rule, git fast-forward/writer/credential-helper rule, secret-drop rule, webhook transform convention, machine resource summary, and admin stanza intact.
+- **Tightened bootstrap size regression caps:** Lowered the enforced rules-file ceilings in `tests/server/bootstrap-protected-clauses.test.js` from 6,200 to 5,000 characters (default + machine profile) and from 7,300 to 6,000 characters (full git-writer + admin + Telegram + `gog-cli` variant), and added raw-template and default-variant size-budget assertions so future edits cannot silently bloat injected context.
+
+## [0.10.402] - 2026-12-13
+
+Deleting a webhook whose transform directory is temporarily locked no longer aborts request-log cleanup, git sync, or the restart banner, and retrying cleanup removes the leftover directory without risking a recreated webhook. Webhook write endpoints also return `503 config_unreadable` when `openclaw.json` cannot be parsed.
+
+### Fixed
+- **Retryable partial webhook deletion:** When deleting a webhook with transform-directory removal enabled commits the mapping removal in `openclaw.json` and `fs.rmSync` subsequently fails (for example `EBUSY`), `deleteWebhook` and `DELETE /api/webhooks/:name` now catch the directory error, finish OAuth callback, ingress, and request-row cleanup, run git sync, mark restart required, and return an honest `200` with `removed: true`, `transformDirCleanupFailed: true`, `cleanupWarning`, and a scoped `cleanupToken`. Retrying deletes the leftover directory safely while refusing stale cleanups if the webhook or directory inode was recreated, and the Setup UI warns honestly and returns to the webhook list instead of staying stuck on a dead detail view.
+- **Fail-closed `503 config_unreadable` on corrupt `openclaw.json`:** `POST /api/webhooks`, `PUT /api/webhooks/:name/destination`, and `DELETE /api/webhooks/:name` now delegate `OPENCLAW_CONFIG_UNREADABLE` refusals through `sendIfConfigUnreadable` so unreadable `openclaw.json` files return `503` with machine code `config_unreadable` and leave disk bytes untouched.
+
+## [0.10.401] - 2026-12-13
+
+Stopping an exited Claude Code rescue session and starting a replacement while death-screen capture is still running no longer lets the old worker's cleanup kill the replacement tmux session.
+
+### Fixed
+- **Serialize stale rescue worker reap against replacement tmux sessions (GST-6781):** Background tmux cleanup in `lib/server/claude-code-local/index.js` (`watchForUrl` exit/auth-gate/untrusted-workspace watchers and `checkSessionLiveness`) now captures the death screen outside the lifecycle lock, acquires the shared `runExclusive("reap")` start/stop lock before killing by shared session name, and re-verifies object-bound session identity, active/non-disposed state, and live tmux pane PID (`session === expectedSession && session.generation === gen` and matching `panePid`) immediately after the capture await and right before `tmux.killSession` (preserving any cross-process replacement session and its `state.json`). Normal redacted death-screen capture, agent-redacted status views, and stop/restart flows remain unchanged.
 
 ## [0.10.400] - 2026-12-13
 

@@ -1,5 +1,10 @@
+const childProcess = require("child_process");
+const { EventEmitter } = require("events");
+const fs = require("fs");
+const net = require("net");
 const { runOnboardedBootSequence } = require("../../lib/server/startup");
 const { setBootPhase, getBootPhase } = require("../../lib/server/boot-phase");
+const { createGatewayLifecycleLock } = require("../../lib/server/gateway-lifecycle-lock");
 const {
   kOpenclawBootMigrationLeaseMarginMs,
   kOpenclawBootMigrationLeaseMs,
@@ -674,5 +679,399 @@ describe("server/startup", () => {
     });
     expect(getBootPhase()).toMatchObject({ phase: "failed" });
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("Boot config mutations and gateway launch held"));
+  });
+
+  it("keeps async startGateway inside the cleanup barrier and fences ownership loss without marking boot ready", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const lock = createGatewayLifecycleLock({ logger: { warn: vi.fn() } });
+      let resolveLaunch;
+      let launchEntered;
+      const entered = new Promise((resolve) => {
+        launchEntered = resolve;
+      });
+      let observedShouldAbort = null;
+      let observedSignal = null;
+      let successorHold = null;
+
+      const deps = createBootDeps({
+        acquireLifecycleLock: (kind, options) => lock.acquire(kind, { ...options, leaseMs: 40 }),
+        startGateway: vi.fn(async ({ shouldAbort, signal }) => {
+          observedShouldAbort = shouldAbort;
+          observedSignal = signal;
+          launchEntered();
+          await new Promise((resolve) => {
+            resolveLaunch = resolve;
+          });
+          return shouldAbort() ? null : { pid: 9999 };
+        }),
+      });
+
+      const boot = runOnboardedBootSequence(deps);
+      await entered;
+
+      expect(typeof observedShouldAbort).toBe("function");
+      expect(observedShouldAbort()).toBe(false);
+      expect(observedSignal.aborted).toBe(false);
+
+      const successor = lock.acquire("restart").then((release) => {
+        successorHold = release;
+        return release;
+      });
+
+      await vi.advanceTimersByTimeAsync(50);
+
+      expect(observedSignal.aborted).toBe(true);
+      expect(observedShouldAbort()).toBe(true);
+      // Cleanup barrier holds the lifecycle lock in cleanup until the tracked
+      // boot launch drains — successor cannot enter while launch is still active.
+      expect(lock.getActiveOperation()).toMatchObject({ kind: "boot", phase: "cleanup" });
+      expect(successorHold).toBeNull();
+
+      resolveLaunch();
+      await boot;
+      const heldBySuccessor = await successor;
+      try {
+        expect(lock.getActiveOperation()).toMatchObject({ kind: "restart" });
+        expect(deps.watchdog.start).toHaveBeenCalledWith({ child: null });
+        expect(getBootPhase().phase).toBe("failed");
+        expect(getBootPhase().phase).not.toBe("ready");
+      } finally {
+        await heldBySuccessor();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  describe("boot + real gateway.startGateway lifecycle ownership fencing", () => {
+    const gatewayModulePath = require.resolve("../../lib/server/gateway");
+    const { kOnboardingMarkerPath } = require("../../lib/server/constants");
+    const snapshotSweep = require("../../lib/server/openclaw-snapshot-sweep");
+    const sqliteTmp = require("../../lib/server/gateway-sqlite-tmp");
+    const archiveCache = require("../../lib/server/openclaw-archive-read-cache");
+    const modelPolicy = require("../../lib/server/model-policy");
+    const modelDefaults = require("../../lib/server/providers/model-defaults");
+    const lockRecovery = require("../../lib/server/openclaw-lock-recovery");
+
+    const runComposedBootScenario = async (mode) => {
+      const originals = {
+        spawn: childProcess.spawn,
+        execFile: childProcess.execFile,
+        createConnection: net.createConnection,
+        existsSync: fs.existsSync,
+        snapshot: snapshotSweep.sweepAbandonedSnapshotCopies,
+        sqliteTmp: sqliteTmp.sweepGatewaySqliteTmpDir,
+        archiveCache: archiveCache.relocateOpenclawArchiveReadCache,
+        modelPolicy: modelPolicy.applyModelPolicyBeforeLaunch,
+        modelDefaults: modelDefaults.applyOwnedProviderThinkingDefaultsBeforeLaunch,
+        lockRecovery: lockRecovery.recoverStaleForeignGatewayLock,
+      };
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const sweeps = [];
+      const spawns = [];
+      let successorHold = null;
+      let successorPromise = null;
+      const lock = createGatewayLifecycleLock({ logger: { warn: vi.fn() } });
+      const shutdownController = new AbortController();
+      const progress = { step: vi.fn(), abort: vi.fn() };
+      let gateway;
+      let probeCount = 0;
+
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        snapshotSweep.sweepAbandonedSnapshotCopies = vi.fn(() => sweeps.push("snapshot"));
+        sqliteTmp.sweepGatewaySqliteTmpDir = vi.fn(() => sweeps.push("sqlite_tmp"));
+        archiveCache.relocateOpenclawArchiveReadCache = vi.fn(() => sweeps.push("archive_cache"));
+        modelPolicy.applyModelPolicyBeforeLaunch = vi.fn(() => sweeps.push("model_policy"));
+        modelDefaults.applyOwnedProviderThinkingDefaultsBeforeLaunch = vi.fn(() => sweeps.push("thinking_defaults"));
+        lockRecovery.recoverStaleForeignGatewayLock = vi.fn(async () => {});
+        fs.existsSync = vi.fn((targetPath) => targetPath === kOnboardingMarkerPath);
+        childProcess.execFile = vi.fn((_file, _args, _opts, cb) => cb(null, "", ""));
+        childProcess.spawn = vi.fn((cmd, args, opts) => {
+          spawns.push({
+            cmd,
+            args,
+            detached: opts?.detached,
+            owner: lock.getActiveOperation()?.kind || null,
+          });
+          return Object.assign(new EventEmitter(), {
+            pid: 4321,
+            stdout: new EventEmitter(),
+            stderr: new EventEmitter(),
+            exitCode: null,
+            signalCode: null,
+            killed: false,
+            kill: vi.fn(),
+            unref: vi.fn(),
+          });
+        });
+
+        net.createConnection = vi.fn(() => {
+          const sock = Object.assign(new EventEmitter(), {
+            setTimeout: vi.fn(),
+            destroy: vi.fn(),
+          });
+          const probeNumber = ++probeCount;
+          queueMicrotask(async () => {
+            if (mode === "expired_final_probe" && probeNumber === 2) {
+              successorPromise = lock.acquire("restart").then((release) => {
+                successorHold = release;
+                return release;
+              });
+              await vi.advanceTimersByTimeAsync(100);
+            }
+            if (mode === "expired_initial_probe" && probeNumber === 1) {
+              successorPromise = lock.acquire("restart").then((release) => {
+                successorHold = release;
+                return release;
+              });
+              await vi.advanceTimersByTimeAsync(100);
+            }
+            if (mode === "shutdown_final_probe" && probeNumber === 2) {
+              shutdownController.abort("shutdown");
+              await lock.cancelActiveCleanup("shutdown");
+              gateway.abortGatewayWaits("shutdown");
+            }
+            sock.emit("error", new Error("ECONNREFUSED"));
+          });
+          return sock;
+        });
+
+        delete require.cache[gatewayModulePath];
+        gateway = require(gatewayModulePath);
+
+        const deps = createBootDeps({
+          signal: shutdownController.signal,
+          progress,
+          acquireLifecycleLock: (kind, options) =>
+            lock.acquire(kind, {
+              ...options,
+              leaseMs: mode.startsWith("expired_") ? 80 : 10_000,
+            }),
+          startGateway: gateway.startGateway,
+        });
+
+        await runOnboardedBootSequence(deps);
+        if (successorPromise) await successorPromise;
+
+        return {
+          sweeps,
+          spawns,
+          probeCount,
+          successorAcquired: successorHold !== null,
+          activeOwner: lock.getActiveOperation()?.kind || null,
+          bootPhase: getBootPhase(),
+          watchdogStart: deps.watchdog.start,
+          progress,
+        };
+      } finally {
+        await successorHold?.();
+        childProcess.spawn = originals.spawn;
+        childProcess.execFile = originals.execFile;
+        net.createConnection = originals.createConnection;
+        fs.existsSync = originals.existsSync;
+        snapshotSweep.sweepAbandonedSnapshotCopies = originals.snapshot;
+        sqliteTmp.sweepGatewaySqliteTmpDir = originals.sqliteTmp;
+        archiveCache.relocateOpenclawArchiveReadCache = originals.archiveCache;
+        modelPolicy.applyModelPolicyBeforeLaunch = originals.modelPolicy;
+        modelDefaults.applyOwnedProviderThinkingDefaultsBeforeLaunch = originals.modelDefaults;
+        lockRecovery.recoverStaleForeignGatewayLock = originals.lockRecovery;
+        delete require.cache[gatewayModulePath];
+        logSpy.mockRestore();
+        warnSpy.mockRestore();
+        errorSpy.mockRestore();
+        vi.useRealTimers();
+      }
+    };
+
+    it("prevents stale sweeps and detached spawns when the real boot lease expires during the final TCP port probe and hands off to a successor restart", async () => {
+      const outcome = await runComposedBootScenario("expired_final_probe");
+
+      expect(outcome.probeCount).toBe(2);
+      expect(outcome.successorAcquired).toBe(true);
+      expect(outcome.activeOwner).toBe("restart");
+      expect(outcome.sweeps).toEqual([]);
+      expect(outcome.spawns).toEqual([]);
+      expect(outcome.watchdogStart).toHaveBeenCalledWith({ child: null });
+      expect(outcome.bootPhase.phase).toBe("failed");
+      expect(outcome.bootPhase.phase).not.toBe("ready");
+    });
+
+    it("prevents stale sweeps and detached spawns when the real boot lease expires during the initial TCP port probe", async () => {
+      const outcome = await runComposedBootScenario("expired_initial_probe");
+
+      expect(outcome.probeCount).toBe(1);
+      expect(outcome.successorAcquired).toBe(true);
+      expect(outcome.activeOwner).toBe("restart");
+      expect(outcome.sweeps).toEqual([]);
+      expect(outcome.spawns).toEqual([]);
+      expect(outcome.watchdogStart).toHaveBeenCalledWith({ child: null });
+      expect(outcome.bootPhase.phase).toBe("failed");
+      expect(outcome.bootPhase.phase).not.toBe("ready");
+    });
+
+    it("suppresses pre-launch sweeps and detached spawn when shutdown fires during the final negative TCP port probe", async () => {
+      const outcome = await runComposedBootScenario("shutdown_final_probe");
+
+      expect(outcome.probeCount).toBe(2);
+      expect(outcome.sweeps).toEqual([]);
+      expect(outcome.spawns).toEqual([]);
+      expect(outcome.watchdogStart).not.toHaveBeenCalled();
+      expect(outcome.progress.abort).toHaveBeenCalledWith("shutdown");
+      expect(outcome.bootPhase.phase).toBe("starting_gateway");
+      expect(outcome.bootPhase.phase).not.toBe("ready");
+    });
+
+    it("completes normal boot with active ownership, running sweeps, spawning detached gateway, and marking boot ready", async () => {
+      const outcome = await runComposedBootScenario("normal");
+
+      expect(outcome.probeCount).toBe(2);
+      expect(outcome.sweeps).toEqual([
+        "snapshot",
+        "sqlite_tmp",
+        "archive_cache",
+        "model_policy",
+        "thinking_defaults",
+      ]);
+      expect(outcome.spawns).toEqual([
+        {
+          cmd: "openclaw",
+          args: ["gateway", "run"],
+          detached: true,
+          owner: "boot",
+        },
+      ]);
+      expect(outcome.activeOwner).toBeNull();
+      expect(outcome.watchdogStart).toHaveBeenCalledWith({
+        child: expect.objectContaining({ pid: 4321 }),
+      });
+      expect(outcome.bootPhase).toEqual({ phase: "ready", error: null });
+    });
+  });
+
+  it("does not clobber a ready boot phase set by a successor restart while a lost-owner boot exits", async () => {
+    let valid = true;
+    const release = Object.assign(
+      vi.fn(async () => {
+        // Simulate a successor restart completing and clearing boot_failed -> ready.
+        setBootPhase("ready");
+      }),
+      { isValid: () => valid },
+    );
+    const deps = createBootDeps({
+      acquireLifecycleLock: vi.fn(async () => release),
+      runBootMigration: vi.fn(async () => {
+        valid = false;
+        return { status: "ok", ran: true };
+      }),
+    });
+
+    await runOnboardedBootSequence(deps);
+
+    expect(deps.startGateway).not.toHaveBeenCalled();
+    expect(getBootPhase()).toEqual({ phase: "ready", error: null });
+  });
+
+  it("marks bootPhase failed immediately when pre-launch ownership is lost before release runs", async () => {
+    let valid = true;
+    let phaseDuringRelease = null;
+    const release = Object.assign(
+      vi.fn(async () => {
+        phaseDuringRelease = getBootPhase().phase;
+      }),
+      { isValid: () => valid },
+    );
+    const deps = createBootDeps({
+      acquireLifecycleLock: vi.fn(async () => release),
+      runBootMigration: vi.fn(async () => {
+        valid = false;
+        return { status: "ok", ran: true };
+      }),
+    });
+
+    await runOnboardedBootSequence(deps);
+
+    expect(deps.startGateway).not.toHaveBeenCalled();
+    expect(phaseDuringRelease).toBe("failed");
+    expect(getBootPhase().phase).toBe("failed");
+  });
+
+  it("flips bootPhase to failed synchronously on lease expiry during syncChannelConfig without stalling shutdown cancelActiveCleanup", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const lock = createGatewayLifecycleLock({ logger: { warn: vi.fn() } });
+      let resolveChannelSync;
+      let syncEntered;
+      const entered = new Promise((resolve) => {
+        syncEntered = resolve;
+      });
+
+      const deps = createBootDeps({
+        acquireLifecycleLock: (kind, options) => lock.acquire(kind, { ...options, leaseMs: 40 }),
+        syncChannelConfig: vi.fn(async () => {
+          syncEntered();
+          await new Promise((resolve) => {
+            resolveChannelSync = resolve;
+          });
+        }),
+      });
+
+      const boot = runOnboardedBootSequence(deps);
+      await entered;
+
+      const successor = lock.acquire("restart");
+      await vi.advanceTimersByTimeAsync(50);
+
+      // Lease expiry synchronously flips bootPhase to failed BEFORE a
+      // successor restart completes, so the successor sees failed -> ready.
+      expect(getBootPhase().phase).toBe("failed");
+      const heldBySuccessor = await successor;
+      try {
+        setBootPhase("ready");
+        resolveChannelSync();
+        await boot;
+        // Late syncChannelConfig return must neither spawn a gateway nor
+        // overwrite the successor's ready phase back to failed.
+        expect(getBootPhase()).toEqual({ phase: "ready", error: null });
+        expect(deps.startGateway).not.toHaveBeenCalled();
+      } finally {
+        await heldBySuccessor();
+      }
+
+      // Shutdown ordering check: cancelActiveCleanup("shutdown") (stopWatchdog)
+      // must return immediately while syncChannelConfig is still pending so
+      // stopGateway() can run next and abort gatewayAbortController.
+      const shutdownLock = createGatewayLifecycleLock({ logger: { warn: vi.fn() } });
+      const shutdownController = new AbortController();
+      let resolveShutdownSync;
+      let shutdownSyncEntered;
+      const shutdownEntered = new Promise((resolve) => {
+        shutdownSyncEntered = resolve;
+      });
+      const shutdownBoot = runOnboardedBootSequence(
+        createBootDeps({
+          signal: shutdownController.signal,
+          acquireLifecycleLock: (kind, options) => shutdownLock.acquire(kind, { ...options, leaseMs: 10_000 }),
+          syncChannelConfig: vi.fn(async () => {
+            shutdownSyncEntered();
+            await new Promise((resolve) => {
+              resolveShutdownSync = resolve;
+            });
+          }),
+        }),
+      );
+      await shutdownEntered;
+      shutdownController.abort("shutdown");
+      await expect(shutdownLock.cancelActiveCleanup("shutdown")).resolves.toBeUndefined();
+      resolveShutdownSync();
+      await shutdownBoot;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

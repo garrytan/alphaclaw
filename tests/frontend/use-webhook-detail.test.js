@@ -160,6 +160,7 @@ import { __cachedFetchRegistry } from "../../lib/public/js/hooks/use-cached-fetc
 import { __destinationState } from "../../lib/public/js/hooks/use-destination-session-selection.js";
 import { deleteWebhook, sendWebhookRequest } from "../../lib/public/js/lib/api.js";
 import { getCached, setCached } from "../../lib/public/js/lib/api-cache.js";
+import { showToast } from "../../lib/public/js/components/toast.js";
 import { useWebhookDetail } from "../../lib/public/js/components/webhooks/webhook-detail/use-webhook-detail.js";
 import {
   kHookTokenPlaceholder,
@@ -280,6 +281,113 @@ describe("frontend/use-webhook-detail delete", () => {
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }
+  });
+
+  it("warns honestly and navigates cleanly on partial transform-directory cleanup failure", async () => {
+    const detailCacheKey = "/api/webhooks/hook-1";
+    setCached(detailCacheKey, makeWebhook());
+    setCached("/api/webhooks", { webhooks: [makeWebhook()] });
+    detailSlot().data = makeWebhook();
+    deleteWebhook.mockResolvedValue({
+      ok: true,
+      removed: true,
+      restartRequired: true,
+      deletedTransformDir: false,
+      transformDirCleanupFailed: true,
+      transformDirCleanupError: "EBUSY: busy",
+      transformDirPath: "hooks/transforms/hook-1",
+      cleanupWarning:
+        "Webhook removed, but could not delete hooks/transforms/hook-1 (EBUSY: busy). Retry cleanup or remove the directory manually.",
+      syncWarning: "Git sync offline",
+    });
+
+    const onRestartRequired = vi.fn();
+    const onForgetOwnToken = vi.fn();
+    let detailCacheDuringBackNav = "not-called";
+    const onBackToList = vi.fn(() => {
+      detailCacheDuringBackNav = getCached(detailCacheKey);
+    });
+
+    const hook = renderHook({
+      onRestartRequired,
+      onForgetOwnToken,
+      onBackToList,
+    });
+    hook.actions.setShowDeleteConfirm(true);
+    await hook.actions.handleDeleteConfirmed();
+    await flushAsync();
+
+    expect(onRestartRequired).toHaveBeenCalledWith(true);
+    expect(onForgetOwnToken).toHaveBeenCalledTimes(1);
+    expect(onBackToList).toHaveBeenCalledTimes(1);
+    expect(detailCacheDuringBackNav).toBe(null);
+    expect(getCached(detailCacheKey)).toBe(null);
+    expect(getCached("/api/webhooks")).toBe(null);
+    expect(agentsSlot().refresh).toHaveBeenCalledWith({ force: true });
+
+    expect(showToast).toHaveBeenCalledWith(
+      expect.stringContaining("hooks/transforms/hook-1"),
+      "warning",
+    );
+    expect(showToast).toHaveBeenCalledWith("Deleted. Git sync offline", "warning");
+    expect(showToast).not.toHaveBeenCalledWith("Webhook removed", "success");
+    expect(showToast).not.toHaveBeenCalledWith("Transform directory deleted", "success");
+
+    const rerendered = renderHook({
+      onRestartRequired,
+      onForgetOwnToken,
+      onBackToList,
+    });
+    expect(rerendered.state.showDeleteConfirm).toBe(false);
+    expect(rerendered.state.deleteTransformDir).toBe(true);
+  });
+
+  it("synthesizes a fallback cleanup warning when cleanupWarning is omitted", async () => {
+    detailSlot().data = makeWebhook();
+    deleteWebhook.mockResolvedValue({
+      ok: true,
+      removed: true,
+      restartRequired: true,
+      deletedTransformDir: false,
+      transformDirCleanupFailed: true,
+      transformDirCleanupError: "EACCES",
+    });
+
+    const onBackToList = vi.fn();
+    const hook = renderHook({ onBackToList });
+    await hook.actions.handleDeleteConfirmed();
+    await flushAsync();
+
+    expect(onBackToList).toHaveBeenCalledTimes(1);
+    expect(showToast).toHaveBeenCalledWith(
+      "Webhook removed, but could not delete hooks/transforms/hook-1 (EACCES). Remove the directory manually in Files.",
+      "warning",
+    );
+    expect(showToast).not.toHaveBeenCalledWith("Webhook removed", "success");
+  });
+
+  it("shows a warning toast when ingress cleanup fails after webhook removal", async () => {
+    detailSlot().data = makeWebhook();
+    deleteWebhook.mockResolvedValue({
+      ok: true,
+      removed: true,
+      restartRequired: true,
+      deletedTransformDir: true,
+      ingressCleanupFailed: true,
+      ingressCleanupError: "alphaclaw.json unreadable",
+    });
+
+    const onBackToList = vi.fn();
+    const hook = renderHook({ onBackToList });
+    await hook.actions.handleDeleteConfirmed();
+    await flushAsync();
+
+    expect(onBackToList).toHaveBeenCalledTimes(1);
+    expect(showToast).toHaveBeenCalledWith(
+      "Webhook removed, but could not clear its ingress settings (alphaclaw.json unreadable).",
+      "warning",
+    );
+    expect(showToast).not.toHaveBeenCalledWith("Webhook removed", "success");
   });
 
   it("refreshDetail never surfaces an unhandled rejection", async () => {
