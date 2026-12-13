@@ -318,6 +318,14 @@ describe("readDeferredRestartProbe (OpenClaw 2026.12.4 preflight LAST + sessions
           total: 2,
         };
       }
+      if (method === "sessions.get") {
+        expect(params).toEqual({ key: "agent:main:telegram:dm:12345", limit: 20 });
+        return {
+          messages: [
+            { role: "user", content: [{ type: "text", text: "ping" }], timestamp: nowMs - 30_000 },
+          ],
+        };
+      }
       if (method === "gateway.restart.preflight") {
         return {
           safe: true,
@@ -354,7 +362,7 @@ describe("readDeferredRestartProbe (OpenClaw 2026.12.4 preflight LAST + sessions
       },
       { quietMs: 600_000 },
     );
-    expect(callOrder).toEqual(["sessions.list", "gateway.restart.preflight"]);
+    expect(callOrder).toEqual(["sessions.list", "sessions.get", "gateway.restart.preflight"]);
     expect(recent.quiet).toBe(false);
     expect(recent.blockedBy).toContain("recent_human_activity");
     expect(recent.quietRemainingMs).toBe(570_000);
@@ -2577,5 +2585,117 @@ describe("state-matrix & review regression coverage (Pass 1 fixes)", () => {
     expect(clearRestartRequiredFlag({ fsModule: fastLockFs, flagPath })).toBe(false);
     expect(readRestartRequiredFlag({ flagPath })?.reason).toBe("env_vars_changed");
     try { fs.unlinkSync(lockFile); } catch {}
+  });
+
+  it("retains an observed silent-command human watermark across polls when a later cron result overwrites lastInteractionAt", async () => {
+    const dir = trackTemp("silent-cmd-watermark-");
+    let nowMs = 1_760_000_000_000;
+    const quietMs = 10 * 60_000;
+    const topic = "agent:main:telegram:group:-1004242:topic:7";
+    const oldUserTs = nowMs - 30 * 60_000;
+    const silentCommandTs = nowMs - 2 * 60_000;
+    let cronOverwroteRow = false;
+    let cronArtifactTs = null;
+    const committedOps = [];
+
+    const intentStore = createRestartIntentStore({
+      intentFilePath: path.join(dir, kRestartIntentFileName),
+      now: () => nowMs,
+      getBootId: () => "boot-watermark",
+    });
+    const rrs = createRestartRequiredState({
+      isGatewayRunning: async () => true,
+      now: () => nowMs,
+      stateDir: dir,
+      flagStore: { read: () => null, write: () => null, clear: () => {} },
+    });
+    const lock = createGatewayLifecycleLock();
+
+    const scheduler = createRestartScheduler({
+      restartRequiredState: rrs,
+      restartIntentStore: intentStore,
+      gatewayLifecycleLock: lock,
+      now: () => nowMs,
+      setTimer: () => ({ unref: () => {} }),
+      clearTimer: () => {},
+      probeDeferredRestart: ({ quietMs: qMs }) =>
+        readDeferredRestartProbe(
+          {
+            readGatewayRpc: async (method) => {
+              if (method === "sessions.list") {
+                return {
+                  sessions: [
+                    {
+                      key: topic,
+                      lastInteractionAt: cronOverwroteRow ? cronArtifactTs : silentCommandTs,
+                      lastActivityAt: cronOverwroteRow ? cronArtifactTs : silentCommandTs,
+                    },
+                  ],
+                  hasMore: false,
+                };
+              }
+              if (method === "sessions.get") {
+                const messages = [
+                  { role: "user", content: [{ type: "text", text: "earlier chat" }], timestamp: oldUserTs },
+                ];
+                if (cronOverwroteRow) {
+                  messages.push({
+                    role: "assistant",
+                    api: "openclaw-transcript",
+                    provider: "openclaw",
+                    model: "automation-result",
+                    content: [{ type: "text", text: "cron tick" }],
+                    timestamp: cronArtifactTs,
+                  });
+                }
+                return { messages };
+              }
+              return { safe: true, counts: { totalActive: 0 }, blockers: [] };
+            },
+            isGatewayRunning: async () => true,
+            isOnboarded: () => true,
+            getChatActivityCounts: () => ({ live: 0 }),
+            nowMs: () => nowMs,
+          },
+          { quietMs: qMs },
+        ),
+      executeCommittedRestart: async ({ operationId, hold }) => {
+        committedOps.push(operationId);
+        hold?.release?.();
+      },
+    });
+    cleanupFns.push(() => scheduler.beginDrain());
+
+    const admitted = intentStore.admitIdleIntent({
+      quietMs,
+      reasonRevision: 1,
+      requestedBy: { principal: "session_owner", source: "api" },
+    });
+    expect(admitted.ok).toBe(true);
+
+    // Poll 1: silent inline command at T-2m has no matching artifact -> blocks & records watermark
+    await scheduler.runTick();
+    expect(committedOps).toHaveLength(0);
+    expect(scheduler.getStatus().lastCheck.quiet).toBe(false);
+    expect(scheduler.getStatus().lastCheck.blockedBy).toEqual(["recent_human_activity"]);
+    expect(scheduler.getStatus().lastCheck.lastHumanInteractionAt).toBe(silentCommandTs);
+
+    // Poll 2 (1m later): cron overwrites lastInteractionAt with a matching automation-result artifact.
+    // Raw probe would discount to oldUserTs, but the scheduler's per-intent watermark keeps blocking.
+    nowMs += 60_000;
+    cronOverwroteRow = true;
+    cronArtifactTs = nowMs - 10_000;
+    await scheduler.runTick();
+    expect(committedOps).toHaveLength(0);
+    expect(scheduler.getStatus().lastCheck.quiet).toBe(false);
+    expect(scheduler.getStatus().lastCheck.blockedBy).toEqual(["recent_human_activity"]);
+    expect(scheduler.getStatus().lastCheck.lastHumanInteractionAt).toBe(silentCommandTs);
+    expect(scheduler.getStatus().lastCheck.quietRemainingMs).toBe(7 * 60_000);
+
+    // Poll 3 (after full 10m has elapsed since silentCommandTs): watermark ages out and restart commits
+    nowMs = silentCommandTs + quietMs + 1_000;
+    cronArtifactTs = nowMs - 10_000;
+    await scheduler.runTick();
+    expect(committedOps).toHaveLength(1);
   });
 });
