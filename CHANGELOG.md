@@ -5,6 +5,14 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.403] - 2026-12-13
+
+AlphaClaw's managed bootstrap rules file (`hooks/bootstrap/AGENTS.md`) is now roughly 1,350–1,405 characters smaller across default and full-featured installs, leaving more room in the agent's always-on system prompt without dropping or weakening any safety, git, relay, cron, webhook, or admin rule.
+
+### Changed
+- **Compact managed bootstrap rules templates and injectors:** Tightened prose and removed wording duplication in `lib/setup/core-prompts/AGENTS.md`, `lib/setup/core-prompts/TOOLS.md`, and `lib/server/onboarding/workspace.js` (git rules, Telegram topic pointer, and Google Workspace note) while keeping every operational gate, security/relay approval boundary, `setsid` cron daemon rule, unlaunched-promise rule, persistent-storage rule, git fast-forward/writer/credential-helper rule, secret-drop rule, webhook transform convention, machine resource summary, and admin stanza intact.
+- **Tightened bootstrap size regression caps:** Lowered the enforced rules-file ceilings in `tests/server/bootstrap-protected-clauses.test.js` from 6,200 to 5,000 characters (default + machine profile) and from 7,300 to 6,000 characters (full git-writer + admin + Telegram + `gog-cli` variant), and added raw-template and default-variant size-budget assertions so future edits cannot silently bloat injected context.
+
 ## [0.10.402] - 2026-12-13
 
 Deleting a webhook whose transform directory is temporarily locked no longer aborts request-log cleanup, git sync, or the restart banner, and retrying cleanup removes the leftover directory without risking a recreated webhook. Webhook write endpoints also return `503 config_unreadable` when `openclaw.json` cannot be parsed.
