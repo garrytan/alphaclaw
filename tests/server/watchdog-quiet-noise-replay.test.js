@@ -412,6 +412,76 @@ describe("WD-27944 synthetic replay: quiet-mode memory trends, delivery accounti
       );
       expect(followUps).toHaveLength(0);
     }
+
+    // 2d: Real upgradeNotifier + notifyOutbox where opening send is queued ({ok:true,queued:true,id})
+    //     but deterministically abandoned at fan-out -> recovery MUST NOT send an orphan green clear DM.
+    {
+      delete process.env.WATCHDOG_NOTIFICATIONS_QUIET;
+      const nowRef = { now: kStartMs };
+      let abandonOpens = true;
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wd-quiet-outbox-fail-"));
+      tempDirs.push(dir);
+      const fanout = vi.fn(async (msg) => {
+        if (abandonOpens && msg.includes("rising steadily")) {
+          return {
+            ok: false,
+            reason: "blocked by user",
+            failures: [{ channel: "telegram", target: "owner", reason: "blocked", errorCode: 403, deterministic: true }],
+          };
+        }
+        return { ok: true, sent: 1 };
+      });
+      const outbox = createNotifyOutbox({ openclawDir: dir, nowFn: () => nowRef.now, logger: kSilentLogger });
+      const upgradeNotifier = createUpgradeNotifier({
+        notifier: { notify: fanout, sendToTarget: vi.fn() },
+        outbox,
+        operatorsStore: { read: () => ({ notifications: { preferredChannel: null, adminTargets: [] } }) },
+        logger: kSilentLogger,
+        nowFn: () => nowRef.now,
+      });
+      const harness = createMemoryReplayHarness({
+        nowRef,
+        notifier: upgradeNotifier,
+        settings: { enabled: true, autoRestart: false, effectiveAutoRestart: false, budgetMb: null, maxRestartsPerDay: 2 },
+        memoryNoticeHoldMs: 5 * kMinMs,
+        memoryMonitorConfig: kFastMonitorConfig,
+      });
+      tempDirs.push(harness.dir);
+      harness.watchdog.onGatewayLaunch({ pid: 4242, startedAt: kStartMs });
+
+      let tick = 0;
+      while (harness.watchdog.getMemoryTrend().state !== "leak_suspected") {
+        if (tick > 40) throw new Error("never latched leak_suspected");
+        nowRef.now = kStartMs + tick * kMinMs;
+        vi.setSystemTime(nowRef.now);
+        harness.readMemorySample.mockReturnValue(workerSample({ rssMb: 100 + 5 * tick, nowMs: nowRef.now }));
+        await harness.watchdog.checkMemoryTrend();
+        tick += 1;
+      }
+      for (let i = 0; i < 6; i += 1) {
+        nowRef.now = kStartMs + tick * kMinMs;
+        vi.setSystemTime(nowRef.now);
+        harness.readMemorySample.mockReturnValue(workerSample({ rssMb: 100 + 5 * tick, nowMs: nowRef.now }));
+        await harness.watchdog.checkMemoryTrend();
+        tick += 1;
+      }
+      // Flush abandons the queued opening alert deterministically.
+      await upgradeNotifier.flush();
+      expect(outbox.getDeliveryStatus(outbox.listEvents()[0].id)).toBe("abandoned");
+
+      // Transport recovers and episode clears -> must NOT send an orphan green DM.
+      abandonOpens = false;
+      nowRef.now = kStartMs + tick * kMinMs;
+      vi.setSystemTime(nowRef.now);
+      harness.readMemorySample.mockReturnValue(workerSample({ rssMb: 60, nowMs: nowRef.now }));
+      await harness.watchdog.checkMemoryTrend();
+      await upgradeNotifier.flush();
+
+      const greenClears = fanout.mock.calls.filter(([msg]) =>
+        msg.includes("Gateway memory back to normal"),
+      );
+      expect(greenClears).toHaveLength(0);
+    }
   });
 
   it("3. verbose mode: delivered opening trend warning uses memory_growth_trend and clears cleanly once", async () => {

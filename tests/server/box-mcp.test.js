@@ -126,6 +126,19 @@ describe("MCP watch", () => {
       eventType: "mcp_server_failed",
       id: "mcp-connector-auth-boot-abc-1",
     });
+
+    // Prior-process transient before launchedAt does not leak into the new launch generation.
+    const relNotify = vi.fn(async () => ({ ok: true }));
+    const relWatch = createMcpWatch({ notify: relNotify, insertEvent, now: () => now });
+    relWatch.onGatewayLaunch({ generation: 1, launchedAt: now });
+    now += 300_000;
+    relWatch.observeGatewayOutput('[bundle-mcp] failed to start server "srv-leak" (http https://mcp.example.invalid/l): ECONNRESET\n');
+    now += 10_000;
+    relWatch.onGatewayLaunch({ generation: 2, launchedAt: now });
+    now += 300_000;
+    relWatch.observeGatewayOutput('[bundle-mcp] failed to start server "srv-leak" (http https://mcp.example.invalid/l): ECONNRESET\n');
+    await flush();
+    expect(relNotify).not.toHaveBeenCalled();
   });
 
   it("avoids false-matching ports/timestamps/durations as auth errors, alerts on sparse persistent failures (>10m apart), and resets after recovery", async () => {
@@ -144,6 +157,26 @@ describe("MCP watch", () => {
     await flush();
     expect(notify).toHaveBeenCalledTimes(1);
     expect(notify.mock.calls[0][0]).toContain("HTTP 401");
+    notify.mockClear();
+
+    // Real pinned OpenClaw auth shapes (rewritten 401, single-shot OAuth authorization required, SSE status code (401), auth profile error) alert immediately inside grace.
+    const realAuthLines = [
+      '[bundle-mcp] failed to start server "oc-401" (http https://mcp.example.invalid/1): authentication refused (401); check this MCP server\'s credentials or sign in again\n',
+      '[bundle-mcp] failed to start server "oc-oauth" (http https://mcp.example.invalid/2): MCP server "oc-oauth" requires OAuth authorization. Sign in to continue.\n',
+      '[bundle-mcp] failed to start server "oc-sse" (http https://mcp.example.invalid/3): SSE error: Non-200 status code (401)\n',
+      '[bundle-mcp] failed to start server "oc-profile" (http https://mcp.example.invalid/4): MCP server "oc-profile" references auth profile "p1", but that profile was not found.\n',
+      '[bundle-mcp] failed to start server "oc-long" (http https://mcp.example.invalid/5): ' + "x".repeat(340) + ' (HTTP 403): Forbidden\n',
+    ];
+    for (const l of realAuthLines) watch.observeGatewayOutput(l);
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(realAuthLines.length);
+    // Repeat failures still record durable watchdog events while deduping DMs.
+    const beforeEvents = insertEvent.mock.calls.length;
+    watch.observeGatewayOutput(realAuthLines[0]);
+    watch.observeGatewayOutput(realAuthLines[0]);
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(realAuthLines.length);
+    expect(insertEvent.mock.calls.length).toBe(beforeEvents + 2);
     notify.mockClear();
 
     // A connector used by a 15-minute task failing past grace (>10m after first failure) must still alert once.
