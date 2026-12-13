@@ -1,11 +1,17 @@
 // LIVE TIER — deferred idle-restart RPC contract against the REAL pinned
 // OpenClaw gateway (GST-6700):
 //   1. Boots a real loopback OpenClaw gateway from package.json's pinned build.
-//   2. Drives lib/server/gateway-activity.js's real readDeferredRestartProbe()
-//      against the live gateway (paginated sessions.list with archived:"all" +
-//      rowMode:"compact", followed LAST by gateway.restart.preflight).
-//   3. Verifies exact OpenClaw preflight counts + quiet verdict with zero
-//      mocking so upstream OpenClaw RPC drift is caught immediately.
+//   2. Waits for /readyz === 200 and OpenClaw's post-ready startup root work
+//      (cron:maintenance, startup:session-resume, runtime:worktree-cleanup,
+//      startup:sidecars.restart-sentinel, etc.) to finish, failing immediately
+//      if any non-active_work blocker (e.g. recent_human_activity) appears.
+//   3. Verifies readDeferredRestartProbe() settles quiet:true with the full
+//      600_000 ms (10-minute) quiet window and exact preflight counts.
+//   4. Creates real active, archived, and pinned sessions on the live gateway
+//      and proves OpenClaw 2026.12.4's sessions.list (archived:"all",
+//      sortBy:"activity", rowMode:"compact") paginates chronologically across
+//      active and archived partitions without pin-first reordering, and causes
+//      readDeferredRestartProbe() to block with recent_human_activity.
 
 const fs = require("fs");
 const net = require("net");
@@ -20,7 +26,11 @@ const {
 } = require("./live-helpers");
 const { describeExecutingBuild } = require("../../lib/server/openclaw-build");
 const { withOpenclawStartupEnv } = require("../../lib/server/openclaw-runtime-env");
-const { readDeferredRestartProbe } = require("../../lib/server/gateway-activity");
+const {
+  computeSessionActivityTimestamp,
+  readDeferredRestartProbe,
+} = require("../../lib/server/gateway-activity");
+const { callGateway } = require("../../lib/server/gateway-call");
 
 const describeLive = kLiveEnabled ? describe : describe.skip;
 const kTestTimeoutMs = 5 * 60 * 1000;
@@ -46,7 +56,7 @@ describeLive("live: deferred idle-restart preflight & sessions.list RPC contract
   });
 
   it(
-    "parses live sessions.list (archived:all, compact) and gateway.restart.preflight via readDeferredRestartProbe",
+    "parses live sessions.list (archived:all, sortBy:activity, compact) and gateway.restart.preflight via readDeferredRestartProbe",
     async () => {
       const rootDir = mkTemp("alphaclaw-live-deferred-");
       const openclawDir = path.join(rootDir, ".openclaw");
@@ -148,8 +158,11 @@ describeLive("live: deferred idle-restart preflight & sessions.list RPC contract
             );
           });
 
-        // Gateway /readyz can turn 200 slightly before startup tasks settle on loaded CI runners;
-        // wait briefly for the freshly-booted idle gateway to settle quiet before asserting the contract.
+        // OpenClaw 2026.12.4 runs bounded post-ready startup root work for ~2-6s after
+        // /readyz turns 200 (startup:session-resume, cron:maintenance, runtime:worktree-cleanup,
+        // startup:sidecars.restart-sentinel, idle-task) which gateway.restart.preflight reports
+        // as active rootRequests. Wait ONLY while blockedBy is strictly ["active_work"] with
+        // no human activity; fail immediately on any unexpected blocker or transport failure.
         let probe = null;
         await waitFor(
           async () => {
@@ -162,9 +175,16 @@ describeLive("live: deferred idle-restart preflight & sessions.list RPC contract
               },
               { quietMs: 600_000, timeoutMs: 30_000 },
             );
-            return probe.available && probe.quiet;
+            if (!probe.available) {
+              throw new Error(`probe unexpectedly unavailable: ${JSON.stringify(probe)}`);
+            }
+            const unexpectedBlockers = probe.blockedBy.filter((b) => b !== "active_work");
+            if (unexpectedBlockers.length > 0 || probe.lastHumanInteractionAt !== null) {
+              throw new Error(`unexpected non-startup blocker on fresh gateway: ${JSON.stringify(probe)}`);
+            }
+            return probe.quiet;
           },
-          45_000,
+          60_000,
           () => `idle live gateway deferred-restart probe (last: ${JSON.stringify(probe)})`,
         );
 
@@ -174,8 +194,91 @@ describeLive("live: deferred idle-restart preflight & sessions.list RPC contract
         expect(probe.preflightActiveWorkCount).toBe(0);
         expect(probe.sessionActiveRunCount).toBe(0);
         expect(probe.chatBridgeLiveCount).toBe(0);
+        expect(probe.lastHumanInteractionAt).toBeNull();
+        expect(probe.quietRemainingMs).toBe(0);
         expect(probe.preflightCounts).toEqual(expect.objectContaining({ totalActive: 0 }));
         expect(probe.probeTransport).toBe("cli");
+
+        // Live proof of OpenClaw 2026.12.4 sessions.list pagination contract:
+        // Create 3 real sessions spaced in time: (1) an older pinned active session,
+        // (2) a middle archived session, and (3) a newest active unarchived human session.
+        // Under archived:"all" + sortBy:"activity", OpenClaw must merge active + archived
+        // partitions chronologically by sessionActivityTimestamp without pin-first reordering
+        // and without pushing updatedAt-only sessions (no lastInteractionAt) to the end.
+        const kOldPinned = "agent:main:telegram:dm:live-old-pinned";
+        const kMidArchived = "agent:main:telegram:dm:live-mid-archived";
+        const kNewActive = "agent:main:telegram:dm:live-new-active";
+
+        const create1 = await callGateway(clawCmd, "sessions.create", { key: kOldPinned }, { timeoutMs: 15_000 });
+        expect(create1.ok, JSON.stringify(create1)).toBe(true);
+        const pin1 = await callGateway(clawCmd, "sessions.patch", { key: kOldPinned, pinned: true }, { timeoutMs: 15_000 });
+        expect(pin1.ok, JSON.stringify(pin1)).toBe(true);
+
+        // gstack-timing-ok: space session creation timestamps on real OpenClaw clock
+        await new Promise((r) => setTimeout(r, 40));
+        const create2 = await callGateway(clawCmd, "sessions.create", { key: kMidArchived }, { timeoutMs: 15_000 });
+        expect(create2.ok, JSON.stringify(create2)).toBe(true);
+        const midSessionId = create2.body?.sessionId || create2.body?.entry?.sessionId;
+        expect(midSessionId, JSON.stringify(create2.body)).toBeTruthy();
+        const arch2 = await callGateway(
+          clawCmd,
+          "sessions.patch",
+          { key: kMidArchived, expectedSessionId: midSessionId, archived: true },
+          { timeoutMs: 15_000 },
+        );
+        expect(arch2.ok, JSON.stringify(arch2)).toBe(true);
+
+        // gstack-timing-ok: space session creation timestamps on real OpenClaw clock
+        await new Promise((r) => setTimeout(r, 40));
+        const create3 = await callGateway(clawCmd, "sessions.create", { key: kNewActive }, { timeoutMs: 15_000 });
+        expect(create3.ok, JSON.stringify(create3)).toBe(true);
+
+        // Paginate with limit:2 across archived:"all" + sortBy:"activity"
+        const page1 = await callGateway(
+          clawCmd,
+          "sessions.list",
+          { includeGlobal: true, includeUnknown: true, archived: "all", sortBy: "activity", limit: 2, offset: 0, rowMode: "compact" },
+          { timeoutMs: 15_000 },
+        );
+        expect(page1.ok, JSON.stringify(page1)).toBe(true);
+        expect(page1.body.sessions.length).toBe(2);
+        expect(page1.body.hasMore).toBe(true);
+        expect(page1.body.nextOffset).toBe(2);
+
+        const page2 = await callGateway(
+          clawCmd,
+          "sessions.list",
+          { includeGlobal: true, includeUnknown: true, archived: "all", sortBy: "activity", limit: 2, offset: page1.body.nextOffset, rowMode: "compact" },
+          { timeoutMs: 15_000 },
+        );
+        expect(page2.ok, JSON.stringify(page2)).toBe(true);
+        const combined = [...page1.body.sessions, ...page2.body.sessions];
+        const keys = combined.map((r) => r.key);
+        expect(keys).toEqual(expect.arrayContaining([kNewActive, kMidArchived, kOldPinned]));
+
+        // Verify strict monotonic non-increasing sessionActivityTimestamp across pages
+        // and that the newest active session sorts ahead of the older pinned session.
+        const tsList = combined.map(computeSessionActivityTimestamp);
+        for (let i = 1; i < tsList.length; i += 1) {
+          expect(tsList[i], JSON.stringify({ keys, tsList })).toBeLessThanOrEqual(tsList[i - 1]);
+        }
+        expect(keys.indexOf(kNewActive), JSON.stringify({ keys, tsList })).toBeLessThan(keys.indexOf(kOldPinned));
+
+        // readDeferredRestartProbe with full 600_000ms quiet window now blocks on recent_human_activity!
+        const busyProbe = await readDeferredRestartProbe(
+          {
+            clawCmd,
+            isGatewayRunning: async () => true,
+            isOnboarded: () => true,
+            getChatActivityCounts: () => ({ live: 0 }),
+          },
+          { quietMs: 600_000, timeoutMs: 30_000 },
+        );
+        expect(busyProbe.available, JSON.stringify(busyProbe)).toBe(true);
+        expect(busyProbe.quiet, JSON.stringify(busyProbe)).toBe(false);
+        expect(busyProbe.blockedBy, JSON.stringify(busyProbe)).toContain("recent_human_activity");
+        expect(busyProbe.lastHumanInteractionAt).toBeGreaterThan(0);
+        expect(busyProbe.quietRemainingMs).toBeGreaterThan(0);
       } finally {
         if (!child.killed) {
           try {

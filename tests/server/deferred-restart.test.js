@@ -2324,4 +2324,78 @@ describe("state-matrix & review regression coverage (Pass 1 fixes)", () => {
       await new Promise((r) => server.close(r));
     }
   });
+
+  it("proves sortBy:activity + archived:all pagination merges unarchived updatedAt-only, archived, and pinned rows monotonically without missing recent chats", async () => {
+    const { computeSessionActivityTimestamp } = require("../../lib/server/gateway-activity");
+    const now = 1_750_000_000_000;
+    const quietMs = 10 * 60_000;
+    const seenParams = [];
+
+    const allRows = [
+      { key: "agent:main:cron:pulse", lastInteractionAt: now - 60_000, archivedAt: now - 30_000 },
+      { key: "agent:main:telegram:dm:updated-only", updatedAt: now - 3 * 60_000 },
+      { key: "agent:main:telegram:dm:pinned-old", lastInteractionAt: now - 20 * 60_000, pinnedAt: now - 10_000 },
+      { key: "agent:main:telegram:dm:maint-touched", lastActivityAt: now - 30 * 60_000, updatedAt: now - 2 * 60_000 },
+      { key: "agent:main:telegram:dm:archived-old", lastInteractionAt: now - 40 * 60_000, archivedAt: now - 35 * 60_000 },
+    ];
+    expect(allRows.map(computeSessionActivityTimestamp)).toEqual([
+      now - 60_000,
+      now - 3 * 60_000,
+      now - 20 * 60_000,
+      now - 30 * 60_000,
+      now - 40 * 60_000,
+    ]);
+
+    const probeRecent = await readDeferredRestartProbe(
+      {
+        readGatewayRpc: async (method, params) => {
+          if (method === "sessions.list") {
+            seenParams.push(params);
+            const slice = allRows.slice(params.offset, params.offset + params.limit);
+            const nextOffset = params.offset + slice.length;
+            return { sessions: slice, hasMore: nextOffset < allRows.length, nextOffset: nextOffset < allRows.length ? nextOffset : null };
+          }
+          return { safe: true, counts: { totalActive: 0 }, blockers: [] };
+        },
+        isGatewayRunning: async () => true,
+        isOnboarded: () => true,
+        getChatActivityCounts: () => ({ live: 0 }),
+        nowMs: () => now,
+        pageLimit: 2,
+      },
+      { quietMs },
+    );
+    expect(seenParams[0]).toMatchObject({ archived: "all", sortBy: "activity", rowMode: "compact" });
+    expect(seenParams[0].ownerFirst).toBeUndefined();
+    expect(seenParams).toHaveLength(1);
+    expect(probeRecent.quiet).toBe(false);
+    expect(probeRecent.blockedBy).toEqual(["recent_human_activity"]);
+    expect(probeRecent.lastHumanInteractionAt).toBe(now - 3 * 60_000);
+
+    const quietRows = allRows.filter((r) => r.key !== "agent:main:telegram:dm:updated-only");
+    const quietPages = [];
+    const probeQuiet = await readDeferredRestartProbe(
+      {
+        readGatewayRpc: async (method, params) => {
+          if (method === "sessions.list") {
+            quietPages.push(params.offset);
+            const slice = quietRows.slice(params.offset, params.offset + params.limit);
+            const nextOffset = params.offset + slice.length;
+            return { sessions: slice, hasMore: nextOffset < quietRows.length, nextOffset: nextOffset < quietRows.length ? nextOffset : null };
+          }
+          return { safe: true, counts: { totalActive: 0 }, blockers: [] };
+        },
+        isGatewayRunning: async () => true,
+        isOnboarded: () => true,
+        getChatActivityCounts: () => ({ live: 0 }),
+        nowMs: () => now,
+        pageLimit: 2,
+      },
+      { quietMs },
+    );
+    expect(quietPages).toEqual([0]);
+    expect(probeQuiet.quiet).toBe(true);
+    expect(probeQuiet.blockedBy).toEqual([]);
+    expect(probeQuiet.lastHumanInteractionAt).toBe(now - 20 * 60_000);
+  });
 });
