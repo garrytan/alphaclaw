@@ -1,3 +1,5 @@
+const nodeFs = require("fs");
+const os = require("os");
 const path = require("path");
 
 const {
@@ -408,7 +410,7 @@ describe("server/webhooks coverage", () => {
       expect(result).toEqual({ removed: true, deletedTransformDir: false });
     });
 
-    it("throws when the transform directory cannot be deleted", () => {
+    it("reports partial cleanup failure instead of throwing when the transform directory cannot be deleted", () => {
       const fs = createMemoryFs(
         { [configPath]: JSON.stringify({}) },
         { rmWorks: false },
@@ -416,16 +418,390 @@ describe("server/webhooks coverage", () => {
       createWebhook({ fs, constants, name: "stuck-dir" });
       const transformDir = path.join(openclawDir, "hooks/transforms/stuck-dir");
       fs.files.set(transformDir, "");
-      expect(() =>
+      const result = deleteWebhook({
+        fs,
+        constants,
+        name: "stuck-dir",
+        deleteTransformDir: true,
+      });
+      expect(result).toEqual(
+        expect.objectContaining({
+          removed: true,
+          deletedTransformDir: false,
+          transformDirCleanupFailed: true,
+          transformDirCleanupError:
+            "Failed to delete transform directory: hooks/transforms/stuck-dir",
+          transformDirPath: "hooks/transforms/stuck-dir",
+        }),
+      );
+      expect(typeof result.cleanupToken).toBe("string");
+      expect(result.cleanupToken.length).toBeGreaterThan(0);
+      expect(readStoredConfig(fs).hooks.mappings).toEqual([]);
+      expect(fs.files.has(transformDir)).toBe(true);
+    });
+
+    it("retries failed transform directory removal after a one-shot EBUSY and stops after cleanup succeeds", () => {
+      const fs = createConfigFs();
+      createWebhook({ fs, constants, name: "busy-hook" });
+      const transformDir = path.join(openclawDir, "hooks/transforms/busy-hook");
+      fs.files.set(transformDir, "");
+      const realRmSync = fs.rmSync;
+      let failOnce = true;
+      fs.rmSync = (targetPath, opts) => {
+        if (failOnce && targetPath === transformDir) {
+          failOnce = false;
+          throw Object.assign(new Error("busy"), { code: "EBUSY" });
+        }
+        return realRmSync(targetPath, opts);
+      };
+
+      const first = deleteWebhook({
+        fs,
+        constants,
+        name: "busy-hook",
+        deleteTransformDir: true,
+      });
+      expect(first).toEqual(
+        expect.objectContaining({
+          removed: true,
+          deletedTransformDir: false,
+          transformDirCleanupFailed: true,
+          transformDirCleanupError: "EBUSY: busy",
+          transformDirPath: "hooks/transforms/busy-hook",
+        }),
+      );
+      expect(readStoredConfig(fs).hooks.mappings).toEqual([]);
+      expect(fs.files.has(transformDir)).toBe(true);
+
+      // A wrong cleanupToken never deletes the directory or clears the pending marker.
+      expect(
         deleteWebhook({
           fs,
           constants,
-          name: "stuck-dir",
+          name: "busy-hook",
+          deleteTransformDir: true,
+          cleanupToken: "wrong-token",
+        }),
+      ).toBe(false);
+      expect(fs.files.has(transformDir)).toBe(true);
+
+      // Retrying removes the leftover transform directory cleanly.
+      const retry = deleteWebhook({
+        fs,
+        constants,
+        name: "busy-hook",
+        deleteTransformDir: true,
+      });
+      expect(retry).toEqual({
+        removed: true,
+        deletedTransformDir: true,
+        retriedTransformDirCleanup: true,
+      });
+      expect(fs.files.has(transformDir)).toBe(false);
+
+      // A third call now sees neither mapping nor pending cleanup.
+      expect(
+        deleteWebhook({
+          fs,
+          constants,
+          name: "busy-hook",
           deleteTransformDir: true,
         }),
-      ).toThrow(
-        "Failed to delete transform directory: hooks/transforms/stuck-dir",
+      ).toBe(false);
+    });
+
+    it("never deletes a retained or recreated webhook transform directory on retry", () => {
+      // 1. Explicitly retaining the directory with deleteTransformDir: false
+      // must not allow a later deleteTransformDir: true call to wipe it.
+      const keepFs = createConfigFs();
+      createWebhook({ fs: keepFs, constants, name: "kept-hook" });
+      const keptDir = path.join(openclawDir, "hooks/transforms/kept-hook");
+      keepFs.files.set(keptDir, "");
+      expect(
+        deleteWebhook({ fs: keepFs, constants, name: "kept-hook", deleteTransformDir: false }),
+      ).toEqual({ removed: true, deletedTransformDir: false });
+      expect(
+        deleteWebhook({ fs: keepFs, constants, name: "kept-hook", deleteTransformDir: true }),
+      ).toBe(false);
+      expect(keepFs.files.has(keptDir)).toBe(true);
+
+      // 2. Recreating via createWebhook clears the pending marker so neither
+      // token retry nor a later delete-with-keep + retry touches the new dir.
+      const recreateFs = createConfigFs();
+      createWebhook({ fs: recreateFs, constants, name: "reborn-hook" });
+      const rebornDir = path.join(openclawDir, "hooks/transforms/reborn-hook");
+      const rebornFile = path.join(openclawDir, getTransformRelativePath("reborn-hook"));
+      recreateFs.files.set(rebornDir, "");
+      const baseRm = recreateFs.rmSync;
+      let busy = true;
+      recreateFs.rmSync = (targetPath, opts) => {
+        if (busy && targetPath === rebornDir) {
+          throw Object.assign(new Error("busy"), { code: "EBUSY" });
+        }
+        return baseRm(targetPath, opts);
+      };
+      const partial = deleteWebhook({
+        fs: recreateFs,
+        constants,
+        name: "reborn-hook",
+        deleteTransformDir: true,
+      });
+      expect(partial.transformDirCleanupFailed).toBe(true);
+      busy = false;
+
+      createWebhook({
+        fs: recreateFs,
+        constants,
+        name: "reborn-hook",
+        transformSource: "export default () => ({ message: 'new' });",
+        overwriteTransform: true,
+      });
+
+      // Stale cleanup retry with the old token or cleanupOnly is refused.
+      expect(
+        deleteWebhook({
+          fs: recreateFs,
+          constants,
+          name: "reborn-hook",
+          cleanupToken: partial.cleanupToken,
+        }),
+      ).toEqual({ removed: false, recreated: true, deletedTransformDir: false });
+      expect(
+        deleteWebhook({
+          fs: recreateFs,
+          constants,
+          name: "reborn-hook",
+          cleanupOnly: true,
+        }),
+      ).toEqual({ removed: false, recreated: true, deletedTransformDir: false });
+      expect(readStoredConfig(recreateFs).hooks.mappings).toHaveLength(1);
+      expect(recreateFs.files.get(rebornFile)).toContain("new");
+
+      // Even if the recreated mapping is later deleted with deleteTransformDir: false,
+      // retrying the earlier cleanup must NOT delete the retained directory.
+      expect(
+        deleteWebhook({
+          fs: recreateFs,
+          constants,
+          name: "reborn-hook",
+          deleteTransformDir: false,
+        }),
+      ).toEqual({ removed: true, deletedTransformDir: false });
+      expect(
+        deleteWebhook({
+          fs: recreateFs,
+          constants,
+          name: "reborn-hook",
+          deleteTransformDir: true,
+        }),
+      ).toBe(false);
+      expect(recreateFs.files.get(rebornFile)).toContain("new");
+    });
+
+    it("refuses stale cleanup on a real filesystem when the transform directory inode was replaced", () => {
+      const tmpDir = nodeFs.mkdtempSync(
+        path.join(os.tmpdir(), "alphaclaw-webhooks-inode-"),
       );
+      try {
+        const realConstants = { OPENCLAW_DIR: tmpDir };
+        nodeFs.writeFileSync(
+          path.join(tmpDir, "openclaw.json"),
+          JSON.stringify({ agents: { list: [{ id: "main", default: true }] } }),
+        );
+        createWebhook({ fs: nodeFs, constants: realConstants, name: "swap-hook" });
+        const transformDir = path.join(tmpDir, "hooks/transforms/swap-hook");
+        const failingFs = Object.create(nodeFs);
+        failingFs.rmSync = (targetPath, opts) => {
+          if (targetPath === transformDir) {
+            throw Object.assign(new Error("busy"), { code: "EBUSY" });
+          }
+          return nodeFs.rmSync(targetPath, opts);
+        };
+        const partial = deleteWebhook({
+          fs: failingFs,
+          constants: realConstants,
+          name: "swap-hook",
+          deleteTransformDir: true,
+        });
+        expect(partial.transformDirCleanupFailed).toBe(true);
+
+        // Allocate the replacement directory before removing the old one so
+        // ext4/tmpfs cannot immediately recycle the freed inode number.
+        const oldIno = nodeFs.lstatSync(transformDir).ino;
+        const replacementDir = path.join(tmpDir, "hooks/transforms/swap-hook-replacement");
+        nodeFs.mkdirSync(replacementDir, { recursive: true });
+        const freshMarker = path.join(transformDir, "fresh.mjs");
+        nodeFs.writeFileSync(
+          path.join(replacementDir, "fresh.mjs"),
+          "export default () => ({});\n",
+        );
+        nodeFs.rmSync(transformDir, { recursive: true, force: true });
+        nodeFs.renameSync(replacementDir, transformDir);
+        expect(nodeFs.lstatSync(transformDir).ino).not.toBe(oldIno);
+
+        const retry = deleteWebhook({
+          fs: nodeFs,
+          constants: realConstants,
+          name: "swap-hook",
+          deleteTransformDir: true,
+        });
+        expect(retry).toEqual({
+          removed: false,
+          recreated: true,
+          deletedTransformDir: false,
+        });
+        expect(nodeFs.existsSync(freshMarker)).toBe(true);
+      } finally {
+        nodeFs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    it("handles persistent EBUSY across retries, already-removed directories, and out-of-band config recreation", () => {
+      // 1. Persistent EBUSY keeps the pending marker & token retryable until EBUSY clears.
+      const persistentFs = createConfigFs();
+      createWebhook({ fs: persistentFs, constants, name: "persist-hook" });
+      const persistDir = path.join(openclawDir, "hooks/transforms/persist-hook");
+      persistentFs.files.set(persistDir, "");
+      const baseRm = persistentFs.rmSync;
+      let failuresRemaining = 2;
+      persistentFs.rmSync = (targetPath, opts) => {
+        if (targetPath === persistDir && failuresRemaining > 0) {
+          failuresRemaining -= 1;
+          throw Object.assign(new Error("still busy"), { code: "EBUSY" });
+        }
+        return baseRm(targetPath, opts);
+      };
+
+      const attempt1 = deleteWebhook({
+        fs: persistentFs,
+        constants,
+        name: "persist-hook",
+        deleteTransformDir: true,
+      });
+      expect(attempt1.transformDirCleanupFailed).toBe(true);
+      const token = attempt1.cleanupToken;
+
+      const attempt2 = deleteWebhook({
+        fs: persistentFs,
+        constants,
+        name: "persist-hook",
+        cleanupToken: token,
+      });
+      expect(attempt2).toEqual(
+        expect.objectContaining({
+          removed: true,
+          deletedTransformDir: false,
+          retriedTransformDirCleanup: true,
+          transformDirCleanupFailed: true,
+          transformDirCleanupError: "EBUSY: still busy",
+          cleanupToken: token,
+        }),
+      );
+
+      const attempt3 = deleteWebhook({
+        fs: persistentFs,
+        constants,
+        name: "persist-hook",
+        cleanupToken: token,
+      });
+      expect(attempt3).toEqual({
+        removed: true,
+        deletedTransformDir: true,
+        retriedTransformDirCleanup: true,
+      });
+      expect(persistentFs.files.has(persistDir)).toBe(false);
+
+      // 2. If the operator already deleted the directory manually before retrying,
+      // retry settles cleanly and clears the pending marker so later calls return false.
+      const manualFs = createConfigFs();
+      createWebhook({ fs: manualFs, constants, name: "manual-rm-hook" });
+      const manualDir = path.join(openclawDir, "hooks/transforms/manual-rm-hook");
+      manualFs.files.set(manualDir, "");
+      const manualBaseRm = manualFs.rmSync;
+      let manualBusy = true;
+      manualFs.rmSync = (targetPath, opts) => {
+        if (manualBusy && targetPath === manualDir) {
+          throw Object.assign(new Error("busy"), { code: "EBUSY" });
+        }
+        return manualBaseRm(targetPath, opts);
+      };
+      const manualFirst = deleteWebhook({
+        fs: manualFs,
+        constants,
+        name: "manual-rm-hook",
+        deleteTransformDir: true,
+      });
+      expect(manualFirst.transformDirCleanupFailed).toBe(true);
+      manualBusy = false;
+      manualBaseRm(manualDir);
+
+      expect(
+        deleteWebhook({
+          fs: manualFs,
+          constants,
+          name: "manual-rm-hook",
+          cleanupToken: manualFirst.cleanupToken,
+        }),
+      ).toEqual({
+        removed: true,
+        deletedTransformDir: false,
+        retriedTransformDirCleanup: true,
+      });
+      expect(
+        deleteWebhook({
+          fs: manualFs,
+          constants,
+          name: "manual-rm-hook",
+          deleteTransformDir: true,
+        }),
+      ).toBe(false);
+
+      // 3. Out-of-band recreation directly in openclaw.json (bypassing createWebhook)
+      // still blocks stale cleanupToken / cleanupOnly retries.
+      const outOfBandFs = createConfigFs();
+      createWebhook({ fs: outOfBandFs, constants, name: "hand-edit-hook" });
+      const handDir = path.join(openclawDir, "hooks/transforms/hand-edit-hook");
+      outOfBandFs.files.set(handDir, "");
+      const handBaseRm = outOfBandFs.rmSync;
+      let handBusy = true;
+      outOfBandFs.rmSync = (targetPath, opts) => {
+        if (handBusy && targetPath === handDir) {
+          throw Object.assign(new Error("busy"), { code: "EBUSY" });
+        }
+        return handBaseRm(targetPath, opts);
+      };
+      const handPartial = deleteWebhook({
+        fs: outOfBandFs,
+        constants,
+        name: "hand-edit-hook",
+        deleteTransformDir: true,
+      });
+      expect(handPartial.transformDirCleanupFailed).toBe(true);
+      handBusy = false;
+
+      // Directly write the mapping back into openclaw.json without calling createWebhook.
+      const cfg = readStoredConfig(outOfBandFs);
+      cfg.hooks.mappings.push({
+        id: "hand-edit-hook",
+        match: { path: "hand-edit-hook" },
+        action: "agent",
+      });
+      outOfBandFs.files.set(configPath, JSON.stringify(cfg));
+
+      expect(
+        deleteWebhook({
+          fs: outOfBandFs,
+          constants,
+          name: "hand-edit-hook",
+          cleanupToken: handPartial.cleanupToken,
+        }),
+      ).toEqual({
+        removed: false,
+        recreated: true,
+        deletedTransformDir: false,
+      });
+      expect(readStoredConfig(outOfBandFs).hooks.mappings).toHaveLength(1);
+      expect(outOfBandFs.files.has(handDir)).toBe(true);
     });
   });
 

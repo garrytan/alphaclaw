@@ -5,6 +5,14 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.402] - 2026-12-13
+
+Deleting a webhook whose transform directory is temporarily locked no longer aborts request-log cleanup, git sync, or the restart banner, and retrying cleanup removes the leftover directory without risking a recreated webhook. Webhook write endpoints also return `503 config_unreadable` when `openclaw.json` cannot be parsed.
+
+### Fixed
+- **Retryable partial webhook deletion:** When deleting a webhook with transform-directory removal enabled commits the mapping removal in `openclaw.json` and `fs.rmSync` subsequently fails (for example `EBUSY`), `deleteWebhook` and `DELETE /api/webhooks/:name` now catch the directory error, finish OAuth callback, ingress, and request-row cleanup, run git sync, mark restart required, and return an honest `200` with `removed: true`, `transformDirCleanupFailed: true`, `cleanupWarning`, and a scoped `cleanupToken`. Retrying deletes the leftover directory safely while refusing stale cleanups if the webhook or directory inode was recreated, and the Setup UI warns honestly and returns to the webhook list instead of staying stuck on a dead detail view.
+- **Fail-closed `503 config_unreadable` on corrupt `openclaw.json`:** `POST /api/webhooks`, `PUT /api/webhooks/:name/destination`, and `DELETE /api/webhooks/:name` now delegate `OPENCLAW_CONFIG_UNREADABLE` refusals through `sendIfConfigUnreadable` so unreadable `openclaw.json` files return `503` with machine code `config_unreadable` and leave disk bytes untouched.
+
 ## [0.10.396] - 2026-12-13
 
 Gateway restarts requested via API, agent-admin CLI, relay owner threads, or automated channel mutations now default to queueing until OpenClaw finishes active work and chat has been quiet, coalesce duplicate requests, honor a spawn-verified unchanged-config cooldown, and record honest 4-part caller/executor attribution.
