@@ -682,61 +682,66 @@ describe("server/startup", () => {
   });
 
   it("keeps async startGateway inside the cleanup barrier and fences ownership loss without marking boot ready", async () => {
-    vi.spyOn(console, "warn").mockImplementation(() => {});
-    const lock = createGatewayLifecycleLock({ logger: { warn: vi.fn() } });
-    let resolveLaunch;
-    let launchEntered;
-    const entered = new Promise((resolve) => {
-      launchEntered = resolve;
-    });
-    let observedShouldAbort = null;
-    let observedSignal = null;
-    let successorHold = null;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const lock = createGatewayLifecycleLock({ logger: { warn: vi.fn() } });
+      let resolveLaunch;
+      let launchEntered;
+      const entered = new Promise((resolve) => {
+        launchEntered = resolve;
+      });
+      let observedShouldAbort = null;
+      let observedSignal = null;
+      let successorHold = null;
 
-    const deps = createBootDeps({
-      acquireLifecycleLock: (kind, options) => lock.acquire(kind, { ...options, leaseMs: 40 }),
-      startGateway: vi.fn(async ({ shouldAbort, signal }) => {
-        observedShouldAbort = shouldAbort;
-        observedSignal = signal;
-        launchEntered();
-        await new Promise((resolve) => {
-          resolveLaunch = resolve;
-        });
-        return shouldAbort() ? null : { pid: 9999 };
-      }),
-    });
+      const deps = createBootDeps({
+        acquireLifecycleLock: (kind, options) => lock.acquire(kind, { ...options, leaseMs: 40 }),
+        startGateway: vi.fn(async ({ shouldAbort, signal }) => {
+          observedShouldAbort = shouldAbort;
+          observedSignal = signal;
+          launchEntered();
+          await new Promise((resolve) => {
+            resolveLaunch = resolve;
+          });
+          return shouldAbort() ? null : { pid: 9999 };
+        }),
+      });
 
-    const boot = runOnboardedBootSequence(deps);
-    await entered;
+      const boot = runOnboardedBootSequence(deps);
+      await entered;
 
-    expect(typeof observedShouldAbort).toBe("function");
-    expect(observedShouldAbort()).toBe(false);
-    expect(observedSignal.aborted).toBe(false);
+      expect(typeof observedShouldAbort).toBe("function");
+      expect(observedShouldAbort()).toBe(false);
+      expect(observedSignal.aborted).toBe(false);
 
-    const successor = lock.acquire("restart").then((release) => {
-      successorHold = release;
-      return release;
-    });
+      const successor = lock.acquire("restart").then((release) => {
+        successorHold = release;
+        return release;
+      });
 
-    await vi.waitFor(() => {
+      await vi.advanceTimersByTimeAsync(50);
+
       expect(observedSignal.aborted).toBe(true);
       expect(observedShouldAbort()).toBe(true);
-    });
-    // Cleanup barrier holds the lifecycle lock in cleanup until the tracked
-    // boot launch drains — successor cannot enter while launch is still active.
-    expect(lock.getActiveOperation()).toMatchObject({ kind: "boot", phase: "cleanup" });
-    expect(successorHold).toBeNull();
+      // Cleanup barrier holds the lifecycle lock in cleanup until the tracked
+      // boot launch drains — successor cannot enter while launch is still active.
+      expect(lock.getActiveOperation()).toMatchObject({ kind: "boot", phase: "cleanup" });
+      expect(successorHold).toBeNull();
 
-    resolveLaunch();
-    await boot;
-    const heldBySuccessor = await successor;
-    try {
-      expect(lock.getActiveOperation()).toMatchObject({ kind: "restart" });
-      expect(deps.watchdog.start).toHaveBeenCalledWith({ child: null });
-      expect(getBootPhase().phase).toBe("failed");
-      expect(getBootPhase().phase).not.toBe("ready");
+      resolveLaunch();
+      await boot;
+      const heldBySuccessor = await successor;
+      try {
+        expect(lock.getActiveOperation()).toMatchObject({ kind: "restart" });
+        expect(deps.watchdog.start).toHaveBeenCalledWith({ child: null });
+        expect(getBootPhase().phase).toBe("failed");
+        expect(getBootPhase().phase).not.toBe("ready");
+      } finally {
+        await heldBySuccessor();
+      }
     } finally {
-      await heldBySuccessor();
+      vi.useRealTimers();
     }
   });
 
@@ -769,12 +774,14 @@ describe("server/startup", () => {
       const sweeps = [];
       const spawns = [];
       let successorHold = null;
+      let successorPromise = null;
       const lock = createGatewayLifecycleLock({ logger: { warn: vi.fn() } });
       const shutdownController = new AbortController();
       const progress = { step: vi.fn(), abort: vi.fn() };
       let gateway;
       let probeCount = 0;
 
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
       try {
         snapshotSweep.sweepAbandonedSnapshotCopies = vi.fn(() => sweeps.push("snapshot"));
         sqliteTmp.sweepGatewaySqliteTmpDir = vi.fn(() => sweeps.push("sqlite_tmp"));
@@ -811,10 +818,18 @@ describe("server/startup", () => {
           const probeNumber = ++probeCount;
           queueMicrotask(async () => {
             if (mode === "expired_final_probe" && probeNumber === 2) {
-              successorHold = await lock.acquire("restart");
+              successorPromise = lock.acquire("restart").then((release) => {
+                successorHold = release;
+                return release;
+              });
+              await vi.advanceTimersByTimeAsync(100);
             }
             if (mode === "expired_initial_probe" && probeNumber === 1) {
-              successorHold = await lock.acquire("restart");
+              successorPromise = lock.acquire("restart").then((release) => {
+                successorHold = release;
+                return release;
+              });
+              await vi.advanceTimersByTimeAsync(100);
             }
             if (mode === "shutdown_final_probe" && probeNumber === 2) {
               shutdownController.abort("shutdown");
@@ -841,6 +856,7 @@ describe("server/startup", () => {
         });
 
         await runOnboardedBootSequence(deps);
+        if (successorPromise) await successorPromise;
 
         return {
           sweeps,
@@ -868,6 +884,7 @@ describe("server/startup", () => {
         logSpy.mockRestore();
         warnSpy.mockRestore();
         errorSpy.mockRestore();
+        vi.useRealTimers();
       }
     };
 
@@ -957,5 +974,29 @@ describe("server/startup", () => {
 
     expect(deps.startGateway).not.toHaveBeenCalled();
     expect(getBootPhase()).toEqual({ phase: "ready", error: null });
+  });
+
+  it("marks bootPhase failed immediately when pre-launch ownership is lost before release runs", async () => {
+    let valid = true;
+    let phaseDuringRelease = null;
+    const release = Object.assign(
+      vi.fn(async () => {
+        phaseDuringRelease = getBootPhase().phase;
+      }),
+      { isValid: () => valid },
+    );
+    const deps = createBootDeps({
+      acquireLifecycleLock: vi.fn(async () => release),
+      runBootMigration: vi.fn(async () => {
+        valid = false;
+        return { status: "ok", ran: true };
+      }),
+    });
+
+    await runOnboardedBootSequence(deps);
+
+    expect(deps.startGateway).not.toHaveBeenCalled();
+    expect(phaseDuringRelease).toBe("failed");
+    expect(getBootPhase().phase).toBe("failed");
   });
 });

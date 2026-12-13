@@ -164,4 +164,38 @@ describe("recovering the state locks of a gateway that died in another container
     await sleepUnlessAborted(signal)(5);
     expect(remove).toHaveBeenCalledWith("abort", expect.any(Function));
   });
+
+  it("skips CLI inspection and confirm when aborted during heartbeat sleep or inspection", async () => {
+    const foreignNs = "900001";
+    writeLock("gateway.state.lock", { host: "box-a", pidNsInode: foreignNs }, 10_000);
+    const controller = new AbortController();
+    const { runCli } = cli({ holders: [holderLine("box-a", foreignNs, 90)] });
+
+    const duringSleep = await run({
+      runCli,
+      signal: controller.signal,
+      sleep: async () => {
+        controller.abort("lease_expired");
+      },
+    });
+    expect(duringSleep).toEqual({ status: "skipped", reason: "aborted" });
+    expect(runCli).not.toHaveBeenCalled();
+
+    writeLock("gateway.state.lock", { host: "box-a", pidNsInode: foreignNs }, 90_000);
+    const inspectController = new AbortController();
+    const warn = vi.fn();
+    const inspectCalls = [];
+    const duringInspect = await run({
+      signal: inspectController.signal,
+      logger: { log: () => {}, warn },
+      runCli: vi.fn(async (args) => {
+        inspectCalls.push(args);
+        inspectController.abort("lease_expired");
+        return { ok: false, code: "ABORT_ERR", aborted: true, stdout: "", stderr: "" };
+      }),
+    });
+    expect(duringInspect).toEqual({ status: "skipped", reason: "aborted" });
+    expect(inspectCalls).toHaveLength(1);
+    expect(warn).not.toHaveBeenCalled();
+  });
 });

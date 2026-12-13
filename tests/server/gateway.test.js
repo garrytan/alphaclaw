@@ -3366,6 +3366,87 @@ describe("server/gateway restart behavior", () => {
       expect(childProcess.spawn).not.toHaveBeenCalled();
     });
 
+    it("startGateway around a running incumbent aborts notifyGatewayLaunch when ownership is lost during its port probe", async () => {
+      installFakeProc(kIncumbentTree);
+      childProcess.spawn = vi.fn(() => createChild());
+      fs.existsSync = vi.fn((targetPath) => targetPath === kOnboardingMarkerPath);
+      const controller = new AbortController();
+      let probeCount = 0;
+      net.createConnection = vi.fn(() => {
+        probeCount += 1;
+        const currentProbe = probeCount;
+        const sock = {
+          setTimeout: vi.fn(),
+          destroy: vi.fn(),
+          on(event, handler) {
+            if (currentProbe === 1 && event === "connect") {
+              setImmediate(handler);
+            }
+            if (currentProbe === 2 && event === "connect") {
+              // Abort during notifyGatewayLaunch's probe before connect fires:
+              // probe resolves false via probeSignal abort, and onAborted MUST still fire.
+              setImmediate(() => {
+                controller.abort("lease_expired");
+              });
+            }
+            return this;
+          },
+        };
+        return sock;
+      });
+      delete require.cache[modulePath];
+      const gateway = require(modulePath);
+      const launchHandler = vi.fn();
+      const onAborted = vi.fn();
+      gateway.setGatewayLaunchHandler(launchHandler);
+
+      await expect(
+        gateway.startGateway({
+          signal: controller.signal,
+          shouldAbort: () => controller.signal.aborted,
+          onAborted,
+        }),
+      ).resolves.toBeUndefined();
+
+      expect(probeCount).toBe(2);
+      expect(onAborted).toHaveBeenCalledWith("lease_expired");
+      expect(launchHandler).not.toHaveBeenCalled();
+      expect(childProcess.spawn).not.toHaveBeenCalled();
+      gateway.setGatewayLaunchHandler(null);
+    });
+
+    it("prepareOpenclawChannelPlugins aborts without retrying when shouldAbort flips true after an install-stage error", async () => {
+      let aborted = false;
+      const execFileMock = vi.fn((_file, _args, _opts, cb) => {
+        aborted = true;
+        const err = new Error("stage failed");
+        err.stderr = ".openclaw-install-stage-abc ENOENT";
+        cb(err, "", err.stderr);
+      });
+      childProcess.execFile = execFileMock;
+      fs.existsSync = vi.fn(
+        (targetPath) => targetPath === `${OPENCLAW_DIR}/openclaw.json`,
+      );
+      fs.readFileSync = vi.fn((targetPath, ...args) => {
+        if (targetPath === `${OPENCLAW_DIR}/openclaw.json`) {
+          return JSON.stringify({ channels: { telegram: { enabled: true } } });
+        }
+        return originalReadFileSync(targetPath, ...args);
+      });
+      fs.readdirSync = vi.fn(() => []);
+      fs.rmSync = vi.fn();
+      delete require.cache[modulePath];
+      const gateway = require(modulePath);
+
+      const outcome = await gateway.prepareOpenclawChannelPlugins({
+        shouldAbort: () => aborted,
+      });
+
+      expect(outcome).toEqual({ skipped: false, aborted: true });
+      expect(execFileMock).toHaveBeenCalledTimes(1);
+      expect(fs.rmSync).not.toHaveBeenCalled();
+    });
+
   });
 
   describe("prelaunch hook — ALPHACLAW_GATEWAY_PRELAUNCH_HOOK (WI-5.3, absorbs #4)", () => {
@@ -3448,6 +3529,29 @@ describe("server/gateway restart behavior", () => {
       expect(deps.execFile.mock.calls[0][2]).toEqual(
         expect.objectContaining({ timeout: 20, killSignal: "SIGKILL", detached: true }),
       );
+      expect(deps.closeSync).toHaveBeenCalledWith(42);
+    });
+
+    it("kills the hook process group immediately and returns false when the launch signal aborts", async () => {
+      const gateway = require(modulePath);
+      const killProcess = vi.fn();
+      const deps = hookDeps();
+      deps.execFile = vi.fn(() => ({ pid: 888 }));
+      const controller = new AbortController();
+
+      const pending = gateway.runGatewayPrelaunchHook({
+        ...deps,
+        timeoutMs: 60_000,
+        graceMs: 60_000,
+        killProcess,
+        signal: controller.signal,
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      controller.abort("lease_expired");
+
+      await expect(pending).resolves.toBe(false);
+      expect(killProcess).toHaveBeenCalledWith(-888, "SIGKILL");
+      expect(killProcess).toHaveBeenCalledWith(888, "SIGKILL");
       expect(deps.closeSync).toHaveBeenCalledWith(42);
     });
 

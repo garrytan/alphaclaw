@@ -1702,6 +1702,24 @@ describe("a launch after something edited the applied files (GST-3061)", () => {
     runReapply.mockResolvedValueOnce({ ok: false, detail: "timed out after 600 s" });
     await expect(override.reapplyOpenclawPackageForLaunch(args)).rejects.toMatchObject({ reason: "reapply_failed", detail: "timed out after 600 s" });
     expect(runReapply).toHaveBeenCalledTimes(2);
+
+    const preAborted = new AbortController();
+    preAborted.abort("lease_expired");
+    await expect(
+      override.reapplyOpenclawPackageForLaunch({ ...args, signal: preAborted.signal }),
+    ).rejects.toMatchObject({ reason: "aborted" });
+    expect(runReapply).toHaveBeenCalledTimes(2);
+
+    const midController = new AbortController();
+    runReapply.mockImplementationOnce(async ({ signal }) => {
+      expect(signal).toBe(midController.signal);
+      midController.abort("lease_expired");
+      return { ok: false, detail: "aborted", aborted: true };
+    });
+    await expect(
+      override.reapplyOpenclawPackageForLaunch({ ...args, signal: midController.signal }),
+    ).rejects.toMatchObject({ reason: "aborted" });
+    expect(runReapply).toHaveBeenCalledTimes(3);
   });
 
   it("a refused package check asks the server to re-arm the file watch; a passing one does not", () => {
