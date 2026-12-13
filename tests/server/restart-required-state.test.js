@@ -860,6 +860,101 @@ describe("server/restart-required-state (failed-restart recovery truth, bug #137
     expect((await store.getSnapshot()).restartRequired).toBe(true);
   });
 
+  it("markRecovered(restart_child) preserves post-spawn same-code CLI flags even at equal or later launchFloor", async () => {
+    const stateDir = makeStateDir();
+    const flagPath = path.join(stateDir, "alphaclaw-restart-required.json");
+    const flagStore = makeDiskFlagStore(flagPath);
+    const launchNotices = [];
+    let nowMs = 5000;
+    const store = createRestartRequiredState({
+      isGatewayRunning: async () => true,
+      flagStore,
+      stateDir,
+      now: () => nowMs,
+      onAppliedByLaunch: (payload) => launchNotices.push(payload),
+    });
+    store.markRequired("env_vars_changed");
+    const { operationId } = store.beginRestart();
+    store.updateOperationCoverage({ operationId });
+    // Post-spawn CLI flag written inside the startup window (even before listening time).
+    nowMs = 5000;
+    fs.writeFileSync(
+      flagPath,
+      JSON.stringify({ reason: "env_vars_changed", source: "cli", markedAt: 5000, seq: 2, writeId: "w2" }),
+    );
+    store.completeRestart({ operationId, ok: false, errorSummary: "ready timeout", code: "ready_timeout" });
+    // Even if launchedAt is reported later (e.g. listening time 6000), restart_child
+    // enforces the spawn revision snapshot so post-spawn edits survive and waiting
+    // intents see hasUncoveredReasons: true.
+    store.markRecovered({ operationId, by: "restart_child", launchedAt: 6000, at: 7000 });
+    expect(store.hasPendingReasons()).toBe(true);
+    expect(readRestartRequiredFlag({ flagPath })?.writeId).toBe("w2");
+    expect(launchNotices).toHaveLength(1);
+    expect(launchNotices[0].hasUncoveredReasons).toBe(true);
+    expect(launchNotices[0].codes).toEqual([]);
+  });
+
+  it("preserves a same-code CLI flag written after gateway down-then-up recovery and during the async probe", async () => {
+    // 1. Same-code CLI flag written after down -> up resets sawGatewayDownSincePending.
+    let running = false;
+    let flag = { reason: "telegram_actions_enabled", source: "cli", markedAt: 1000, seq: 1, writeId: "w1" };
+    const flagStore = {
+      read: () => flag,
+      write: () => flag,
+      clear: vi.fn(() => {
+        flag = null;
+        return true;
+      }),
+    };
+    const store = createRestartRequiredState({
+      isGatewayRunning: async () => running,
+      flagStore,
+      stateDir: makeStateDir(),
+      now: () => 5000,
+    });
+    await store.getSnapshot();
+    running = true;
+    flag = { reason: "telegram_actions_enabled", source: "cli", markedAt: 5000, seq: 2, writeId: "w2" };
+    const snap = await store.getSnapshot();
+    expect(snap.restartRequired).toBe(true);
+    expect(flag?.writeId).toBe("w2");
+    expect(flagStore.clear).not.toHaveBeenCalled();
+
+    // 2. Same-code CLI flag written while await isGatewayRunning() is in flight survives.
+    let resolveProbe;
+    let probeRunning = false;
+    let flag2 = { reason: "telegram_actions_enabled", source: "cli", markedAt: 1000, seq: 1, writeId: "a1" };
+    const flagStore2 = {
+      read: () => flag2,
+      write: () => flag2,
+      clear: vi.fn(() => {
+        flag2 = null;
+        return true;
+      }),
+    };
+    const store2 = createRestartRequiredState({
+      isGatewayRunning: () =>
+        probeRunning
+          ? new Promise((resolve) => {
+              resolveProbe = resolve;
+            })
+          : Promise.resolve(false),
+      flagStore: flagStore2,
+      stateDir: makeStateDir(),
+      now: () => 5000,
+    });
+    await store2.getSnapshot();
+    probeRunning = true;
+    const inflight = store2.getSnapshot();
+    await new Promise((r) => setImmediate(r));
+    flag2 = { reason: "telegram_actions_enabled", source: "cli", markedAt: 5000, seq: 2, writeId: "a2" };
+    resolveProbe(true);
+    const snap2 = await inflight;
+    expect(snap2.restartRequired).toBe(true);
+    expect(flag2?.writeId).toBe("a2");
+    expect(flagStore2.clear).not.toHaveBeenCalled();
+  });
+
   it("markRecovered(unknown) stamps the record but clears nothing; a mismatched or running operation is a no-op; the stamp survives a reload", async () => {
     const dir = makeStateDir();
     const storeA = makeStore({ stateDir: dir, now: () => 100_000 });
