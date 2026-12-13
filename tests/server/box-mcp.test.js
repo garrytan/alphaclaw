@@ -688,6 +688,35 @@ describe("MCP watch", () => {
       '[bundle-mcp] failed to start server "srv-lru" (http https://mcp.example.invalid/lru): distinct failure #0\n',
     );
     expect(lruEvents).toHaveLength(18);
+
+    // 4. Rapid closed/recycled -> start_failed flap loop stays strictly bounded by maxEventsPerWindow (+1 alert allowance).
+    const flapEvents = [];
+    const flapNotify = vi.fn(async () => ({ ok: true }));
+    let flapTime = Date.parse("2026-10-25T16:00:00Z");
+    const flapWatch = createMcpWatch({ notify: flapNotify, insertEvent: (e) => flapEvents.push(e), now: () => flapTime });
+    flapWatch.onGatewayLaunch({ generation: 1, launchedAt: flapTime });
+    flapWatch.onGatewayReady({ generation: 1, readyAt: flapTime });
+    for (let i = 0; i < 40; i += 1) {
+      flapTime += 5_000;
+      const recoveryLine = i % 2 === 0
+        ? '[bundle-mcp] server "srv-flap" closed; next request reconnects\n'
+        : '[bundle-mcp] recycling server "srv-flap" after repeated timeouts\n';
+      flapWatch.observeGatewayOutput(recoveryLine);
+      flapWatch.observeGatewayOutput(
+        '[bundle-mcp] failed to start server "srv-flap" (http https://mcp.example.invalid/flap): tools/list failed: transport closed\n',
+      );
+    }
+    await flush();
+    expect(flapEvents).toHaveLength(kDefaultMaxEventsPerWindow);
+    // After the 5m window rolls over, the next flap records and surfaces the dropped count.
+    flapTime += kDefaultEventCooldownMs;
+    flapWatch.observeGatewayOutput('[bundle-mcp] server "srv-flap" closed; next request reconnects\n');
+    flapWatch.observeGatewayOutput(
+      '[bundle-mcp] failed to start server "srv-flap" (http https://mcp.example.invalid/flap): tools/list failed: transport closed\n',
+    );
+    await flush();
+    expect(flapEvents).toHaveLength(kDefaultMaxEventsPerWindow + 1);
+    expect(flapEvents.at(-1).details.rateLimitedEvents).toBe(40 - kDefaultMaxEventsPerWindow);
   });
 
   it("never throws when the notifier or the ledger does", async () => {
