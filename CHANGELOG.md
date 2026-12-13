@@ -5,6 +5,14 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.405] - 2026-12-13
+
+AlphaClaw's managed bootstrap rules file (`hooks/bootstrap/AGENTS.md`) is now roughly 1,350–1,410 characters smaller across default and full-featured installs, leaving more room in the agent's always-on system prompt without dropping or weakening any safety, git, relay, cron, webhook, or admin rule.
+
+### Changed
+- **Compact managed bootstrap rules templates and injectors:** Tightened prose and removed wording duplication in `lib/setup/core-prompts/AGENTS.md`, `lib/setup/core-prompts/TOOLS.md`, and `lib/server/onboarding/workspace.js` (git rules, Telegram topic pointer, and Google Workspace note) while keeping every operational gate, security/relay approval boundary, `setsid` cron daemon rule, unlaunched-promise rule, persistent-storage rule, git fast-forward/writer/credential-helper rule, secret-drop rule, webhook transform convention, machine resource summary, and admin stanza intact.
+- **Tightened bootstrap size regression caps:** Lowered the enforced rules-file ceilings in `tests/server/bootstrap-protected-clauses.test.js` from 6,200 to 5,000 characters (default + machine profile) and from 7,300 to 6,000 characters (full git-writer + admin + Telegram + `gog-cli` variant), and added raw-template and default-variant size-budget assertions so future edits cannot silently bloat injected context.
+
 ## [0.10.396] - 2026-12-13
 
 Gateway restarts requested via API, agent-admin CLI, relay owner threads, or automated channel mutations now default to queueing until OpenClaw finishes active work and chat has been quiet, coalesce duplicate requests, honor a spawn-verified unchanged-config cooldown, and record honest 4-part caller/executor attribution.

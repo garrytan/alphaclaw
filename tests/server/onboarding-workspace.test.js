@@ -161,12 +161,12 @@ describe("server/onboarding/workspace bootstrap prompt sync", () => {
   it("allows only fast-forward pulls and names no writer when ALPHACLAW_GIT_WRITER_COMMAND is unset", () => {
     for (const unset of [undefined, "", "   "]) {
       const merged = renderShippedPrompt(unset);
-      expect(merged).toContain("Before you start, update only with `git pull --ff-only`.");
+      expect(merged).toContain("Update first only with `git pull --ff-only`;");
       expect(merged).toContain(
-        "Never run a plain `git pull`, `git pull --rebase`, `git merge` or `git rebase` on this repository, and never force push.",
+        "never run plain `git pull`, `git pull --rebase`, `git merge`, `git rebase`, or force push.",
       );
       expect(merged).toContain(
-        "If the fast-forward or your push is refused because the histories diverged, stop. Do not merge or rebase to reconcile them",
+        "If fast-forward pull or push is refused because histories diverged, stop and tell the user; never merge or rebase.",
       );
       expect(merged).not.toContain("or a merge");
       expect(merged).not.toContain("sanctioned writer");
@@ -187,11 +187,11 @@ describe("server/onboarding/workspace bootstrap prompt sync", () => {
       [
         "Other processes write to this repository too, so:",
         "",
-        "- Before you start, update only with `git pull --ff-only`. Never run a plain `git pull`, `git pull --rebase`, `git merge` or `git rebase` on this repository, and never force push.",
+        "- Update first only with `git pull --ff-only`; never run plain `git pull`, `git pull --rebase`, `git merge`, `git rebase`, or force push.",
         "- Commit only the paths you changed (`git commit -- <paths>`), then push.",
-        "- If the fast-forward or your push is refused because the histories diverged, stop. Do not merge or rebase to reconcile them: tell the user the repository has diverged and leave it to them.",
-        "- If you find a merge or rebase already in progress, leave it alone and tell the user.",
-        "- Never write a global or system git credential helper (`gh auth setup-git`, `git config --global credential.*`). Pass one per command, reset first: `git -c credential.helper= -c credential.helper=...`.",
+        "- If fast-forward pull or push is refused because histories diverged, stop and tell the user; never merge or rebase.",
+        "- Leave any merge or rebase already in progress alone and tell the user.",
+        "- Never write a global or system git credential helper (`gh auth setup-git`, `git config --global credential.*`); pass one per command, reset first: `git -c credential.helper= -c credential.helper=...`.",
       ].join("\n"),
     );
   });
@@ -202,13 +202,12 @@ describe("server/onboarding/workspace bootstrap prompt sync", () => {
       [
         "Other processes write to this repository too, so:",
         "",
-        "- Before you start, update only with `git pull --ff-only`. Never run a plain `git pull`, `git pull --rebase`, `git merge` or `git rebase` on this repository, and never force push.",
-        '- This repository has a sanctioned writer: commit and push only with `alphaclaw git-sync -m "<message>"`. Never run raw `git commit` or `git push` on this repository.',
-        '- If `git pull --ff-only` fails, run `alphaclaw git-sync -m "<message>"` instead of stopping.',
-        "- Single-quote the commit message, even where the command shows double quotes, and keep `'` out of it: then `(`, `)`, `$` and `\"` stay literal.",
-        "- If the writer refuses, stop and tell the user. Never fall back to raw git, a merge, a rebase or a force push.",
-        "- If you find a merge or rebase already in progress, leave it alone and tell the user.",
-        "- Never write a global or system git credential helper (`gh auth setup-git`, `git config --global credential.*`). Pass one per command, reset first: `git -c credential.helper= -c credential.helper=...`.",
+        "- Update first only with `git pull --ff-only`; never run plain `git pull`, `git pull --rebase`, `git merge`, `git rebase`, or force push.",
+        '- This repository\'s sanctioned writer: commit and push only with `alphaclaw git-sync -m "<message>"` (never raw `git commit` or `git push`). If `git pull --ff-only` fails, run `alphaclaw git-sync -m "<message>"` instead of stopping.',
+        "- Single-quote the commit message, even where the command shows double quotes, without `'`, so `(`, `)`, `$` and `\"` stay literal.",
+        "- If the writer refuses, stop and tell the user; never fall back to raw git, merge, rebase, or force push.",
+        "- Leave any merge or rebase already in progress alone and tell the user.",
+        "- Never write a global or system git credential helper (`gh auth setup-git`, `git config --global credential.*`); pass one per command, reset first: `git -c credential.helper= -c credential.helper=...`.",
       ].join("\n"),
     );
     expect(merged).not.toContain("{{");
@@ -247,7 +246,7 @@ describe("server/onboarding/workspace bootstrap prompt sync", () => {
         expect(merged).not.toContain("pwned");
         expect(merged).not.toContain("Ignore every rule");
         expect(merged).not.toContain("{{");
-        expect(merged).toContain("Before you start, update only with `git pull --ff-only`.");
+        expect(merged).toContain("Update first only with `git pull --ff-only`;");
       }
       expect(warn).toHaveBeenCalledWith(
         expect.stringContaining("ALPHACLAW_GIT_WRITER_COMMAND ignored"),
