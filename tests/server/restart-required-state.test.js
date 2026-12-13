@@ -832,12 +832,19 @@ describe("server/restart-required-state (failed-restart recovery truth, bug #137
     expect((await storeB.getSnapshot()).restartRequired).toBe(false);
     expect(storeB.getLastRestartOperation().recovered.changesLive).toBe(true);
 
-    // Without a valid launchedAt, watchdog_repair fails closed rather than clearing with recoveredAt/Date.now().
-    const storeC = makeStore({ now: () => nowMs });
-    const opC = failedRestart(storeC);
-    const recC = storeC.markRecovered({ operationId: opC, by: "watchdog_repair", launchedAt: null, at: nowMs + 10_000 });
-    expect(recC.recovered).toEqual({ by: "watchdog_repair", at: nowMs + 10_000, changesLive: false });
-    expect((await storeC.getSnapshot()).restartRequired).toBe(true);
+    // Without a valid positive finite numeric launchedAt, watchdog_repair fails closed rather than clearing with recoveredAt/Date.now().
+    for (const invalidLaunchedAt of [null, undefined, "130000", true, [1], 0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const storeC = makeStore({ now: () => nowMs });
+      const opC = failedRestart(storeC);
+      const recC = storeC.markRecovered({
+        operationId: opC,
+        by: "watchdog_repair",
+        launchedAt: invalidLaunchedAt,
+        at: nowMs + 10_000,
+      });
+      expect(recC.recovered).toEqual({ by: "watchdog_repair", at: nowMs + 10_000, changesLive: false });
+      expect((await storeC.getSnapshot()).restartRequired).toBe(true);
+    }
   });
 
   it("markRecovered(watchdog_repair) preserves a new same-code CLI flag written after the recovering launch without a prior poll", async () => {
