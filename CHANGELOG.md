@@ -13,6 +13,14 @@ Deleting a webhook whose transform directory is temporarily locked no longer abo
 - **Retryable partial webhook deletion:** When deleting a webhook with transform-directory removal enabled commits the mapping removal in `openclaw.json` and `fs.rmSync` subsequently fails (for example `EBUSY`), `deleteWebhook` and `DELETE /api/webhooks/:name` now catch the directory error, finish OAuth callback, ingress, and request-row cleanup, run git sync, mark restart required, and return an honest `200` with `removed: true`, `transformDirCleanupFailed: true`, `cleanupWarning`, and a scoped `cleanupToken`. Retrying deletes the leftover directory safely while refusing stale cleanups if the webhook or directory inode was recreated, and the Setup UI warns honestly and returns to the webhook list instead of staying stuck on a dead detail view.
 - **Fail-closed `503 config_unreadable` on corrupt `openclaw.json`:** `POST /api/webhooks`, `PUT /api/webhooks/:name/destination`, and `DELETE /api/webhooks/:name` now delegate `OPENCLAW_CONFIG_UNREADABLE` refusals through `sendIfConfigUnreadable` so unreadable `openclaw.json` files return `503` with machine code `config_unreadable` and leave disk bytes untouched.
 
+## [0.10.397] - 2026-12-13
+
+First-run setup now serializes overlapping onboarding and import-promotion requests so double-clicks or multiple open tabs cannot run setup twice or overwrite each other's model selection.
+
+### Fixed
+- **In-process onboarding admission lock:** `POST /api/onboard` and `POST /api/onboard/import/apply` now acquire a synchronous in-process admission lock before touching shared `onboardingProgress`, `.env`, workspace files, or OpenClaw commands, releasing it strictly in `finally`. Overlapping setup or import-apply submissions receive `409` (`onboarding_in_progress`: `"Setup is already in progress"`) without clobbering active progress or running `openclaw onboard`, model selection, initial `git-sync`, or gateway boot a second time; sequential requests after completion still return `"Already onboarded"`, and retries immediately after a failed attempt succeed cleanly.
+- **Initial git-push failure test coverage:** Updated the onboarding initial-push failure test to reject the real `execFileCmd` `alphaclaw git-sync` call instead of the unused `shellCmd` stub and assert that the error-handling branch runs while setup still completes.
+
 ## [0.10.396] - 2026-12-13
 
 Gateway restarts requested via API, agent-admin CLI, relay owner threads, or automated channel mutations now default to queueing until OpenClaw finishes active work and chat has been quiet, coalesce duplicate requests, honor a spawn-verified unchanged-config cooldown, and record honest 4-part caller/executor attribution.
