@@ -5,12 +5,19 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.408] - 2026-12-13
+## [0.10.409] - 2026-12-13
 
 Config edits saved while the watchdog is cold-booting a replacement gateway now keep their pending restart reminder instead of being cleared as already applied.
 
 ### Fixed
-- **Forward the gateway spawn timestamp on `watchdog_repair` recovery:** `lib/server/watchdog.js` now captures `payload.launchedAt` (the managed child's spawn time) in `onGatewayLaunch` and forwards it to `onRestartFailureRecovered` -> `restartRequiredState.markRecovered` instead of the later listening timestamp (`state.gatewayStartedAt`), falling back to the current managed launch's `startedAt` only when `payload.launchedAt` is absent or invalid and resetting launch timestamps across exit, expected-restart, stop, and adopted-takeover transitions.
+- **Forward the gateway spawn timestamp on `watchdog_repair` recovery:** `lib/server/watchdog.js` now captures `payload.launchedAt` (the managed child's spawn time) in `onGatewayLaunch` and forwards it to `onRestartFailureRecovered` -> `restartRequiredState.markRecovered` instead of the later listening timestamp (`state.gatewayStartedAt`), falling back to the current managed launch's `startedAt` only when `payload.launchedAt` is absent or invalid, resetting launch timestamps across exit, expected-restart, stop, and adopted-takeover transitions, and failing closed to `unknown` when a recovering child exited or was replaced by an adopted or detached process.
+
+## [0.10.408] - 2026-12-13
+
+A broken MCP server retrying in a loop can no longer flood the watchdog events database with identical failure rows, while first failures, error changes, alerts, and live `/api/box/mcp` status still update right away.
+
+### Fixed
+- **Rate-limit repeated `mcp_server_failed` watchdog DB inserts:** `lib/server/mcp-watch.js` now coalesces repeated identical failure signatures per MCP server within a bounded 5-minute cooldown window (`kDefaultEventCooldownMs`, normalizing dynamic ISO timestamps and UUIDs such as OpenClaw's `retry after <ISO>` backoff lines) and caps per-server inserts per window (`kDefaultMaxEventsPerWindow = 10`) inside a memory-bounded per-server map. First failures, distinct servers, changed error kinds/reasons, escalations from startup-grace or pending-retry suppression to an alert, and failures after cooldown expiry, server recovery (`closed`/`recycled`), verified gateway exit, or a new launch generation continue to record immediately (including `suppressedRepeats` / `rateLimitedEvents` counts when repeats were coalesced), while preserving `#551` alerting, generation/PID fencing, and live `/api/box/mcp` counters.
 
 ## [0.10.407] - 2026-12-13
 
