@@ -171,8 +171,14 @@ register BEFORE the RPC; `promote` preserves `stopping`) → `stopping` frame �
   lost the race to a real terminal is swallowed — finalized records are never
   mutated);
 - `chat.send` resolving AFTER its record finalized (stop/disconnect won) →
-  the bridge immediately aborts the late run and never announces it (no
-  orphan).
+  the bridge immediately aborts the late run with `chat.abort {sessionKey,
+  runId}` (scoped to the stopped run, so a newer send already running in the
+  session is untouched) and never announces it (no orphan);
+- stop while a send is still in pre-admission (awaiting the cold
+  `sessions.list` session-policy lookup) → the pending admission is cancelled
+  before `claimSend`/`chat.send` can run, any prior `not_submitted` automatic
+  retry authorization is revoked (manual resend still allowed), and
+  reconnecting retries join the in-flight admission instead of duplicating it.
 
 Documented semantics: with one active run per session, stop from any tab (or
 any team member, per the TODOS.md team-mode access model) stops the session's
