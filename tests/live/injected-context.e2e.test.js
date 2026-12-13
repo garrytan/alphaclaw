@@ -43,17 +43,16 @@ const kAnchors = {
   P1: "**NEVER** make risky system changes",
   P2: "**wait for the user's sign-off** before proceeding",
   P3: "- Never persist `plugins.load.paths` entries that point at temp directories.",
-  P4: "- Before you start, update only with `git pull --ff-only`.",
+  P4: "- Update first only with `git pull --ff-only`;",
   P5: "end your message with a **Changes committed** summary",
   P6: "Do not deflect actionable requests to the Setup UI.",
-  P7: "Changes to env vars are made through the **Environment** page (`" + kSetupUrl + "#environment`).",
-  P8: "- **Links:** Use markdown syntax `[text](URL)`",
-  P9: "- Never create transform files outside of hooks/transforms/",
+  P7: "Edit env vars via **Environment** (`" + kSetupUrl + "#environment`), never",
+  P8: "- **Links:** Use markdown `[text](URL)`",
+  P9: "(never create outside `hooks/transforms/`)",
   P10: "Only act for admins listed\nin that skill; changes are audited and admins are notified.",
 };
 const kPointer =
-  "Setup UI map (tab URLs and what each does): read `hooks/bootstrap/reference/setup-ui.md` when someone " +
-  "needs to find something in the UI.";
+  "Read `hooks/bootstrap/reference/setup-ui.md` for the Setup UI tab map.";
 const kTabTableRow = "| Schedules | `" + kSetupUrl + "#schedules`";
 
 const textOf = (content) =>

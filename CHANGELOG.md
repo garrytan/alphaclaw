@@ -5,13 +5,52 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.399] - 2026-12-13
+## [0.10.404] - 2026-12-13
 
 Startup now fences gateway launch against lifecycle lease expiry and server shutdown across every port probe, pre-launch sweep, and spawn boundary so a superseded or shutting-down boot never spawns a competing gateway or marks startup ready.
 
 ### Fixed
 - **Boot gateway launch ownership and shutdown fencing:** `runOnboardedBootSequence` now threads its ownership/abort predicate and cancellation signal through `startGateway` into `requestGatewayLaunch`, tracks the async boot launch inside its lifecycle cleanup barrier (`bootOperation.runWriter`), and refuses to mark `bootPhase` as `ready` or pass a stale child handle when ownership is lost or shutdown cancels boot.
 - **Post-probe shutdown and ownership rechecks before sweeps and spawn:** `requestGatewayLaunch` now cancels launch TCP probes on abort and rechecks both global shutdown (`isGatewayWaitsAborted()`) and caller ownership (`shouldAbort?.()`) immediately after the final `isGatewayRunning()` port probe before running pre-launch sweeps/config mutations and again immediately before detached `openclaw gateway run` spawn, while preserving normal TCP probing for bare `isGatewayRunning()` callers during shutdown stop ladders.
+
+## [0.10.403] - 2026-12-13
+
+AlphaClaw's managed bootstrap rules file (`hooks/bootstrap/AGENTS.md`) is now roughly 1,350–1,405 characters smaller across default and full-featured installs, leaving more room in the agent's always-on system prompt without dropping or weakening any safety, git, relay, cron, webhook, or admin rule.
+
+### Changed
+- **Compact managed bootstrap rules templates and injectors:** Tightened prose and removed wording duplication in `lib/setup/core-prompts/AGENTS.md`, `lib/setup/core-prompts/TOOLS.md`, and `lib/server/onboarding/workspace.js` (git rules, Telegram topic pointer, and Google Workspace note) while keeping every operational gate, security/relay approval boundary, `setsid` cron daemon rule, unlaunched-promise rule, persistent-storage rule, git fast-forward/writer/credential-helper rule, secret-drop rule, webhook transform convention, machine resource summary, and admin stanza intact.
+- **Tightened bootstrap size regression caps:** Lowered the enforced rules-file ceilings in `tests/server/bootstrap-protected-clauses.test.js` from 6,200 to 5,000 characters (default + machine profile) and from 7,300 to 6,000 characters (full git-writer + admin + Telegram + `gog-cli` variant), and added raw-template and default-variant size-budget assertions so future edits cannot silently bloat injected context.
+
+## [0.10.402] - 2026-12-13
+
+Deleting a webhook whose transform directory is temporarily locked no longer aborts request-log cleanup, git sync, or the restart banner, and retrying cleanup removes the leftover directory without risking a recreated webhook. Webhook write endpoints also return `503 config_unreadable` when `openclaw.json` cannot be parsed.
+
+### Fixed
+- **Retryable partial webhook deletion:** When deleting a webhook with transform-directory removal enabled commits the mapping removal in `openclaw.json` and `fs.rmSync` subsequently fails (for example `EBUSY`), `deleteWebhook` and `DELETE /api/webhooks/:name` now catch the directory error, finish OAuth callback, ingress, and request-row cleanup, run git sync, mark restart required, and return an honest `200` with `removed: true`, `transformDirCleanupFailed: true`, `cleanupWarning`, and a scoped `cleanupToken`. Retrying deletes the leftover directory safely while refusing stale cleanups if the webhook or directory inode was recreated, and the Setup UI warns honestly and returns to the webhook list instead of staying stuck on a dead detail view.
+- **Fail-closed `503 config_unreadable` on corrupt `openclaw.json`:** `POST /api/webhooks`, `PUT /api/webhooks/:name/destination`, and `DELETE /api/webhooks/:name` now delegate `OPENCLAW_CONFIG_UNREADABLE` refusals through `sendIfConfigUnreadable` so unreadable `openclaw.json` files return `503` with machine code `config_unreadable` and leave disk bytes untouched.
+
+## [0.10.401] - 2026-12-13
+
+Stopping an exited Claude Code rescue session and starting a replacement while death-screen capture is still running no longer lets the old worker's cleanup kill the replacement tmux session.
+
+### Fixed
+- **Serialize stale rescue worker reap against replacement tmux sessions (GST-6781):** Background tmux cleanup in `lib/server/claude-code-local/index.js` (`watchForUrl` exit/auth-gate/untrusted-workspace watchers and `checkSessionLiveness`) now captures the death screen outside the lifecycle lock, acquires the shared `runExclusive("reap")` start/stop lock before killing by shared session name, and re-verifies object-bound session identity, active/non-disposed state, and live tmux pane PID (`session === expectedSession && session.generation === gen` and matching `panePid`) immediately after the capture await and right before `tmux.killSession` (preserving any cross-process replacement session and its `state.json`). Normal redacted death-screen capture, agent-redacted status views, and stop/restart flows remain unchanged.
+
+## [0.10.400] - 2026-12-13
+
+Stopping a Chat message while AlphaClaw is still checking whether the session is writable now cancels the send before it reaches the gateway, and late cleanup of a stopped send no longer aborts a newer message already running in the same session.
+
+### Fixed
+- **Cancel pending Chat sends stopped during cold session-policy lookup:** `lib/server/chat/send-service.js` now tracks joinable pending admissions per session before awaiting `getSessionPolicy` (`sessions.list`). Reconnecting retries attach to an in-flight pending admission so the new socket keeps the live stream and Stop control; a session-wide Stop cancels pending admissions immediately, revokes any prior `not_submitted` retry authorization in `lib/server/db/chat-runs/index.js` so a disconnected sender cannot auto-dispatch on reconnect (while still allowing explicit manual resend), re-verifies live registry/SQLite claim state before settling each sender once without enabling automatic retry, prevents `store.claimSend` or `chat.send` from dispatching once `sessions.list` resolves, and still honors session-wide `chat.abort` for untracked gateway runs.
+- **Scope late orphan cleanup `chat.abort` to the stopped `runId`:** When a stopped send's `chat.send` RPC resolves after its run record has already finalized (such as after the unconfirmed stop timer expires and a queued follow-up message starts), orphan cleanup now passes `{ sessionKey, runId }` to `chat.abort` instead of issuing a session-wide abort that could interrupt the active successor run.
+
+## [0.10.399] - 2026-12-13
+
+Settings toggles no longer revert to stale cached values after a successful save or overlapping probe read, and Home now refreshes channel accounts reliably when a channel add finishes while an earlier fetch was still in flight.
+
+### Fixed
+- **Stale cache seed and overlapping read race in `useSavedSetting`:** Successful commits now invalidate the prior `api-cache` seed before `onSaved` runs (never caching partial PUT responses) and advance the save epoch on settlement while ignoring mutable-field and cache hydration from GETs started before or during an in-flight PUT, preserving non-mutable payload updates such as availability probes.
+- **Cold-key in-flight superseding and observer refresh in `markCacheStale`:** `markCacheStale` now bumps per-key generation and supersedes pre-mutation in-flight reads even on cold keys so stale channel-account responses cannot commit as fresh for 30s, and notifies active `useCachedFetch` observers (including Home's channel accounts view) to revalidate while preserving last-known rows on fetch failure.
 
 ## [0.10.398] - 2026-12-13
 

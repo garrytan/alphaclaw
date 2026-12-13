@@ -2304,6 +2304,30 @@ describe("frontend/api requests outside /api", () => {
     delete global.window;
   });
 
+  it("deleteWebhook defaults deleteTransformDir to true for cleanup retries and false otherwise", async () => {
+    const api = await loadApiModule();
+
+    global.fetch.mockResolvedValueOnce(mockJsonResponse(200, { ok: true }));
+    await api.deleteWebhook("sample");
+    expect(JSON.parse(global.fetch.mock.calls[0][1].body)).toEqual({
+      deleteTransformDir: false,
+    });
+
+    global.fetch.mockResolvedValueOnce(mockJsonResponse(200, { ok: true }));
+    await api.deleteWebhook("sample", { cleanupToken: "tok123" });
+    expect(JSON.parse(global.fetch.mock.calls[1][1].body)).toEqual({
+      deleteTransformDir: true,
+      cleanupToken: "tok123",
+    });
+
+    global.fetch.mockResolvedValueOnce(mockJsonResponse(200, { ok: true }));
+    await api.deleteWebhook("sample", { cleanupOnly: true });
+    expect(JSON.parse(global.fetch.mock.calls[2][1].body)).toEqual({
+      deleteTransformDir: true,
+      cleanupOnly: true,
+    });
+  });
+
   it("sendWebhookRequest sends with plain fetch and returns the hook's rejection message", async () => {
     const api = await loadApiModule();
     const options = { method: "POST", headers: { Authorization: "Bearer t" }, body: "{}" };
