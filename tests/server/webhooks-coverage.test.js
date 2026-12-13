@@ -656,6 +656,163 @@ describe("server/webhooks coverage", () => {
       }
     });
 
+    it("refuses stale cleanup on a real filesystem when the transform directory is replaced by a live or dangling symlink", () => {
+      const tmpDir = nodeFs.mkdtempSync(
+        path.join(os.tmpdir(), "alphaclaw-webhooks-symlink-"),
+      );
+      try {
+        const realConstants = { OPENCLAW_DIR: tmpDir };
+        nodeFs.writeFileSync(
+          path.join(tmpDir, "openclaw.json"),
+          JSON.stringify({ agents: { list: [{ id: "main", default: true }] } }),
+        );
+        const outsideDir = path.join(tmpDir, "outside-target");
+        nodeFs.mkdirSync(outsideDir, { recursive: true });
+        const outsideFile = path.join(outsideDir, "keep.txt");
+        nodeFs.writeFileSync(outsideFile, "important");
+
+        const makePartial = (hookName) => {
+          createWebhook({ fs: nodeFs, constants: realConstants, name: hookName });
+          const transformDir = path.join(tmpDir, "hooks/transforms", hookName);
+          const failingFs = Object.create(nodeFs);
+          failingFs.rmSync = (targetPath, opts) => {
+            if (targetPath === transformDir) {
+              throw Object.assign(new Error("busy"), { code: "EBUSY" });
+            }
+            return nodeFs.rmSync(targetPath, opts);
+          };
+          const partial = deleteWebhook({
+            fs: failingFs,
+            constants: realConstants,
+            name: hookName,
+            deleteTransformDir: true,
+          });
+          expect(partial.transformDirCleanupFailed).toBe(true);
+          return { transformDir, partial };
+        };
+
+        // 1. Live symlink replacement -> refused as recreated, target untouched.
+        const live = makePartial("live-link");
+        nodeFs.rmSync(live.transformDir, { recursive: true, force: true });
+        nodeFs.symlinkSync(outsideDir, live.transformDir);
+        expect(
+          deleteWebhook({
+            fs: nodeFs,
+            constants: realConstants,
+            name: "live-link",
+            cleanupToken: live.partial.cleanupToken,
+          }),
+        ).toEqual({
+          removed: false,
+          recreated: true,
+          deletedTransformDir: false,
+        });
+        expect(nodeFs.readFileSync(outsideFile, "utf8")).toBe("important");
+        expect(nodeFs.lstatSync(live.transformDir).isSymbolicLink()).toBe(true);
+
+        // 2. Dangling symlink replacement -> lstat detects symlink, never treated as missing.
+        const dangling = makePartial("dangling-link");
+        nodeFs.rmSync(dangling.transformDir, { recursive: true, force: true });
+        nodeFs.symlinkSync(path.join(tmpDir, "does-not-exist"), dangling.transformDir);
+        expect(
+          deleteWebhook({
+            fs: nodeFs,
+            constants: realConstants,
+            name: "dangling-link",
+            cleanupToken: dangling.partial.cleanupToken,
+          }),
+        ).toEqual({
+          removed: false,
+          recreated: true,
+          deletedTransformDir: false,
+        });
+        expect(nodeFs.lstatSync(dangling.transformDir).isSymbolicLink()).toBe(true);
+      } finally {
+        nodeFs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    it("preserves pending marker and never reports deleted on non-ENOENT lstatSync errors", () => {
+      const tmpDir = nodeFs.mkdtempSync(
+        path.join(os.tmpdir(), "alphaclaw-webhooks-eacces-"),
+      );
+      try {
+        const realConstants = { OPENCLAW_DIR: tmpDir };
+        nodeFs.writeFileSync(
+          path.join(tmpDir, "openclaw.json"),
+          JSON.stringify({ agents: { list: [{ id: "main", default: true }] } }),
+        );
+        createWebhook({ fs: nodeFs, constants: realConstants, name: "perm-hook" });
+        const transformDir = path.join(tmpDir, "hooks/transforms/perm-hook");
+
+        // Initial delete: both rmSync and post-error lstatSync fail with EACCES.
+        const denyFs = Object.create(nodeFs);
+        let denyLstat = false;
+        denyFs.lstatSync = (targetPath, opts) => {
+          if (denyLstat && targetPath === transformDir) {
+            throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+          }
+          return nodeFs.lstatSync(targetPath, opts);
+        };
+        denyFs.rmSync = (targetPath, opts) => {
+          if (targetPath === transformDir) {
+            denyLstat = true;
+            throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+          }
+          return nodeFs.rmSync(targetPath, opts);
+        };
+        const first = deleteWebhook({
+          fs: denyFs,
+          constants: realConstants,
+          name: "perm-hook",
+          deleteTransformDir: true,
+        });
+        expect(first).toEqual(
+          expect.objectContaining({
+            removed: true,
+            deletedTransformDir: false,
+            transformDirCleanupFailed: true,
+            transformDirCleanupError: "EACCES: permission denied",
+          }),
+        );
+        expect(first.cleanupToken).toBeTruthy();
+
+        // Retry while lstatSync still throws EACCES -> marker stays active, error surfaced.
+        const second = deleteWebhook({
+          fs: denyFs,
+          constants: realConstants,
+          name: "perm-hook",
+          cleanupToken: first.cleanupToken,
+        });
+        expect(second).toEqual(
+          expect.objectContaining({
+            removed: true,
+            deletedTransformDir: false,
+            retriedTransformDirCleanup: true,
+            transformDirCleanupFailed: true,
+            transformDirCleanupError: "EACCES: permission denied",
+            cleanupToken: first.cleanupToken,
+          }),
+        );
+
+        // Once EACCES clears, the preserved marker allows the retry to succeed.
+        const third = deleteWebhook({
+          fs: nodeFs,
+          constants: realConstants,
+          name: "perm-hook",
+          cleanupToken: first.cleanupToken,
+        });
+        expect(third).toEqual({
+          removed: true,
+          deletedTransformDir: true,
+          retriedTransformDirCleanup: true,
+        });
+        expect(nodeFs.existsSync(transformDir)).toBe(false);
+      } finally {
+        nodeFs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
     it("handles persistent EBUSY across retries, already-removed directories, and out-of-band config recreation", () => {
       // 1. Persistent EBUSY keeps the pending marker & token retryable until EBUSY clears.
       const persistentFs = createConfigFs();

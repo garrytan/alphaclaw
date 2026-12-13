@@ -360,7 +360,31 @@ describe("frontend/use-webhook-detail delete", () => {
 
     expect(onBackToList).toHaveBeenCalledTimes(1);
     expect(showToast).toHaveBeenCalledWith(
-      "Webhook removed, but could not delete hooks/transforms/hook-1 (EACCES). Retry cleanup or remove the directory manually.",
+      "Webhook removed, but could not delete hooks/transforms/hook-1 (EACCES). Remove the directory in Files or retry cleanup via the webhooks API.",
+      "warning",
+    );
+    expect(showToast).not.toHaveBeenCalledWith("Webhook removed", "success");
+  });
+
+  it("shows a warning toast when ingress cleanup fails after webhook removal", async () => {
+    detailSlot().data = makeWebhook();
+    deleteWebhook.mockResolvedValue({
+      ok: true,
+      removed: true,
+      restartRequired: true,
+      deletedTransformDir: true,
+      ingressCleanupFailed: true,
+      ingressCleanupError: "alphaclaw.json unreadable",
+    });
+
+    const onBackToList = vi.fn();
+    const hook = renderHook({ onBackToList });
+    await hook.actions.handleDeleteConfirmed();
+    await flushAsync();
+
+    expect(onBackToList).toHaveBeenCalledTimes(1);
+    expect(showToast).toHaveBeenCalledWith(
+      "Webhook removed, but could not clear its ingress settings (alphaclaw.json unreadable).",
       "warning",
     );
     expect(showToast).not.toHaveBeenCalledWith("Webhook removed", "success");
