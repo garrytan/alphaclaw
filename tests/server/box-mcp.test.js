@@ -68,6 +68,54 @@ describe("MCP watch", () => {
     });
   });
 
+  it("suppresses startup-window transient failures, alerts once when they persist, and alerts immediately on HTTP 403/401", async () => {
+    // Inside 120s startup grace: transient ECONNREFUSED is logged but does not notify.
+    now += 15_000;
+    watch.observeGatewayOutput('[bundle-mcp] failed to start server "connector-a" (http https://mcp.example.invalid/a): fetch failed: connect ECONNREFUSED 127.0.0.1:4100\n');
+    await flush();
+    expect(notify).not.toHaveBeenCalled();
+    expect(insertEvent).toHaveBeenCalledWith(expect.objectContaining({
+      eventType: "mcp_server_failed",
+      status: "start_failed",
+      details: expect.objectContaining({ server: "connector-a", suppressed: "startup_grace" }),
+    }));
+
+    // Immediate actionable 403 inside the same startup window alerts right away and keeps "(HTTP 403)" intact.
+    now += 5_000;
+    watch.observeGatewayOutput('[bundle-mcp] failed to start server "connector-auth" (http https://mcp.example.invalid/auth): Streamable HTTP error: Error POSTing to endpoint (HTTP 403): Forbidden\n');
+    watch.observeGatewayOutput('[bundle-mcp] failed to start server "connector-auth" (http https://mcp.example.invalid/auth): Streamable HTTP error: Error POSTing to endpoint (HTTP 403): Forbidden\n');
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][0]).toContain("HTTP 403");
+    expect(notify.mock.calls[0][0]).toContain("auth/permission error");
+
+    // Past 120s startup grace: connector-a still fails -> alerts once and dedupes repeats.
+    now += 130_000;
+    watch.observeGatewayOutput('[bundle-mcp] failed to start server "connector-a" (http https://mcp.example.invalid/a): fetch failed: connect ECONNREFUSED 127.0.0.1:4100\n');
+    watch.observeGatewayOutput('[bundle-mcp] failed to start server "connector-a" (http https://mcp.example.invalid/a): fetch failed: connect ECONNREFUSED 127.0.0.1:4100\n');
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(2);
+    expect(notify.mock.calls[1][0]).toContain('MCP server "connector-a" failed to start');
+  });
+
+  it("does not mark an MCP server alerted when notification delivery fails or is suppressed", async () => {
+    notify.mockResolvedValueOnce({ ok: false, reason: "transport_down" });
+    watch.observeGatewayOutput('[bundle-mcp] failed to start server "connector-auth" (http https://mcp.example.invalid/auth): HTTP 401 Unauthorized\n');
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(1);
+
+    // Because the first notify failed, the next occurrence can deliver once transport recovers.
+    notify.mockResolvedValueOnce({ ok: true });
+    watch.observeGatewayOutput('[bundle-mcp] failed to start server "connector-auth" (http https://mcp.example.invalid/auth): HTTP 401 Unauthorized\n');
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(2);
+
+    // Once delivered, repeats are deduped.
+    watch.observeGatewayOutput('[bundle-mcp] failed to start server "connector-auth" (http https://mcp.example.invalid/auth): HTTP 401 Unauthorized\n');
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(2);
+  });
+
   it("never throws when the notifier or the ledger does", async () => {
     const failing = createMcpWatch({ notify: async () => { throw new Error("down"); }, insertEvent: () => { throw new Error("db"); } });
     expect(() => failing.observeGatewayOutput('bundle-mcp: failed to start server "x" (y): z\n')).not.toThrow();
