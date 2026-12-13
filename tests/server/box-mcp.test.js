@@ -1,6 +1,11 @@
 const express = require("express");
 const request = require("supertest");
-const { createMcpWatch } = require("../../lib/server/mcp-watch");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { createMcpWatch, classifyMcpFailure } = require("../../lib/server/mcp-watch");
+const { createNotifyOutbox } = require("../../lib/server/notify-outbox");
+const { createUpgradeNotifier } = require("../../lib/server/upgrade-notifier");
 const { createMcpReader, kProbeCommand } = require("../../lib/server/box-status/mcp");
 const { registerBoxRoutes } = require("../../lib/server/routes/box");
 
@@ -66,6 +71,268 @@ describe("MCP watch", () => {
       name: "bbbroken",
       lastError: { kind: "start_failed", thisLaunch: true, message: expect.stringMatching(/^spawn \/nonexistent\/bb-mcp-server ENOENT; server unavailable/) },
     });
+  });
+
+  it("suppresses startup-window transient failures, alerts once when they persist, and alerts immediately on HTTP 403/401", async () => {
+    // Inside 120s startup grace: transient ECONNREFUSED is logged but does not notify.
+    now += 15_000;
+    watch.observeGatewayOutput('[bundle-mcp] failed to start server "connector-a" (http https://mcp.example.invalid/a): fetch failed: connect ECONNREFUSED 127.0.0.1:4100\n');
+    await flush();
+    expect(notify).not.toHaveBeenCalled();
+    expect(insertEvent).toHaveBeenCalledWith(expect.objectContaining({
+      eventType: "mcp_server_failed",
+      status: "start_failed",
+      details: expect.objectContaining({ server: "connector-a", suppressed: "startup_grace" }),
+    }));
+
+    // Immediate actionable 403 inside the same startup window alerts right away and keeps "(HTTP 403)" intact.
+    now += 5_000;
+    watch.observeGatewayOutput('[bundle-mcp] failed to start server "connector-auth" (http https://mcp.example.invalid/auth): Streamable HTTP error: Error POSTing to endpoint (HTTP 403): Forbidden\n');
+    watch.observeGatewayOutput('[bundle-mcp] failed to start server "connector-auth" (http https://mcp.example.invalid/auth): Streamable HTTP error: Error POSTing to endpoint (HTTP 403): Forbidden\n');
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][0]).toContain("HTTP 403");
+    expect(notify.mock.calls[0][0]).toContain("auth/permission error");
+
+    // Past 120s startup grace: connector-a still fails -> alerts once and dedupes repeats.
+    now += 130_000;
+    watch.observeGatewayOutput('[bundle-mcp] failed to start server "connector-a" (http https://mcp.example.invalid/a): fetch failed: connect ECONNREFUSED 127.0.0.1:4100\n');
+    watch.observeGatewayOutput('[bundle-mcp] failed to start server "connector-a" (http https://mcp.example.invalid/a): fetch failed: connect ECONNREFUSED 127.0.0.1:4100\n');
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(2);
+    expect(notify.mock.calls[1][0]).toContain('MCP server "connector-a" failed to start');
+  });
+
+  it("does not mark an MCP server alerted when notification delivery fails or is suppressed", async () => {
+    notify.mockResolvedValueOnce({ ok: false, reason: "transport_down" });
+    watch.observeGatewayOutput('[bundle-mcp] failed to start server "connector-auth" (http https://mcp.example.invalid/auth): HTTP 401 Unauthorized\n');
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(1);
+
+    // Because the first notify failed, the next occurrence can deliver once transport recovers.
+    notify.mockResolvedValueOnce({ ok: true });
+    watch.observeGatewayOutput('[bundle-mcp] failed to start server "connector-auth" (http https://mcp.example.invalid/auth): HTTP 401 Unauthorized\n');
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(2);
+
+    // Once delivered, repeats are deduped.
+    watch.observeGatewayOutput('[bundle-mcp] failed to start server "connector-auth" (http https://mcp.example.invalid/auth): HTTP 401 Unauthorized\n');
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(2);
+
+    // Passing bootId includes the boot discriminator in the outbox id so process restarts don't collide on genKey=1.
+    const bootNotify = vi.fn(async () => ({ ok: true }));
+    const bootWatch = createMcpWatch({ notify: bootNotify, insertEvent, now: () => now, bootId: "boot-abc" });
+    bootWatch.onGatewayLaunch({ generation: 1 });
+    bootWatch.onGatewayReady({ readyAt: new Date(now).toISOString() });
+    bootWatch.observeGatewayOutput('[bundle-mcp] failed to start server "connector-auth" (http https://mcp.example.invalid/auth): HTTP 403 Forbidden\n');
+    await flush();
+    expect(bootNotify).toHaveBeenCalledWith(expect.any(String), {
+      eventType: "mcp_server_failed",
+      id: "mcp-connector-auth-boot-abc-1",
+    });
+
+    // Prior-process transient before launchedAt does not leak into the new launch generation.
+    const relNotify = vi.fn(async () => ({ ok: true }));
+    const relWatch = createMcpWatch({ notify: relNotify, insertEvent, now: () => now });
+    relWatch.onGatewayLaunch({ generation: 1, launchedAt: now });
+    now += 300_000;
+    relWatch.observeGatewayOutput('[bundle-mcp] failed to start server "srv-leak" (http https://mcp.example.invalid/l): ECONNRESET\n');
+    now += 10_000;
+    relWatch.onGatewayLaunch({ generation: 2, launchedAt: now });
+    now += 300_000;
+    relWatch.observeGatewayOutput('[bundle-mcp] failed to start server "srv-leak" (http https://mcp.example.invalid/l): ECONNRESET\n');
+    await flush();
+    expect(relNotify).not.toHaveBeenCalled();
+
+    // Crash-relaunch: onGatewayExit arms startup grace and clears old-gen transients before replacement child listens.
+    relWatch.observeGatewayOutput('[bundle-mcp] failed to start server "srv-crash" (http https://mcp.example.invalid/c): ECONNRESET\n');
+    now += 600_000;
+    relWatch.onGatewayExit();
+    now += 4_000;
+    relWatch.observeGatewayOutput('[bundle-mcp] failed to start server "srv-crash" (http https://mcp.example.invalid/c): ECONNREFUSED\n');
+    relWatch.observeGatewayOutput('[bundle-mcp] failed to start server "srv-crash" (http https://mcp.example.invalid/c): ECONNREFUSED\n');
+    await flush();
+    expect(relNotify).not.toHaveBeenCalled();
+  });
+
+  it("keeps abandoned MCP outbox tombstones terminal per launch, survives 100+ outbox rollover without re-alerting, and bounds auth-profile regex", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "box-mcp-outbox-"));
+    try {
+      const nowRef = { now };
+      const outboxEvents = [];
+      let failDeterministically = true;
+      const fanout = vi.fn(async () => {
+        if (failDeterministically) {
+          return {
+            ok: false,
+            reason: "bot blocked",
+            failures: [{ channel: "telegram", target: "owner", reason: "blocked", errorCode: 403, deterministic: true }],
+          };
+        }
+        return { ok: true, sent: 1 };
+      });
+      const outbox = createNotifyOutbox({
+        openclawDir: dir,
+        nowFn: () => nowRef.now,
+        logger: { log() {}, warn() {}, error() {} },
+        insertEvent: (e) => outboxEvents.push(e),
+      });
+      const upgradeNotifier = createUpgradeNotifier({
+        notifier: { notify: fanout, sendToTarget: vi.fn() },
+        outbox,
+        operatorsStore: { read: () => ({ notifications: { preferredChannel: null, adminTargets: [] } }) },
+        logger: { log() {}, warn() {}, error() {} },
+        nowFn: () => nowRef.now,
+      });
+      const w = createMcpWatch({
+        notify: (msg, opts) => upgradeNotifier.notify(msg, opts),
+        onNotifierSettled: (fn) => upgradeNotifier.onSettled(fn),
+        insertEvent,
+        now: () => nowRef.now,
+        bootId: "boot-test",
+      });
+      w.onGatewayLaunch({ generation: 1 });
+
+      // Deterministic 403 abandonment must stay terminal per launch (no unbounded re-enqueue storm).
+      const blockedLine = '[bundle-mcp] failed to start server "srv-blocked" (http https://mcp.example.invalid/b): HTTP 403 Forbidden\n';
+      w.observeGatewayOutput(blockedLine);
+      await flush();
+      await upgradeNotifier.flush();
+      for (let i = 0; i < 4; i += 1) {
+        w.observeGatewayOutput(blockedLine);
+        await flush();
+        await upgradeNotifier.flush();
+      }
+      expect(fanout).toHaveBeenCalledTimes(1);
+      expect(outboxEvents.filter((e) => e.eventType === "notification_abandoned")).toHaveLength(1);
+
+      // Delivered alert must not duplicate even after >105 unrelated outbox notices evict it from the ring buffer.
+      failDeterministically = false;
+      fanout.mockClear();
+      const deliveredLine = '[bundle-mcp] failed to start server "srv-evict" (http https://mcp.example.invalid/e): HTTP 403 Forbidden\n';
+      w.observeGatewayOutput(deliveredLine);
+      await flush();
+      await upgradeNotifier.flush();
+      expect(fanout).toHaveBeenCalledTimes(1);
+
+      for (let i = 0; i < 110; i += 1) {
+        await upgradeNotifier.notify(`unrelated notice ${i}`, { eventType: "info", id: `unrelated-${i}` });
+      }
+      await upgradeNotifier.flush();
+      fanout.mockClear();
+
+      w.observeGatewayOutput(deliveredLine);
+      await flush();
+      await upgradeNotifier.flush();
+      expect(fanout).toHaveBeenCalledTimes(0);
+
+      // Bounded regex classification avoids quadratic backtracking on huge repeated tokens.
+      expect(classifyMcpFailure("start_failed", "auth profile ".repeat(5000) + "still failing")).toBe("transient");
+      expect(classifyMcpFailure("start_failed", 'MCP server "x" references auth profile "p1", but that profile was not found.')).toBe("auth");
+      w.stop();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("avoids false-matching ports/timestamps/durations as auth errors, alerts on sparse persistent failures (>10m apart), and resets after recovery", async () => {
+    // Ports (:403, :4030), pids (pid 401), line numbers (line 403,), ISO timestamps (:04:03), and durations (403ms) must stay transient inside grace.
+    now += 10_000;
+    watch.observeGatewayOutput(
+      '[bundle-mcp] failed to start server "connector-port" (http https://mcp.example.invalid/p): connect ECONNREFUSED 127.0.0.1:4030 (pid 401) line 403, port :403 at 2026-11-01T00:04:03Z after 403ms\n',
+    );
+    await flush();
+    expect(notify).not.toHaveBeenCalled();
+
+    // Bare colon start_failed lines (no "(target)" wrapper) keep nested "(HTTP 401)" intact and alert immediately.
+    watch.observeGatewayOutput(
+      '[bundle-mcp] failed to start server "connector-colon": Error POSTing to endpoint (HTTP 401): bad request\n',
+    );
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][0]).toContain("HTTP 401");
+    notify.mockClear();
+
+    // Real pinned OpenClaw auth shapes (rewritten 401, single-shot OAuth authorization required, SSE status code (401), auth profile error) alert immediately inside grace.
+    const realAuthLines = [
+      '[bundle-mcp] failed to start server "oc-401" (http https://mcp.example.invalid/1): authentication refused (401); check this MCP server\'s credentials or sign in again\n',
+      '[bundle-mcp] failed to start server "oc-oauth" (http https://mcp.example.invalid/2): MCP server "oc-oauth" requires OAuth authorization. Sign in to continue.\n',
+      '[bundle-mcp] failed to start server "oc-sse" (http https://mcp.example.invalid/3): SSE error: Non-200 status code (401)\n',
+      '[bundle-mcp] failed to start server "oc-profile" (http https://mcp.example.invalid/4): MCP server "oc-profile" references auth profile "p1", but that profile was not found.\n',
+      '[bundle-mcp] failed to start server "oc-long" (http https://mcp.example.invalid/5): ' + "x".repeat(340) + ' (HTTP 403): Forbidden\n',
+    ];
+    for (const l of realAuthLines) watch.observeGatewayOutput(l);
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(realAuthLines.length);
+    // Repeat failures still record durable watchdog events while deduping DMs.
+    const beforeEvents = insertEvent.mock.calls.length;
+    watch.observeGatewayOutput(realAuthLines[0]);
+    watch.observeGatewayOutput(realAuthLines[0]);
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(realAuthLines.length);
+    expect(insertEvent.mock.calls.length).toBe(beforeEvents + 2);
+    notify.mockClear();
+
+    // A connector used by a 15-minute task failing past grace (>10m after first failure) must still alert once.
+    now += 15 * 60_000;
+    watch.observeGatewayOutput(
+      '[bundle-mcp] failed to start server "connector-cron" (http https://mcp.example.invalid/cron): fetch failed: connect ECONNREFUSED 127.0.0.1:4100\n',
+    );
+    await flush();
+    expect(notify).not.toHaveBeenCalled();
+
+    now += 15 * 60_000;
+    watch.observeGatewayOutput(
+      '[bundle-mcp] failed to start server "connector-cron" (http https://mcp.example.invalid/cron): fetch failed: connect ECONNREFUSED 127.0.0.1:4100\n',
+    );
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][0]).toContain('MCP server "connector-cron" failed to start');
+
+    // A closed/recycled event proves the server ran, clearing unresolved transient state so a later single blip stays quiet.
+    now += 60_000;
+    watch.observeGatewayOutput(
+      '[bundle-mcp] failed to start server "connector-recovered" (http https://mcp.example.invalid/r): ECONNRESET\n',
+    );
+    now += 60_000;
+    watch.observeGatewayOutput('[bundle-mcp] server "connector-recovered" closed; next request reconnects\n');
+    now += 60_000;
+    watch.observeGatewayOutput(
+      '[bundle-mcp] failed to start server "connector-recovered" (http https://mcp.example.invalid/r): ECONNRESET\n',
+    );
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores stale-generation gateway exits and launches so a draining predecessor never opens a bogus grace window", async () => {
+    const notify = vi.fn(async () => ({ ok: true }));
+    let now = 5_000_000;
+    const watch = createMcpWatch({ notify, now: () => now, startupGraceMs: 120_000 });
+    watch.onGatewayLaunch({ generation: 2, rootPid: 200, launchedAt: now });
+    watch.onGatewayReady({ generation: 2, readyAt: now + 1_000 });
+
+    // Move past startup grace on gen 2 and record a first transient failure.
+    now += 200_000;
+    watch.observeGatewayOutput(
+      '[bundle-mcp] failed to start server "srv-live" (http https://mcp.example.invalid/live): connect ECONNREFUSED\n',
+    );
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(0);
+
+    // Delayed drain exit from older gen 1 (and stale gen 1 launch) must be ignored.
+    now += 1_000;
+    watch.onGatewayExit({ generation: 1, pid: 100 });
+    watch.onGatewayLaunch({ generation: 1, rootPid: 100 });
+
+    // Second failure on live gen 2 still alerts immediately (neither suppressed by bogus grace nor wiped).
+    now += 5_000;
+    watch.observeGatewayOutput(
+      '[bundle-mcp] failed to start server "srv-live" (http https://mcp.example.invalid/live): connect ECONNREFUSED\n',
+    );
+    await flush();
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][0]).toContain('MCP server "srv-live" failed to start');
   });
 
   it("never throws when the notifier or the ledger does", async () => {
