@@ -1331,6 +1331,63 @@ describe("server/doctor-fix-runner lock recovery cancellation (GST-6815)", () =>
       });
       expect(Date.now() - started).toBeLessThan(2_000);
       expect(freshLockCli).not.toHaveBeenCalled();
+
+      // Case 3: deadline-clamped runLockCli times out while nowFn() is still < deadlineAt.
+      // When deadlineAt belongs to operation, assertActive cancels operation so callers
+      // checking operation.signal.aborted / operation.isCurrent() immediately see the timeout;
+      // when a tighter caller deadlineAt expires, the broader operation stays uncancelled.
+      writeStaleForeignLock(openclawDir, 120_000);
+      const opOwned = createRepairOperation({ now: () => baseNow });
+      opOwned.start(5_000);
+      const callsOwned = [];
+      const runOwned = createDoctorFixRunner({
+        openclawDir,
+        doctorGuard: passthroughGuard(),
+        runStream: { runStreamed: vi.fn() },
+        gatewayEnv: () => kGatewayEnv,
+        notifier: { notify: vi.fn() },
+        nowFn: () => baseNow + 4_999,
+        runLockCli: () => async (args) => {
+          callsOwned.push(args);
+          return { ok: false, code: "SIGTERM", timedOut: true, stdout: "", stderr: "" };
+        },
+        logger: kSilentLogger,
+      });
+      await expect(runOwned({ operation: opOwned, source: "boot" })).rejects.toMatchObject({
+        name: "AbortError",
+        code: "operation_timed_out",
+      });
+      expect(callsOwned).toEqual([["gateway", "recover-lock", "--json"]]);
+      expect(opOwned.signal.aborted).toBe(true);
+      expect(opOwned.isCurrent()).toBe(false);
+
+      const opBroader = createRepairOperation({ now: () => baseNow });
+      opBroader.start(30_000);
+      const runTighter = createDoctorFixRunner({
+        openclawDir,
+        doctorGuard: passthroughGuard(),
+        runStream: { runStreamed: vi.fn() },
+        gatewayEnv: () => kGatewayEnv,
+        notifier: { notify: vi.fn() },
+        nowFn: () => baseNow + 4_999,
+        runLockCli: () => async () => ({
+          ok: false,
+          code: "SIGTERM",
+          timedOut: true,
+          stdout: "",
+          stderr: "",
+        }),
+        logger: kSilentLogger,
+      });
+      await expect(
+        runTighter({ operation: opBroader, deadlineAt: baseNow + 5_000, source: "boot" }),
+      ).rejects.toMatchObject({
+        name: "AbortError",
+        code: "operation_timed_out",
+      });
+      expect(opBroader.signal.aborted).toBe(false);
+      expect(opBroader.isCurrent()).toBe(true);
+      opBroader.cancel("test_cleanup");
     } finally {
       fs.rmSync(openclawDir, { recursive: true, force: true });
     }
