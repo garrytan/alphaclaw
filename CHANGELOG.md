@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.401] - 2026-12-13
+
+Stopping an exited Claude Code rescue session and starting a replacement while death-screen capture is still running no longer lets the old worker's cleanup kill the replacement tmux session.
+
+### Fixed
+- **Serialize stale rescue worker reap against replacement tmux sessions (GST-6781):** Background tmux cleanup in `lib/server/claude-code-local/index.js` (`watchForUrl` exit/auth-gate/untrusted-workspace watchers and `checkSessionLiveness`) now captures the death screen outside the lifecycle lock, acquires the shared `runExclusive("reap")` start/stop lock before killing by shared session name, and re-verifies object-bound session identity, active/non-disposed state, and live tmux pane PID (`session === expectedSession && session.generation === gen` and matching `panePid`) immediately after the capture await and right before `tmux.killSession` (preserving any cross-process replacement session and its `state.json`). Normal redacted death-screen capture, agent-redacted status views, and stop/restart flows remain unchanged.
+
 ## [0.10.400] - 2026-12-13
 
 Stopping a Chat message while AlphaClaw is still checking whether the session is writable now cancels the send before it reaches the gateway, and late cleanup of a stopped send no longer aborts a newer message already running in the same session.
