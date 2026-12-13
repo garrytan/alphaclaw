@@ -15,6 +15,14 @@ Gateway restarts requested via API, agent-admin CLI, relay owner threads, or aut
 - **Honest 4-part attribution & automated channel deferral:** Persisted restart records, `GET /api/box/restart`, and logs now distinguish `requestedBy` (`principal`, `reportedClient`, `source`), `executedBy`, and `trigger` without trusting spoofable browser headers. Agent callers and automated channel mutations defer to `when: "idle"`, while human admins retain explicit `when: "now"` / `force: true` overrides with confirmation in the Setup UI.
 - **Setup UI, Relay & CLI updates:** Updated the Setup UI restart banner, Gateway card, Box status card, and toast reading-time duration floor with `X-AlphaClaw-Restart-Protocol: 2` stale-tab protection; updated relay-guard, `alphaclaw admin` (`--idempotency-key`, `--confirm-id`, strict JSON schema validation on restart endpoints), and `alphaclaw-admin` skills.
 
+## [0.10.395] - 2026-12-12
+
+Quiet notification mode no longer pages operators for low-pressure memory growth trends, orphan green memory-recovery notices, or transient MCP connector startup blips, while keeping all critical alerts and actionable auth/permission errors intact.
+
+### Fixed
+- **Truthful memory-notice delivery accounting and quiet-mode filtering:** `flushMemoryNotices` and memory mitigation/brake notices now mark an episode notice as delivered only after the send succeeds (never before awaiting or after policy suppression/failure), and `closeMemoryNotice` sends a recovery follow-up only when an opening alert was actually delivered and verbose notifications are enabled. Low-pressure memory growth trends stay log-only in quiet mode (`notificationsVerbose: false`) and label trend-only notices `Trigger: memory_growth_trend` rather than `memory_leak`, while high-pressure (`>=75%` budget/container or `>=70%` heap), critical, restart, brake, container-critical, crash-loop, outage, lost-work, and disk-full alerts continue paging immediately.
+- **Transient MCP failed-start startup grace and retry deduplication:** `lib/server/mcp-watch.js` now suppresses transient MCP server start failures inside a `±120s` window around gateway launch/readiness and on single transient blips while still logging every `mcp_server_failed` watchdog event. Persistent outages past grace or confirmed on retry alert once per launch, actionable auth/permission errors (`HTTP 401/403`, invalid credentials, permission denied) and static config/missing-binary errors alert immediately once per launch, and error parsing preserves `(HTTP 403)` status details inside nested parentheses.
+
 ## [0.10.394] - 2026-12-12
 
 Onboarding now fails closed instead of overwriting existing `.env` settings when an existing `.env` file cannot be read.
