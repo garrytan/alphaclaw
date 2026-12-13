@@ -37,35 +37,20 @@ const pickFreePort = () =>
   });
 
 describeLive("live: deferred idle-restart preflight & sessions.list RPC contract", () => {
-  let rootDir;
-  let openclawDir;
   let pinBin;
-  let child = null;
 
   beforeAll(() => {
-    rootDir = mkTemp("alphaclaw-live-deferred-");
-    openclawDir = path.join(rootDir, ".openclaw");
-    fs.mkdirSync(path.join(openclawDir, "state"), { recursive: true });
     const build = describeExecutingBuild({ installDir: path.resolve(__dirname, "../..") });
     expect(build?.version).toBe(require("../../package.json").dependencies.openclaw);
     pinBin = build.bin;
   });
 
-  afterAll(async () => {
-    if (child && !child.killed) {
-      try {
-        child.kill("SIGTERM");
-      } catch {}
-      await new Promise((r) => setTimeout(r, 500));
-      try {
-        if (!child.killed) child.kill("SIGKILL");
-      } catch {}
-    }
-  });
-
   it(
     "parses live sessions.list (archived:all, compact) and gateway.restart.preflight via readDeferredRestartProbe",
     async () => {
+      const rootDir = mkTemp("alphaclaw-live-deferred-");
+      const openclawDir = path.join(rootDir, ".openclaw");
+      fs.mkdirSync(path.join(openclawDir, "state"), { recursive: true });
       const port = await pickFreePort();
       const token = "live-deferred-test-token-12345";
       fs.writeFileSync(
@@ -95,7 +80,7 @@ describeLive("live: deferred idle-restart preflight & sessions.list RPC contract
         OPENCLAW_GATEWAY_TOKEN: token,
       });
 
-      child = spawn(process.execPath, [pinBin, "gateway", "run", "--port", String(port)], {
+      const child = spawn(process.execPath, [pinBin, "gateway", "run", "--port", String(port)], {
         env,
         stdio: "pipe",
       });
@@ -103,83 +88,105 @@ describeLive("live: deferred idle-restart preflight & sessions.list RPC contract
       child.stdout.on("data", (c) => (output += c.toString()));
       child.stderr.on("data", (c) => (output += c.toString()));
 
-      await waitFor(
-        async () => {
-          try {
-            const r = await fetch(`http://127.0.0.1:${port}/healthz`);
-            return r.ok;
-          } catch {
-            return false;
-          }
-        },
-        150_000,
-        `live gateway /healthz (tail: ${output.slice(-300)})`,
-      );
+      try {
+        await waitFor(
+          async () => {
+            try {
+              const r = await fetch(`http://127.0.0.1:${port}/readyz`);
+              return r.status === 200;
+            } catch {
+              return false;
+            }
+          },
+          180_000,
+          `live gateway /readyz 200 (tail: ${output.slice(-300)})`,
+        );
 
-      // Adapter matching AlphaClaw's clawCmd(cmdString, { timeoutMs }) shape
-      // (gateway-call.js shell-escapes args into a single command string).
-      const tokenizeShellSingleQuoted = (str) => {
-        const out = [];
-        let cur = "";
-        let inSingle = false;
-        for (let i = 0; i < str.length; i += 1) {
-          const ch = str[i];
-          if (inSingle) {
-            if (ch === "'" && str.slice(i, i + 4) === "'\\''") {
-              cur += "'";
-              i += 3;
+        // Adapter matching AlphaClaw's clawCmd(cmdString, { timeoutMs }) shape
+        // (gateway-call.js shell-escapes args into a single command string).
+        const tokenizeShellSingleQuoted = (str) => {
+          const out = [];
+          let cur = "";
+          let inSingle = false;
+          for (let i = 0; i < str.length; i += 1) {
+            const ch = str[i];
+            if (inSingle) {
+              if (ch === "'" && str.slice(i, i + 4) === "'\\''") {
+                cur += "'";
+                i += 3;
+              } else if (ch === "'") {
+                inSingle = false;
+              } else {
+                cur += ch;
+              }
             } else if (ch === "'") {
-              inSingle = false;
+              inSingle = true;
+            } else if (/\s/.test(ch)) {
+              if (cur) { out.push(cur); cur = ""; }
             } else {
               cur += ch;
             }
-          } else if (ch === "'") {
-            inSingle = true;
-          } else if (/\s/.test(ch)) {
-            if (cur) { out.push(cur); cur = ""; }
-          } else {
-            cur += ch;
           }
+          if (cur) out.push(cur);
+          return out;
+        };
+        const clawCmd = (cmdStr, { timeoutMs = 15_000 } = {}) =>
+          new Promise((resolve) => {
+            const argv = Array.isArray(cmdStr) ? cmdStr : tokenizeShellSingleQuoted(String(cmdStr));
+            execFile(
+              process.execPath,
+              [pinBin, ...argv],
+              { env, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 },
+              (error, stdout, stderr) => {
+                resolve({
+                  ok: !error,
+                  code: error?.code ?? 0,
+                  stdout: String(stdout || ""),
+                  stderr: String(stderr || ""),
+                });
+              },
+            );
+          });
+
+        // Gateway /readyz can turn 200 slightly before startup tasks settle on loaded CI runners;
+        // wait briefly for the freshly-booted idle gateway to settle quiet before asserting the contract.
+        let probe = null;
+        await waitFor(
+          async () => {
+            probe = await readDeferredRestartProbe(
+              {
+                clawCmd,
+                isGatewayRunning: async () => true,
+                isOnboarded: () => true,
+                getChatActivityCounts: () => ({ live: 0 }),
+              },
+              { quietMs: 600_000, timeoutMs: 30_000 },
+            );
+            return probe.available && probe.quiet;
+          },
+          45_000,
+          () => `idle live gateway deferred-restart probe (last: ${JSON.stringify(probe)})`,
+        );
+
+        expect(probe.available, JSON.stringify(probe)).toBe(true);
+        expect(probe.quiet, JSON.stringify(probe)).toBe(true);
+        expect(probe.blockedBy, JSON.stringify(probe)).toEqual([]);
+        expect(probe.preflightActiveWorkCount).toBe(0);
+        expect(probe.sessionActiveRunCount).toBe(0);
+        expect(probe.chatBridgeLiveCount).toBe(0);
+        expect(probe.preflightCounts).toEqual(expect.objectContaining({ totalActive: 0 }));
+        expect(probe.probeTransport).toBe("cli");
+      } finally {
+        if (!child.killed) {
+          try {
+            child.kill("SIGTERM");
+          } catch {}
+          await new Promise((r) => setTimeout(r, 500));
+          try {
+            if (!child.killed) child.kill("SIGKILL");
+          } catch {}
         }
-        if (cur) out.push(cur);
-        return out;
-      };
-      const clawCmd = (cmdStr, { timeoutMs = 15_000 } = {}) =>
-        new Promise((resolve) => {
-          const argv = Array.isArray(cmdStr) ? cmdStr : tokenizeShellSingleQuoted(String(cmdStr));
-          execFile(
-            process.execPath,
-            [pinBin, ...argv],
-            { env, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 },
-            (error, stdout, stderr) => {
-              resolve({
-                ok: !error,
-                code: error?.code ?? 0,
-                stdout: String(stdout || ""),
-                stderr: String(stderr || ""),
-              });
-            },
-          );
-        });
-
-      const probe = await readDeferredRestartProbe(
-        {
-          clawCmd,
-          isGatewayRunning: async () => true,
-          isOnboarded: () => true,
-          getChatActivityCounts: () => ({ live: 0 }),
-        },
-        { quietMs: 600_000, timeoutMs: 30_000 },
-      );
-
-      expect(probe.available).toBe(true);
-      expect(probe.quiet).toBe(true);
-      expect(probe.blockedBy).toEqual([]);
-      expect(probe.preflightActiveWorkCount).toBe(0);
-      expect(probe.sessionActiveRunCount).toBe(0);
-      expect(probe.chatBridgeLiveCount).toBe(0);
-      expect(probe.preflightCounts).toEqual(expect.objectContaining({ totalActive: 0 }));
-      expect(probe.probeTransport).toBe("cli");
+      }
     },
     kTestTimeoutMs,
   );
