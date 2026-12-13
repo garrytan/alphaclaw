@@ -6,6 +6,7 @@ const request = require("supertest");
 
 const { registerOnboardingRoutes } = require("../../lib/server/routes/onboarding");
 const { kSetupDir } = require("../../lib/server/constants");
+const { createAsyncMutex } = require("../../lib/server/utils/async-mutex");
 
 const createBaseDeps = ({ onboarded = false, hasCodexOauth = false } = {}) => {
   const kOnboardingMarkerPath = "/tmp/alphaclaw/onboarded.json";
@@ -2446,19 +2447,412 @@ describe("server/routes/onboarding additional coverage", () => {
   it("completes onboarding even when the initial git push fails", async () => {
     const deps = createBaseDeps();
     mockHappyPathFiles(deps);
-    deps.shellCmd.mockImplementation(async (cmd) => {
-      if (cmd.includes("alphaclaw git-sync")) {
+    let pushRejected = false;
+    deps.execFileCmd.mockImplementation(async (file, args) => {
+      if (file === "alphaclaw" && Array.isArray(args) && args[0] === "git-sync") {
+        pushRejected = true;
         throw new Error("push rejected");
       }
       return "";
     });
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const app = createApp(deps);
+      mockGithubVerifyAndCreate();
+
+      const res = await request(app).post("/api/onboard").send(makeValidBody());
+
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ ok: true });
+      expect(pushRejected).toBe(true);
+      expect(errorSpy).toHaveBeenCalledWith(
+        "[onboard] Git push error:",
+        "push rejected",
+      );
+      expect(deps.fs.writeFileSync).toHaveBeenCalledWith(
+        "/tmp/alphaclaw/onboarded.json",
+        expect.stringContaining('"reason": "onboarding_complete"'),
+      );
+      expect(deps.runOnboardedBootSequence).toHaveBeenCalledTimes(1);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("rejects overlapping POST /api/onboard with 409 and runs onboarding once for the first submission", async () => {
+    const deps = createBaseDeps();
+    mockHappyPathFiles(deps);
+    let markerWritten = false;
+    deps.fs.existsSync.mockImplementation(
+      (targetPath) => markerWritten && targetPath === deps.constants.kOnboardingMarkerPath,
+    );
+    deps.fs.writeFileSync.mockImplementation((targetPath) => {
+      if (targetPath === deps.constants.kOnboardingMarkerPath) {
+        markerWritten = true;
+      }
+    });
+
+    let onboardArrived;
+    const onboardStarted = new Promise((resolve) => {
+      onboardArrived = resolve;
+    });
+    let releaseOnboard;
+    const onboardGate = new Promise((resolve) => {
+      releaseOnboard = resolve;
+    });
+
+    const recordedSteps = [];
+    deps.execFileCmd.mockImplementation(async (file, args) => {
+      if (file === "openclaw" && args[0] === "onboard") {
+        recordedSteps.push("onboard");
+        if (recordedSteps.length === 1) {
+          onboardArrived();
+          await onboardGate;
+        }
+      } else if (file === "openclaw" && args[0] === "models" && args[1] === "set") {
+        recordedSteps.push(`models:${args[args.length - 1]}`);
+      } else if (file === "alphaclaw" && args[0] === "git-sync") {
+        recordedSteps.push("git-sync");
+      }
+      return "";
+    });
+
     const app = createApp(deps);
     mockGithubVerifyAndCreate();
+    mockGithubVerifyAndCreate();
 
-    const res = await request(app).post("/api/onboard").send(makeValidBody());
+    const firstBody = { ...makeValidBody(), modelKey: "openai/gpt-6.2-astra" };
+    const secondBody = { ...makeValidBody(), modelKey: "openai/gpt-6.3-astra" };
 
-    expect(res.status).toBe(200);
-    expect(res.body).toEqual({ ok: true });
+    const firstPromise = request(app)
+      .post("/api/onboard")
+      .send(firstBody)
+      .then((res) => res);
+    try {
+      await onboardStarted;
+
+      const secondRes = await request(app).post("/api/onboard").send(secondBody);
+      expect(secondRes.status).toBe(409);
+      expect(secondRes.body).toEqual({
+        ok: false,
+        code: "onboarding_in_progress",
+        error: "Setup is already in progress",
+      });
+
+      const progressDuringRun = await request(app).get("/api/onboard/progress");
+      expect(progressDuringRun.status).toBe(200);
+      expect(progressDuringRun.body).toMatchObject({
+        active: true,
+        stage: "running_openclaw_onboard",
+      });
+
+      releaseOnboard();
+      const firstRes = await firstPromise;
+      expect(firstRes.status).toBe(200);
+      expect(firstRes.body).toEqual({ ok: true });
+
+      expect(recordedSteps).toEqual([
+        "onboard",
+        "models:openai/gpt-6.2-astra",
+        "git-sync",
+      ]);
+      expect(deps.runOnboardedBootSequence).toHaveBeenCalledTimes(1);
+
+      const progressAfterRun = await request(app).get("/api/onboard/progress");
+      expect(progressAfterRun.body).toMatchObject({
+        active: false,
+        stage: "starting_gateway",
+      });
+
+      const thirdRes = await request(app).post("/api/onboard").send(secondBody);
+      expect(thirdRes.status).toBe(200);
+      expect(thirdRes.body).toEqual({ ok: false, error: "Already onboarded" });
+    } finally {
+      releaseOnboard();
+      await firstPromise.catch(() => {});
+    }
+  });
+
+  it("rejects POST /api/onboard/import/apply with 409 while POST /api/onboard is in progress", async () => {
+    const previousSkipCron = process.env.ALPHACLAW_SKIP_SYSTEM_CRON_INSTALL;
+    process.env.ALPHACLAW_SKIP_SYSTEM_CRON_INSTALL = "true";
+    const rootDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "alphaclaw-routes-onboard-lock-"),
+    );
+    const tempDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "alphaclaw-import-route-"),
+    );
+    let releaseOnboard = () => {};
+    let onboardPromise = null;
+    try {
+      const openclawDir = path.join(rootDir, ".openclaw");
+      const workspaceDir = path.join(openclawDir, "workspace");
+      fs.mkdirSync(path.join(tempDir, "workspace", "skills", "email"), {
+        recursive: true,
+      });
+      fs.writeFileSync(
+        path.join(tempDir, "workspace", "skills", "email", "SKILL.md"),
+        "# Email\n",
+      );
+
+      const deps = createBaseDeps();
+      deps.fs = fs;
+      deps.constants = {
+        ...deps.constants,
+        OPENCLAW_DIR: openclawDir,
+        WORKSPACE_DIR: workspaceDir,
+        kOnboardingMarkerPath: path.join(rootDir, "onboarded.json"),
+      };
+      let onboardArrived;
+      const onboardStarted = new Promise((resolve) => {
+        onboardArrived = resolve;
+      });
+      const onboardGate = new Promise((resolve) => {
+        releaseOnboard = resolve;
+      });
+      deps.execFileCmd.mockImplementation(async (file, args) => {
+        if (file === "git" && args[0] === "init") {
+          fs.mkdirSync(path.join(openclawDir, ".git"), { recursive: true });
+        }
+        if (file === "openclaw" && args[0] === "onboard") {
+          onboardArrived();
+          await onboardGate;
+          fs.mkdirSync(openclawDir, { recursive: true });
+          fs.writeFileSync(path.join(openclawDir, "openclaw.json"), "{}");
+        }
+        return "";
+      });
+
+      const app = createApp(deps);
+      mockGithubVerifyAndCreate();
+
+      onboardPromise = request(app)
+        .post("/api/onboard")
+        .send(makeValidBody())
+        .then((res) => res);
+      await onboardStarted;
+
+      const importRes = await request(app).post("/api/onboard/import/apply").send({
+        tempDir,
+        approvedSecrets: [],
+        skipSecretExtraction: true,
+      });
+      expect(importRes.status).toBe(409);
+      expect(importRes.body).toEqual({
+        ok: false,
+        code: "onboarding_in_progress",
+        error: "Setup is already in progress",
+      });
+      expect(fs.existsSync(tempDir)).toBe(true);
+      expect(
+        fs.existsSync(path.join(workspaceDir, "skills", "email", "SKILL.md")),
+      ).toBe(false);
+
+      const progressDuringRun = await request(app).get("/api/onboard/progress");
+      expect(progressDuringRun.body).toMatchObject({
+        active: true,
+        stage: "running_openclaw_onboard",
+      });
+
+      releaseOnboard();
+      const onboardRes = await onboardPromise;
+      expect(onboardRes.status).toBe(200);
+      expect(onboardRes.body).toEqual({ ok: true });
+      expect(deps.runOnboardedBootSequence).toHaveBeenCalledTimes(1);
+    } finally {
+      releaseOnboard();
+      await onboardPromise?.catch(() => {});
+      if (previousSkipCron === undefined) {
+        delete process.env.ALPHACLAW_SKIP_SYSTEM_CRON_INSTALL;
+      } else {
+        process.env.ALPHACLAW_SKIP_SYSTEM_CRON_INSTALL = previousSkipCron;
+      }
+      fs.rmSync(rootDir, { recursive: true, force: true });
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects POST /api/onboard with 409 while POST /api/onboard/import/apply is in progress, then allows sequential onboarding", async () => {
+    const previousSkipCron = process.env.ALPHACLAW_SKIP_SYSTEM_CRON_INSTALL;
+    process.env.ALPHACLAW_SKIP_SYSTEM_CRON_INSTALL = "true";
+    const rootDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "alphaclaw-routes-import-lock-"),
+    );
+    const tempDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "alphaclaw-import-route-"),
+    );
+    let releaseInitialHold = () => {};
+    let importPromise = null;
+    try {
+      const openclawDir = path.join(rootDir, ".openclaw");
+      const workspaceDir = path.join(openclawDir, "workspace");
+      fs.mkdirSync(path.join(tempDir, "workspace", "skills", "email"), {
+        recursive: true,
+      });
+      fs.writeFileSync(
+        path.join(tempDir, "workspace", "skills", "email", "SKILL.md"),
+        "# Email\n",
+      );
+
+      const baseLock = createAsyncMutex();
+      let importEnteredLock;
+      const importInFlight = new Promise((resolve) => {
+        importEnteredLock = resolve;
+      });
+      releaseInitialHold = await baseLock.acquire();
+      let intercepted = false;
+      const mutationLock = {
+        runExclusive: (fn, options) => {
+          if (!intercepted) {
+            intercepted = true;
+            importEnteredLock();
+          }
+          return baseLock.runExclusive(fn, options);
+        },
+      };
+
+      const deps = createBaseDeps();
+      deps.fs = fs;
+      deps.mutationLock = mutationLock;
+      deps.constants = {
+        ...deps.constants,
+        OPENCLAW_DIR: openclawDir,
+        WORKSPACE_DIR: workspaceDir,
+        kOnboardingMarkerPath: path.join(rootDir, "onboarded.json"),
+      };
+      deps.execFileCmd.mockImplementation(async (file, args) => {
+        if (file === "git" && args[0] === "init") {
+          fs.mkdirSync(path.join(openclawDir, ".git"), { recursive: true });
+        }
+        if (file === "openclaw" && args[0] === "onboard") {
+          fs.mkdirSync(openclawDir, { recursive: true });
+          fs.writeFileSync(path.join(openclawDir, "openclaw.json"), "{}");
+        }
+        return "";
+      });
+
+      const app = createApp(deps);
+
+      importPromise = request(app)
+        .post("/api/onboard/import/apply")
+        .send({
+          tempDir,
+          approvedSecrets: [],
+          skipSecretExtraction: true,
+        })
+        .then((res) => res);
+      await importInFlight;
+
+      const withFailFastTimeout = (promise, label) => {
+        let timer;
+        return Promise.race([
+          promise,
+          new Promise((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`${label} did not fail fast with 409`)),
+              2000,
+            );
+          }),
+        ]).finally(() => clearTimeout(timer));
+      };
+
+      const racingOnboardRes = await withFailFastTimeout(
+        request(app).post("/api/onboard").send(makeValidBody()),
+        "POST /api/onboard",
+      );
+      expect(racingOnboardRes.status).toBe(409);
+      expect(racingOnboardRes.body).toEqual({
+        ok: false,
+        code: "onboarding_in_progress",
+        error: "Setup is already in progress",
+      });
+
+      const racingImportRes = await withFailFastTimeout(
+        request(app).post("/api/onboard/import/apply").send({
+          tempDir,
+          approvedSecrets: [],
+          skipSecretExtraction: true,
+        }),
+        "POST /api/onboard/import/apply",
+      );
+      expect(racingImportRes.status).toBe(409);
+      expect(racingImportRes.body).toEqual({
+        ok: false,
+        code: "onboarding_in_progress",
+        error: "Setup is already in progress",
+      });
+
+      const progressWhileImporting = await request(app).get("/api/onboard/progress");
+      expect(progressWhileImporting.body).toMatchObject({
+        active: false,
+        stage: "idle",
+      });
+      expect(deps.execFileCmd).not.toHaveBeenCalled();
+
+      releaseInitialHold();
+      const importRes = await importPromise;
+      expect(importRes.status).toBe(200);
+      expect(importRes.body.ok).toBe(true);
+
+      mockGithubVerifyAndCreate();
+      const afterImportRes = await request(app)
+        .post("/api/onboard")
+        .send({ ...makeValidBody(), importMode: true });
+      expect(afterImportRes.status).toBe(200);
+      expect(afterImportRes.body).toEqual({ ok: true });
+      expect(deps.runOnboardedBootSequence).toHaveBeenCalledTimes(1);
+    } finally {
+      releaseInitialHold();
+      await importPromise?.catch(() => {});
+      if (previousSkipCron === undefined) {
+        delete process.env.ALPHACLAW_SKIP_SYSTEM_CRON_INSTALL;
+      } else {
+        process.env.ALPHACLAW_SKIP_SYSTEM_CRON_INSTALL = previousSkipCron;
+      }
+      fs.rmSync(rootDir, { recursive: true, force: true });
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("releases the onboarding admission lock after failed attempts so a retry succeeds cleanly", async () => {
+    const deps = createBaseDeps();
+    mockHappyPathFiles(deps);
+    let onboardAttempts = 0;
+    deps.execFileCmd.mockImplementation(async (file, args) => {
+      if (file === "openclaw" && args[0] === "onboard") {
+        onboardAttempts += 1;
+        if (onboardAttempts === 1) {
+          throw new Error("command failed: openclaw onboard");
+        }
+      }
+      return "";
+    });
+    const app = createApp(deps);
+
+    const invalidRes = await request(app)
+      .post("/api/onboard")
+      .send({ modelKey: "openai/gpt-6.3-astra" });
+    expect(invalidRes.status).toBe(400);
+    expect(invalidRes.body.ok).toBe(false);
+
+    mockGithubVerifyAndCreate();
+    const failedRes = await request(app).post("/api/onboard").send(makeValidBody());
+    expect(failedRes.status).toBe(500);
+    expect(failedRes.body.ok).toBe(false);
+    expect(deps.runOnboardedBootSequence).not.toHaveBeenCalled();
+
+    const failedProgress = await request(app).get("/api/onboard/progress");
+    expect(failedProgress.body).toMatchObject({
+      active: false,
+      stage: "failed",
+    });
+
+    mockGithubVerifyAndCreate();
+    const retryRes = await request(app).post("/api/onboard").send(makeValidBody());
+    expect(retryRes.status).toBe(200);
+    expect(retryRes.body).toEqual({ ok: true });
+    expect(onboardAttempts).toBe(2);
+    expect(deps.runOnboardedBootSequence).toHaveBeenCalledTimes(1);
   });
 
   it("skips credential pairing cleanup when the credentials dir is unreadable", () => {
