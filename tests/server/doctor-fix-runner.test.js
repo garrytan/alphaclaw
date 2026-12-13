@@ -16,6 +16,10 @@ const {
   createDoctorGuard,
   buildDoctorRestoreBlockedNotification,
 } = require("../../lib/server/doctor-guard");
+const { createRepairOperation } = require("../../lib/server/repair-operation");
+const { createGatewayLifecycleLock } = require("../../lib/server/gateway-lifecycle-lock");
+const { resolveGatewayLockDir } = require("../../lib/server/openclaw-lock-recovery");
+const { processGroupHasWriters } = require("../../lib/server/process-group");
 const {
   kDoctorCompatRootEnvKey,
   kDoctorCompatVersionEnvKey,
@@ -992,5 +996,400 @@ describe("server/doctor-fix-runner — OpenClaw Doctor compat hook scoping", () 
       OPENCLAW_GATEWAY_STARTUP_TRACE: "1",
     });
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("simulated probe failure"));
+  });
+});
+
+describe("server/doctor-fix-runner lock recovery cancellation (GST-6815)", () => {
+  const writeStaleForeignLock = (openclawDir, ageMs = 120_000) => {
+    const lockDir = resolveGatewayLockDir({ openclawDir });
+    fs.mkdirSync(lockDir, { recursive: true });
+    const lockPath = path.join(lockDir, "gateway.state.lock");
+    const foreignHost = `${os.hostname()}-foreign`;
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({
+        pid: 132,
+        role: "gateway",
+        processNamespace: { platform: "linux", host: foreignHost, pidNsInode: "1" },
+      }),
+    );
+    const staleAt = new Date(Date.now() - ageMs);
+    fs.utimesSync(lockPath, staleAt, staleAt);
+    return { lockDir, lockPath, foreignHost };
+  };
+
+  it.each(["shutdown", "lease_expired"])(
+    "skips recover-lock --confirm when %s cancels the operation during lock inspection",
+    async (cancelReason) => {
+      const openclawDir = mkOpenclawDir();
+      const { lockPath, foreignHost } = writeStaleForeignLock(openclawDir);
+      const operation = createRepairOperation();
+      operation.start(60_000);
+      const runStream = { runStreamed: vi.fn(async () => ({ ok: true, tail: "Doctor complete\n" })) };
+      const doctorGuard = passthroughGuard();
+      const logger = { log: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      const cliOptions = [];
+      const cliCalls = [];
+      const runLockCli = vi.fn((opts) => {
+        cliOptions.push(opts);
+        return async (args) => {
+          cliCalls.push(args);
+          if (!args.includes("--confirm")) {
+            operation.cancel(cancelReason);
+            return {
+              ok: true,
+              code: 0,
+              stdout: JSON.stringify({
+                present: true,
+                confirmation: "f".repeat(64),
+                holders: [
+                  `${lockPath}: holder 132 at ${foreignHost}/pid-ns 1, last renewed 120 s ago. Stop the holder before retrying.`,
+                ],
+              }),
+              stderr: "",
+            };
+          }
+          return { ok: true, code: 0, stdout: JSON.stringify({ recovered: true, removed: 1 }), stderr: "" };
+        };
+      });
+
+      const run = createDoctorFixRunner({
+        openclawDir,
+        doctorGuard,
+        runStream,
+        gatewayEnv: () => kGatewayEnv,
+        notifier: { notify: vi.fn() },
+        runLockCli,
+        logger,
+      });
+
+      try {
+        await expect(run({ operation, source: "boot" })).rejects.toMatchObject({
+          name: "AbortError",
+          code: "operation_cancelled",
+        });
+        expect(cliCalls).toEqual([["gateway", "recover-lock", "--json"]]);
+        expect(cliOptions[0]).toMatchObject({
+          env: kGatewayEnv,
+          signal: operation.signal,
+          killGraceMs: 1000,
+          onProcess: operation.noteProcess,
+        });
+        expect(doctorGuard.withDoctorRestoreGuard).not.toHaveBeenCalled();
+        expect(runStream.runStreamed).not.toHaveBeenCalled();
+        expect(logger.warn).not.toHaveBeenCalled();
+      } finally {
+        fs.rmSync(openclawDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("drains an active detached recover-lock helper process group on shutdown before cleanup settles", async () => {
+    const openclawDir = mkOpenclawDir();
+    const binDir = mkOpenclawDir();
+    writeStaleForeignLock(openclawDir);
+    const readyFile = path.join(openclawDir, "helper-ready.json");
+    const readyTmpFile = path.join(openclawDir, "helper-ready.json.tmp");
+    const writesFile = path.join(openclawDir, "helper-writes.log");
+    const callsFile = path.join(openclawDir, "cli-calls.jsonl");
+    const grandchildScript = [
+      'const fs = require("fs");',
+      'process.on("SIGTERM", () => {});',
+      `fs.writeFileSync(${JSON.stringify(readyTmpFile)}, JSON.stringify({ leaderPid: Number(process.env.TEST_LEADER_PID), grandchildPid: process.pid }));`,
+      `fs.renameSync(${JSON.stringify(readyTmpFile)}, ${JSON.stringify(readyFile)});`,
+      `setInterval(() => fs.appendFileSync(${JSON.stringify(writesFile)}, "x"), 5);`,
+    ].join("\n");
+    const helperScript = path.join(binDir, "openclaw-helper.js");
+    fs.writeFileSync(
+      helperScript,
+      [
+        'const fs = require("fs");',
+        'const { spawn } = require("child_process");',
+        `fs.appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify(process.argv.slice(2)) + "\\n");`,
+        `spawn(process.execPath, ["-e", ${JSON.stringify(grandchildScript)}], { stdio: "ignore", env: { ...process.env, TEST_LEADER_PID: String(process.pid) } });`,
+        "setInterval(() => {}, 1000);",
+      ].join("\n"),
+    );
+    const shimPath = path.join(binDir, "openclaw");
+    fs.writeFileSync(
+      shimPath,
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(helperScript)} "$@"\n`,
+      { mode: 0o755 },
+    );
+
+    const logger = { log: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const lock = createGatewayLifecycleLock({ logger });
+    let hold;
+    const operation = createRepairOperation({ isCurrent: () => hold?.isValid?.() !== false });
+    hold = await lock.acquire("boot", { leaseMs: 30_000, cleanup: operation.cleanup });
+    operation.start(30_000, hold.expiresAt);
+
+    const runStream = { runStreamed: vi.fn(async () => ({ ok: true, tail: "Doctor complete\n" })) };
+    const doctorGuard = passthroughGuard();
+    const run = createDoctorFixRunner({
+      openclawDir,
+      doctorGuard,
+      runStream,
+      gatewayEnv: () => ({ ...process.env, PATH: `${binDir}:${process.env.PATH || ""}` }),
+      notifier: { notify: vi.fn() },
+      logger,
+    });
+
+    let leaderPid = null;
+    const running = run({ operation, source: "boot" });
+    const runningSettled = running.then(
+      () => ({ ok: true }),
+      (error) => ({ ok: false, error }),
+    );
+    try {
+      await vi.waitFor(() => expect(fs.existsSync(readyFile)).toBe(true), { timeout: 3_000 });
+      const started = JSON.parse(fs.readFileSync(readyFile, "utf8"));
+      leaderPid = started.leaderPid;
+      expect(processGroupHasWriters(leaderPid)).toBe(true);
+      expect(operation.cleanup.describe().processes).toEqual([{ pid: leaderPid, phase: "running" }]);
+
+      const cancelledAt = Date.now();
+      const drained = lock.cancelActiveCleanup("shutdown");
+      const outcome = await runningSettled;
+      await drained;
+      const drainMs = Date.now() - cancelledAt;
+
+      expect(outcome.ok).toBe(false);
+      expect(outcome.error).toMatchObject({ name: "AbortError", code: "operation_cancelled" });
+      expect(drainMs).toBeLessThan(4_000);
+      expect(processGroupHasWriters(leaderPid)).toBe(false);
+      expect(operation.cleanup.describe().processes).toEqual([]);
+      expect(lock.getActiveOperation()).toBeNull();
+
+      const sizeAfterDrain = fs.existsSync(writesFile) ? fs.statSync(writesFile).size : 0;
+      await new Promise((resolve) => setTimeout(resolve, 70));
+      expect(fs.existsSync(writesFile) ? fs.statSync(writesFile).size : 0).toBe(sizeAfterDrain);
+
+      const calls = fs.readFileSync(callsFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+      expect(calls).toEqual([["gateway", "recover-lock", "--json"]]);
+      expect(doctorGuard.withDoctorRestoreGuard).not.toHaveBeenCalled();
+      expect(runStream.runStreamed).not.toHaveBeenCalled();
+    } finally {
+      operation.cancel("shutdown");
+      if (leaderPid && processGroupHasWriters(leaderPid)) {
+        try { process.kill(-leaderPid, "SIGKILL"); } catch {}
+      }
+      await runningSettled;
+      await hold();
+      fs.rmSync(openclawDir, { recursive: true, force: true });
+      fs.rmSync(binDir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips recover-lock --confirm when operation loses ownership or a distinct caller signal aborts during inspection", async () => {
+    const openclawDir = mkOpenclawDir();
+    const { lockPath, foreignHost } = writeStaleForeignLock(openclawDir);
+    const inspectionResult = {
+      ok: true,
+      code: 0,
+      stdout: JSON.stringify({
+        present: true,
+        confirmation: "e".repeat(64),
+        holders: [
+          `${lockPath}: holder 132 at ${foreignHost}/pid-ns 1, last renewed 120 s ago. Stop the holder before retrying.`,
+        ],
+      }),
+      stderr: "",
+    };
+
+    try {
+      // Case 1: operation.isCurrent() flips false during inspection before signal aborts.
+      let current = true;
+      const op1 = createRepairOperation({ isCurrent: () => current });
+      op1.start(60_000);
+      const calls1 = [];
+      const run1 = createDoctorFixRunner({
+        openclawDir,
+        doctorGuard: passthroughGuard(),
+        runStream: { runStreamed: vi.fn() },
+        gatewayEnv: () => kGatewayEnv,
+        notifier: { notify: vi.fn() },
+        runLockCli: () => async (args) => {
+          calls1.push(args);
+          current = false;
+          return inspectionResult;
+        },
+        logger: kSilentLogger,
+      });
+      await expect(run1({ operation: op1, source: "boot" })).rejects.toMatchObject({
+        name: "AbortError",
+        code: "operation_cancelled",
+      });
+      expect(calls1).toEqual([["gateway", "recover-lock", "--json"]]);
+
+      // Case 2: a distinct caller signal aborts while operation.signal stays live.
+      const op2 = createRepairOperation();
+      op2.start(60_000);
+      const externalAbort = new AbortController();
+      const calls2 = [];
+      let seenSignal = null;
+      const run2 = createDoctorFixRunner({
+        openclawDir,
+        doctorGuard: passthroughGuard(),
+        runStream: { runStreamed: vi.fn() },
+        gatewayEnv: () => kGatewayEnv,
+        notifier: { notify: vi.fn() },
+        runLockCli: (opts) => {
+          seenSignal = opts.signal;
+          return async (args) => {
+            calls2.push(args);
+            externalAbort.abort("shutdown");
+            return inspectionResult;
+          };
+        },
+        logger: kSilentLogger,
+      });
+      await expect(run2({ operation: op2, signal: externalAbort.signal, source: "boot" })).rejects.toMatchObject({
+        name: "AbortError",
+        code: "operation_cancelled",
+      });
+      expect(seenSignal?.aborted).toBe(true);
+      expect(calls2).toEqual([["gateway", "recover-lock", "--json"]]);
+    } finally {
+      fs.rmSync(openclawDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rechecks deadline after preparing gatewayEnv, clamps timeoutMs and heartbeat sleep, and rejects with operation_timed_out", async () => {
+    const openclawDir = mkOpenclawDir();
+    const baseNow = Date.now();
+    const { lockPath, foreignHost } = writeStaleForeignLock(openclawDir, 120_000);
+    const inspectionResult = {
+      ok: true,
+      code: 0,
+      stdout: JSON.stringify({
+        present: true,
+        confirmation: "d".repeat(64),
+        holders: [
+          `${lockPath}: holder 132 at ${foreignHost}/pid-ns 1, last renewed 120 s ago. Stop the holder before retrying.`,
+        ],
+      }),
+      stderr: "",
+    };
+
+    try {
+      // Case 1: unstarted operation (deadlineAt = Infinity) + tighter caller deadlineAt.
+      // Inspection finishes at 999ms, gatewayEnv() advances the clock by 10ms past the 1000ms
+      // deadline before --confirm: --confirm must never spawn and run rejects operation_timed_out.
+      let clock = baseNow;
+      let envCalls = 0;
+      const seenTimeoutMs = [];
+      const calls = [];
+      const unstartedOp = createRepairOperation();
+      const run1 = createDoctorFixRunner({
+        openclawDir,
+        doctorGuard: passthroughGuard(),
+        runStream: { runStreamed: vi.fn() },
+        gatewayEnv: () => {
+          envCalls += 1;
+          // 1st call is inside runCli for inspection; 2nd call is inside runCli for --confirm.
+          if (envCalls === 2) clock += 10;
+          return kGatewayEnv;
+        },
+        notifier: { notify: vi.fn() },
+        nowFn: () => clock,
+        runLockCli: (opts) => {
+          seenTimeoutMs.push(opts.timeoutMs);
+          return async (args) => {
+            calls.push(args);
+            clock = baseNow + 999;
+            return inspectionResult;
+          };
+        },
+        logger: kSilentLogger,
+      });
+
+      await expect(run1({ operation: unstartedOp, deadlineAt: baseNow + 1_000, source: "boot" })).rejects.toMatchObject({
+        name: "AbortError",
+        code: "operation_timed_out",
+      });
+      expect(seenTimeoutMs).toEqual([1_000]);
+      expect(calls).toEqual([["gateway", "recover-lock", "--json"]]);
+
+      // Case 2: fresh foreign lock (needs ~80s heartbeat wait) with a 25ms finite deadlineAt
+      // clamps the sleep to 25ms and rejects operation_timed_out without spawning runLockCli.
+      writeStaleForeignLock(openclawDir, 10_000);
+      const freshLockCli = vi.fn();
+      const run2 = createDoctorFixRunner({
+        openclawDir,
+        doctorGuard: passthroughGuard(),
+        runStream: { runStreamed: vi.fn() },
+        gatewayEnv: () => kGatewayEnv,
+        notifier: { notify: vi.fn() },
+        runLockCli: freshLockCli,
+        logger: kSilentLogger,
+      });
+      const started = Date.now();
+      await expect(run2({ deadlineAt: started + 25, source: "boot" })).rejects.toMatchObject({
+        name: "AbortError",
+        code: "operation_timed_out",
+      });
+      expect(Date.now() - started).toBeLessThan(2_000);
+      expect(freshLockCli).not.toHaveBeenCalled();
+
+      // Case 3: deadline-clamped runLockCli times out while nowFn() is still < deadlineAt.
+      // When deadlineAt belongs to operation, assertActive cancels operation so callers
+      // checking operation.signal.aborted / operation.isCurrent() immediately see the timeout;
+      // when a tighter caller deadlineAt expires, the broader operation stays uncancelled.
+      writeStaleForeignLock(openclawDir, 120_000);
+      const opOwned = createRepairOperation({ now: () => baseNow });
+      opOwned.start(5_000);
+      const callsOwned = [];
+      const runOwned = createDoctorFixRunner({
+        openclawDir,
+        doctorGuard: passthroughGuard(),
+        runStream: { runStreamed: vi.fn() },
+        gatewayEnv: () => kGatewayEnv,
+        notifier: { notify: vi.fn() },
+        nowFn: () => baseNow + 4_999,
+        runLockCli: () => async (args) => {
+          callsOwned.push(args);
+          return { ok: false, code: "SIGTERM", timedOut: true, stdout: "", stderr: "" };
+        },
+        logger: kSilentLogger,
+      });
+      await expect(runOwned({ operation: opOwned, source: "boot" })).rejects.toMatchObject({
+        name: "AbortError",
+        code: "operation_timed_out",
+      });
+      expect(callsOwned).toEqual([["gateway", "recover-lock", "--json"]]);
+      expect(opOwned.signal.aborted).toBe(true);
+      expect(opOwned.isCurrent()).toBe(false);
+
+      const opBroader = createRepairOperation({ now: () => baseNow });
+      opBroader.start(30_000);
+      const runTighter = createDoctorFixRunner({
+        openclawDir,
+        doctorGuard: passthroughGuard(),
+        runStream: { runStreamed: vi.fn() },
+        gatewayEnv: () => kGatewayEnv,
+        notifier: { notify: vi.fn() },
+        nowFn: () => baseNow + 4_999,
+        runLockCli: () => async () => ({
+          ok: false,
+          code: "SIGTERM",
+          timedOut: true,
+          stdout: "",
+          stderr: "",
+        }),
+        logger: kSilentLogger,
+      });
+      await expect(
+        runTighter({ operation: opBroader, deadlineAt: baseNow + 5_000, source: "boot" }),
+      ).rejects.toMatchObject({
+        name: "AbortError",
+        code: "operation_timed_out",
+      });
+      expect(opBroader.signal.aborted).toBe(false);
+      expect(opBroader.isCurrent()).toBe(true);
+      opBroader.cancel("test_cleanup");
+    } finally {
+      fs.rmSync(openclawDir, { recursive: true, force: true });
+    }
   });
 });
