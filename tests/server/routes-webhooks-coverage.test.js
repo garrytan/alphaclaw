@@ -572,8 +572,18 @@ describe("server/routes/webhooks coverage", () => {
           return nodeFs.rmSync(targetPath, opts);
         };
 
+        let restartFlag = null;
         const restartState = createRestartRequiredState({
           stateDir: tmpDir,
+          flagStore: {
+            read: () => restartFlag,
+            write: (reason, source) => {
+              restartFlag = { reason, source, updatedAt: Date.now() };
+            },
+            clear: () => {
+              restartFlag = null;
+            },
+          },
           isGatewayRunning: async () => true,
         });
         const deleteRequestsByHook = vi.fn(() => 3);
@@ -617,6 +627,7 @@ describe("server/routes/webhooks coverage", () => {
         );
         expect(first.body.cleanupWarning).toContain("hooks/transforms/sample");
         expect(first.body.cleanupWarning).toContain("EBUSY: busy");
+        expect(first.body.cleanupWarning).toContain("cleanupToken");
         expect(typeof first.body.cleanupToken).toBe("string");
         expect(JSON.parse(nodeFs.readFileSync(realConfigPath, "utf8")).hooks.mappings).toEqual([]);
         expect(deleteRequestsByHook).toHaveBeenCalledTimes(1);
@@ -987,6 +998,102 @@ describe("server/routes/webhooks coverage", () => {
         expect(deleteRequestsByHook).toHaveBeenCalledWith("existing-hook");
         expect(gitSync).toHaveBeenCalledTimes(1);
         expect(markRequired).toHaveBeenCalledWith("webhooks");
+      } finally {
+        nodeFs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    it("rolls back newly created transform files on POST ingress failure and returns 503 secrets_unreadable with real hookIngress", async () => {
+      const { createHookIngress } = require("../../lib/server/hook-ingress");
+      const tmpDir = nodeFs.mkdtempSync(
+        path.join(os.tmpdir(), "alphaclaw-webhook-secrets-rollback-"),
+      );
+      try {
+        const realConstants = { OPENCLAW_DIR: tmpDir };
+        const openclawPath = path.join(tmpDir, "openclaw.json");
+        nodeFs.writeFileSync(
+          openclawPath,
+          JSON.stringify({ agents: { list: [{ id: "main", default: true }] } }),
+        );
+
+        // 1. Rollback removes newly created transform dir so a retry with oauthCallback installs OAuth transform.
+        let failOnce = true;
+        const resetHookIngress = vi.fn((_name, opts) => {
+          if (failOnce && opts?.created) {
+            failOnce = false;
+            throw Object.assign(new Error("hook-ingress secrets file is unreadable"), {
+              code: "SECRETS_UNREADABLE",
+              status: 503,
+            });
+          }
+          return "own-tok-1";
+        });
+        const rollbackApp = express();
+        rollbackApp.use(express.json());
+        registerWebhookRoutes({
+          app: rollbackApp,
+          fs: nodeFs,
+          constants: realConstants,
+          getBaseUrl: () => "https://alphaclaw.example.com",
+          webhooksDb: {},
+          hookIngress: {
+            assertHookIngressWritable: () => {},
+            ingressStatus: () => ({ preset: "token", state: "token" }),
+            resetHookIngress,
+          },
+        });
+
+        const failedCreate = await request(rollbackApp)
+          .post("/api/webhooks")
+          .send({ name: "oauth-retry", oauthCallback: false });
+        expect(failedCreate.status).toBe(503);
+        expect(failedCreate.body.code).toBe("secrets_unreadable");
+        expect(JSON.parse(nodeFs.readFileSync(openclawPath, "utf8")).hooks.mappings).toEqual([]);
+        expect(nodeFs.existsSync(path.join(tmpDir, "hooks/transforms/oauth-retry"))).toBe(false);
+
+        const retryOauth = await request(rollbackApp)
+          .post("/api/webhooks")
+          .send({ name: "oauth-retry", oauthCallback: true });
+        expect(retryOauth.status).toBe(201);
+        const transformText = nodeFs.readFileSync(
+          path.join(tmpDir, "hooks/transforms/oauth-retry/oauth-retry-transform.mjs"),
+          "utf8",
+        );
+        expect(transformText).toContain("OAuth");
+
+        // 2. Real createHookIngress with corrupt hook-ingress/secrets.json fails closed BEFORE mutating openclaw.json.
+        const secretsDir = path.join(tmpDir, "hook-ingress");
+        nodeFs.mkdirSync(secretsDir, { recursive: true });
+        nodeFs.writeFileSync(path.join(secretsDir, "secrets.json"), "{broken");
+        const beforeBytes = nodeFs.readFileSync(openclawPath, "utf8");
+        const realIngress = createHookIngress({
+          openclawDir: tmpDir,
+          rootDir: tmpDir,
+        });
+        const realApp = express();
+        realApp.use(express.json());
+        registerWebhookRoutes({
+          app: realApp,
+          fs: nodeFs,
+          constants: realConstants,
+          getBaseUrl: () => "https://alphaclaw.example.com",
+          webhooksDb: {},
+          hookIngress: realIngress,
+        });
+
+        const postBlocked = await request(realApp)
+          .post("/api/webhooks")
+          .send({ name: "blocked-hook" });
+        expect(postBlocked.status).toBe(503);
+        expect(postBlocked.body.code).toBe("secrets_unreadable");
+        expect(nodeFs.readFileSync(openclawPath, "utf8")).toBe(beforeBytes);
+
+        const delBlocked = await request(realApp)
+          .delete("/api/webhooks/oauth-retry")
+          .send({ deleteTransformDir: true });
+        expect(delBlocked.status).toBe(503);
+        expect(delBlocked.body.code).toBe("secrets_unreadable");
+        expect(nodeFs.readFileSync(openclawPath, "utf8")).toBe(beforeBytes);
       } finally {
         nodeFs.rmSync(tmpDir, { recursive: true, force: true });
       }

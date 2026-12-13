@@ -813,6 +813,110 @@ describe("server/webhooks coverage", () => {
       }
     });
 
+    it("refuses to record a retryable marker when lstatSync fails throughout initial delete and never mutates unrelated mappings on cleanup retries", () => {
+      const tmpDir = nodeFs.mkdtempSync(
+        path.join(os.tmpdir(), "alphaclaw-webhooks-noidentity-"),
+      );
+      try {
+        const realConstants = { OPENCLAW_DIR: tmpDir };
+        const cfgPath = path.join(tmpDir, "openclaw.json");
+        nodeFs.writeFileSync(
+          cfgPath,
+          JSON.stringify({ agents: { list: [{ id: "main", default: true }] } }),
+        );
+        createWebhook({ fs: nodeFs, constants: realConstants, name: "blind-hook" });
+        const transformDir = path.join(tmpDir, "hooks/transforms/blind-hook");
+
+        // 1. lstatSync fails BEFORE and AFTER initial delete -> no dirStat identity, no cleanupToken saved.
+        const blindFs = Object.create(nodeFs);
+        blindFs.lstatSync = (targetPath, opts) => {
+          if (targetPath === transformDir) {
+            throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+          }
+          return nodeFs.lstatSync(targetPath, opts);
+        };
+        const first = deleteWebhook({
+          fs: blindFs,
+          constants: realConstants,
+          name: "blind-hook",
+          deleteTransformDir: true,
+        });
+        expect(first).toEqual(
+          expect.objectContaining({
+            removed: true,
+            deletedTransformDir: false,
+            transformDirCleanupFailed: true,
+            transformDirCleanupError: "EACCES: permission denied",
+          }),
+        );
+        expect(first.cleanupToken).toBeUndefined();
+        // Later retry cannot blindly wipe the directory because no marker was persisted.
+        expect(
+          deleteWebhook({
+            fs: nodeFs,
+            constants: realConstants,
+            name: "blind-hook",
+            cleanupOnly: true,
+          }),
+        ).toBe(false);
+        expect(nodeFs.existsSync(transformDir)).toBe(true);
+
+        // 2. Cleanup-only retry never normalizes or rewrites unrelated mappings in openclaw.json.
+        createWebhook({ fs: nodeFs, constants: realConstants, name: "retry-clean" });
+        const retryDir = path.join(tmpDir, "hooks/transforms/retry-clean");
+        const busyFs = Object.create(nodeFs);
+        busyFs.rmSync = (targetPath, opts) => {
+          if (targetPath === retryDir) {
+            throw Object.assign(new Error("busy"), { code: "EBUSY" });
+          }
+          return nodeFs.rmSync(targetPath, opts);
+        };
+        const partial = deleteWebhook({
+          fs: busyFs,
+          constants: realConstants,
+          name: "retry-clean",
+          deleteTransformDir: true,
+        });
+        expect(partial.cleanupToken).toBeTruthy();
+
+        // Add an unrelated mapping without transform.module directly in openclaw.json.
+        const cfg = JSON.parse(nodeFs.readFileSync(cfgPath, "utf8"));
+        cfg.hooks.mappings.push({
+          id: "other-hook",
+          match: { path: "other-hook" },
+          action: "agent",
+        });
+        const rawBeforeRetry = JSON.stringify(cfg, null, 2);
+        nodeFs.writeFileSync(cfgPath, rawBeforeRetry);
+
+        // Wrong-token retry and successful cleanup retry must leave openclaw.json byte-identical.
+        expect(
+          deleteWebhook({
+            fs: nodeFs,
+            constants: realConstants,
+            name: "retry-clean",
+            cleanupToken: "bad-token",
+          }),
+        ).toBe(false);
+        expect(nodeFs.readFileSync(cfgPath, "utf8")).toBe(rawBeforeRetry);
+
+        const cleaned = deleteWebhook({
+          fs: nodeFs,
+          constants: realConstants,
+          name: "retry-clean",
+          cleanupToken: partial.cleanupToken,
+        });
+        expect(cleaned).toEqual({
+          removed: true,
+          deletedTransformDir: true,
+          retriedTransformDirCleanup: true,
+        });
+        expect(nodeFs.readFileSync(cfgPath, "utf8")).toBe(rawBeforeRetry);
+      } finally {
+        nodeFs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
     it("handles persistent EBUSY across retries, already-removed directories, and out-of-band config recreation", () => {
       // 1. Persistent EBUSY keeps the pending marker & token retryable until EBUSY clears.
       const persistentFs = createConfigFs();

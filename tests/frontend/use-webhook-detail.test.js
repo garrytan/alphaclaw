@@ -360,7 +360,7 @@ describe("frontend/use-webhook-detail delete", () => {
 
     expect(onBackToList).toHaveBeenCalledTimes(1);
     expect(showToast).toHaveBeenCalledWith(
-      "Webhook removed, but could not delete hooks/transforms/hook-1 (EACCES). Remove the directory in Files or retry cleanup via the webhooks API.",
+      "Webhook removed, but could not delete hooks/transforms/hook-1 (EACCES). Remove the directory manually in Files.",
       "warning",
     );
     expect(showToast).not.toHaveBeenCalledWith("Webhook removed", "success");
