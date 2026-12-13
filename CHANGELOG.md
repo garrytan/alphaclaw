@@ -12,6 +12,14 @@ The gateway reap e2e test no longer flakes with an 8-second pidfile timeout when
 ### Fixed
 - **Stop ephemeral port collisions and silent startup timeouts in `tests/server/e2e-gateway-reap.test.js` (GST-6816):** Replaced the unprobed random port in Linux's ephemeral range (`39000-40999`, which caused `worker.js` to crash with `EADDRINUSE` under parallel Vitest runs) with a probed `acquirePort()` helper below the ephemeral range (`29000-32767`), wrote fixture pidfiles atomically, propagated the worker exit code through the launcher shim, added early-exit detection with captured child stderr/stdout and pidfile diagnostics in `pollUntil`, and raised the default startup wait headroom from `8000ms` to `20000ms`.
 
+## [0.10.402] - 2026-12-13
+
+Deleting a webhook whose transform directory is temporarily locked no longer aborts request-log cleanup, git sync, or the restart banner, and retrying cleanup removes the leftover directory without risking a recreated webhook. Webhook write endpoints also return `503 config_unreadable` when `openclaw.json` cannot be parsed.
+
+### Fixed
+- **Retryable partial webhook deletion:** When deleting a webhook with transform-directory removal enabled commits the mapping removal in `openclaw.json` and `fs.rmSync` subsequently fails (for example `EBUSY`), `deleteWebhook` and `DELETE /api/webhooks/:name` now catch the directory error, finish OAuth callback, ingress, and request-row cleanup, run git sync, mark restart required, and return an honest `200` with `removed: true`, `transformDirCleanupFailed: true`, `cleanupWarning`, and a scoped `cleanupToken`. Retrying deletes the leftover directory safely while refusing stale cleanups if the webhook or directory inode was recreated, and the Setup UI warns honestly and returns to the webhook list instead of staying stuck on a dead detail view.
+- **Fail-closed `503 config_unreadable` on corrupt `openclaw.json`:** `POST /api/webhooks`, `PUT /api/webhooks/:name/destination`, and `DELETE /api/webhooks/:name` now delegate `OPENCLAW_CONFIG_UNREADABLE` refusals through `sendIfConfigUnreadable` so unreadable `openclaw.json` files return `503` with machine code `config_unreadable` and leave disk bytes untouched.
+
 ## [0.10.401] - 2026-12-13
 
 Stopping an exited Claude Code rescue session and starting a replacement while death-screen capture is still running no longer lets the old worker's cleanup kill the replacement tmux session.

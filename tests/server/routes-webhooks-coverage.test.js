@@ -1,9 +1,13 @@
+const nodeFs = require("fs");
+const os = require("os");
 const path = require("path");
 const express = require("express");
 const request = require("supertest");
 
 const { createWebhook } = require("../../lib/server/webhooks");
 const { registerWebhookRoutes } = require("../../lib/server/routes/webhooks");
+const { createRestartRequiredState } = require("../../lib/server/restart-required-state");
+const { resetConfigUnreadableNotesForTests } = require("../../lib/server/utils/config-unreadable");
 
 const openclawDir = "/tmp/openclaw-webhook-routes";
 const configPath = path.join(openclawDir, "openclaw.json");
@@ -533,6 +537,7 @@ describe("server/routes/webhooks coverage", () => {
       expect(res.status).toBe(200);
       expect(res.body).toEqual({
         ok: true,
+        removed: true,
         restartRequired: false,
         syncWarning: null,
         deletedRequestCount: 7,
@@ -540,6 +545,558 @@ describe("server/routes/webhooks coverage", () => {
       });
       expect(deleteRequestsByHook).toHaveBeenCalledWith("cleanup-hook");
       expect(fs.files.has(transformDir)).toBe(false);
+    });
+
+    it("completes cleanup, sync, and restart marking on one-shot EBUSY and allows safe retry without touching a recreated mapping", async () => {
+      const tmpDir = nodeFs.mkdtempSync(
+        path.join(os.tmpdir(), "alphaclaw-webhook-delete-ebusy-"),
+      );
+      try {
+        const realConstants = { OPENCLAW_DIR: tmpDir };
+        const realConfigPath = path.join(tmpDir, "openclaw.json");
+        nodeFs.writeFileSync(
+          realConfigPath,
+          JSON.stringify({ agents: { list: [{ id: "main", default: true }] } }),
+        );
+        createWebhook({ fs: nodeFs, constants: realConstants, name: "sample" });
+        const transformDir = path.join(tmpDir, "hooks/transforms/sample");
+        expect(nodeFs.existsSync(transformDir)).toBe(true);
+
+        let failOnce = true;
+        const io = Object.create(nodeFs);
+        io.rmSync = (targetPath, opts) => {
+          if (failOnce && targetPath === transformDir) {
+            failOnce = false;
+            throw Object.assign(new Error("busy"), { code: "EBUSY" });
+          }
+          return nodeFs.rmSync(targetPath, opts);
+        };
+
+        let restartFlag = null;
+        const restartState = createRestartRequiredState({
+          stateDir: tmpDir,
+          flagStore: {
+            read: () => restartFlag,
+            write: (reason, source) => {
+              restartFlag = { reason, source, updatedAt: Date.now() };
+            },
+            clear: () => {
+              restartFlag = null;
+            },
+          },
+          isGatewayRunning: async () => true,
+        });
+        const deleteRequestsByHook = vi.fn(() => 3);
+        const deleteOauthCallback = vi.fn(() => 1);
+        const resetHookIngress = vi.fn();
+        const gitSync = vi.fn(async () => null);
+
+        const app = express();
+        app.use(express.json());
+        registerWebhookRoutes({
+          app,
+          fs: io,
+          constants: realConstants,
+          getBaseUrl: () => "https://alphaclaw.example.com",
+          webhooksDb: { deleteRequestsByHook, deleteOauthCallback },
+          gitSync,
+          restartRequiredState: restartState,
+          hookIngress: {
+            ingressStatus: () => ({ preset: "token", state: "token" }),
+            resetHookIngress,
+          },
+        });
+
+        // 1. One-shot EBUSY: mapping is removed, DB/sync/restart still run, honest 200 returned.
+        const first = await request(app)
+          .delete("/api/webhooks/sample")
+          .send({ deleteTransformDir: true });
+        expect(first.status).toBe(200);
+        expect(first.body).toEqual(
+          expect.objectContaining({
+            ok: true,
+            removed: true,
+            restartRequired: true,
+            syncWarning: null,
+            deletedRequestCount: 3,
+            deletedTransformDir: false,
+            transformDirCleanupFailed: true,
+            transformDirCleanupError: "EBUSY: busy",
+            transformDirPath: "hooks/transforms/sample",
+          }),
+        );
+        expect(first.body.cleanupWarning).toContain("hooks/transforms/sample");
+        expect(first.body.cleanupWarning).toContain("EBUSY: busy");
+        expect(first.body.cleanupWarning).toContain("cleanupToken");
+        expect(typeof first.body.cleanupToken).toBe("string");
+        expect(JSON.parse(nodeFs.readFileSync(realConfigPath, "utf8")).hooks.mappings).toEqual([]);
+        expect(deleteRequestsByHook).toHaveBeenCalledTimes(1);
+        expect(deleteOauthCallback).toHaveBeenCalledTimes(1);
+        expect(resetHookIngress).toHaveBeenCalledWith("sample");
+        expect(gitSync).toHaveBeenCalledTimes(1);
+        expect((await restartState.getSnapshot()).restartRequired).toBe(true);
+        expect(nodeFs.existsSync(transformDir)).toBe(true);
+
+        // 2. Retry removes the leftover transform directory cleanly and syncs once more.
+        const retry = await request(app)
+          .delete("/api/webhooks/sample")
+          .send({ deleteTransformDir: true });
+        expect(retry.status).toBe(200);
+        expect(retry.body).toEqual({
+          ok: true,
+          removed: true,
+          retriedTransformDirCleanup: true,
+          restartRequired: true,
+          syncWarning: null,
+          deletedRequestCount: 0,
+          deletedTransformDir: true,
+        });
+        expect(nodeFs.existsSync(transformDir)).toBe(false);
+        expect(deleteRequestsByHook).toHaveBeenCalledTimes(1);
+        expect(gitSync).toHaveBeenCalledTimes(2);
+
+        // 3. A third call now returns 404.
+        const third = await request(app)
+          .delete("/api/webhooks/sample")
+          .send({ deleteTransformDir: true });
+        expect(third.status).toBe(404);
+
+        // 4. Recreating after a failed cleanup must protect the recreated mapping & dir.
+        const createAgain = await request(app)
+          .post("/api/webhooks")
+          .send({ name: "sample" });
+        expect(createAgain.status).toBe(201);
+        failOnce = true;
+        const partialAgain = await request(app)
+          .delete("/api/webhooks/sample")
+          .send({ deleteTransformDir: true });
+        expect(partialAgain.status).toBe(200);
+        expect(partialAgain.body.transformDirCleanupFailed).toBe(true);
+        const staleToken = partialAgain.body.cleanupToken;
+        failOnce = false;
+
+        const recreated = await request(app)
+          .post("/api/webhooks")
+          .send({ name: "sample" });
+        expect(recreated.status).toBe(201);
+
+        const staleRetry = await request(app)
+          .delete("/api/webhooks/sample")
+          .send({ deleteTransformDir: true, cleanupToken: staleToken });
+        expect(staleRetry.status).toBe(409);
+        expect(staleRetry.body).toEqual(
+          expect.objectContaining({
+            ok: false,
+            code: "webhook_recreated",
+            deletedTransformDir: false,
+          }),
+        );
+        expect(JSON.parse(nodeFs.readFileSync(realConfigPath, "utf8")).hooks.mappings).toHaveLength(1);
+        expect(nodeFs.existsSync(transformDir)).toBe(true);
+
+        restartState.clearRequired();
+      } finally {
+        nodeFs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    it("surfaces repeated EBUSY on retry without re-running gitSync or ingress reset and blocks agent retries on owner-only hooks", async () => {
+      const tmpDir = nodeFs.mkdtempSync(
+        path.join(os.tmpdir(), "alphaclaw-webhook-retry-ebusy-"),
+      );
+      try {
+        const realConstants = { OPENCLAW_DIR: tmpDir };
+        nodeFs.writeFileSync(
+          path.join(tmpDir, "openclaw.json"),
+          JSON.stringify({ agents: { list: [{ id: "main", default: true }] } }),
+        );
+        createWebhook({ fs: nodeFs, constants: realConstants, name: "owner-hook" });
+        const transformDir = path.join(tmpDir, "hooks/transforms/owner-hook");
+
+        let ebusyCount = 2;
+        const io = Object.create(nodeFs);
+        io.rmSync = (targetPath, opts) => {
+          if (ebusyCount > 0 && targetPath === transformDir) {
+            ebusyCount -= 1;
+            throw Object.assign(new Error("device busy"), { code: "EBUSY" });
+          }
+          return nodeFs.rmSync(targetPath, opts);
+        };
+
+        let ingressPreset = "per_hook_token";
+        const resetHookIngress = vi.fn(() => {
+          ingressPreset = "token";
+        });
+        const gitSync = vi.fn(async () => null);
+        const markRequired = vi.fn();
+
+        const app = express();
+        app.use(express.json());
+        app.use((req, _res, next) => {
+          if (req.headers["x-test-agent"] === "1") {
+            req.alphaclawActor = { type: "agent" };
+          }
+          next();
+        });
+        registerWebhookRoutes({
+          app,
+          fs: io,
+          constants: realConstants,
+          getBaseUrl: () => "https://alphaclaw.example.com",
+          webhooksDb: { deleteRequestsByHook: vi.fn(() => 2), deleteOauthCallback: vi.fn(() => 0) },
+          gitSync,
+          restartRequiredState: {
+            markRequired,
+            getSnapshot: async () => ({ restartRequired: true }),
+          },
+          hookIngress: {
+            ingressStatus: () => ({ preset: ingressPreset, state: ingressPreset }),
+            resetHookIngress,
+          },
+        });
+
+        // 1. Human deletes owner-only hook; first rmSync fails with EBUSY and ingress resets.
+        const first = await request(app)
+          .delete("/api/webhooks/owner-hook")
+          .send({ deleteTransformDir: true });
+        expect(first.status).toBe(200);
+        expect(first.body.transformDirCleanupFailed).toBe(true);
+        expect(first.body.cleanupToken).toBeTruthy();
+        expect(gitSync).toHaveBeenCalledTimes(1);
+        expect(markRequired).toHaveBeenCalledTimes(1);
+        expect(resetHookIngress).toHaveBeenCalledTimes(1);
+
+        // 2. Agent retries DELETE after ingress reset -> still blocked with 403 humans_only.
+        const agentRetry = await request(app)
+          .delete("/api/webhooks/owner-hook")
+          .set("x-test-agent", "1")
+          .send({ deleteTransformDir: true });
+        expect(agentRetry.status).toBe(403);
+        expect(agentRetry.body).toEqual({ ok: false, error: "humans_only" });
+        expect(nodeFs.existsSync(transformDir)).toBe(true);
+
+        // 3. Human retries cleanup while EBUSY persists -> warning says "Could still not delete", gitSync skipped.
+        const retryFail = await request(app)
+          .delete("/api/webhooks/owner-hook")
+          .send({ cleanupToken: first.body.cleanupToken, cleanupOnly: true });
+        expect(retryFail.status).toBe(200);
+        expect(retryFail.body).toEqual(
+          expect.objectContaining({
+            ok: true,
+            removed: true,
+            retriedTransformDirCleanup: true,
+            deletedTransformDir: false,
+            transformDirCleanupFailed: true,
+            transformDirCleanupError: "EBUSY: device busy",
+            cleanupToken: first.body.cleanupToken,
+          }),
+        );
+        expect(retryFail.body.cleanupWarning.startsWith("Could still not delete hooks/transforms/owner-hook")).toBe(true);
+        expect(gitSync).toHaveBeenCalledTimes(1);
+        expect(markRequired).toHaveBeenCalledTimes(1);
+        expect(resetHookIngress).toHaveBeenCalledTimes(1);
+
+        // 4. Human retries again after EBUSY clears -> removed cleanly and gitSync runs once.
+        const retryOk = await request(app)
+          .delete("/api/webhooks/owner-hook")
+          .send({ cleanupToken: first.body.cleanupToken, cleanupOnly: true });
+        expect(retryOk.status).toBe(200);
+        expect(retryOk.body.deletedTransformDir).toBe(true);
+        expect(gitSync).toHaveBeenCalledTimes(2);
+        expect(nodeFs.existsSync(transformDir)).toBe(false);
+      } finally {
+        nodeFs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("corrupt openclaw.json returns 503 config_unreadable with untouched bytes", () => {
+    it("returns 503 config_unreadable on POST, PUT destination, and DELETE without modifying disk", async () => {
+      resetConfigUnreadableNotesForTests();
+      const tmpDir = nodeFs.mkdtempSync(
+        path.join(os.tmpdir(), "alphaclaw-webhook-corrupt-"),
+      );
+      try {
+        const realConstants = { OPENCLAW_DIR: tmpDir };
+        const realConfigPath = path.join(tmpDir, "openclaw.json");
+        const transformDir = path.join(tmpDir, "hooks/transforms/sample");
+        nodeFs.mkdirSync(transformDir, { recursive: true });
+        const transformFile = path.join(transformDir, "sample-transform.mjs");
+        nodeFs.writeFileSync(transformFile, "export default () => ({});\n");
+        const corruptBytes = "{";
+        nodeFs.writeFileSync(realConfigPath, corruptBytes);
+
+        const deleteRequestsByHook = vi.fn(() => 0);
+        const gitSync = vi.fn(async () => null);
+        const markRequired = vi.fn();
+        const app = express();
+        app.use(express.json());
+        registerWebhookRoutes({
+          app,
+          fs: nodeFs,
+          constants: realConstants,
+          getBaseUrl: () => "https://alphaclaw.example.com",
+          webhooksDb: { deleteRequestsByHook },
+          gitSync,
+          restartRequiredState: {
+            markRequired,
+            getSnapshot: async () => ({ restartRequired: false }),
+          },
+        });
+
+        const putRes = await request(app)
+          .put("/api/webhooks/sample/destination")
+          .send({ destination: { channel: "slack", to: "test" } });
+        expect(putRes.status).toBe(503);
+        expect(putRes.body).toEqual(
+          expect.objectContaining({
+            ok: false,
+            code: "config_unreadable",
+            file: "openclaw.json",
+            sourceCode: "OPENCLAW_CONFIG_UNREADABLE",
+          }),
+        );
+        expect(putRes.body.hint).toBeTruthy();
+        expect(nodeFs.readFileSync(realConfigPath, "utf8")).toBe(corruptBytes);
+
+        const delRes = await request(app)
+          .delete("/api/webhooks/sample")
+          .send({ deleteTransformDir: true });
+        expect(delRes.status).toBe(503);
+        expect(delRes.body).toEqual(
+          expect.objectContaining({
+            ok: false,
+            code: "config_unreadable",
+            file: "openclaw.json",
+            sourceCode: "OPENCLAW_CONFIG_UNREADABLE",
+          }),
+        );
+        expect(nodeFs.readFileSync(realConfigPath, "utf8")).toBe(corruptBytes);
+        expect(nodeFs.existsSync(transformFile)).toBe(true);
+
+        const postRes = await request(app)
+          .post("/api/webhooks")
+          .send({ name: "another-hook" });
+        expect(postRes.status).toBe(503);
+        expect(postRes.body).toEqual(
+          expect.objectContaining({
+            ok: false,
+            code: "config_unreadable",
+            file: "openclaw.json",
+            sourceCode: "OPENCLAW_CONFIG_UNREADABLE",
+          }),
+        );
+        expect(nodeFs.readFileSync(realConfigPath, "utf8")).toBe(corruptBytes);
+        expect(deleteRequestsByHook).not.toHaveBeenCalled();
+        expect(gitSync).not.toHaveBeenCalled();
+        expect(markRequired).not.toHaveBeenCalled();
+      } finally {
+        nodeFs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    it("fails closed before mutating openclaw.json when alphaclaw.json is corrupt, and contains post-commit ingress reset failures on DELETE", async () => {
+      resetConfigUnreadableNotesForTests();
+      const tmpDir = nodeFs.mkdtempSync(
+        path.join(os.tmpdir(), "alphaclaw-webhook-alphaclaw-corrupt-"),
+      );
+      try {
+        const realConstants = { OPENCLAW_DIR: tmpDir };
+        const openclawPath = path.join(tmpDir, "openclaw.json");
+        const alphaclawPath = path.join(tmpDir, "alphaclaw.json");
+        nodeFs.writeFileSync(
+          openclawPath,
+          JSON.stringify({ agents: { list: [{ id: "main", default: true }] } }),
+        );
+        createWebhook({ fs: nodeFs, constants: realConstants, name: "existing-hook" });
+        const beforeOpenclaw = nodeFs.readFileSync(openclawPath, "utf8");
+        nodeFs.writeFileSync(alphaclawPath, "{broken");
+
+        const deleteRequestsByHook = vi.fn(() => 4);
+        const gitSync = vi.fn(async () => null);
+        const markRequired = vi.fn();
+        const resetHookIngress = vi.fn();
+
+        const app = express();
+        app.use(express.json());
+        registerWebhookRoutes({
+          app,
+          fs: nodeFs,
+          constants: realConstants,
+          getBaseUrl: () => "https://alphaclaw.example.com",
+          webhooksDb: { deleteRequestsByHook },
+          gitSync,
+          restartRequiredState: {
+            markRequired,
+            getSnapshot: async () => ({ restartRequired: true }),
+          },
+          hookIngress: {
+            ingressStatus: () => ({ preset: "token", state: "unreadable" }),
+            resetHookIngress,
+          },
+        });
+
+        // 1. Corrupt alphaclaw.json fails BEFORE openclaw.json is mutated on POST & DELETE.
+        const postRes = await request(app)
+          .post("/api/webhooks")
+          .send({ name: "new-hook" });
+        expect(postRes.status).toBe(503);
+        expect(postRes.body).toEqual(
+          expect.objectContaining({
+            ok: false,
+            code: "config_unreadable",
+            file: "alphaclaw.json",
+            sourceCode: "ALPHACLAW_CONFIG_UNREADABLE",
+          }),
+        );
+        expect(nodeFs.readFileSync(openclawPath, "utf8")).toBe(beforeOpenclaw);
+        expect(nodeFs.existsSync(path.join(tmpDir, "hooks/transforms/new-hook"))).toBe(false);
+
+        const delRes = await request(app)
+          .delete("/api/webhooks/existing-hook")
+          .send({ deleteTransformDir: true });
+        expect(delRes.status).toBe(503);
+        expect(delRes.body).toEqual(
+          expect.objectContaining({
+            ok: false,
+            code: "config_unreadable",
+            file: "alphaclaw.json",
+            sourceCode: "ALPHACLAW_CONFIG_UNREADABLE",
+          }),
+        );
+        expect(nodeFs.readFileSync(openclawPath, "utf8")).toBe(beforeOpenclaw);
+        expect(deleteRequestsByHook).not.toHaveBeenCalled();
+        expect(gitSync).not.toHaveBeenCalled();
+        expect(markRequired).not.toHaveBeenCalled();
+
+        // 2. If alphaclaw.json is valid at preflight but resetHookIngress still throws
+        // after openclaw.json committed, DELETE still finishes cleanup/sync/restart and returns 200.
+        nodeFs.writeFileSync(alphaclawPath, "{}");
+        resetHookIngress.mockImplementationOnce(() => {
+          throw Object.assign(new Error("corrupt after commit"), {
+            code: "ALPHACLAW_CONFIG_UNREADABLE",
+            configPath: alphaclawPath,
+          });
+        });
+        const raceDel = await request(app)
+          .delete("/api/webhooks/existing-hook")
+          .send({ deleteTransformDir: true });
+        expect(raceDel.status).toBe(200);
+        expect(raceDel.body).toEqual(
+          expect.objectContaining({
+            ok: true,
+            removed: true,
+            deletedTransformDir: true,
+            deletedRequestCount: 4,
+            restartRequired: true,
+            ingressCleanupFailed: true,
+            ingressCleanupError: "corrupt after commit",
+          }),
+        );
+        expect(raceDel.body.cleanupWarning).toContain("corrupt after commit");
+        expect(JSON.parse(nodeFs.readFileSync(openclawPath, "utf8")).hooks.mappings).toEqual([]);
+        expect(deleteRequestsByHook).toHaveBeenCalledWith("existing-hook");
+        expect(gitSync).toHaveBeenCalledTimes(1);
+        expect(markRequired).toHaveBeenCalledWith("webhooks");
+      } finally {
+        nodeFs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    it("rolls back newly created transform files on POST ingress failure and returns 503 secrets_unreadable with real hookIngress", async () => {
+      const { createHookIngress } = require("../../lib/server/hook-ingress");
+      const tmpDir = nodeFs.mkdtempSync(
+        path.join(os.tmpdir(), "alphaclaw-webhook-secrets-rollback-"),
+      );
+      try {
+        const realConstants = { OPENCLAW_DIR: tmpDir };
+        const openclawPath = path.join(tmpDir, "openclaw.json");
+        nodeFs.writeFileSync(
+          openclawPath,
+          JSON.stringify({ agents: { list: [{ id: "main", default: true }] } }),
+        );
+
+        // 1. Rollback removes newly created transform dir so a retry with oauthCallback installs OAuth transform.
+        let failOnce = true;
+        const resetHookIngress = vi.fn((_name, opts) => {
+          if (failOnce && opts?.created) {
+            failOnce = false;
+            throw Object.assign(new Error("hook-ingress secrets file is unreadable"), {
+              code: "SECRETS_UNREADABLE",
+              status: 503,
+            });
+          }
+          return "own-tok-1";
+        });
+        const rollbackApp = express();
+        rollbackApp.use(express.json());
+        registerWebhookRoutes({
+          app: rollbackApp,
+          fs: nodeFs,
+          constants: realConstants,
+          getBaseUrl: () => "https://alphaclaw.example.com",
+          webhooksDb: {},
+          hookIngress: {
+            assertHookIngressWritable: () => {},
+            ingressStatus: () => ({ preset: "token", state: "token" }),
+            resetHookIngress,
+          },
+        });
+
+        const failedCreate = await request(rollbackApp)
+          .post("/api/webhooks")
+          .send({ name: "oauth-retry", oauthCallback: false });
+        expect(failedCreate.status).toBe(503);
+        expect(failedCreate.body.code).toBe("secrets_unreadable");
+        expect(JSON.parse(nodeFs.readFileSync(openclawPath, "utf8")).hooks.mappings).toEqual([]);
+        expect(nodeFs.existsSync(path.join(tmpDir, "hooks/transforms/oauth-retry"))).toBe(false);
+
+        const retryOauth = await request(rollbackApp)
+          .post("/api/webhooks")
+          .send({ name: "oauth-retry", oauthCallback: true });
+        expect(retryOauth.status).toBe(201);
+        const transformText = nodeFs.readFileSync(
+          path.join(tmpDir, "hooks/transforms/oauth-retry/oauth-retry-transform.mjs"),
+          "utf8",
+        );
+        expect(transformText).toContain("OAuth");
+
+        // 2. Real createHookIngress with corrupt hook-ingress/secrets.json fails closed BEFORE mutating openclaw.json.
+        const secretsDir = path.join(tmpDir, "hook-ingress");
+        nodeFs.mkdirSync(secretsDir, { recursive: true });
+        nodeFs.writeFileSync(path.join(secretsDir, "secrets.json"), "{broken");
+        const beforeBytes = nodeFs.readFileSync(openclawPath, "utf8");
+        const realIngress = createHookIngress({
+          openclawDir: tmpDir,
+          rootDir: tmpDir,
+        });
+        const realApp = express();
+        realApp.use(express.json());
+        registerWebhookRoutes({
+          app: realApp,
+          fs: nodeFs,
+          constants: realConstants,
+          getBaseUrl: () => "https://alphaclaw.example.com",
+          webhooksDb: {},
+          hookIngress: realIngress,
+        });
+
+        const postBlocked = await request(realApp)
+          .post("/api/webhooks")
+          .send({ name: "blocked-hook" });
+        expect(postBlocked.status).toBe(503);
+        expect(postBlocked.body.code).toBe("secrets_unreadable");
+        expect(nodeFs.readFileSync(openclawPath, "utf8")).toBe(beforeBytes);
+
+        const delBlocked = await request(realApp)
+          .delete("/api/webhooks/oauth-retry")
+          .send({ deleteTransformDir: true });
+        expect(delBlocked.status).toBe(503);
+        expect(delBlocked.body.code).toBe("secrets_unreadable");
+        expect(nodeFs.readFileSync(openclawPath, "utf8")).toBe(beforeBytes);
+      } finally {
+        nodeFs.rmSync(tmpDir, { recursive: true, force: true });
+      }
     });
   });
 
