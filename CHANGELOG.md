@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.397] - 2026-12-13
+
+Deferred idle gateway restarts no longer stall indefinitely when recurring background cron completions or cross-session deliveries mirror into a Telegram forum topic faster than the quiet window.
+
+### Fixed
+- **Fail-closed transcript-tail disambiguation for deferred-restart quiet checks:** In OpenClaw `2026.12.4`, `commitBackgroundResultToSession` bumps `lastInteractionAt`, `lastActivityAt`, and `updatedAt` on human Telegram forum topics whenever a cron completion or cross-session delivery mirrors into the topic. `readDeferredRestartProbe` in `lib/server/gateway-activity.js` now keeps `sessions.list({ sortBy: "activity", archived: "all", rowMode: "compact" })` as its zero-overhead fast path for sessions outside the quiet window and, only for human-candidate rows inside `quietCutoffMs`, inspects up to 10 recent transcript tails via `sessions.get({ key, limit: 20 })` (now allowlisted on the read-only `readGatewayRpc` bridge in `lib/server/chat/index.js`, with CLI fallback). A session's timestamp is discounted only when the returned tail reaches before `quietCutoffMs` (or returns the full non-empty transcript) and every message in `[quietCutoffMs, now]` is a verified OpenClaw background artifact (`role: "assistant"`, `provider: "openclaw"`, `model: "automation-result" | "delivery-mirror"`) matching the bumped timestamp; scanning then continues across remaining rows and pages so real human activity behind a background-bumped topic is never missed. Truncated tails, empty transcripts, missing timestamps, RPC errors/timeouts, and candidate counts above the 10-call cap all fail closed and preserve `recent_human_activity`.
+
 ## [0.10.396] - 2026-12-13
 
 Gateway restarts requested via API, agent-admin CLI, relay owner threads, or automated channel mutations now default to queueing until OpenClaw finishes active work and chat has been quiet, coalesce duplicate requests, honor a spawn-verified unchanged-config cooldown, and record honest 4-part caller/executor attribution.

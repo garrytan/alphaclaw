@@ -318,6 +318,14 @@ describe("readDeferredRestartProbe (OpenClaw 2026.12.4 preflight LAST + sessions
           total: 2,
         };
       }
+      if (method === "sessions.get") {
+        expect(params).toEqual({ key: "agent:main:telegram:dm:12345", limit: 20 });
+        return {
+          messages: [
+            { role: "user", content: [{ type: "text", text: "ping" }], timestamp: nowMs - 30_000 },
+          ],
+        };
+      }
       if (method === "gateway.restart.preflight") {
         return {
           safe: true,
@@ -354,7 +362,7 @@ describe("readDeferredRestartProbe (OpenClaw 2026.12.4 preflight LAST + sessions
       },
       { quietMs: 600_000 },
     );
-    expect(callOrder).toEqual(["sessions.list", "gateway.restart.preflight"]);
+    expect(callOrder).toEqual(["sessions.list", "sessions.get", "gateway.restart.preflight"]);
     expect(recent.quiet).toBe(false);
     expect(recent.blockedBy).toContain("recent_human_activity");
     expect(recent.quietRemainingMs).toBe(570_000);
