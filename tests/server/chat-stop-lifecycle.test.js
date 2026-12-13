@@ -1,5 +1,9 @@
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
 const {
   createChatBridgeTestKit,
+  createDurableTestStore,
   waitUntil,
 } = require("./helpers/chat-gateway-harness");
 
@@ -321,6 +325,7 @@ describe("server/chat stop lifecycle", () => {
     );
     expect(abortRequests(harness).at(-1).params).toEqual({
       sessionKey: "st-5",
+      runId: "r5-late",
     });
     await sleep(100);
     expect(
@@ -451,5 +456,523 @@ describe("server/chat stop lifecycle", () => {
     harness.fail(heldAbort.id, { message: "abort exploded late" });
     await sleep(100);
     expect(browser.messages.some((m) => m.type === "stop-failed")).toBe(false);
+  });
+
+  it("cancels a pending send during cold sessions.list without dispatching chat.send or enabling auto-retry", async () => {
+    const {
+      createSessionRunState,
+      reduceRunState,
+      canAutoFlush,
+      isRunActive,
+    } = await import("../../lib/public/js/components/chat/run-state.js");
+    const {
+      createSendOutbox,
+      kAckTimeoutMs,
+    } = await import("../../lib/public/js/components/chat/send-outbox.js");
+
+    const storeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "chat-stop-cold-"));
+    cleanups.push(() => fs.rmSync(storeRoot, { recursive: true, force: true }));
+    const store = createDurableTestStore({ cleanups, rootDir: storeRoot });
+
+    const harness = await kit.startGatewayHarness();
+    let heldList = null;
+    harness.onRequest = (frame) => {
+      if (frame.method === "sessions.list") heldList = frame;
+      if (frame.method === "chat.send") {
+        harness.respond(frame.id, { runId: `run-${frame.params.idempotencyKey}` });
+      }
+      if (frame.method === "chat.abort") harness.respond(frame.id, {});
+    };
+
+    const service = kit.createService(harness, {
+      chatRunsStore: store,
+      timings: { sessionPolicyReadMs: 3000 },
+    });
+    const browser = await kit.openBrowser(service);
+
+    // Mirror real client outbox + run-state transitions on send -> stop.
+    let nowMs = 1000;
+    const storageMap = new Map();
+    const outbox = createSendOutbox({
+      storage: {
+        getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+        setItem: (k, v) => storageMap.set(k, v),
+      },
+      storageKey: "alphaclaw.chat.outbox.test",
+      now: () => nowMs,
+      uuid: () => "cm-cold-a",
+    });
+    const queuedItem = outbox.enqueue({
+      sessionKey: "agent:main:main",
+      content: "do not run this",
+    });
+    expect(outbox.markInflight(queuedItem.clientMsgId)).toBeTruthy();
+    let ui = reduceRunState(createSessionRunState(), {
+      type: "OUTBOX_INFLIGHT",
+      clientMsgId: "cm-cold-a",
+    });
+    expect(isRunActive(ui)).toBe(true);
+
+    browser.send({
+      type: "message",
+      clientMsgId: "cm-cold-a",
+      sessionKey: "agent:main:main",
+      content: "do not run this",
+    });
+    await waitUntil(() => heldList !== null, "held cold sessions.list");
+    expect(harness.requests.filter((f) => f.method === "chat.send")).toHaveLength(0);
+
+    ui = reduceRunState(ui, { type: "STOP_CLICKED" });
+    browser.send({ type: "stop", sessionKey: "agent:main:main" });
+
+    const terminal = await browser.waitFor(
+      (m) =>
+        (m.type === "send-failed" && m.clientMsgId === "cm-cold-a") ||
+        (m.type === "done" && m.sessionKey === "agent:main:main"),
+      "single stop terminal",
+    );
+    expect(terminal).toMatchObject({
+      type: "send-failed",
+      clientMsgId: "cm-cold-a",
+      sessionKey: "agent:main:main",
+      code: "stopped",
+      retryable: false,
+      notSubmitted: true,
+    });
+
+    // Settle the real client outbox & reducer with the exact frame we emitted.
+    const settledItem = outbox.markFailed(terminal.clientMsgId, {
+      code: terminal.code,
+      message: terminal.message,
+      retryable: terminal.retryable === true,
+      notSubmitted: terminal.notSubmitted === true,
+    });
+    ui = reduceRunState(ui, {
+      type: "SEND_FAILED",
+      clientMsgId: terminal.clientMsgId,
+      code: settledItem?.status === "unknown" ? "unknown_outcome" : terminal.code,
+    });
+    expect(settledItem.status).toBe("failed");
+    expect(settledItem.possiblySubmitted).toBe(false);
+    expect(outbox.nextEligible("agent:main:main")).toBeNull();
+    nowMs += kAckTimeoutMs + 5000;
+    expect(outbox.sweepAckTimeouts()).toBe(false);
+    expect(outbox.nextEligible("agent:main:main")).toBeNull();
+    expect(ui.phase).toBe("idle");
+    expect(isRunActive(ui)).toBe(false);
+    expect(canAutoFlush(ui)).toBe(true);
+
+    // Now let cold sessions.list resolve normally — the canceled send must NOT dispatch.
+    const listSettled = service.listSessionRows();
+    harness.respond(heldList.id, { sessions: [{ key: "agent:main:main" }] });
+    await listSettled;
+    browser.send({ type: "ping", ts: 1 });
+    await browser.waitFor((m) => m.type === "pong" && m.ts === 1, "post-list pong");
+
+    expect(harness.requests.filter((f) => f.method === "chat.send")).toHaveLength(0);
+    expect(abortRequests(harness)).toHaveLength(0);
+    expect(
+      browser.messages.filter(
+        (m) => m.type === "ack" || m.type === "started",
+      ),
+    ).toHaveLength(0);
+    expect(
+      browser.messages.filter(
+        (m) => m.type === "send-failed" || m.type === "done",
+      ),
+    ).toHaveLength(1);
+    expect(
+      store.findRun({ sessionKey: "agent:main:main", clientMsgId: "cm-cold-a" }),
+    ).toBeNull();
+    expect(service.getChatStats().registry.live).toBe(0);
+
+    // An explicit manual retry later (same clientMsgId, retry: false) works cleanly.
+    browser.send({
+      type: "message",
+      clientMsgId: "cm-cold-a",
+      sessionKey: "agent:main:main",
+      content: "explicit retry",
+    });
+    const started = await browser.waitFor(
+      (m) => m.type === "started" && m.clientMsgId === "cm-cold-a",
+      "explicit retry starts",
+    );
+    expect(started.runId).toBe("run-cm-cold-a");
+    expect(harness.requests.filter((f) => f.method === "chat.send")).toHaveLength(1);
+  });
+
+  it("preserves read-only policy refusal, other-session stops, cross-tab stops, and retry ambiguity during held sessions.list", async () => {
+    const storeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "chat-stop-controls-"));
+    cleanups.push(() => fs.rmSync(storeRoot, { recursive: true, force: true }));
+    const store = createDurableTestStore({ cleanups, rootDir: storeRoot });
+
+    // (a) Policy-refusal control: held sessions.list without Stop still refuses read-only sessions.
+    {
+      const harness = await kit.startGatewayHarness();
+      let heldList = null;
+      harness.onRequest = (frame) => {
+        if (frame.method === "sessions.list") heldList = frame;
+      };
+      const service = kit.createService(harness, {
+        chatRunsStore: store,
+        timings: { sessionPolicyReadMs: 3000 },
+      });
+      const browser = await kit.openBrowser(service);
+
+      browser.send({
+        type: "message",
+        clientMsgId: "cm-ro-1",
+        sessionKey: "agent:main:main",
+        content: "hi telegram",
+      });
+      await waitUntil(() => heldList !== null, "held list for read-only control");
+      harness.respond(heldList.id, {
+        sessions: [
+          {
+            key: "agent:main:main",
+            deliveryContext: { channel: "telegram" },
+          },
+        ],
+      });
+      const refused = await browser.waitFor(
+        (m) => m.type === "send-failed" && m.clientMsgId === "cm-ro-1",
+        "read-only refusal",
+      );
+      expect(refused).toMatchObject({
+        code: "read_only_session",
+        retryable: false,
+        notSubmitted: true,
+      });
+      expect(harness.requests.filter((f) => f.method === "chat.send")).toHaveLength(0);
+      expect(
+        store.findRun({ sessionKey: "agent:main:main", clientMsgId: "cm-ro-1" }),
+      ).toBeNull();
+    }
+
+    // (b) Stop during held sessions.list on a read-only session emits ONE terminal (not stopped + read_only_session).
+    {
+      const harness = await kit.startGatewayHarness();
+      let heldList = null;
+      harness.onRequest = (frame) => {
+        if (frame.method === "sessions.list") heldList = frame;
+      };
+      const service = kit.createService(harness, {
+        chatRunsStore: store,
+        timings: { sessionPolicyReadMs: 3000 },
+      });
+      const browser = await kit.openBrowser(service);
+
+      browser.send({
+        type: "message",
+        clientMsgId: "cm-ro-stop",
+        sessionKey: "agent:main:main",
+        content: "hi telegram",
+      });
+      await waitUntil(() => heldList !== null, "held list for read-only stop");
+      browser.send({ type: "stop", sessionKey: "agent:main:main" });
+      await browser.waitFor(
+        (m) => m.type === "send-failed" && m.clientMsgId === "cm-ro-stop",
+        "stopped before read-only check",
+      );
+      const listSettled = service.listSessionRows();
+      harness.respond(heldList.id, {
+        sessions: [
+          {
+            key: "agent:main:main",
+            deliveryContext: { channel: "telegram" },
+          },
+        ],
+      });
+      await listSettled;
+      browser.send({ type: "ping", ts: 2 });
+      await browser.waitFor((m) => m.type === "pong" && m.ts === 2, "post-ro-list pong");
+      expect(
+        browser.messages.filter((m) => m.type === "send-failed" || m.type === "done"),
+      ).toHaveLength(1);
+    }
+
+    // (c) Different-session stop control: stopping session B aborts B session-wide and leaves A's pending send intact.
+    {
+      const harness = await kit.startGatewayHarness();
+      let heldList = null;
+      harness.onRequest = (frame) => {
+        if (frame.method === "sessions.list") heldList = frame;
+        if (frame.method === "chat.abort") harness.respond(frame.id, {});
+        if (frame.method === "chat.send") {
+          harness.respond(frame.id, { runId: "run-keep" });
+        }
+      };
+      const service = kit.createService(harness, {
+        chatRunsStore: store,
+        timings: { sessionPolicyReadMs: 3000 },
+      });
+      const browser = await kit.openBrowser(service);
+
+      browser.send({
+        type: "message",
+        clientMsgId: "cm-keep",
+        sessionKey: "s-keep",
+        content: "keep going",
+      });
+      await waitUntil(() => heldList !== null, "held list for different-session control");
+
+      browser.send({ type: "stop", sessionKey: "s-other" });
+      const otherDone = await browser.waitFor(
+        (m) => m.type === "done" && m.sessionKey === "s-other",
+        "other session stopped",
+      );
+      expect(otherDone).toMatchObject({
+        sessionKey: "s-other",
+        reason: "stopped",
+        stopped: true,
+      });
+      expect(abortRequests(harness)).toHaveLength(1);
+      expect(abortRequests(harness)[0].params).toEqual({ sessionKey: "s-other" });
+
+      harness.respond(heldList.id, { sessions: [{ key: "s-keep" }] });
+      const started = await browser.waitFor(
+        (m) => m.type === "started" && m.sessionKey === "s-keep",
+        "s-keep still starts",
+      );
+      expect(started).toMatchObject({
+        clientMsgId: "cm-keep",
+        runId: "run-keep",
+      });
+      expect(
+        store.findRun({ sessionKey: "s-keep", clientMsgId: "cm-keep" }),
+      ).toMatchObject({ status: "running", runId: "run-keep" });
+    }
+
+    // (d) Cross-tab stop settles sender with send-failed and stopping tab with done, and unproven retry:true stays unknown_outcome.
+    {
+      const harness = await kit.startGatewayHarness();
+      let heldList = null;
+      harness.onRequest = (frame) => {
+        if (frame.method === "sessions.list") heldList = frame;
+      };
+      const service = kit.createService(harness, {
+        chatRunsStore: store,
+        timings: { sessionPolicyReadMs: 3000 },
+      });
+      const senderTab = await kit.openBrowser(service);
+      const stopperTab = await kit.openBrowser(service);
+
+      senderTab.send({
+        type: "message",
+        clientMsgId: "cm-tab-1",
+        sessionKey: "s-cross-tab",
+        content: "from tab 1",
+      });
+      await waitUntil(() => heldList !== null, "held list for cross-tab stop");
+
+      stopperTab.send({ type: "stop", sessionKey: "s-cross-tab" });
+      const senderFailed = await senderTab.waitFor(
+        (m) => m.type === "send-failed" && m.clientMsgId === "cm-tab-1",
+        "sender tab send-failed",
+      );
+      expect(senderFailed).toMatchObject({
+        code: "stopped",
+        retryable: false,
+        notSubmitted: true,
+      });
+      const stopperDone = await stopperTab.waitFor(
+        (m) => m.type === "done" && m.sessionKey === "s-cross-tab",
+        "stopper tab done",
+      );
+      expect(stopperDone).toMatchObject({
+        sessionKey: "s-cross-tab",
+        reason: "stopped",
+        stopped: true,
+      });
+
+      // Unproven retry:true stopped during cold sessions.list must NOT claim notSubmitted:true.
+      senderTab.send({
+        type: "message",
+        clientMsgId: "cm-retry-missing",
+        sessionKey: "st-retry",
+        content: "ambiguous retry",
+        retry: true,
+      });
+      senderTab.send({ type: "stop", sessionKey: "st-retry" });
+      const retryStopped = await senderTab.waitFor(
+        (m) => m.type === "send-failed" && m.clientMsgId === "cm-retry-missing",
+        "retry stop stays unknown_outcome",
+      );
+      expect(retryStopped).toMatchObject({
+        code: "unknown_outcome",
+        retryable: false,
+        notSubmitted: false,
+      });
+
+      const listSettled = service.listSessionRows();
+      harness.respond(heldList.id, {
+        sessions: [{ key: "s-cross-tab" }, { key: "st-retry" }],
+      });
+      await listSettled;
+      senderTab.send({ type: "ping", ts: 3 });
+      await senderTab.waitFor((m) => m.type === "pong" && m.ts === 3, "post-cross-tab pong");
+      expect(harness.requests.filter((f) => f.method === "chat.send")).toHaveLength(0);
+    }
+  });
+
+  it("scopes late orphan cleanup chat.abort to the stopped runId so a successor run keeps streaming to completion", async () => {
+    const storeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "chat-stop-orphan-"));
+    cleanups.push(() => fs.rmSync(storeRoot, { recursive: true, force: true }));
+    const store = createDurableTestStore({ cleanups, rootDir: storeRoot });
+
+    const harness = await kit.startGatewayHarness();
+    let heldSendA = null;
+    harness.onRequest = (frame) => {
+      if (frame.method === "sessions.list") {
+        harness.respond(frame.id, { sessions: [{ key: "st-successor" }] });
+        return;
+      }
+      if (frame.method === "chat.send") {
+        if (frame.params.idempotencyKey === "cm-run-a") {
+          heldSendA = frame;
+        } else if (frame.params.idempotencyKey === "cm-run-b") {
+          harness.respond(frame.id, { runId: "run-b" });
+        }
+        return;
+      }
+      if (frame.method === "chat.abort") {
+        harness.respond(frame.id, {});
+      }
+    };
+
+    const service = kit.createService(harness, {
+      chatRunsStore: store,
+      timings: { stopConfirmMs: 100 },
+    });
+    const browser = await kit.openBrowser(service);
+
+    // 1. Start run A (chat.send held), stop it, and let the stop-confirm timer settle A unconfirmed.
+    browser.send({
+      type: "message",
+      clientMsgId: "cm-run-a",
+      sessionKey: "st-successor",
+      content: "first prompt",
+    });
+    await browser.waitFor(
+      (m) => m.type === "ack" && m.clientMsgId === "cm-run-a",
+      "ack run A",
+    );
+    await waitUntil(() => heldSendA !== null, "held chat.send for run A");
+
+    browser.send({ type: "stop", sessionKey: "st-successor" });
+    await browser.waitFor(
+      (m) => m.type === "stopping" && m.sessionKey === "st-successor",
+      "stopping run A",
+    );
+    const doneA = await browser.waitFor(
+      (m) => m.type === "done" && m.sessionKey === "st-successor" && m.reason === "stopped",
+      "unconfirmed stop done for run A",
+    );
+    expect(doneA).toMatchObject({
+      reason: "stopped",
+      stopped: true,
+      confidence: "unconfirmed",
+    });
+    expect(
+      store.findRun({ sessionKey: "st-successor", clientMsgId: "cm-run-a" }),
+    ).toMatchObject({ status: "stopped" });
+
+    // 2. Start successor run B on the same session while A's chat.send is still unresolved.
+    browser.send({
+      type: "message",
+      clientMsgId: "cm-run-b",
+      sessionKey: "st-successor",
+      content: "second prompt",
+    });
+    const startedB = await browser.waitFor(
+      (m) => m.type === "started" && m.clientMsgId === "cm-run-b",
+      "started run B",
+    );
+    expect(startedB.runId).toBe("run-b");
+
+    // 3. Now run A's chat.send resolves late with run-a-late. Orphan cleanup MUST target
+    //    ONLY run-a-late (never session-wide chat.abort while run B is active).
+    const abortsBeforeLateA = abortRequests(harness).length;
+    harness.respond(heldSendA.id, { runId: "run-a-late" });
+    await waitUntil(
+      () => abortRequests(harness).length > abortsBeforeLateA,
+      "runId-scoped orphan abort for run A",
+    );
+    expect(abortRequests(harness).at(-1).params).toEqual({
+      sessionKey: "st-successor",
+      runId: "run-a-late",
+    });
+
+    // Run A must never be announced, and run B must stream to completion cleanly.
+    expect(browser.messages.some((m) => m.runId === "run-a-late")).toBe(false);
+    harness.emit({
+      type: "event",
+      event: "agent",
+      payload: {
+        runId: "run-b",
+        stream: "assistant",
+        data: { delta: "successor answer" },
+      },
+    });
+    const chunkB = await browser.waitFor(
+      (m) => m.type === "chunk" && m.runId === "run-b",
+      "run B chunk",
+    );
+    expect(chunkB.content).toBe("successor answer");
+
+    emitLifecycleEnd(harness, "run-b");
+    const doneB = await browser.waitFor(
+      (m) => m.type === "done" && m.runId === "run-b",
+      "run B complete",
+    );
+    expect(doneB).toMatchObject({
+      sessionKey: "st-successor",
+      runId: "run-b",
+      reason: "complete",
+      confidence: "confirmed",
+    });
+
+    expect(
+      store.findRun({ sessionKey: "st-successor", clientMsgId: "cm-run-a" }),
+    ).toMatchObject({ status: "stopped" });
+    expect(
+      store.findRun({ sessionKey: "st-successor", clientMsgId: "cm-run-b" }),
+    ).toMatchObject({ status: "done", runId: "run-b" });
+
+    // Late resolution without a runId must never fall back to a session-wide abort while a successor owns the session.
+    let heldSendC = null;
+    harness.onRequest = (frame) => {
+      if (frame.method === "chat.send") {
+        if (frame.params.idempotencyKey === "cm-run-c") heldSendC = frame;
+        else if (frame.params.idempotencyKey === "cm-run-d") harness.respond(frame.id, { runId: "run-d" });
+        return;
+      }
+      if (frame.method === "chat.abort") harness.respond(frame.id, {});
+    };
+    browser.send({
+      type: "message",
+      clientMsgId: "cm-run-c",
+      sessionKey: "st-successor",
+      content: "third prompt",
+    });
+    await browser.waitFor((m) => m.type === "ack" && m.clientMsgId === "cm-run-c", "ack run C");
+    await waitUntil(() => heldSendC !== null, "held chat.send for run C");
+    browser.send({ type: "stop", sessionKey: "st-successor" });
+    await waitUntil(
+      () => browser.messages.filter((m) => m.type === "done" && m.reason === "stopped").length >= 2,
+      "unconfirmed stop done for run C",
+    );
+    browser.send({
+      type: "message",
+      clientMsgId: "cm-run-d",
+      sessionKey: "st-successor",
+      content: "fourth prompt",
+    });
+    await browser.waitFor((m) => m.type === "started" && m.runId === "run-d", "started run D");
+    const abortsBeforeEmptyLateC = abortRequests(harness).length;
+    harness.respond(heldSendC.id, {});
+    emitLifecycleEnd(harness, "run-d");
+    await browser.waitFor((m) => m.type === "done" && m.runId === "run-d", "run D complete");
+    expect(abortRequests(harness)).toHaveLength(abortsBeforeEmptyLateC);
   });
 });

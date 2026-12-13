@@ -5,6 +5,14 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.398] - 2026-12-13
+
+Stopping a Chat message while AlphaClaw is still checking whether the session is writable now cancels the send before it reaches the gateway, and late cleanup of a stopped send no longer aborts a newer message already running in the same session.
+
+### Fixed
+- **Cancel pending Chat sends stopped during cold session-policy lookup:** `lib/server/chat/send-service.js` now tracks pending admissions per session before awaiting `getSessionPolicy` (`sessions.list`). A session-wide Stop arriving during that lookup marks and consumes the pending admission immediately, settles the browser outbox once without enabling automatic retry (`send-failed` with `code: "stopped"`, `retryable: false`, `notSubmitted: true` — or `unknown_outcome` for unproven retries), and prevents `store.claimSend` or `chat.send` from dispatching once `sessions.list` resolves, while preserving read-only policy refusals, other-session stops, and session-wide aborts when no browser send is in flight.
+- **Scope late orphan cleanup `chat.abort` to the stopped `runId`:** When a stopped send's `chat.send` RPC resolves after its run record has already finalized (such as after the unconfirmed stop timer expires and a queued follow-up message starts), orphan cleanup now passes `{ sessionKey, runId }` to `chat.abort` instead of issuing a session-wide abort that could interrupt the active successor run.
+
 ## [0.10.396] - 2026-12-13
 
 Gateway restarts requested via API, agent-admin CLI, relay owner threads, or automated channel mutations now default to queueing until OpenClaw finishes active work and chat has been quiet, coalesce duplicate requests, honor a spawn-verified unchanged-config cooldown, and record honest 4-part caller/executor attribution.
