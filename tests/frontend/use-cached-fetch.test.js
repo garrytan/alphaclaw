@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useCachedFetch } from "../../lib/public/js/hooks/use-cached-fetch.js";
-import { clearApiCache, denyCachedKey, getCached, setCached } from "../../lib/public/js/lib/api-cache.js";
+import { clearApiCache, denyCachedKey, getCached, markCacheStale, setCached } from "../../lib/public/js/lib/api-cache.js";
 import { createReadHost, deferred } from "./mounted-read-helpers.js";
 
 let host;
@@ -155,5 +155,52 @@ describe("frontend/use-cached-fetch mounted consumers", () => {
     expect(host.result("a").error.message).toBe("down");
     await host.settle(() => host.result("a").refresh({ force: true }));
     expect(host.result("a")).toMatchObject({ data: "recovered", error: null, stale: false });
+  });
+
+  it("markCacheStale triggers a mounted active observer to revalidate, supersedes cold in-flight reads, and preserves last-known rows on failure", async () => {
+    const first = deferred();
+    const second = deferred();
+    const third = deferred();
+    const fetcher = vi.fn()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+      .mockReturnValueOnce(third.promise);
+
+    await host.render([
+      probe("active", "accounts", fetcher, { enabled: true, maxAgeMs: 30_000 }),
+      probe("hidden", "accounts", fetcher, { enabled: false, maxAgeMs: 30_000 }),
+    ]);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    // Cold in-flight read is superseded and active observer immediately starts a fresh read.
+    await host.settle(() => markCacheStale("accounts"));
+    expect(fetcher).toHaveBeenCalledTimes(2);
+
+    // Late pre-stale read cannot commit as fresh.
+    await host.settle(() => first.resolve({ channels: [] }));
+    expect(host.result("active").data).toBe(null);
+
+    // Post-settlement read commits and updates the mounted observer.
+    await host.settle(() => second.resolve({ channels: [{ channel: "slack", accounts: [{ id: "default" }] }] }));
+    expect(host.result("active").data).toEqual({ channels: [{ channel: "slack", accounts: [{ id: "default" }] }] });
+
+    // A later stale refresh that fails preserves the last-known rows on screen.
+    await host.settle(() => markCacheStale("accounts"));
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    await host.settle(() => third.reject(Object.assign(new Error("unavailable"), { status: 503 })));
+    expect(host.result("active").data).toEqual({ channels: [{ channel: "slack", accounts: [{ id: "default" }] }] });
+    expect(host.result("active").stale).toBe(true);
+
+    // Disabled observers do not refetch when marked stale.
+    await host.render([probe("hidden", "accounts", fetcher, { enabled: false, maxAgeMs: 30_000 })]);
+    await host.settle(() => markCacheStale("accounts"));
+    expect(fetcher).toHaveBeenCalledTimes(3);
+
+    // Auth-denied keys stay parked on markCacheStale even when an observer is active.
+    await host.render([probe("active", "accounts", fetcher, { enabled: true, maxAgeMs: 30_000 })]);
+    await host.settle(() => denyCachedKey("accounts", Object.assign(new Error("Forbidden"), { status: 403 })));
+    const callsBeforeDeniedStale = fetcher.mock.calls.length;
+    await host.settle(() => markCacheStale("accounts"));
+    expect(fetcher).toHaveBeenCalledTimes(callsBeforeDeniedStale);
   });
 });

@@ -5,6 +5,14 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.399] - 2026-12-13
+
+Settings toggles no longer revert to stale cached values after a successful save or overlapping probe read, and Home now refreshes channel accounts reliably when a channel add finishes while an earlier fetch was still in flight.
+
+### Fixed
+- **Stale cache seed and overlapping read race in `useSavedSetting`:** Successful commits now invalidate the prior `api-cache` seed before `onSaved` runs (never caching partial PUT responses) and advance the save epoch on settlement while ignoring mutable-field and cache hydration from GETs started before or during an in-flight PUT, preserving non-mutable payload updates such as availability probes.
+- **Cold-key in-flight superseding and observer refresh in `markCacheStale`:** `markCacheStale` now bumps per-key generation and supersedes pre-mutation in-flight reads even on cold keys so stale channel-account responses cannot commit as fresh for 30s, and notifies active `useCachedFetch` observers (including Home's channel accounts view) to revalidate while preserving last-known rows on fetch failure.
+
 ## [0.10.398] - 2026-12-13
 
 Deferred idle gateway restarts no longer stall forever when recurring cron updates or cross-session deliveries post into a human Telegram topic faster than the quiet window.
