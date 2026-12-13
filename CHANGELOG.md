@@ -5,13 +5,28 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.398] - 2026-12-13
+## [0.10.400] - 2026-12-13
 
 Stopping a Chat message while AlphaClaw is still checking whether the session is writable now cancels the send before it reaches the gateway, and late cleanup of a stopped send no longer aborts a newer message already running in the same session.
 
 ### Fixed
 - **Cancel pending Chat sends stopped during cold session-policy lookup:** `lib/server/chat/send-service.js` now tracks joinable pending admissions per session before awaiting `getSessionPolicy` (`sessions.list`). Reconnecting retries attach to an in-flight pending admission so the new socket keeps the live stream and Stop control; a session-wide Stop cancels pending admissions immediately, revokes any prior `not_submitted` retry authorization in `lib/server/db/chat-runs/index.js` so a disconnected sender cannot auto-dispatch on reconnect (while still allowing explicit manual resend), re-verifies live registry/SQLite claim state before settling each sender once without enabling automatic retry, prevents `store.claimSend` or `chat.send` from dispatching once `sessions.list` resolves, and still honors session-wide `chat.abort` for untracked gateway runs.
 - **Scope late orphan cleanup `chat.abort` to the stopped `runId`:** When a stopped send's `chat.send` RPC resolves after its run record has already finalized (such as after the unconfirmed stop timer expires and a queued follow-up message starts), orphan cleanup now passes `{ sessionKey, runId }` to `chat.abort` instead of issuing a session-wide abort that could interrupt the active successor run.
+
+## [0.10.399] - 2026-12-13
+
+Settings toggles no longer revert to stale cached values after a successful save or overlapping probe read, and Home now refreshes channel accounts reliably when a channel add finishes while an earlier fetch was still in flight.
+
+### Fixed
+- **Stale cache seed and overlapping read race in `useSavedSetting`:** Successful commits now invalidate the prior `api-cache` seed before `onSaved` runs (never caching partial PUT responses) and advance the save epoch on settlement while ignoring mutable-field and cache hydration from GETs started before or during an in-flight PUT, preserving non-mutable payload updates such as availability probes.
+- **Cold-key in-flight superseding and observer refresh in `markCacheStale`:** `markCacheStale` now bumps per-key generation and supersedes pre-mutation in-flight reads even on cold keys so stale channel-account responses cannot commit as fresh for 30s, and notifies active `useCachedFetch` observers (including Home's channel accounts view) to revalidate while preserving last-known rows on fetch failure.
+
+## [0.10.398] - 2026-12-13
+
+Deferred idle gateway restarts no longer stall forever when recurring cron updates or cross-session deliveries post into a human Telegram topic faster than the quiet window.
+
+### Fixed
+- **Idle restart quiet checks ignore background-only topic updates:** When OpenClaw mirrors a cron completion or cross-session delivery into a human topic, it advances that topic's activity timestamp even though no person spoke. AlphaClaw now inspects the recent transcript of any topic inside the quiet window and discounts the bump only when the transcript reaches before the quiet window and every recent entry is a verified OpenClaw background artifact matching the topic's timestamp. Foreground replies, delayed human turns, silent commands, short post-reset transcripts, truncated tails, future timestamps, and read errors all stay blocking so active human conversations are never interrupted.
 
 ## [0.10.397] - 2026-12-13
 

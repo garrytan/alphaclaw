@@ -7,6 +7,7 @@ import {
   markCacheStale,
   setCached,
   subscribeCache,
+  subscribeCacheStale,
 } from "../../lib/public/js/lib/api-cache.js";
 
 // The cache is module-level state, so every test uses its own key.
@@ -271,6 +272,70 @@ describe("frontend/api-cache generation guards", () => {
     markCacheStale("never-read-key");
     expect(getCacheSnapshot("never-read-key").loaded).toBe(false);
     unsubscribe();
+  });
+
+  it("markCacheStale supersedes an in-flight cold-key read so it cannot commit as fresh", async () => {
+    const key = "stale-cold-inflight-key";
+    invalidateCache(key);
+    let resolveOld;
+    const oldFetcher = vi.fn(() => new Promise((resolve) => { resolveOld = resolve; }));
+    const freshFetcher = vi.fn(async () => ({ channels: [{ channel: "slack", accounts: [{ id: "default" }] }] }));
+
+    const oldPromise = cachedFetch(key, oldFetcher, { maxAgeMs: 30_000 });
+    await vi.waitFor(() => expect(oldFetcher).toHaveBeenCalledTimes(1));
+
+    markCacheStale(key);
+
+    // Pre-mutation read finishes after markCacheStale — must not become fresh cache.
+    resolveOld({ channels: [] });
+    await expect(oldPromise).resolves.toEqual({ channels: [] });
+    expect(getCached(key)).toBe(null);
+    expect(getCacheSnapshot(key).loaded).toBe(false);
+
+    // Next read within maxAgeMs must fetch fresh instead of returning stale empty list.
+    const fresh = await cachedFetch(key, freshFetcher, { maxAgeMs: 30_000 });
+    expect(freshFetcher).toHaveBeenCalledTimes(1);
+    expect(fresh.channels).toHaveLength(1);
+    expect(getCached(key)).toEqual(fresh);
+  });
+
+  it("markCacheStale supersedes an in-flight warm-key revalidation while preserving last-known data", async () => {
+    const key = "stale-warm-inflight-key";
+    setCached(key, "before");
+    let resolveOld;
+    const oldFetcher = vi.fn(() => new Promise((resolve) => { resolveOld = resolve; }));
+    const oldOnRevalidate = vi.fn();
+    await expect(
+      cachedFetch(key, oldFetcher, { maxAgeMs: 0, onRevalidate: oldOnRevalidate }),
+    ).resolves.toBe("before");
+    await vi.waitFor(() => expect(oldFetcher).toHaveBeenCalledTimes(1));
+
+    markCacheStale(key);
+    expect(getCached(key)).toBe("before");
+
+    // A read after markCacheStale dispatches fresh rather than deduping onto oldFetcher.
+    const freshFetcher = vi.fn(async () => "after-mutation");
+    await expect(cachedFetch(key, freshFetcher, { maxAgeMs: 30_000 })).resolves.toBe("before");
+    await vi.waitFor(() => expect(getCached(key)).toBe("after-mutation"));
+    expect(freshFetcher).toHaveBeenCalledTimes(1);
+
+    resolveOld("pre-mutation");
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    expect(oldOnRevalidate).not.toHaveBeenCalled();
+    expect(getCached(key)).toBe("after-mutation");
+  });
+
+  it("subscribeCacheStale notifies observers on markCacheStale and stops after unsubscribe", () => {
+    const key = "stale-notify-key";
+    const listener = vi.fn();
+    const unsubscribe = subscribeCacheStale(key, listener);
+
+    markCacheStale(key);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    unsubscribe();
+    markCacheStale(key);
+    expect(listener).toHaveBeenCalledTimes(1);
   });
 
   it("plain reads do not dedupe onto an in-flight promise made obsolete by invalidateCache", async () => {
