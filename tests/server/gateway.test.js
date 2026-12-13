@@ -3707,6 +3707,67 @@ describe("server/gateway restart behavior", () => {
       }
     });
 
+    it("drains the hook process group and reports exec_failed (not timeout) when stdout overflows maxBuffer", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        const { EventEmitter } = require("node:events");
+        const gateway = require(modulePath);
+        vi.spyOn(console, "log").mockImplementation(() => {});
+        const killProcess = vi.fn();
+        const deps = hookDeps({ execFile: null });
+        const child = Object.assign(new EventEmitter(), {
+          pid: 889,
+          stdout: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+          stderr: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+          exitCode: null,
+          signalCode: null,
+        });
+        let groupAlive = true;
+        deps.spawn = vi.fn(() => child);
+
+        let settledError = null;
+        const pending = gateway
+          .runGatewayPrelaunchHook({
+            ...deps,
+            timeoutMs: 120_000,
+            graceMs: 50,
+            killProcess,
+            processGroupAlive: () => groupAlive,
+            groupPollMs: 5,
+          })
+          .catch((error) => {
+            settledError = error;
+            return error;
+          });
+        await new Promise((resolve) => setImmediate(resolve));
+
+        child.stdout.emit("data", "x".repeat(1024 * 1024 + 32));
+        expect(killProcess).toHaveBeenCalledWith(-889, "SIGKILL");
+        expect(killProcess).toHaveBeenCalledWith(889, "SIGKILL");
+
+        killProcess.mockClear();
+        child.emit("exit", null, "SIGKILL");
+        child.emit("close", null, "SIGKILL");
+        await vi.advanceTimersByTimeAsync(15);
+        expect(settledError).toBeNull();
+        expect(deps.closeSync).not.toHaveBeenCalled();
+        // After leader exit, group polling signals only the PGID, not child.pid.
+        expect(killProcess).toHaveBeenCalledWith(-889, "SIGKILL");
+        expect(killProcess).not.toHaveBeenCalledWith(889, "SIGKILL");
+
+        groupAlive = false;
+        await vi.advanceTimersByTimeAsync(10);
+        const error = await pending;
+        expect(error).toBeInstanceOf(gateway.GatewayPrelaunchHookError);
+        expect(error.code).toBe("exec_failed");
+        expect(error.message).toContain("ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
+        expect(error.message).not.toMatch(/timed out/);
+        expect(deps.closeSync).toHaveBeenCalledWith(42);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("redacts secret-shaped values in the hook's stdout/stderr before they reach the platform log", async () => {
       // Hooks read state/config and often run with shell tracing (`set -x`),
       // so a provider key or bearer token echoes straight into the log line.

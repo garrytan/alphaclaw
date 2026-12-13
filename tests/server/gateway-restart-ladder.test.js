@@ -1491,6 +1491,36 @@ describe("stop ladder + cold restart (v0.10.0)", () => {
       expect(inPlaceRes?.how).toBe("sigterm");
       expect(world.alive(fresh.workerPid)).toBe(false);
     });
+
+    it("preserves signalled and stopEvidence when signal aborts after stop on the reapplyOpenclawPackageAfterStop path", async () => {
+      await bootManaged(gateway, world);
+      const controller = new AbortController();
+      const spawnedBefore = world.spawned.filter((sp) => sp.kind === "gateway").length;
+      const { error } = await runRestart(
+        {
+          skipPrepare: true,
+          prepared: { reapplyOpenclawPackageAfterStop: true },
+          signal: controller.signal,
+          onStep: (ev) => {
+            if (ev?.step === "stopping" && ev?.status === "done") {
+              controller.abort("lease_expired");
+            }
+          },
+        },
+        6000,
+      );
+      expect(error).toMatchObject({
+        name: "GatewayRestartError",
+        evidence: expect.objectContaining({
+          aborted: true,
+          code: "aborted",
+          phase: "launch",
+          signalled: true,
+          stopEvidence: expect.any(Object),
+        }),
+      });
+      expect(world.spawned.filter((sp) => sp.kind === "gateway")).toHaveLength(spawnedBefore);
+    });
   });
 
   it("the retired machinery is gone: no --force launch, no CLI stop, no incumbent verdict, no supervisor adoption, no stop-force capability", () => {
