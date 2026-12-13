@@ -3137,6 +3137,235 @@ describe("server/gateway restart behavior", () => {
       await expect(gateway.launchGatewayProcess()).rejects.toBe(boom);
     });
 
+    it.each([false, true])(
+      "suppresses pre-launch sweeps, config mutations, and detached spawn when shutdown fires during the final negative port probe (reconcileIncumbent=%s)",
+      async (reconcileIncumbent) => {
+        const snapshotSweep = require("../../lib/server/openclaw-snapshot-sweep");
+        const sqliteTmp = require("../../lib/server/gateway-sqlite-tmp");
+        const archiveCache = require("../../lib/server/openclaw-archive-read-cache");
+        const modelPolicy = require("../../lib/server/model-policy");
+        const modelDefaults = require("../../lib/server/providers/model-defaults");
+        const originals = {
+          snapshot: snapshotSweep.sweepAbandonedSnapshotCopies,
+          sqliteTmp: sqliteTmp.sweepGatewaySqliteTmpDir,
+          archiveCache: archiveCache.relocateOpenclawArchiveReadCache,
+          modelPolicy: modelPolicy.applyModelPolicyBeforeLaunch,
+          modelDefaults: modelDefaults.applyOwnedProviderThinkingDefaultsBeforeLaunch,
+        };
+        const sweeps = [];
+        snapshotSweep.sweepAbandonedSnapshotCopies = vi.fn(() => sweeps.push("snapshot"));
+        sqliteTmp.sweepGatewaySqliteTmpDir = vi.fn(() => sweeps.push("sqlite_tmp"));
+        archiveCache.relocateOpenclawArchiveReadCache = vi.fn(() => sweeps.push("archive_cache"));
+        modelPolicy.applyModelPolicyBeforeLaunch = vi.fn(() => sweeps.push("model_policy"));
+        modelDefaults.applyOwnedProviderThinkingDefaultsBeforeLaunch = vi.fn(() => sweeps.push("thinking_defaults"));
+        try {
+          childProcess.spawn = vi.fn(() => createChild());
+          fs.existsSync = vi.fn(() => false);
+          let probeCount = 0;
+          const targetProbe = reconcileIncumbent ? 2 : 1;
+          let gateway;
+          net.createConnection = vi.fn(() => {
+            probeCount += 1;
+            const currentProbe = probeCount;
+            const handlers = new Map();
+            const sock = {
+              setTimeout: vi.fn(),
+              destroy: vi.fn(),
+              on(event, handler) {
+                handlers.set(event, handler);
+                if (event === "error") {
+                  setImmediate(() => {
+                    if (currentProbe === targetProbe) {
+                      gateway.abortGatewayWaits("shutdown");
+                    }
+                    handlers.get("error")?.(new Error("ECONNREFUSED"));
+                  });
+                }
+                return this;
+              },
+            };
+            return sock;
+          });
+          delete require.cache[modulePath];
+          gateway = require(modulePath);
+          const onBeforeSpawn = vi.fn();
+
+          const result = await gateway.requestGatewayLaunch({
+            reconcileIncumbent,
+            onBeforeSpawn,
+          });
+
+          expect(probeCount).toBe(targetProbe);
+          expect(result).toEqual({
+            ...kOutcomeShape,
+            outcome: "launch_aborted",
+            detail: "shutdown",
+          });
+          expect(sweeps).toEqual([]);
+          expect(onBeforeSpawn).not.toHaveBeenCalled();
+          expect(childProcess.spawn).not.toHaveBeenCalled();
+          expect(gateway.getLaunchGeneration()).toBe(0);
+        } finally {
+          snapshotSweep.sweepAbandonedSnapshotCopies = originals.snapshot;
+          sqliteTmp.sweepGatewaySqliteTmpDir = originals.sqliteTmp;
+          archiveCache.relocateOpenclawArchiveReadCache = originals.archiveCache;
+          modelPolicy.applyModelPolicyBeforeLaunch = originals.modelPolicy;
+          modelDefaults.applyOwnedProviderThinkingDefaultsBeforeLaunch = originals.modelDefaults;
+        }
+      },
+    );
+
+    it.each([false, true])(
+      "suppresses pre-launch sweeps, config mutations, and detached spawn when ownership is lost during the final negative port probe (reconcileIncumbent=%s)",
+      async (reconcileIncumbent) => {
+        const snapshotSweep = require("../../lib/server/openclaw-snapshot-sweep");
+        const sqliteTmp = require("../../lib/server/gateway-sqlite-tmp");
+        const archiveCache = require("../../lib/server/openclaw-archive-read-cache");
+        const modelPolicy = require("../../lib/server/model-policy");
+        const modelDefaults = require("../../lib/server/providers/model-defaults");
+        const originals = {
+          snapshot: snapshotSweep.sweepAbandonedSnapshotCopies,
+          sqliteTmp: sqliteTmp.sweepGatewaySqliteTmpDir,
+          archiveCache: archiveCache.relocateOpenclawArchiveReadCache,
+          modelPolicy: modelPolicy.applyModelPolicyBeforeLaunch,
+          modelDefaults: modelDefaults.applyOwnedProviderThinkingDefaultsBeforeLaunch,
+        };
+        const sweeps = [];
+        snapshotSweep.sweepAbandonedSnapshotCopies = vi.fn(() => sweeps.push("snapshot"));
+        sqliteTmp.sweepGatewaySqliteTmpDir = vi.fn(() => sweeps.push("sqlite_tmp"));
+        archiveCache.relocateOpenclawArchiveReadCache = vi.fn(() => sweeps.push("archive_cache"));
+        modelPolicy.applyModelPolicyBeforeLaunch = vi.fn(() => sweeps.push("model_policy"));
+        modelDefaults.applyOwnedProviderThinkingDefaultsBeforeLaunch = vi.fn(() => sweeps.push("thinking_defaults"));
+        try {
+          childProcess.spawn = vi.fn(() => createChild());
+          fs.existsSync = vi.fn(() => false);
+          let probeCount = 0;
+          let ownershipLost = false;
+          const targetProbe = reconcileIncumbent ? 2 : 1;
+          net.createConnection = vi.fn(() => {
+            probeCount += 1;
+            const currentProbe = probeCount;
+            const handlers = new Map();
+            return {
+              setTimeout: vi.fn(),
+              destroy: vi.fn(),
+              on(event, handler) {
+                handlers.set(event, handler);
+                if (event === "error") {
+                  setImmediate(() => {
+                    if (currentProbe === targetProbe) {
+                      ownershipLost = true;
+                    }
+                    handlers.get("error")?.(new Error("ECONNREFUSED"));
+                  });
+                }
+                return this;
+              },
+            };
+          });
+          delete require.cache[modulePath];
+          const gateway = require(modulePath);
+          const onBeforeSpawn = vi.fn();
+
+          const result = await gateway.requestGatewayLaunch({
+            reconcileIncumbent,
+            shouldAbort: () => ownershipLost,
+            onBeforeSpawn,
+          });
+
+          expect(probeCount).toBe(targetProbe);
+          expect(result).toEqual({
+            ...kOutcomeShape,
+            outcome: "launch_aborted",
+            detail: "lease_expired",
+          });
+          expect(sweeps).toEqual([]);
+          expect(onBeforeSpawn).not.toHaveBeenCalled();
+          expect(childProcess.spawn).not.toHaveBeenCalled();
+          expect(gateway.getLaunchGeneration()).toBe(0);
+        } finally {
+          snapshotSweep.sweepAbandonedSnapshotCopies = originals.snapshot;
+          sqliteTmp.sweepGatewaySqliteTmpDir = originals.sqliteTmp;
+          archiveCache.relocateOpenclawArchiveReadCache = originals.archiveCache;
+          modelPolicy.applyModelPolicyBeforeLaunch = originals.modelPolicy;
+          modelDefaults.applyOwnedProviderThinkingDefaultsBeforeLaunch = originals.modelDefaults;
+        }
+      },
+    );
+
+    it("cancels a pending launch TCP probe immediately on signal abort while keeping bare isGatewayRunning functional during shutdown", async () => {
+      childProcess.spawn = vi.fn(() => createChild());
+      fs.existsSync = vi.fn(() => false);
+      const createdSockets = [];
+      let respondOpen = false;
+      net.createConnection = vi.fn(() => {
+        const sock = {
+          setTimeout: vi.fn(),
+          destroy: vi.fn(),
+          on(event, handler) {
+            if (respondOpen && event === "connect") {
+              setImmediate(handler);
+            }
+            return this;
+          },
+        };
+        createdSockets.push(sock);
+        return sock;
+      });
+      delete require.cache[modulePath];
+      const gateway = require(modulePath);
+      const controller = new AbortController();
+
+      const pending = gateway.requestGatewayLaunch({
+        reconcileIncumbent: false,
+        signal: controller.signal,
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(createdSockets).toHaveLength(1);
+      controller.abort("lease_expired");
+
+      const result = await pending;
+      expect(result).toEqual({
+        ...kOutcomeShape,
+        outcome: "launch_aborted",
+        detail: "lease_expired",
+      });
+      expect(createdSockets[0].destroy).toHaveBeenCalled();
+      expect(childProcess.spawn).not.toHaveBeenCalled();
+
+      // Bare isGatewayRunning() (used by stopGatewayLadder after abortGatewayWaits)
+      // must still probe the TCP port truthfully during shutdown.
+      gateway.abortGatewayWaits("shutdown");
+      respondOpen = true;
+      await expect(gateway.isGatewayRunning()).resolves.toBe(true);
+    });
+
+    it("startGateway aborts on shutdown during its port probe even when callers omit shouldAbort", async () => {
+      childProcess.spawn = vi.fn(() => createChild());
+      fs.existsSync = vi.fn((targetPath) => targetPath === kOnboardingMarkerPath);
+      let gateway;
+      net.createConnection = vi.fn(() => ({
+        setTimeout: vi.fn(),
+        destroy: vi.fn(),
+        on(event, handler) {
+          if (event === "error") {
+            setImmediate(() => {
+              gateway.abortGatewayWaits("shutdown");
+              handler(new Error("ECONNREFUSED"));
+            });
+          }
+          return this;
+        },
+      }));
+      delete require.cache[modulePath];
+      gateway = require(modulePath);
+      const onAborted = vi.fn();
+
+      await expect(gateway.startGateway({ onAborted })).resolves.toBeUndefined();
+      expect(onAborted).toHaveBeenCalledWith("shutdown");
+      expect(childProcess.spawn).not.toHaveBeenCalled();
+    });
+
   });
 
   describe("prelaunch hook — ALPHACLAW_GATEWAY_PRELAUNCH_HOOK (WI-5.3, absorbs #4)", () => {
