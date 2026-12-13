@@ -70,6 +70,40 @@ describe("server/restart-required-flag", () => {
     fs.writeFileSync(kRestartRequiredFlagPath, '"just-a-string"');
     expect(readRestartRequiredFlag()).toBeNull();
   });
+
+  it("enforces expectedMarkedAt for legacy flags and rejects legacy overwrite of expectedWriteId", () => {
+    fs.mkdirSync(path.dirname(kRestartRequiredFlagPath), { recursive: true });
+    fs.writeFileSync(
+      kRestartRequiredFlagPath,
+      JSON.stringify({ reason: "config_changed", source: "cli", markedAt: 2000 }),
+    );
+    expect(
+      clearRestartRequiredFlag({
+        expectedCodes: new Set(["config_changed"]),
+        expectedMaxSeq: 0,
+        expectedMarkedAt: 1000,
+      }),
+    ).toBe(false);
+    expect(readRestartRequiredFlag()?.markedAt).toBe(2000);
+
+    expect(
+      clearRestartRequiredFlag({
+        expectedCodes: new Set(["config_changed"]),
+        expectedMaxSeq: 2,
+        expectedWriteId: "modern-write-id",
+      }),
+    ).toBe(false);
+    expect(readRestartRequiredFlag()?.markedAt).toBe(2000);
+
+    expect(
+      clearRestartRequiredFlag({
+        expectedCodes: new Set(["config_changed"]),
+        expectedMaxSeq: 0,
+        expectedMarkedAt: 2000,
+      }),
+    ).toBe(true);
+    expect(readRestartRequiredFlag()).toBeNull();
+  });
 });
 
 describe("server/restart-required-state (persisted flag adoption)", () => {
