@@ -1089,12 +1089,14 @@ describe("server/doctor-fix-runner lock recovery cancellation (GST-6815)", () =>
     const binDir = mkOpenclawDir();
     writeStaleForeignLock(openclawDir);
     const readyFile = path.join(openclawDir, "helper-ready.json");
+    const readyTmpFile = path.join(openclawDir, "helper-ready.json.tmp");
     const writesFile = path.join(openclawDir, "helper-writes.log");
     const callsFile = path.join(openclawDir, "cli-calls.jsonl");
     const grandchildScript = [
       'const fs = require("fs");',
       'process.on("SIGTERM", () => {});',
-      `fs.writeFileSync(${JSON.stringify(readyFile)}, JSON.stringify({ leaderPid: Number(process.env.TEST_LEADER_PID), grandchildPid: process.pid }));`,
+      `fs.writeFileSync(${JSON.stringify(readyTmpFile)}, JSON.stringify({ leaderPid: Number(process.env.TEST_LEADER_PID), grandchildPid: process.pid }));`,
+      `fs.renameSync(${JSON.stringify(readyTmpFile)}, ${JSON.stringify(readyFile)});`,
       `setInterval(() => fs.appendFileSync(${JSON.stringify(writesFile)}, "x"), 5);`,
     ].join("\n");
     const helperScript = path.join(binDir, "openclaw-helper.js");
@@ -1248,6 +1250,87 @@ describe("server/doctor-fix-runner lock recovery cancellation (GST-6815)", () =>
       });
       expect(seenSignal?.aborted).toBe(true);
       expect(calls2).toEqual([["gateway", "recover-lock", "--json"]]);
+    } finally {
+      fs.rmSync(openclawDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rechecks deadline after preparing gatewayEnv, clamps timeoutMs and heartbeat sleep, and rejects with operation_timed_out", async () => {
+    const openclawDir = mkOpenclawDir();
+    const baseNow = Date.now();
+    const { lockPath, foreignHost } = writeStaleForeignLock(openclawDir, 120_000);
+    const inspectionResult = {
+      ok: true,
+      code: 0,
+      stdout: JSON.stringify({
+        present: true,
+        confirmation: "d".repeat(64),
+        holders: [
+          `${lockPath}: holder 132 at ${foreignHost}/pid-ns 1, last renewed 120 s ago. Stop the holder before retrying.`,
+        ],
+      }),
+      stderr: "",
+    };
+
+    try {
+      // Case 1: unstarted operation (deadlineAt = Infinity) + tighter caller deadlineAt.
+      // Inspection finishes at 999ms, gatewayEnv() advances the clock by 10ms past the 1000ms
+      // deadline before --confirm: --confirm must never spawn and run rejects operation_timed_out.
+      let clock = baseNow;
+      let envCalls = 0;
+      const seenTimeoutMs = [];
+      const calls = [];
+      const unstartedOp = createRepairOperation();
+      const run1 = createDoctorFixRunner({
+        openclawDir,
+        doctorGuard: passthroughGuard(),
+        runStream: { runStreamed: vi.fn() },
+        gatewayEnv: () => {
+          envCalls += 1;
+          // 1st call is inside runCli for inspection; 2nd call is inside runCli for --confirm.
+          if (envCalls === 2) clock += 10;
+          return kGatewayEnv;
+        },
+        notifier: { notify: vi.fn() },
+        nowFn: () => clock,
+        runLockCli: (opts) => {
+          seenTimeoutMs.push(opts.timeoutMs);
+          return async (args) => {
+            calls.push(args);
+            clock = baseNow + 999;
+            return inspectionResult;
+          };
+        },
+        logger: kSilentLogger,
+      });
+
+      await expect(run1({ operation: unstartedOp, deadlineAt: baseNow + 1_000, source: "boot" })).rejects.toMatchObject({
+        name: "AbortError",
+        code: "operation_timed_out",
+      });
+      expect(seenTimeoutMs).toEqual([1_000]);
+      expect(calls).toEqual([["gateway", "recover-lock", "--json"]]);
+
+      // Case 2: fresh foreign lock (needs ~80s heartbeat wait) with a 25ms finite deadlineAt
+      // clamps the sleep to 25ms and rejects operation_timed_out without spawning runLockCli.
+      writeStaleForeignLock(openclawDir, 10_000);
+      const freshLockCli = vi.fn();
+      const run2 = createDoctorFixRunner({
+        openclawDir,
+        doctorGuard: passthroughGuard(),
+        runStream: { runStreamed: vi.fn() },
+        gatewayEnv: () => kGatewayEnv,
+        notifier: { notify: vi.fn() },
+        runLockCli: freshLockCli,
+        logger: kSilentLogger,
+      });
+      const started = Date.now();
+      await expect(run2({ deadlineAt: started + 25, source: "boot" })).rejects.toMatchObject({
+        name: "AbortError",
+        code: "operation_timed_out",
+      });
+      expect(Date.now() - started).toBeLessThan(2_000);
+      expect(freshLockCli).not.toHaveBeenCalled();
     } finally {
       fs.rmSync(openclawDir, { recursive: true, force: true });
     }

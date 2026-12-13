@@ -372,4 +372,101 @@ describe("recovering the state locks of a gateway that died in another container
       vi.useRealTimers();
     }
   });
+
+  it("runOpenclawCli waits for process-group drain on ordinary leader close and keeps abort/timeout active without signalling reaped leader pid", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      // Case 1: leader closes normally while a grandchild with independent stdio is still alive,
+      // then shutdown aborts before the grandchild exits.
+      const child1 = Object.assign(new EventEmitter(), {
+        pid: 6401,
+        stdout: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+        stderr: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+      });
+      let alive1 = true;
+      const phases1 = [];
+      const kills1 = [];
+      const ctrl1 = new AbortController();
+      let settled1 = false;
+      const pending1 = runOpenclawCli({
+        env: {},
+        signal: ctrl1.signal,
+        spawnImpl: vi.fn(() => child1),
+        killProcess: vi.fn((pid, sig) => kills1.push([pid, sig])),
+        processGroupAlive: () => alive1,
+        killGraceMs: 50,
+        groupPollMs: 10,
+        onProcess: (info) => phases1.push(info),
+      })(["gateway", "recover-lock", "--json"]).then((res) => {
+        settled1 = true;
+        return res;
+      });
+
+      child1.emit("exit", 0, null);
+      child1.emit("close", 0, null);
+      await vi.advanceTimersByTimeAsync(25);
+      // Grandchild is still writing: must NOT settle or report cleaned yet.
+      expect(settled1).toBe(false);
+      expect(phases1).toEqual([{ pid: 6401, phase: "running" }]);
+
+      ctrl1.abort("shutdown");
+      await vi.advanceTimersByTimeAsync(60);
+      expect(settled1).toBe(false);
+      expect(phases1).toEqual([
+        { pid: 6401, phase: "running" },
+        { pid: 6401, phase: "terminating" },
+      ]);
+      // Signals go only to -pid (never the reaped positive leader pid on POSIX).
+      if (process.platform !== "win32") {
+        expect(kills1).toContainEqual([-6401, "SIGTERM"]);
+        expect(kills1).toContainEqual([-6401, "SIGKILL"]);
+        expect(kills1.filter(([pid]) => pid === 6401)).toEqual([]);
+      }
+
+      alive1 = false;
+      await vi.advanceTimersByTimeAsync(15);
+      await expect(pending1).resolves.toMatchObject({ ok: false, code: "ABORT_ERR", aborted: true });
+      expect(phases1).toEqual([
+        { pid: 6401, phase: "running" },
+        { pid: 6401, phase: "terminating" },
+        { pid: 6401, phase: "cleaned" },
+      ]);
+
+      // Case 2: leader closes normally while a grandchild drains cleanly on its own before abort/timeout.
+      const child2 = Object.assign(new EventEmitter(), {
+        pid: 6402,
+        stdout: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+        stderr: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+      });
+      let alive2 = true;
+      const phases2 = [];
+      let settled2 = false;
+      const pending2 = runOpenclawCli({
+        env: {},
+        spawnImpl: vi.fn(() => child2),
+        killProcess: vi.fn(),
+        processGroupAlive: () => alive2,
+        groupPollMs: 10,
+        onProcess: (info) => phases2.push(info),
+      })(["gateway", "recover-lock", "--json"]).then((res) => {
+        settled2 = true;
+        return res;
+      });
+
+      child2.emit("close", 0, null);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(settled2).toBe(false);
+      expect(phases2).toEqual([{ pid: 6402, phase: "running" }]);
+
+      alive2 = false;
+      await vi.advanceTimersByTimeAsync(15);
+      await expect(pending2).resolves.toMatchObject({ ok: true, code: 0 });
+      expect(phases2).toEqual([
+        { pid: 6402, phase: "running" },
+        { pid: 6402, phase: "cleaned" },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
