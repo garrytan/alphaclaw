@@ -1072,10 +1072,59 @@ describe("server/restart-required-state (failed-restart recovery truth, bug #137
     store2.completeRestart({ operationId: op2, ok: false, errorSummary: "boom" });
     resolvePreFailProbe(false);
     await inflightPreFail;
-    nowMs += 10 * 60 * 1000;
+    nowMs += 15 * 60 * 1000 + 1;
     const afterHoldExpires = await store2.getSnapshot();
     expect(afterHoldExpires.restartRequired).toBe(true);
     expect(afterHoldExpires.reasons.map((r) => r.code)).toEqual(["config_changed"]);
+
+    // 3. Managed launch markAppliedByLaunch resets an earlier booting down-probe and ignores an in-flight down-probe.
+    let nowMs3 = 3000;
+    let running3 = false;
+    const store3 = createRestartRequiredState({
+      isGatewayRunning: async () => running3,
+      flagStore: nullFlagStore(),
+      stateDir: makeStateDir(),
+      now: () => nowMs3,
+    });
+    nowMs3 = 3200;
+    store3.markRequired("env_vars_changed");
+    nowMs3 = 3500;
+    await store3.getSnapshot();
+    nowMs3 = 4000;
+    running3 = true;
+    expect(store3.markAppliedByLaunch({ by: "gateway_launch", launchedAt: 3000, at: 4000 })).toBeNull();
+    nowMs3 = 4500;
+    const afterLaunch = await store3.getSnapshot();
+    expect(afterLaunch.restartRequired).toBe(true);
+    expect(afterLaunch.reasons.map((r) => r.code)).toEqual(["env_vars_changed"]);
+
+    let nowMs4 = 3000;
+    let resolveLaunchProbe;
+    let callCount4 = 0;
+    const store4 = createRestartRequiredState({
+      isGatewayRunning: () => {
+        callCount4 += 1;
+        if (callCount4 === 1) {
+          return new Promise((resolve) => {
+            resolveLaunchProbe = resolve;
+          });
+        }
+        return Promise.resolve(true);
+      },
+      flagStore: nullFlagStore(),
+      stateDir: makeStateDir(),
+      now: () => nowMs4,
+    });
+    nowMs4 = 3200;
+    store4.markRequired("env_vars_changed");
+    const inflightLaunchProbe = store4.getSnapshot();
+    await new Promise((r) => setImmediate(r));
+    store4.markAppliedByLaunch({ by: "gateway_launch", launchedAt: 3000, at: 4000 });
+    resolveLaunchProbe(false);
+    await inflightLaunchProbe;
+    const afterInflightLaunch = await store4.getSnapshot();
+    expect(afterInflightLaunch.restartRequired).toBe(true);
+    expect(afterInflightLaunch.reasons.map((r) => r.code)).toEqual(["env_vars_changed"]);
   });
 
   it("markRequired folds an unadopted cross-process CLI flag before overwriting the single-slot flag file", async () => {
