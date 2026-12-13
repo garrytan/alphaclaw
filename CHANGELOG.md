@@ -13,6 +13,14 @@ Stopping a Chat message while AlphaClaw is still checking whether the session is
 - **Cancel pending Chat sends stopped during cold session-policy lookup:** `lib/server/chat/send-service.js` now tracks joinable pending admissions per session before awaiting `getSessionPolicy` (`sessions.list`). Reconnecting retries attach to an in-flight pending admission so the new socket keeps the live stream and Stop control; a session-wide Stop cancels pending admissions immediately, revokes any prior `not_submitted` retry authorization in `lib/server/db/chat-runs/index.js` so a disconnected sender cannot auto-dispatch on reconnect (while still allowing explicit manual resend), re-verifies live registry/SQLite claim state before settling each sender once without enabling automatic retry, prevents `store.claimSend` or `chat.send` from dispatching once `sessions.list` resolves, and still honors session-wide `chat.abort` for untracked gateway runs.
 - **Scope late orphan cleanup `chat.abort` to the stopped `runId`:** When a stopped send's `chat.send` RPC resolves after its run record has already finalized (such as after the unconfirmed stop timer expires and a queued follow-up message starts), orphan cleanup now passes `{ sessionKey, runId }` to `chat.abort` instead of issuing a session-wide abort that could interrupt the active successor run.
 
+## [0.10.397] - 2026-12-13
+
+First-run setup now serializes overlapping onboarding and import-promotion requests so double-clicks or multiple open tabs cannot run setup twice or overwrite each other's model selection.
+
+### Fixed
+- **In-process onboarding admission lock:** `POST /api/onboard` and `POST /api/onboard/import/apply` now acquire a synchronous in-process admission lock before touching shared `onboardingProgress`, `.env`, workspace files, or OpenClaw commands, releasing it strictly in `finally`. Overlapping setup or import-apply submissions receive `409` (`onboarding_in_progress`: `"Setup is already in progress"`) without clobbering active progress or running `openclaw onboard`, model selection, initial `git-sync`, or gateway boot a second time; sequential requests after completion still return `"Already onboarded"`, and retries immediately after a failed attempt succeed cleanly.
+- **Initial git-push failure test coverage:** Updated the onboarding initial-push failure test to reject the real `execFileCmd` `alphaclaw git-sync` call instead of the unused `shellCmd` stub and assert that the error-handling branch runs while setup still completes.
+
 ## [0.10.396] - 2026-12-13
 
 Gateway restarts requested via API, agent-admin CLI, relay owner threads, or automated channel mutations now default to queueing until OpenClaw finishes active work and chat has been quiet, coalesce duplicate requests, honor a spawn-verified unchanged-config cooldown, and record honest 4-part caller/executor attribution.
