@@ -521,4 +521,179 @@ describe("frontend/use-saved-setting", () => {
     // ...but entity b's onSaved must not run with entity a's value.
     expect(onSaved).not.toHaveBeenCalled();
   });
+
+  it("invalidates a warm cache seed on successful commit so remount does not show the old value as interactive", async () => {
+    const cacheKey = "saved-setting-remount-after-save";
+    invalidateCache(cacheKey);
+    const load1 = vi.fn(async () => ({ enabled: false, availability: { available: null } }));
+    const hook = renderHook({
+      cacheKey,
+      load: load1,
+      select: (d) => d.enabled === true,
+      selectSaved: (response) => response.enabled,
+      save: vi.fn(async (next) => ({ ok: true, enabled: next })),
+    });
+    hook.runLoadEffect();
+    await flushAsync();
+    hook.render();
+    expect(hook.result().value).toBe(false);
+    expect(getCached(cacheKey)).toEqual({ enabled: false, availability: { available: null } });
+
+    const outcome = await hook.result().commit(true);
+    hook.render();
+    expect(outcome.ok).toBe(true);
+    expect(hook.result().value).toBe(true);
+    // Never retain the pre-save seed or blindly cache a partial PUT response.
+    expect(getCached(cacheKey)).toBe(null);
+
+    // Remount before the fresh GET resolves: control must wait for server truth,
+    // not seed interactively with the stale pre-save value.
+    harness.reset();
+    const remountLoadGate = deferred();
+    const remount = renderHook({
+      cacheKey,
+      load: () => remountLoadGate.promise,
+      select: (d) => d.enabled === true,
+      selectSaved: (response) => response.enabled,
+      save: vi.fn(),
+    });
+    expect(remount.result().hydrated).toBe(false);
+    expect(remount.result().value).toBe(undefined);
+
+    remount.runLoadEffect();
+    remountLoadGate.resolve({ enabled: true, availability: { available: true } });
+    await flushAsync();
+    remount.render();
+    expect(remount.result().hydrated).toBe(true);
+    expect(remount.result().value).toBe(true);
+    expect(getCached(cacheKey)).toEqual({ enabled: true, availability: { available: true } });
+    invalidateCache(cacheKey);
+  });
+
+  it("ignores mutable value and cache writes from a GET dispatched during an in-flight PUT that lands after the PUT", async () => {
+    const cacheKey = "saved-setting-mid-put-probe-late";
+    invalidateCache(cacheKey);
+    const probeGate = deferred();
+    const saveGate = deferred();
+    let loads = 0;
+    const load = vi.fn(() => {
+      loads += 1;
+      if (loads === 1) return Promise.resolve({ enabled: true, availability: { available: null } });
+      return probeGate.promise;
+    });
+    const hook = renderHook({
+      cacheKey,
+      load,
+      select: (d) => d.enabled === true,
+      selectSaved: (response) => response.enabled,
+      save: vi.fn(async (next) => {
+        await saveGate.promise;
+        return { ok: true, enabled: next };
+      }),
+    });
+    hook.runLoadEffect();
+    await flushAsync();
+    hook.render();
+    expect(hook.result().value).toBe(true);
+    expect(getCached(cacheKey)?.enabled).toBe(true);
+
+    // Start PUT, then dispatch an overlapping availability probe GET during the PUT.
+    const pendingCommit = hook.result().commit(false);
+    hook.render();
+    hook.result().reload();
+    hook.render();
+    hook.runLoadEffect();
+
+    // PUT settles first with the new value.
+    saveGate.resolve();
+    const outcome = await pendingCommit;
+    hook.render();
+    expect(outcome.ok).toBe(true);
+    expect(hook.result().value).toBe(false);
+    expect(getCached(cacheKey)).toBe(null);
+
+    // Overlapping GET lands late carrying the pre-PUT value and fresh availability metadata.
+    probeGate.resolve({ enabled: true, availability: { available: true } });
+    await flushAsync();
+    hook.render();
+    expect(hook.result().value).toBe(false);
+    expect(hook.result().payload).toEqual({ enabled: true, availability: { available: true } });
+    expect(hook.result().saveError).toBe(null);
+    expect(hook.result().loadError).toBe(null);
+    expect(getCached(cacheKey)).toBe(null);
+    invalidateCache(cacheKey);
+  });
+
+  it("ignores mutable value and cache writes from a GET dispatched during an in-flight PUT that lands before the PUT", async () => {
+    const cacheKey = "saved-setting-mid-put-probe-early";
+    invalidateCache(cacheKey);
+    const probeGate = deferred();
+    const saveGate = deferred();
+    let loads = 0;
+    const load = vi.fn(() => {
+      loads += 1;
+      if (loads === 1) return Promise.resolve({ enabled: true, availability: { available: null } });
+      return probeGate.promise;
+    });
+    const hook = renderHook({
+      cacheKey,
+      load,
+      select: (d) => d.enabled === true,
+      save: vi.fn(async () => {
+        await saveGate.promise;
+        return { ok: true };
+      }),
+    });
+    hook.runLoadEffect();
+    await flushAsync();
+    hook.render();
+
+    const pendingCommit = hook.result().commit(false);
+    hook.render();
+    hook.result().reload();
+    hook.render();
+    hook.runLoadEffect();
+
+    // Overlapping GET resolves while the PUT is still in flight.
+    probeGate.resolve({ enabled: true, availability: { available: true } });
+    await flushAsync();
+    hook.render();
+    expect(hook.result().value).toBe(false);
+    expect(hook.result().payload).toEqual({ enabled: true, availability: { available: true } });
+    expect(getCached(cacheKey)?.availability).toEqual({ available: null });
+
+    saveGate.resolve();
+    const outcome = await pendingCommit;
+    hook.render();
+    expect(outcome.ok).toBe(true);
+    expect(hook.result().value).toBe(false);
+    expect(getCached(cacheKey)).toBe(null);
+    invalidateCache(cacheKey);
+  });
+
+  it("invalidates stale cache before onSaved so onSaved can seed a GET-shaped response", async () => {
+    const cacheKey = "saved-setting-onsaved-reseed";
+    invalidateCache(cacheKey);
+    const freshDoc = { ok: true, ledger: { enabled: false } };
+    const hook = renderHook({
+      cacheKey,
+      load: async () => ({ ok: true, ledger: { enabled: true } }),
+      select: (d) => d.ledger.enabled,
+      selectSaved: (r) => r.ledger.enabled,
+      save: vi.fn(async () => freshDoc),
+      onSaved: (_next, response) => {
+        expect(getCached(cacheKey)).toBe(null);
+        setCached(cacheKey, response);
+      },
+    });
+    hook.runLoadEffect();
+    await flushAsync();
+    hook.render();
+    expect(getCached(cacheKey)).toEqual({ ok: true, ledger: { enabled: true } });
+
+    const outcome = await hook.result().commit(false);
+    expect(outcome.ok).toBe(true);
+    expect(getCached(cacheKey)).toEqual(freshDoc);
+    invalidateCache(cacheKey);
+  });
 });

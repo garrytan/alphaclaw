@@ -1428,4 +1428,40 @@ describe("server/chat-ws bridge", () => {
       expect(chunk.content).toBe("early chunk");
     });
   });
+
+  describe("readGatewayRpc allowlist", () => {
+    it("allows gateway.restart.preflight, sessions.list, and sessions.get and rejects mutating or unallowlisted methods", async () => {
+      const harness = await startGatewayHarness();
+      harness.onRequest = (frame) => {
+        if (frame.method === "gateway.restart.preflight") {
+          harness.respond(frame.id, { safe: true, counts: { totalActive: 0 }, blockers: [] });
+        } else if (frame.method === "sessions.list") {
+          harness.respond(frame.id, { sessions: [], hasMore: false });
+        } else if (frame.method === "sessions.get") {
+          harness.respond(frame.id, { messages: [{ role: "assistant", provider: "openclaw", model: "automation-result", timestamp: 12345 }] });
+        }
+      };
+      const service = createService(harness);
+      cleanups.push(() => service.close());
+
+      const preflight = await service.readGatewayRpc("gateway.restart.preflight", {});
+      expect(preflight).toEqual({ safe: true, counts: { totalActive: 0 }, blockers: [] });
+
+      const listed = await service.readGatewayRpc("sessions.list", { archived: "all", sortBy: "activity", rowMode: "compact" });
+      expect(listed).toEqual({ sessions: [], hasMore: false });
+
+      const tail = await service.readGatewayRpc("sessions.get", { key: "agent:main:telegram:group:-1001:topic:7", limit: 20 });
+      expect(tail.messages).toHaveLength(1);
+      expect(harness.requests.map((r) => r.method)).toEqual([
+        "gateway.restart.preflight",
+        "sessions.list",
+        "sessions.get",
+      ]);
+
+      for (const forbidden of ["sessions.patch", "sessions.delete", "chat.send", "config.patch", null, ""]) {
+        await expect(service.readGatewayRpc(forbidden, {})).rejects.toThrow("readGatewayRpc method not allowlisted");
+      }
+      expect(harness.requests).toHaveLength(3);
+    });
+  });
 });
