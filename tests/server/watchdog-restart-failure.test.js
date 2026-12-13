@@ -7,6 +7,7 @@ const {
   kRestartFailureNoteTtlMs,
 } = require("../../lib/server/watchdog");
 const { createWatchdogIncidentTracker } = require("../../lib/server/watchdog-incidents");
+const { createRestartRequiredState } = require("../../lib/server/restart-required-state");
 
 // Bug #137 — the failed-restart handoff: the route files ONE note
 // (noteRestartFailure) after a restart ends with the gateway actually down;
@@ -45,6 +46,10 @@ const createHarness = ({
   consumeRestartHandoffImpl = null,
   onRestartFailureRecovered = null,
   onRestartFailureSettled = null,
+  requestGatewayLaunch = null,
+  discoverServingIdentity = null,
+  getLaunchGeneration = null,
+  resolveGatewayReadyzUrl = null,
   // Cause linkage (PR 2): route the sink through a real incident tracker on
   // a scratch watchdog db (server.js wiring) and answer /readyz too.
   trackIncidents = false,
@@ -106,7 +111,8 @@ const createHarness = ({
     reloadEnv: vi.fn(),
     resolveSetupUrl: () => "https://setup.example.com",
     resolveGatewayHealthUrl: () => "http://127.0.0.1:18789/health",
-    resolveGatewayReadyzUrl: () => (trackIncidents ? "http://127.0.0.1:18789/readyz" : ""),
+    resolveGatewayReadyzUrl:
+      resolveGatewayReadyzUrl ?? (() => (trackIncidents ? "http://127.0.0.1:18789/readyz" : "")),
     sleepImpl: () => Promise.resolve(),
     supervisorModeActive,
     ...(consumeRestartHandoffImpl ? { consumeRestartHandoffImpl } : {}),
@@ -118,6 +124,9 @@ const createHarness = ({
     ...(getOpenclawInfo ? { getOpenclawInfo } : {}),
     ...(onRestartFailureRecovered ? { onRestartFailureRecovered } : {}),
     ...(onRestartFailureSettled ? { onRestartFailureSettled } : {}),
+    ...(requestGatewayLaunch ? { requestGatewayLaunch } : {}),
+    ...(discoverServingIdentity ? { discoverServingIdentity } : {}),
+    ...(getLaunchGeneration ? { getLaunchGeneration } : {}),
   });
   const rows = () => insertWatchdogEvent.mock.calls.map(([row]) => row);
   const rowsOf = (eventType, status = null, source = null) =>
@@ -161,6 +170,7 @@ const createHarness = ({
 };
 
 const openIncidentDbs = [];
+const tempDirs = [];
 
 const kPersistedPause = {
   at: 1788681900000,
@@ -183,6 +193,9 @@ describe("watchdog failed-restart handoff (bug #137)", () => {
     for (const { db, rootDir } of openIncidentDbs.splice(0)) {
       db.closeWatchdogDb?.();
       fs.rmSync(rootDir, { recursive: true, force: true });
+    }
+    for (const dir of tempDirs.splice(0)) {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
     vi.useRealTimers();
     vi.restoreAllMocks();
@@ -1070,6 +1083,1121 @@ describe("watchdog failed-restart handoff (bug #137)", () => {
       h.control.healthy = false;
       await h.watchdog.runHealthCheck({ source: "health_timer" });
       expect(openCause(h)).toMatchObject({ cause: "restart_stop_failed", by: null, corroborated: false });
+    });
+  });
+
+  describe("recovery launchedAt propagation through markRecovered", () => {
+    const makeRestartState = ({ now = () => Date.now() } = {}) => {
+      const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "watchdog-rrs-"));
+      tempDirs.push(stateDir);
+      let flag = null;
+      return createRestartRequiredState({
+        isGatewayRunning: async () => true,
+        stateDir,
+        now,
+        flagStore: {
+          read: () => (flag ? { ...flag } : null),
+          write: (reason, source) => {
+            flag = { reason, source, markedAt: now(), seq: (flag?.seq || 0) + 1, writeId: `w-${(flag?.seq || 0) + 1}` };
+            return { ...flag };
+          },
+          clear: () => {
+            flag = null;
+            return true;
+          },
+        },
+      });
+    };
+
+    it("preserves cold-boot config edits saved after watchdog_repair spawns (payload.launchedAt) and before listening (startedAt), while clearing pre-spawn edits", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(100_000);
+      const store = makeRestartState();
+      const h = createHarness({
+        onRestartFailureRecovered: ({ operationId, by, launchedAt, at }) => {
+          store.markRecovered({ operationId, by, launchedAt, at });
+        },
+      });
+
+      // Two restart-required edits before the failed user restart.
+      store.markRequired("env_vars_changed");
+      store.markRequired("webhooks");
+      store.markRequired("telegram_actions_enabled");
+      const { operationId } = store.beginRestart();
+      store.completeRestart({ operationId, ok: false, errorSummary: "stop failed", code: "stop_failed" });
+      await h.failUserRestart();
+      h.watchdog.noteRestartFailure({ operationId, code: "stop_failed", gatewayDown: true });
+
+      // Watchdog repair initiates its planned cold restart.
+      h.watchdog.onExpectedRestart({ expiresAt: Date.now() + 60_000 });
+
+      // Gateway spawns at 105 s.
+      const spawnedAt = 105_000;
+      vi.setSystemTime(spawnedAt);
+      // Edit landing at the exact spawn millisecond must stay pending (>= launchFloor).
+      store.markRequired("telegram_actions_enabled");
+
+      // Cold boot takes 7 s; a same-code edit lands at 108 s (after spawn, before listening).
+      vi.setSystemTime(108_000);
+      store.markRequired("env_vars_changed");
+
+      // Gateway begins listening at 112 s and reports both startedAt (listening) and launchedAt (spawn).
+      const listeningAt = 112_000;
+      vi.setSystemTime(listeningAt);
+      h.watchdog.onGatewayLaunch({
+        startedAt: listeningAt,
+        launchedAt: spawnedAt,
+        pid: 500,
+        rootPid: 500,
+        generation: 7,
+        supervision: "managed",
+      });
+      // Idempotent redelivery from notifyGatewayLaunch after /readyz must not clobber launchedAt.
+      vi.setSystemTime(113_000);
+      h.watchdog.onGatewayLaunch({
+        startedAt: 113_000,
+        launchedAt: spawnedAt,
+        pid: 500,
+        rootPid: 500,
+        generation: 7,
+        supervision: "managed",
+      });
+
+      h.control.healthy = true;
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(store.getLastRestartOperation()?.recovered).toEqual({
+        by: "watchdog_repair",
+        at: 113_000,
+        launchedAt: spawnedAt,
+        changesLive: true,
+      });
+      const snapshot = await store.getSnapshot();
+      expect(snapshot.restartRequired).toBe(true);
+      // webhooks (100_000 < 105_000) cleared; exact-spawn and cold-boot edits survive.
+      expect(snapshot.reasons.map((r) => r.code).sort()).toEqual([
+        "env_vars_changed",
+        "telegram_actions_enabled",
+      ]);
+      h.watchdog.stop();
+    });
+
+    it("clears edits made strictly before watchdog_repair spawns (including edits after the failed restart)", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(100_000);
+      const store = makeRestartState();
+      const h = createHarness({
+        onRestartFailureRecovered: ({ operationId, by, launchedAt, at }) => {
+          store.markRecovered({ operationId, by, launchedAt, at });
+        },
+      });
+
+      store.markRequired("env_vars_changed");
+      const { operationId } = store.beginRestart();
+      vi.setSystemTime(101_000);
+      store.completeRestart({ operationId, ok: false, errorSummary: "stop failed", code: "stop_failed" });
+      await h.failUserRestart();
+      h.watchdog.noteRestartFailure({ operationId, code: "stop_failed", gatewayDown: true });
+
+      // A second same-code edit lands at 103 s, strictly before watchdog_repair spawns at 105 s.
+      vi.setSystemTime(103_000);
+      store.markRequired("env_vars_changed");
+
+      h.watchdog.onExpectedRestart({ expiresAt: Date.now() + 60_000 });
+      const spawnedAt = 105_000;
+      const listeningAt = 112_000;
+      vi.setSystemTime(listeningAt);
+      h.watchdog.onGatewayLaunch({
+        startedAt: listeningAt,
+        launchedAt: spawnedAt,
+        pid: 501,
+        rootPid: 501,
+        generation: 8,
+        supervision: "managed",
+      });
+
+      h.control.healthy = true;
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(store.getLastRestartOperation()?.recovered).toEqual({
+        by: "watchdog_repair",
+        at: listeningAt,
+        launchedAt: spawnedAt,
+        changesLive: true,
+      });
+      const snapshot = await store.getSnapshot();
+      expect(snapshot.restartRequired).toBe(false);
+      expect(snapshot.reasons).toEqual([]);
+      h.watchdog.stop();
+    });
+
+    it("falls back safely to startedAt when payload.launchedAt is omitted or invalid, without leaking an earlier launch's launchedAt", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(100_000);
+      const hook = vi.fn();
+      const h = createHarness({ onRestartFailureRecovered: hook });
+
+      // Prior managed launch sets launchedAt = 101_000.
+      h.watchdog.onGatewayLaunch({
+        startedAt: 102_000,
+        launchedAt: 101_000,
+        pid: 100,
+        rootPid: 100,
+        generation: 1,
+      });
+      await flushMicrotasks();
+
+      // New watchdog_repair launch omits launchedAt: must fall back to its own startedAt (112_000), not stale 101_000.
+      await h.failUserRestart();
+      h.watchdog.noteRestartFailure({ operationId: "op-omit", code: "stop_failed", gatewayDown: true });
+      h.watchdog.onExpectedRestart({ expiresAt: Date.now() + 60_000 });
+      vi.setSystemTime(112_000);
+      h.watchdog.onGatewayLaunch({ startedAt: 112_000, pid: 200, rootPid: 200, generation: 2 });
+      h.control.healthy = true;
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(hook).toHaveBeenLastCalledWith({
+        operationId: "op-omit",
+        code: "stop_failed",
+        by: "watchdog_repair",
+        launchedAt: 112_000,
+        at: 112_000,
+      });
+
+      // Invalid payload.launchedAt values (0, negative, NaN, boolean, string) also fall back to startedAt.
+      for (const [idx, badValue] of [0, -5, Number.NaN, true, "105000"].entries()) {
+        await h.failUserRestart();
+        const opId = `op-bad-${idx}`;
+        h.watchdog.noteRestartFailure({ operationId: opId, code: "stop_failed", gatewayDown: true });
+        h.watchdog.onExpectedRestart({ expiresAt: Date.now() + 60_000 });
+        const startedAt = 120_000 + idx * 1_000;
+        vi.setSystemTime(startedAt);
+        h.watchdog.onGatewayLaunch({
+          startedAt,
+          launchedAt: badValue,
+          pid: 300 + idx,
+          rootPid: 300 + idx,
+          generation: 10 + idx,
+        });
+        h.control.healthy = true;
+        await vi.advanceTimersByTimeAsync(0);
+        expect(hook).toHaveBeenLastCalledWith({
+          operationId: opId,
+          code: "stop_failed",
+          by: "watchdog_repair",
+          launchedAt: startedAt,
+          at: startedAt,
+        });
+      }
+      h.watchdog.stop();
+    });
+
+    it("enriches launchedAt on idempotent redelivery, ignores stale launch generations, and preserves launchedAt across stale predecessor exits", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(100_000);
+      const hook = vi.fn();
+      const h = createHarness({ onRestartFailureRecovered: hook });
+
+      await h.failUserRestart();
+      h.watchdog.noteRestartFailure({ operationId: "op-enrich", code: "stop_failed", gatewayDown: true });
+      h.watchdog.onExpectedRestart({ expiresAt: Date.now() + 60_000 });
+
+      // First notice omits launchedAt; idempotent redelivery for the same (generation, rootPid) supplies it.
+      vi.setSystemTime(112_000);
+      h.watchdog.onGatewayLaunch({ startedAt: 112_000, pid: 500, rootPid: 500, generation: 5 });
+      h.watchdog.onGatewayLaunch({
+        startedAt: 113_000,
+        launchedAt: 105_000,
+        pid: 500,
+        rootPid: 500,
+        generation: 5,
+      });
+      // Stale predecessor launch (older generation) and stale predecessor exit must not overwrite or wipe 105_000.
+      h.watchdog.onGatewayLaunch({
+        startedAt: 109_000,
+        launchedAt: 101_000,
+        pid: 400,
+        rootPid: 400,
+        generation: 4,
+      });
+      h.watchdog.onGatewayExit({ pid: 400, expectedExit: true, generation: 4, code: 0 });
+
+      h.control.healthy = true;
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(hook).toHaveBeenCalledTimes(1);
+      expect(hook).toHaveBeenCalledWith({
+        operationId: "op-enrich",
+        code: "stop_failed",
+        by: "watchdog_repair",
+        launchedAt: 105_000,
+        at: 112_000,
+      });
+      h.watchdog.stop();
+    });
+
+    it("resets launch timestamps across exit, expected restart, and adopted takeover so dead predecessors never poison later recoveries", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(100_000);
+      const store = makeRestartState();
+      const hook = vi.fn(({ operationId, by, launchedAt, at }) => {
+        store.markRecovered({ operationId, by, launchedAt, at });
+      });
+      const h = createHarness({ onRestartFailureRecovered: hook });
+
+      // 1. Gateway #1 launches at 101_000 / 102_000.
+      h.watchdog.onGatewayLaunch({
+        startedAt: 102_000,
+        launchedAt: 101_000,
+        pid: 100,
+        rootPid: 100,
+        generation: 1,
+      });
+      await flushMicrotasks();
+
+      // User saves an edit at 104_000 and starts a restart; Gateway #1 exits and Gateway #2 hits ready_timeout without firing onGatewayLaunch.
+      vi.setSystemTime(104_000);
+      store.markRequired("env_vars_changed");
+      const { operationId } = store.beginRestart();
+      store.updateOperationCoverage({ operationId });
+      h.control.healthy = false;
+      h.watchdog.onExpectedRestart({ expiresAt: Date.now() + 60_000, supersedes: "user" });
+      h.watchdog.onGatewayExit({ pid: 100, expectedExit: true, generation: 1, code: 0 });
+      await flushMicrotasks();
+      h.watchdog.onExpectedRestartSettled();
+      await flushMicrotasks();
+      vi.setSystemTime(110_000);
+      store.completeRestart({ operationId, ok: false, errorSummary: "ready timeout", code: "ready_timeout" });
+      h.watchdog.noteRestartFailure({ operationId, code: "ready_timeout", gatewayDown: false });
+
+      // Gateway #2 finishes booting and answers healthy -> restart_child must NOT receive dead Gateway #1's 101_000/102_000.
+      vi.setSystemTime(115_000);
+      h.control.healthy = true;
+      await h.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+
+      expect(hook).toHaveBeenCalledTimes(1);
+      expect(hook).toHaveBeenCalledWith({
+        operationId,
+        code: "ready_timeout",
+        by: "restart_child",
+        launchedAt: null,
+        at: 115_000,
+      });
+      expect((await store.getSnapshot()).restartRequired).toBe(false);
+      h.watchdog.stop();
+
+      // 2. Adopted takeover while running clears prior managed launchedAt so it never leaks.
+      const hook2 = vi.fn();
+      const h2 = createHarness({ onRestartFailureRecovered: hook2 });
+      vi.setSystemTime(200_000);
+      h2.watchdog.onGatewayLaunch({
+        startedAt: 202_000,
+        launchedAt: 201_000,
+        pid: 600,
+        rootPid: 600,
+        generation: 1,
+      });
+      await flushMicrotasks();
+      vi.setSystemTime(210_000);
+      h2.watchdog.onGatewayLaunch({
+        startedAt: 210_000,
+        launchedAt: 209_000,
+        pid: null,
+        rootPid: 900,
+        generation: null,
+        supervision: "adopted",
+      });
+      h2.watchdog.noteRestartFailure({ operationId: "op-adopted", code: "launch_failed", gatewayDown: false });
+      h2.control.healthy = true;
+      await h2.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+
+      expect(hook2).toHaveBeenCalledWith({
+        operationId: "op-adopted",
+        code: "launch_failed",
+        by: "unknown",
+        launchedAt: null,
+        at: 210_000,
+      });
+      h2.watchdog.stop();
+    });
+
+    it("resets stale predecessor launch timestamps on snapshot identity takeover and preserves replacement launchedAt (with or without prior onGatewayLaunch)", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(100_000);
+
+      // (a) Snapshot takeover before stdout listening when requestGatewayLaunch omits launchedAt:
+      // clears Child A's stale 105_000 so Child B's later idempotent onGatewayLaunch enriches 205_000.
+      const hookA = vi.fn();
+      let launchGen = 7;
+      let discovered = { rootPid: 600, workerPid: 601, workerVerified: true };
+      const hA = createHarness({
+        onRestartFailureRecovered: hookA,
+        getLaunchGeneration: () => launchGen,
+        discoverServingIdentity: () => discovered,
+        resolveGatewayReadyzUrl: () => "http://127.0.0.1:18789/readyz",
+        requestGatewayLaunch: vi.fn(async () => {
+          launchGen = 8;
+          return { outcome: "launch_requested", pid: 600, generation: 8 };
+        }),
+      });
+      hA.watchdog.onGatewayLaunch({
+        startedAt: 112_000,
+        launchedAt: 105_000,
+        pid: 500,
+        rootPid: 500,
+        generation: 7,
+      });
+      await flushMicrotasks();
+
+      // Trigger repair while Child A is still recorded as serving (delayed drain).
+      hA.control.healthy = false;
+      await hA.watchdog.triggerRepair();
+      await flushMicrotasks();
+      hA.watchdog.noteRestartFailure({ operationId: "op-snap-enrich", code: "stop_failed", gatewayDown: false });
+
+      // /health answers green while /readyz is not ready yet -> tryObservePendingIdentityFromSnapshot takes over for pid 600 / gen 8.
+      vi.setSystemTime(210_000);
+      hA.control.healthy = true;
+      hA.control.readyzFailing = ["channels"];
+      await hA.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+      expect(hookA).not.toHaveBeenCalled();
+
+      // Child B's onGatewayLaunch hits the idempotent early return and must enrich 205_000 (not stay stuck on Child A's 105_000).
+      vi.setSystemTime(212_000);
+      hA.watchdog.onGatewayLaunch({
+        startedAt: 212_000,
+        launchedAt: 205_000,
+        pid: 600,
+        rootPid: 600,
+        generation: 8,
+      });
+      // Delayed Child A exit arrives and is fenced out by generation.
+      hA.watchdog.onGatewayExit({ pid: 500, expectedExit: true, generation: 7, code: 0 });
+
+      // /readyz turns ready -> recovery hook receives Child B's 205_000.
+      vi.setSystemTime(215_000);
+      hA.control.readyzFailing = [];
+      await hA.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+      expect(hookA).toHaveBeenCalledTimes(1);
+      expect(hookA).toHaveBeenCalledWith({
+        operationId: "op-snap-enrich",
+        code: "stop_failed",
+        by: "unknown",
+        launchedAt: 205_000,
+        at: 215_000,
+      });
+      hA.watchdog.stop();
+
+      // (b) Snapshot takeover when requestGatewayLaunch carries launch.launchedAt and /readyz is ready on the same tick before onGatewayLaunch arrives.
+      const hookB = vi.fn();
+      let launchGenB = 7;
+      const hB = createHarness({
+        onRestartFailureRecovered: hookB,
+        getLaunchGeneration: () => launchGenB,
+        discoverServingIdentity: () => ({ rootPid: 700, workerPid: 701, workerVerified: true }),
+        resolveGatewayReadyzUrl: () => "http://127.0.0.1:18789/readyz",
+        requestGatewayLaunch: vi.fn(async () => {
+          launchGenB = 8;
+          return { outcome: "launch_requested", pid: 700, generation: 8, launchedAt: 305_000 };
+        }),
+      });
+      hB.watchdog.onGatewayLaunch({
+        startedAt: 112_000,
+        launchedAt: 105_000,
+        pid: 500,
+        rootPid: 500,
+        generation: 7,
+      });
+      await flushMicrotasks();
+      hB.control.healthy = false;
+      await hB.watchdog.triggerRepair();
+      await flushMicrotasks();
+      hB.watchdog.noteRestartFailure({ operationId: "op-snap-direct", code: "stop_failed", gatewayDown: false });
+
+      vi.setSystemTime(310_000);
+      hB.control.healthy = true;
+      hB.control.readyzFailing = [];
+      await hB.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+      expect(hookB).toHaveBeenCalledTimes(1);
+      expect(hookB).toHaveBeenCalledWith({
+        operationId: "op-snap-direct",
+        code: "stop_failed",
+        by: "unknown",
+        launchedAt: 305_000,
+        at: 310_000,
+      });
+      // Snapshot takeover must update gatewayPid to the replacement (700), so a later
+      // expectedExit for 700 is NOT dropped as stalePredecessor and clears gatewayLaunchedAt.
+      expect(hB.watchdog.getStatus().gatewayPid).toBe(700);
+      hB.watchdog.onGatewayExit({ pid: 700, expectedExit: true, generation: 8, code: 0 });
+      vi.setSystemTime(370_000);
+      hB.watchdog.noteRestartFailure({ operationId: "op-snap-post-exit", code: "ready_timeout", gatewayDown: false });
+      hB.control.healthy = true;
+      await hB.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+      expect(hookB).toHaveBeenLastCalledWith({
+        operationId: "op-snap-post-exit",
+        code: "ready_timeout",
+        by: "restart_child",
+        launchedAt: null,
+        at: 370_000,
+      });
+      hB.watchdog.stop();
+
+      // (c) Reused rootPid with bumped generation OR changed startTicks (when generation is null),
+      // plus same-identity else-branch launchedAt backfill when gatewayLaunchedAt is null.
+      const hookC = vi.fn();
+      let launchGenC = 7;
+      const hC = createHarness({
+        onRestartFailureRecovered: hookC,
+        getLaunchGeneration: () => launchGenC,
+        discoverServingIdentity: () => ({ rootPid: 500, workerPid: 501, workerVerified: true, startTicks: 111 }),
+        resolveGatewayReadyzUrl: () => "http://127.0.0.1:18789/readyz",
+        requestGatewayLaunch: vi.fn(async () => {
+          launchGenC = 8;
+          return { outcome: "launch_requested", pid: 500, generation: 8, launchedAt: 405_000 };
+        }),
+      });
+      hC.watchdog.onGatewayLaunch({
+        startedAt: 112_000,
+        launchedAt: 105_000,
+        pid: 500,
+        rootPid: 500,
+        startTicks: 111,
+        generation: 7,
+      });
+      await flushMicrotasks();
+      hC.control.healthy = false;
+      await hC.watchdog.triggerRepair();
+      await flushMicrotasks();
+      hC.watchdog.noteRestartFailure({ operationId: "op-pid-reuse-gen", code: "stop_failed", gatewayDown: false });
+      vi.setSystemTime(410_000);
+      hC.control.healthy = true;
+      hC.control.readyzFailing = [];
+      await hC.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+      expect(hookC).toHaveBeenLastCalledWith({
+        operationId: "op-pid-reuse-gen",
+        code: "stop_failed",
+        by: "unknown",
+        launchedAt: 405_000,
+        at: 410_000,
+      });
+      hC.watchdog.stop();
+
+      // Reused rootPid with generation: null detected via startTicks change, plus same-identity else-branch backfill.
+      const hookD = vi.fn();
+      let ticksD = 333;
+      let nextLaunchD = { outcome: "launch_requested", pid: 500, generation: null, launchedAt: 505_000 };
+      const hD = createHarness({
+        onRestartFailureRecovered: hookD,
+        discoverServingIdentity: () => ({ rootPid: 500, workerPid: 501, workerVerified: true, startTicks: ticksD }),
+        resolveGatewayReadyzUrl: () => "http://127.0.0.1:18789/readyz",
+        requestGatewayLaunch: vi.fn(async () => nextLaunchD),
+      });
+      hD.watchdog.onGatewayLaunch({
+        startedAt: 112_000,
+        launchedAt: 105_000,
+        pid: 500,
+        rootPid: 500,
+        startTicks: 111,
+        generation: null,
+      });
+      await flushMicrotasks();
+      hD.control.healthy = false;
+      await hD.watchdog.triggerRepair();
+      await flushMicrotasks();
+      hD.watchdog.noteRestartFailure({ operationId: "op-pid-reuse-ticks", code: "stop_failed", gatewayDown: false });
+      vi.setSystemTime(510_000);
+      hD.control.healthy = true;
+      hD.control.readyzFailing = [];
+      await hD.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+      expect(hookD).toHaveBeenLastCalledWith({
+        operationId: "op-pid-reuse-ticks",
+        code: "stop_failed",
+        by: "unknown",
+        launchedAt: 505_000,
+        at: 510_000,
+      });
+
+      // Same-identity else-branch backfill: gatewayLaunchedAt is null, same (rootPid, generation, startTicks).
+      hD.watchdog.onGatewayLaunch({
+        startedAt: 520_000,
+        pid: 500,
+        rootPid: 500,
+        startTicks: 333,
+        generation: 12,
+      });
+      await flushMicrotasks();
+      nextLaunchD = { outcome: "launch_requested", pid: 500, generation: 12, launchedAt: 515_000 };
+      hD.control.healthy = false;
+      await hD.watchdog.triggerRepair();
+      await flushMicrotasks();
+      hD.watchdog.noteRestartFailure({ operationId: "op-same-id-backfill", code: "stop_failed", gatewayDown: false });
+      vi.setSystemTime(525_000);
+      hD.control.healthy = true;
+      hD.control.readyzFailing = [];
+      await hD.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+      expect(hookD).toHaveBeenLastCalledWith({
+        operationId: "op-same-id-backfill",
+        code: "stop_failed",
+        by: "unknown",
+        launchedAt: 515_000,
+        at: 525_000,
+      });
+      hD.watchdog.stop();
+    });
+
+    it("clears launch timestamps on standalone exit, skips idempotent enrichment while restarting, and clears on detached launch, stop, and detached start", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(100_000);
+
+      // 1. Standalone onGatewayExit (without preceding onExpectedRestart) clears launch timestamps via clearServingIdentity.
+      const hookExit = vi.fn();
+      const hExit = createHarness({
+        autoRepair: false,
+        onRestartFailureRecovered: hookExit,
+        requestGatewayLaunch: async () => ({ outcome: "launch_aborted" }),
+      });
+      hExit.watchdog.onGatewayLaunch({
+        startedAt: 102_000,
+        launchedAt: 101_000,
+        pid: 100,
+        rootPid: 100,
+        generation: 1,
+      });
+      await flushMicrotasks();
+      hExit.control.healthy = false;
+      hExit.watchdog.onGatewayExit({ pid: 100, generation: 1, code: 1 });
+      await flushMicrotasks();
+      hExit.watchdog.noteRestartFailure({ operationId: "op-exit-only", code: "ready_timeout", gatewayDown: false });
+      vi.setSystemTime(110_000);
+      hExit.control.healthy = true;
+      await hExit.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+      expect(hookExit).toHaveBeenCalledWith({
+        operationId: "op-exit-only",
+        code: "ready_timeout",
+        by: "restart_child",
+        launchedAt: null,
+        at: 110_000,
+      });
+      hExit.watchdog.stop();
+
+      // 2. Idempotent onGatewayLaunch redelivery while lifecycle === "restarting" does not repopulate cleared timestamps.
+      const hookRestarting = vi.fn();
+      const hRestarting = createHarness({ autoRepair: false, onRestartFailureRecovered: hookRestarting });
+      hRestarting.watchdog.onGatewayLaunch({
+        startedAt: 202_000,
+        launchedAt: 201_000,
+        pid: 200,
+        rootPid: 200,
+        generation: 2,
+      });
+      await flushMicrotasks();
+      hRestarting.control.healthy = false;
+      hRestarting.watchdog.onExpectedRestart({ expiresAt: Date.now() + 60_000, supersedes: "user" });
+      // Same (rootPid, generation) redelivery arrives while stopping/restarting.
+      hRestarting.watchdog.onGatewayLaunch({
+        startedAt: 203_000,
+        launchedAt: 201_000,
+        pid: 200,
+        rootPid: 200,
+        generation: 2,
+      });
+      hRestarting.watchdog.onExpectedRestartSettled();
+      await flushMicrotasks();
+      hRestarting.watchdog.noteRestartFailure({ operationId: "op-restarting", code: "ready_timeout", gatewayDown: false });
+      vi.setSystemTime(215_000);
+      hRestarting.control.healthy = true;
+      await hRestarting.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+      expect(hookRestarting).toHaveBeenCalledWith({
+        operationId: "op-restarting",
+        code: "ready_timeout",
+        by: "restart_child",
+        launchedAt: null,
+        at: 215_000,
+      });
+      hRestarting.watchdog.stop();
+
+      // 3. Detached launch clears prior managed timestamps and ignores any launchedAt passed on detached payloads.
+      const hookDetached = vi.fn();
+      const hDetached = createHarness({ autoRepair: false, onRestartFailureRecovered: hookDetached });
+      hDetached.watchdog.onGatewayLaunch({
+        startedAt: 302_000,
+        launchedAt: 301_000,
+        pid: 300,
+        rootPid: 300,
+        generation: 3,
+      });
+      await flushMicrotasks();
+      hDetached.watchdog.onGatewayLaunch({
+        startedAt: 310_000,
+        launchedAt: 309_000,
+        pid: null,
+        rootPid: null,
+        generation: null,
+        supervision: "detached",
+      });
+      hDetached.watchdog.noteRestartFailure({ operationId: "op-detached", code: "launch_failed", gatewayDown: false });
+      vi.setSystemTime(315_000);
+      hDetached.control.healthy = true;
+      await hDetached.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+      expect(hookDetached).toHaveBeenCalledWith({
+        operationId: "op-detached",
+        code: "launch_failed",
+        by: "unknown",
+        launchedAt: null,
+        at: 315_000,
+      });
+      hDetached.watchdog.stop();
+
+      // 4. stop() clears launch timestamps; start() with no servingRootPid also clears them.
+      const hookStopStart = vi.fn();
+      const hStop = createHarness({ autoRepair: false, onRestartFailureRecovered: hookStopStart });
+      hStop.watchdog.onGatewayLaunch({
+        startedAt: 402_000,
+        launchedAt: 401_000,
+        pid: 400,
+        rootPid: 400,
+        generation: 4,
+      });
+      await flushMicrotasks();
+      hStop.watchdog.stop();
+      hStop.watchdog.start();
+      hStop.watchdog.noteRestartFailure({ operationId: "op-stop-start", code: "launch_failed", gatewayDown: false });
+      vi.setSystemTime(415_000);
+      hStop.control.healthy = true;
+      await hStop.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+      expect(hookStopStart).toHaveBeenCalledWith({
+        operationId: "op-stop-start",
+        code: "launch_failed",
+        by: "unknown",
+        launchedAt: null,
+        at: 415_000,
+      });
+      hStop.watchdog.stop();
+
+      // 5. Fresh start() stamps gatewayStartedAt for startup grace without fabricating a launch timestamp.
+      const hookFreshStart = vi.fn();
+      const hStart = createHarness({ autoRepair: false, onRestartFailureRecovered: hookFreshStart });
+      vi.setSystemTime(500_000);
+      hStart.control.healthy = false;
+      hStart.watchdog.start();
+      await flushMicrotasks();
+      hStart.watchdog.noteRestartFailure({ operationId: "op-start-fresh", code: "ready_timeout", gatewayDown: false });
+      vi.setSystemTime(515_000);
+      hStart.control.healthy = true;
+      await hStart.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+      expect(hookFreshStart).toHaveBeenCalledWith({
+        operationId: "op-start-fresh",
+        code: "ready_timeout",
+        by: "restart_child",
+        launchedAt: null,
+        at: 515_000,
+      });
+      hStart.watchdog.stop();
+    });
+
+    it("fails closed to unknown (never watchdog_repair with launchedAt: null) when a transferred repair child exits or is replaced by an adopted/detached process", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(100_000);
+
+      // (a) Transferred watchdog_repair child exits before green probe (clearServingIdentity nulls launch timestamps while servingSeq stays at transferredToGeneration).
+      const storeA = makeRestartState();
+      const hookA = vi.fn(({ operationId, by, launchedAt, at }) => {
+        storeA.markRecovered({ operationId, by, launchedAt, at });
+      });
+      const hA = createHarness({
+        autoRepair: false,
+        onRestartFailureRecovered: hookA,
+        requestGatewayLaunch: async () => ({ outcome: "launch_aborted" }),
+      });
+      hA.control.healthy = false;
+      storeA.markRequired("env_vars_changed");
+      const { operationId: opA } = storeA.beginRestart();
+      storeA.completeRestart({ operationId: opA, ok: false, errorSummary: "ready timeout", code: "ready_timeout" });
+      hA.watchdog.noteRestartFailure({ operationId: opA, code: "ready_timeout", gatewayDown: true });
+      hA.watchdog.onExpectedRestart({ supersedes: "watchdog" });
+      hA.watchdog.onGatewayLaunch({
+        startedAt: 105_000,
+        launchedAt: 104_000,
+        pid: 610,
+        rootPid: 610,
+        generation: 1,
+      });
+      await flushMicrotasks();
+      // The repaired child crashes/exits before becoming healthy; an unknown process later answers green.
+      hA.control.healthy = false;
+      hA.watchdog.onGatewayExit({ pid: 610, generation: 1, code: 1 });
+      await flushMicrotasks();
+      vi.setSystemTime(115_000);
+      hA.control.healthy = true;
+      await hA.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+      expect(hookA).toHaveBeenCalledTimes(1);
+      expect(hookA).toHaveBeenCalledWith({
+        operationId: opA,
+        code: "ready_timeout",
+        by: "unknown",
+        launchedAt: null,
+        at: 115_000,
+      });
+      expect((await storeA.getSnapshot()).restartRequired).toBe(true);
+      expect(storeA.getLastRestartOperation().recovered).toEqual({
+        by: "unknown",
+        at: 115_000,
+        changesLive: false,
+      });
+      hA.watchdog.stop();
+
+      // (b) onExpectedRestart(watchdog) followed by adopted or detached launch fails closed to unknown (never watchdog_repair).
+      for (const supervision of ["adopted", "detached"]) {
+        const storeB = makeRestartState();
+        const hookB = vi.fn(({ operationId, by, launchedAt, at }) => {
+          storeB.markRecovered({ operationId, by, launchedAt, at });
+        });
+        const hB = createHarness({ autoRepair: false, onRestartFailureRecovered: hookB });
+        hB.control.healthy = false;
+        storeB.markRequired("config_changed");
+        const { operationId: opB } = storeB.beginRestart();
+        storeB.completeRestart({ operationId: opB, ok: false, errorSummary: "stop failed", code: "stop_failed" });
+        hB.watchdog.noteRestartFailure({ operationId: opB, code: "stop_failed", gatewayDown: true });
+        hB.watchdog.onExpectedRestart({ supersedes: "watchdog" });
+        hB.watchdog.onGatewayLaunch({
+          supervision,
+          startedAt: 205_000,
+          launchedAt: 204_000,
+          pid: null,
+          rootPid: 620,
+          generation: null,
+        });
+        await flushMicrotasks();
+        vi.setSystemTime(215_000);
+        hB.control.healthy = true;
+        await hB.watchdog.runHealthCheck({ source: "health_timer" });
+        await flushMicrotasks();
+        expect(hookB).toHaveBeenCalledTimes(1);
+        expect(hookB).toHaveBeenCalledWith({
+          operationId: opB,
+          code: "stop_failed",
+          by: "unknown",
+          launchedAt: null,
+          at: 215_000,
+        });
+        expect((await storeB.getSnapshot()).restartRequired).toBe(true);
+        expect(storeB.getLastRestartOperation().recovered).toEqual({
+          by: "unknown",
+          at: 215_000,
+          changesLive: false,
+        });
+        hB.watchdog.stop();
+      }
+    });
+
+    it("does not treat onGatewayLaunch as idempotent when supervisionMode or startTicks changes on the same rootPid", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(100_000);
+
+      // (a) adopted -> managed on same rootPid with generation: null advances generation and records managed launch timestamp.
+      const hookMode = vi.fn();
+      const hMode = createHarness({ autoRepair: false, onRestartFailureRecovered: hookMode });
+      hMode.control.healthy = false;
+      hMode.watchdog.onGatewayLaunch({
+        supervision: "adopted",
+        startedAt: 102_000,
+        pid: null,
+        rootPid: 700,
+        startTicks: 500,
+        generation: null,
+      });
+      await flushMicrotasks();
+      hMode.watchdog.noteRestartFailure({ operationId: "op-mode-switch", code: "stop_failed", gatewayDown: true });
+      hMode.watchdog.onExpectedRestart({ supersedes: "watchdog" });
+      hMode.watchdog.onGatewayLaunch({
+        supervision: "managed",
+        startedAt: 112_000,
+        launchedAt: 110_000,
+        pid: 700,
+        rootPid: 700,
+        startTicks: 500,
+        generation: null,
+      });
+      await flushMicrotasks();
+      vi.setSystemTime(115_000);
+      hMode.control.healthy = true;
+      await hMode.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+      expect(hookMode).toHaveBeenCalledWith({
+        operationId: "op-mode-switch",
+        code: "stop_failed",
+        by: "watchdog_repair",
+        launchedAt: 110_000,
+        at: 115_000,
+      });
+      hMode.watchdog.stop();
+
+      // (b) managed -> managed with same rootPid and generation: null but recycled PID (different startTicks) replaces stale launchedAt.
+      const hookTicks = vi.fn();
+      const hTicks = createHarness({ autoRepair: false, onRestartFailureRecovered: hookTicks });
+      hTicks.control.healthy = false;
+      hTicks.watchdog.onGatewayLaunch({
+        supervision: "managed",
+        startedAt: 202_000,
+        launchedAt: 200_000,
+        pid: 701,
+        rootPid: 701,
+        startTicks: 111,
+        generation: null,
+      });
+      await flushMicrotasks();
+      hTicks.watchdog.noteRestartFailure({ operationId: "op-ticks-reuse", code: "stop_failed", gatewayDown: true });
+      hTicks.watchdog.onExpectedRestart({ supersedes: "watchdog" });
+      hTicks.watchdog.onGatewayLaunch({
+        supervision: "managed",
+        startedAt: 222_000,
+        launchedAt: 220_000,
+        pid: 701,
+        rootPid: 701,
+        startTicks: 222,
+        generation: null,
+      });
+      await flushMicrotasks();
+      vi.setSystemTime(225_000);
+      hTicks.control.healthy = true;
+      await hTicks.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+      expect(hookTicks).toHaveBeenCalledWith({
+        operationId: "op-ticks-reuse",
+        code: "stop_failed",
+        by: "watchdog_repair",
+        launchedAt: 220_000,
+        at: 225_000,
+      });
+      hTicks.watchdog.stop();
+
+      // (c) Idempotent onGatewayLaunch backfills late startTicks when initially null so a later recycled PID is detected.
+      const hookBackfill = vi.fn();
+      const hBackfill = createHarness({ autoRepair: false, onRestartFailureRecovered: hookBackfill });
+      hBackfill.control.healthy = false;
+      hBackfill.watchdog.onGatewayLaunch({
+        supervision: "managed",
+        startedAt: 302_000,
+        launchedAt: 300_000,
+        pid: 702,
+        rootPid: 702,
+        startTicks: null,
+        generation: null,
+      });
+      // Idempotent redelivery carries startTicks: 444.
+      hBackfill.watchdog.onGatewayLaunch({
+        supervision: "managed",
+        startedAt: 302_000,
+        launchedAt: 300_000,
+        pid: 702,
+        rootPid: 702,
+        startTicks: 444,
+        generation: null,
+      });
+      await flushMicrotasks();
+      hBackfill.watchdog.noteRestartFailure({ operationId: "op-ticks-backfill", code: "stop_failed", gatewayDown: true });
+      hBackfill.watchdog.onExpectedRestart({ supersedes: "watchdog" });
+      hBackfill.watchdog.onGatewayLaunch({
+        supervision: "managed",
+        startedAt: 322_000,
+        launchedAt: 320_000,
+        pid: 702,
+        rootPid: 702,
+        startTicks: 555,
+        generation: null,
+      });
+      await flushMicrotasks();
+      vi.setSystemTime(325_000);
+      hBackfill.control.healthy = true;
+      await hBackfill.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+      expect(hookBackfill).toHaveBeenCalledWith({
+        operationId: "op-ticks-backfill",
+        code: "stop_failed",
+        by: "watchdog_repair",
+        launchedAt: 320_000,
+        at: 325_000,
+      });
+      hBackfill.watchdog.stop();
+    });
+
+    it("invalidates untransferred ready_timeout restart_child attribution when the timed-out child exits or an adopted/detached gateway takes over", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(100_000);
+
+      // (a) Untransferred ready_timeout child loses the port (duplicate-launch benign exit) and adopts the incumbent.
+      const storeBenign = makeRestartState();
+      const hookBenign = vi.fn(({ operationId, by, launchedAt, at }) => {
+        storeBenign.markRecovered({ operationId, by, launchedAt, at });
+      });
+      const hBenign = createHarness({
+        autoRepair: false,
+        onRestartFailureRecovered: hookBenign,
+        discoverServingIdentity: () => ({ rootPid: 801, workerPid: 802, workerVerified: true }),
+      });
+      hBenign.control.healthy = false;
+      storeBenign.markRequired("env_vars_changed");
+      const { operationId: opBenign } = storeBenign.beginRestart();
+      storeBenign.completeRestart({ operationId: opBenign, ok: false, errorSummary: "ready timeout", code: "ready_timeout" });
+      hBenign.watchdog.noteRestartFailure({ operationId: opBenign, code: "ready_timeout", gatewayDown: false });
+      hBenign.watchdog.onGatewayExit({
+        pid: 800,
+        code: 1,
+        stderrTail: ["Gateway failed to start: another gateway instance is already listening"],
+      });
+      await flushMicrotasks();
+      vi.setSystemTime(115_000);
+      hBenign.control.healthy = true;
+      await hBenign.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+      expect(hookBenign).toHaveBeenCalledTimes(1);
+      expect(hookBenign).toHaveBeenCalledWith({
+        operationId: opBenign,
+        code: "ready_timeout",
+        by: "unknown",
+        launchedAt: null,
+        at: 115_000,
+      });
+      expect((await storeBenign.getSnapshot()).restartRequired).toBe(true);
+      expect(storeBenign.getLastRestartOperation().recovered).toEqual({
+        by: "unknown",
+        at: 115_000,
+        changesLive: false,
+      });
+      hBenign.watchdog.stop();
+
+      // (b) Untransferred ready_timeout child crashes after noteRestartFailure, then an external gateway answers green.
+      const storeCrash = makeRestartState();
+      const hookCrash = vi.fn(({ operationId, by, launchedAt, at }) => {
+        storeCrash.markRecovered({ operationId, by, launchedAt, at });
+      });
+      const hCrash = createHarness({
+        autoRepair: false,
+        onRestartFailureRecovered: hookCrash,
+        requestGatewayLaunch: async () => ({ outcome: "launch_aborted" }),
+      });
+      hCrash.control.healthy = false;
+      storeCrash.markRequired("config_changed");
+      const { operationId: opCrash } = storeCrash.beginRestart();
+      storeCrash.completeRestart({ operationId: opCrash, ok: false, errorSummary: "ready timeout", code: "ready_timeout" });
+      hCrash.watchdog.noteRestartFailure({ operationId: opCrash, code: "ready_timeout", gatewayDown: false });
+      hCrash.watchdog.onGatewayExit({ pid: 810, code: 1 });
+      await flushMicrotasks();
+      vi.setSystemTime(215_000);
+      hCrash.control.healthy = true;
+      await hCrash.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+      expect(hookCrash).toHaveBeenCalledTimes(1);
+      expect(hookCrash).toHaveBeenCalledWith({
+        operationId: opCrash,
+        code: "ready_timeout",
+        by: "unknown",
+        launchedAt: null,
+        at: 215_000,
+      });
+      expect((await storeCrash.getSnapshot()).restartRequired).toBe(true);
+      hCrash.watchdog.stop();
+
+      // (c) Untransferred ready_timeout followed by adopted or detached takeover (without exit) fails closed to unknown.
+      for (const supervision of ["adopted", "detached"]) {
+        const storeTakeover = makeRestartState();
+        const hookTakeover = vi.fn(({ operationId, by, launchedAt, at }) => {
+          storeTakeover.markRecovered({ operationId, by, launchedAt, at });
+        });
+        const hTakeover = createHarness({ autoRepair: false, onRestartFailureRecovered: hookTakeover });
+        hTakeover.control.healthy = false;
+        storeTakeover.markRequired("config_changed");
+        const { operationId: opTakeover } = storeTakeover.beginRestart();
+        storeTakeover.completeRestart({ operationId: opTakeover, ok: false, errorSummary: "ready timeout", code: "ready_timeout" });
+        hTakeover.watchdog.noteRestartFailure({ operationId: opTakeover, code: "ready_timeout", gatewayDown: false });
+        hTakeover.watchdog.onGatewayLaunch({
+          supervision,
+          startedAt: 305_000,
+          pid: null,
+          rootPid: 820,
+          generation: null,
+        });
+        await flushMicrotasks();
+        vi.setSystemTime(315_000);
+        hTakeover.control.healthy = true;
+        await hTakeover.watchdog.runHealthCheck({ source: "health_timer" });
+        await flushMicrotasks();
+        expect(hookTakeover).toHaveBeenCalledWith({
+          operationId: opTakeover,
+          code: "ready_timeout",
+          by: "unknown",
+          launchedAt: null,
+          at: 315_000,
+        });
+        expect((await storeTakeover.getSnapshot()).restartRequired).toBe(true);
+        hTakeover.watchdog.stop();
+      }
+    });
+
+    it("switches supervisionMode to managed and updates gatewayPid/launchedAt on snapshot takeover from adopted on the same rootPid", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(100_000);
+
+      const hook = vi.fn();
+      const h = createHarness({
+        onRestartFailureRecovered: hook,
+        discoverServingIdentity: () => ({ rootPid: 900, workerPid: 901, workerVerified: true, startTicks: 777 }),
+        resolveGatewayReadyzUrl: () => "http://127.0.0.1:18789/readyz",
+        requestGatewayLaunch: vi.fn(async () => ({
+          outcome: "launch_requested",
+          pid: 900,
+          generation: null,
+          launchedAt: 410_000,
+        })),
+      });
+      h.watchdog.onGatewayLaunch({
+        supervision: "adopted",
+        startedAt: 102_000,
+        pid: null,
+        rootPid: 900,
+        startTicks: 777,
+        generation: null,
+      });
+      await flushMicrotasks();
+      expect(h.watchdog.getStatus().supervisionMode).toBe("adopted");
+
+      h.control.healthy = false;
+      await h.watchdog.triggerRepair();
+      await flushMicrotasks();
+      h.watchdog.noteRestartFailure({ operationId: "op-snap-adopted-to-managed", code: "stop_failed", gatewayDown: false });
+      vi.setSystemTime(415_000);
+      h.control.healthy = true;
+      h.control.readyzFailing = [];
+      await h.watchdog.runHealthCheck({ source: "health_timer" });
+      await flushMicrotasks();
+      expect(h.watchdog.getStatus()).toMatchObject({
+        supervisionMode: "managed",
+        gatewayPid: 900,
+      });
+      expect(hook).toHaveBeenCalledWith({
+        operationId: "op-snap-adopted-to-managed",
+        code: "stop_failed",
+        by: "unknown",
+        launchedAt: 410_000,
+        at: 415_000,
+      });
+      h.watchdog.stop();
     });
   });
 });
