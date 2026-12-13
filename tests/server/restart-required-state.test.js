@@ -831,6 +831,13 @@ describe("server/restart-required-state (failed-restart recovery truth, bug #137
     storeB.markRecovered({ operationId: opB, by: "watchdog_repair", launchedAt: nowMs + 5_000, at: nowMs + 10_000 });
     expect((await storeB.getSnapshot()).restartRequired).toBe(false);
     expect(storeB.getLastRestartOperation().recovered.changesLive).toBe(true);
+
+    // Without a valid launchedAt, watchdog_repair fails closed rather than clearing with recoveredAt/Date.now().
+    const storeC = makeStore({ now: () => nowMs });
+    const opC = failedRestart(storeC);
+    const recC = storeC.markRecovered({ operationId: opC, by: "watchdog_repair", launchedAt: null, at: nowMs + 10_000 });
+    expect(recC.recovered).toEqual({ by: "watchdog_repair", at: nowMs + 10_000, changesLive: false });
+    expect((await storeC.getSnapshot()).restartRequired).toBe(true);
   });
 
   it("markRecovered(watchdog_repair) preserves a new same-code CLI flag written after the recovering launch without a prior poll", async () => {
