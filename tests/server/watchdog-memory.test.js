@@ -148,7 +148,7 @@ describe("server/watchdog memory monitor", () => {
     );
     expect(leakNotices).toHaveLength(1);
     expect(leakNotices[0]).toContain("🐺 *AlphaClaw Watchdog*");
-    expect(leakNotices[0]).toContain("Trigger: `memory_leak`");
+    expect(leakNotices[0]).toContain("Trigger: `memory_growth_trend`");
     expect(leakNotices[0]).toContain("Drift Doctor");
 
     const status = harness.watchdog.getStatus();
