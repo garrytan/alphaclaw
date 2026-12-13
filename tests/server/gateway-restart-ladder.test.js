@@ -271,6 +271,15 @@ const installWorld = (world) => {
   childProcess.spawn = vi.fn((file, args, options) => {
     if (args?.[0] === "gateway" && args?.[1] === "run") return world.spawnGateway(world.nextRunOptions || {});
     if (args?.[0] === "gateway" && args?.[1] === "restart") return world.spawnRestartCli(args);
+    if (args?.[0] === "plugins" && args?.[1] === "list") {
+      const child = world.makeChild(9999);
+      queueMicrotask(() => {
+        child.stdout.emit("data", Buffer.from(JSON.stringify({ plugins: [] })));
+        child.emit("exit", 0, null);
+        child.emit("close", 0, null);
+      });
+      return child;
+    }
     throw new Error(`unexpected spawn ${file} ${args?.join(" ")}`);
   });
   childProcess.execFile = vi.fn((file, args, opts, cb) => cb(null, "", ""));
@@ -553,10 +562,10 @@ describe("stop ladder + cold restart (v0.10.0)", () => {
         ? JSON.stringify({ channels: { telegram: { enabled: true }, discord: { enabled: true } } })
         : originalReadFileSync(target, ...rest),
     );
-    childProcess.execFile.mockClear();
+    childProcess.spawn.mockClear();
     const { error } = await runRestart({}, 5000);
     expect(error).toBeNull();
-    const preflights = childProcess.execFile.mock.calls.filter(([, args]) => args?.[0] === "plugins");
+    const preflights = childProcess.spawn.mock.calls.filter(([, args]) => args?.[0] === "plugins");
     expect(preflights).toHaveLength(1);
     fs.readdirSync = require("fs").readdirSync;
   });

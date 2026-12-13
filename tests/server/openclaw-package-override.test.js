@@ -1760,6 +1760,32 @@ describe("a launch after something edited the applied files (GST-3061)", () => {
     expect(sharedSignal.aborted).toBe(false);
     releaseShared({ ok: true });
     await expect(secondWaiter).rejects.toMatchObject({ reason: "missing", detail: "p.tgz" });
+
+    // Rejecting runReapply during sole-waiter abort (and while a follow-up waiter
+    // observes the aborting slot) must emit zero unhandledRejection and report aborted.
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const rejectCtrl = new AbortController();
+      const lateCtrl = new AbortController();
+      let rejectRun;
+      runReapply.mockImplementationOnce(() => new Promise((_resolve, reject) => {
+        rejectRun = reject;
+      }));
+      const sole = override.reapplyOpenclawPackageForLaunch({ ...args, signal: rejectCtrl.signal });
+      await new Promise((resolve) => setImmediate(resolve));
+      rejectCtrl.abort("lease_expired");
+      const late = override.reapplyOpenclawPackageForLaunch({ ...args, signal: lateCtrl.signal });
+      lateCtrl.abort("lease_expired");
+      rejectRun(new Error("reapply child boom"));
+      await expect(sole).rejects.toMatchObject({ reason: "aborted" });
+      await expect(late).rejects.toMatchObject({ reason: "aborted" });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 
   it("defaultRunReapply kills the process group on abort and waits for child exit and group drain before resolving", async () => {

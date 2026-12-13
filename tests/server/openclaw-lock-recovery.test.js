@@ -264,4 +264,67 @@ describe("recovering the state locks of a gateway that died in another container
       vi.useRealTimers();
     }
   });
+
+  it("runOpenclawCli preserves killGraceMs after leader exit and drains when abort arrives after leader exit with lingering stdio pipes", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      // Case 1: leader exits immediately on SIGTERM while a child holds the group:
+      // SIGKILL must NOT be sent before killGraceMs elapses.
+      const child1 = Object.assign(new EventEmitter(), {
+        pid: 6201,
+        stdout: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+        stderr: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+      });
+      const kills1 = [];
+      let alive1 = true;
+      const ctrl1 = new AbortController();
+      const pending1 = runOpenclawCli({
+        env: {},
+        signal: ctrl1.signal,
+        spawnImpl: vi.fn(() => child1),
+        killProcess: vi.fn((pid, sig) => kills1.push([pid, sig])),
+        processGroupAlive: () => alive1,
+        killGraceMs: 200,
+        groupPollMs: 20,
+      })(["gateway", "recover-lock", "--json"]);
+
+      ctrl1.abort("lease_expired");
+      child1.emit("exit", null, "SIGTERM");
+      await vi.advanceTimersByTimeAsync(100);
+      // 100ms < 200ms killGraceMs: only SIGTERM so far, no premature SIGKILL.
+      expect(kills1.filter(([, sig]) => sig === "SIGKILL")).toEqual([]);
+      await vi.advanceTimersByTimeAsync(120);
+      expect(kills1).toContainEqual([-6201, "SIGKILL"]);
+      alive1 = false;
+      await vi.advanceTimersByTimeAsync(25);
+      await expect(pending1).resolves.toMatchObject({ ok: false, code: "ABORT_ERR", aborted: true });
+      expect(child1.stdout.destroy).toHaveBeenCalled();
+
+      // Case 2: leader exits BEFORE abort while a detached descendant holds stdout/stderr
+      // open (so "close" never fires). Abort must start drain immediately and destroy pipes.
+      const child2 = Object.assign(new EventEmitter(), {
+        pid: 6202,
+        stdout: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+        stderr: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+      });
+      const ctrl2 = new AbortController();
+      const pending2 = runOpenclawCli({
+        env: {},
+        signal: ctrl2.signal,
+        spawnImpl: vi.fn(() => child2),
+        killProcess: vi.fn(),
+        processGroupAlive: () => false,
+        killGraceMs: 100,
+        groupPollMs: 10,
+      })(["gateway", "recover-lock", "--json"]);
+
+      child2.emit("exit", 0, null);
+      ctrl2.abort("lease_expired");
+      await expect(pending2).resolves.toMatchObject({ ok: false, code: "ABORT_ERR", aborted: true });
+      expect(child2.stdout.destroy).toHaveBeenCalled();
+      expect(child2.stderr.destroy).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -1000,7 +1000,7 @@ describe("server/startup", () => {
     expect(getBootPhase().phase).toBe("failed");
   });
 
-  it("holds the lifecycle cleanup barrier while syncChannelConfig runs and flips bootPhase to failed synchronously on lease expiry", async () => {
+  it("flips bootPhase to failed synchronously on lease expiry during syncChannelConfig without stalling shutdown cancelActiveCleanup", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     try {
       vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -1010,7 +1010,6 @@ describe("server/startup", () => {
       const entered = new Promise((resolve) => {
         syncEntered = resolve;
       });
-      let successorHold = null;
 
       const deps = createBootDeps({
         acquireLifecycleLock: (kind, options) => lock.acquire(kind, { ...options, leaseMs: 40 }),
@@ -1025,31 +1024,52 @@ describe("server/startup", () => {
       const boot = runOnboardedBootSequence(deps);
       await entered;
 
-      const successor = lock.acquire("restart").then((release) => {
-        successorHold = release;
-        return release;
-      });
-
+      const successor = lock.acquire("restart");
       await vi.advanceTimersByTimeAsync(50);
 
-      // Lease expiry synchronously transitions bootPhase to failed while the
-      // cleanup barrier still holds the lock until syncChannelConfig finishes.
+      // Lease expiry synchronously flips bootPhase to failed BEFORE a
+      // successor restart completes, so the successor sees failed -> ready.
       expect(getBootPhase().phase).toBe("failed");
-      expect(lock.getActiveOperation()).toMatchObject({ kind: "boot", phase: "cleanup" });
-      expect(successorHold).toBeNull();
-
-      resolveChannelSync();
-      await boot;
       const heldBySuccessor = await successor;
       try {
-        // Successor restart sees bootPhase === "failed" and clears it to ready.
-        expect(getBootPhase().phase).toBe("failed");
         setBootPhase("ready");
+        resolveChannelSync();
+        await boot;
+        // Late syncChannelConfig return must neither spawn a gateway nor
+        // overwrite the successor's ready phase back to failed.
         expect(getBootPhase()).toEqual({ phase: "ready", error: null });
         expect(deps.startGateway).not.toHaveBeenCalled();
       } finally {
         await heldBySuccessor();
       }
+
+      // Shutdown ordering check: cancelActiveCleanup("shutdown") (stopWatchdog)
+      // must return immediately while syncChannelConfig is still pending so
+      // stopGateway() can run next and abort gatewayAbortController.
+      const shutdownLock = createGatewayLifecycleLock({ logger: { warn: vi.fn() } });
+      const shutdownController = new AbortController();
+      let resolveShutdownSync;
+      let shutdownSyncEntered;
+      const shutdownEntered = new Promise((resolve) => {
+        shutdownSyncEntered = resolve;
+      });
+      const shutdownBoot = runOnboardedBootSequence(
+        createBootDeps({
+          signal: shutdownController.signal,
+          acquireLifecycleLock: (kind, options) => shutdownLock.acquire(kind, { ...options, leaseMs: 10_000 }),
+          syncChannelConfig: vi.fn(async () => {
+            shutdownSyncEntered();
+            await new Promise((resolve) => {
+              resolveShutdownSync = resolve;
+            });
+          }),
+        }),
+      );
+      await shutdownEntered;
+      shutdownController.abort("shutdown");
+      await expect(shutdownLock.cancelActiveCleanup("shutdown")).resolves.toBeUndefined();
+      resolveShutdownSync();
+      await shutdownBoot;
     } finally {
       vi.useRealTimers();
     }
