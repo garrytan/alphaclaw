@@ -1667,7 +1667,100 @@ describe("server/chat stop lifecycle", () => {
     ]);
     expect(sends).toHaveLength(1);
 
-    // (c) Joined reconnect on a read-only session receives read_only_session, not unknown_outcome.
+    // (c) Production createChatWsService wiring (wrapStoreSafe) exposes revokeNotSubmittedRetry end-to-end.
+    {
+      const harness = await kit.startGatewayHarness();
+      const listGate = Promise.withResolvers();
+      const wsChatSends = [];
+      harness.onRequest = (frame) => {
+        if (frame.method === "sessions.list") {
+          listGate.promise.then(() =>
+            harness.respond(frame.id, {
+              sessions: [{ key: "s-wire", channel: "webchat" }],
+            }),
+          );
+          return;
+        }
+        if (frame.method === "chat.abort") {
+          harness.respond(frame.id, { ok: true });
+          return;
+        }
+        if (frame.method === "chat.send") {
+          wsChatSends.push(frame.params);
+          harness.respond(frame.id, { runId: `run-${frame.params.idempotencyKey}` });
+          return;
+        }
+        harness.respond(frame.id, {});
+      };
+      const service = kit.createService(harness, {
+        chatRunsStore: store,
+        timings: { sessionPolicyReadMs: 5000 },
+      });
+      const cmWire = "cm-wire-revoke";
+      store.claimSend({ sessionKey: "s-wire", clientMsgId: cmWire, messageId: "m-wire" });
+      store.markTerminal({
+        sessionKey: "s-wire",
+        clientMsgId: cmWire,
+        status: "error",
+        notSubmitted: true,
+      });
+
+      const b1 = await kit.openBrowser(service);
+      const b2 = await kit.openBrowser(service);
+      b1.send({
+        type: "message",
+        sessionKey: "s-wire",
+        clientMsgId: cmWire,
+        content: "retry via ws",
+        retry: true,
+      });
+      await waitUntil(
+        () => harness.requests.some((r) => r.method === "sessions.list"),
+        "cold sessions.list started",
+      );
+      b1.close();
+      b2.send({ type: "stop", sessionKey: "s-wire" });
+      await b2.waitFor((m) => m.type === "done" && m.reason === "stopped", "tab 2 stopped");
+      expect(store.findRun({ sessionKey: "s-wire", clientMsgId: cmWire })).toBeNull();
+      listGate.resolve();
+
+      // Reconnected socket auto-retrying with retry:true must fail closed and never dispatch chat.send.
+      const b1b = await kit.openBrowser(service);
+      b1b.send({
+        type: "message",
+        sessionKey: "s-wire",
+        clientMsgId: cmWire,
+        content: "retry via ws",
+        retry: true,
+      });
+      const failed = await b1b.waitFor(
+        (m) => m.type === "send-failed" && m.clientMsgId === cmWire,
+        "reconnect retry rejected",
+      );
+      expect(failed).toMatchObject({
+        type: "send-failed",
+        code: "unknown_outcome",
+        notSubmitted: false,
+      });
+      expect(wsChatSends).toHaveLength(0);
+
+      // Explicit manual resend (retry:false) still succeeds end-to-end.
+      b1b.send({
+        type: "message",
+        sessionKey: "s-wire",
+        clientMsgId: cmWire,
+        content: "retry via ws",
+        retry: false,
+      });
+      await b1b.waitFor(
+        (m) => m.type === "started" && m.clientMsgId === cmWire,
+        "manual resend started",
+      );
+      expect(wsChatSends).toHaveLength(1);
+      service.close();
+    }
+
+    // (d) Joined reconnect on a read-only session receives read_only_session, not unknown_outcome.
     const ws5 = { id: "ws5", readyState: 1 };
     const ws6 = { id: "ws6", readyState: 1 };
     const pRo1 = svc.handleMessage({
