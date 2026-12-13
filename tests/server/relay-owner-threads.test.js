@@ -189,7 +189,17 @@ describe("relay owner threads (GST-2323 PR2): a gateway restart runs through Alp
     const result = await ctx.call(run, toolName, params);
     expect(result.block).toBe(true);
     expect(result.blockReason).toContain("AlphaClaw is restarting the gateway through its restart ladder (operation abcd1234, recorded as relay:ALPH-85)");
-    expect(alphaclaw.asked).toEqual([{ actor: "relay", source: "relay:ALPH-85", reason: "relay_message=" + run.messageId }]);
+    expect(alphaclaw.asked).toEqual([
+      {
+        actor: "relay",
+        source: "relay:ALPH-85",
+        reason: "relay_message=" + run.messageId,
+        when: "idle",
+        idempotencyKey: "relay:" + run.messageId,
+        principal: "relay:ALPH-85",
+        reportedClient: "relay-guard",
+      },
+    ]);
     expect(ctx.guardLogs.some((line) => line.includes("gateway restart asked of AlphaClaw") && line.includes("outcome=started op=abcd1234"))).toBe(true);
     expect(ctx.confirmationCount()).toBe(0);
     ctx.confirmations.tick();
@@ -247,7 +257,15 @@ describe("relay owner threads (GST-2323 PR2): a gateway restart runs through Alp
     expect(alphaclaw.asked).toEqual([]);
     const accepted = await post(owner.messageId);
     expect(accepted.status).toBe(202);
-    expect(accepted.body).toEqual({ ok: true, operationId: "abcd1234-5678-op", attached: false, source: "relay:ALPH-85" });
+    expect(accepted.body).toEqual({
+      ok: true,
+      status: "started",
+      operationId: "abcd1234-5678-op",
+      attached: false,
+      coalesced: false,
+      alreadyRestarted: false,
+      source: "relay:ALPH-85",
+    });
   });
 
   it("leaves every other sender's restart paths as they are today", async () => {

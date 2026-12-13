@@ -157,13 +157,18 @@ describe("server/routes/agents", () => {
     expect(response.body.ok).toBe(true);
     expect(response.body.restartRequired).toBeUndefined();
     expect(restartRequiredState.markRequired).not.toHaveBeenCalled();
-    expect(agentsService.createChannelAccount).toHaveBeenCalledWith({
-      provider: "telegram",
-      name: "Alerts",
-      accountId: "alerts",
-      token: "123:abc",
-      agentId: "main",
-    });
+    expect(agentsService.createChannelAccount).toHaveBeenCalledWith(
+      {
+        provider: "telegram",
+        name: "Alerts",
+        accountId: "alerts",
+        token: "123:abc",
+        agentId: "main",
+      },
+      expect.objectContaining({
+        restartAttribution: expect.objectContaining({ trigger: "immediate" }),
+      }),
+    );
   });
 
   it("starts channel create job on POST /api/channels/accounts/jobs", async () => {
@@ -445,10 +450,15 @@ describe("server/routes/agents", () => {
 
     expect(response.status).toBe(200);
     expect(response.body.ok).toBe(true);
-    expect(agentsService.deleteChannelAccount).toHaveBeenCalledWith({
-      provider: "telegram",
-      accountId: "alerts",
-    });
+    expect(agentsService.deleteChannelAccount).toHaveBeenCalledWith(
+      {
+        provider: "telegram",
+        accountId: "alerts",
+      },
+      expect.objectContaining({
+        restartAttribution: expect.objectContaining({ trigger: "immediate" }),
+      }),
+    );
   });
 
   // X4: the failed-clear outcome must reach the client exactly like the
