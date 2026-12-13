@@ -1279,5 +1279,160 @@ describe("gateway-activity", () => {
       // topicA shifted onto page 2 was served from inspectedCache (never re-queried via CLI)
       expect(cliMethods).toEqual(["sessions.get:1", "sessions.get:2", "sessions.list", "gateway.restart.preflight"]);
     });
+
+    it("refuses discounting future timestamps (1..59s ahead of sampleNow), out-of-order pre-cutoff messages, and exhausted 3500ms inspection budgets", async () => {
+      const topicKey = "agent:main:telegram:group:-100999:topic:51";
+      // 30s-ahead matching artifact MUST NOT be discounted (clamps quiet age to 0ms without tripping 60s skew alert)
+      const futureCandidateTs = kNow + 30_000;
+      const futureDirect = evaluateTranscriptTailForQuietWindow(
+        [makeUserMsg(kNow - 20 * 60_000), makeAutomationArtifact(futureCandidateTs)],
+        { quietCutoffMs: kNow - kQuietMs, candidateTs: futureCandidateTs, sampleNow: kNow },
+      );
+      expect(futureDirect).toMatchObject({
+        discounted: false,
+        clockSkewDetected: false,
+        reason: "future_timestamp",
+      });
+
+      const futureProbe = await readDeferredRestartProbe(
+        {
+          readGatewayRpc: async (method) => {
+            if (method === "sessions.list") {
+              return { sessions: [makeRow(topicKey, { lastInteractionAt: futureCandidateTs })], hasMore: false };
+            }
+            if (method === "sessions.get") {
+              throw new Error("should not call sessions.get to discount a future candidate timestamp");
+            }
+            return kPreflightSafe;
+          },
+          isGatewayRunning: async () => true,
+          isOnboarded: () => true,
+          getChatActivityCounts: () => ({ live: 0 }),
+          nowMs: () => kNow,
+        },
+        { quietMs: kQuietMs },
+      );
+      expect(futureProbe.quiet).toBe(false);
+      expect(futureProbe.clockSkewDetected).toBe(false);
+      expect(futureProbe.blockedBy).toEqual(["recent_human_activity"]);
+      expect(futureProbe.humanQuietAgeMs).toBe(0);
+      expect(futureProbe.quietRemainingMs).toBe(kQuietMs);
+
+      // Out-of-order pre-cutoff message after an in-window messages[0] MUST fail closed
+      const outOfOrder = evaluateTranscriptTailForQuietWindow(
+        [
+          makeAutomationArtifact(kNow - 2 * 60_000),
+          makeUserMsg(kNow - 20 * 60_000),
+          makeAutomationArtifact(kNow - 60_000),
+        ],
+        { quietCutoffMs: kNow - kQuietMs, candidateTs: kNow - 60_000, sampleNow: kNow },
+      );
+      expect(outOfOrder).toMatchObject({ discounted: false, reason: "tail_does_not_predate_cutoff" });
+
+      // Total 3500ms inspection budget + 2500ms per-call clamp + <250ms guard
+      let clock = kNow;
+      const topic61 = "agent:main:telegram:group:-100999:topic:61";
+      const topic62 = "agent:main:telegram:group:-100999:topic:62";
+      const getOpts = [];
+      const budgetProbe = await readDeferredRestartProbe(
+        {
+          readGatewayRpc: async (method, params, opts) => {
+            if (method === "sessions.list") {
+              return {
+                sessions: [
+                  makeRow(topic61, { lastInteractionAt: kNow - 60_000 }),
+                  makeRow(topic62, { lastInteractionAt: kNow - 70_000 }),
+                ],
+                hasMore: false,
+              };
+            }
+            if (method === "sessions.get") {
+              getOpts.push({ session: params.key, timeoutMs: opts.timeoutMs });
+              clock += 3_300; // Leaves only 200ms (< 250ms minimum) of the 3500ms budget
+              return {
+                messages: [makeUserMsg(kNow - 30 * 60_000), makeAutomationArtifact(kNow - 60_000)],
+              };
+            }
+            return kPreflightSafe;
+          },
+          isGatewayRunning: async () => true,
+          isOnboarded: () => true,
+          getChatActivityCounts: () => ({ live: 0 }),
+          nowMs: () => clock,
+        },
+        { quietMs: kQuietMs },
+      );
+      expect(getOpts).toEqual([{ session: topic61, timeoutMs: 2_500 }]);
+      expect(budgetProbe.quiet).toBe(false);
+      expect(budgetProbe.blockedBy).toEqual(["recent_human_activity"]);
+    });
+
+    it("short-circuits CLI fallback on gatewayResponded errors and forwards row.agentId for non-agent-prefixed session keys", async () => {
+      const bare = "telegram:group:-100555:topic:3";
+      const scoped = "agent:main:telegram:group:-100555:topic:4";
+      const wsCalls = [];
+      const clawCmd = vi.fn(async () => {
+        throw new Error("CLI fallback should not run when gateway explicitly responded over healthy WS");
+      });
+      const probe = await readDeferredRestartProbe(
+        {
+          readGatewayRpc: async (method, params) => {
+            wsCalls.push({ method, params });
+            if (method === "sessions.list") {
+              return {
+                sessions: [
+                  makeRow(bare, {
+                    agentId: "ops",
+                    lastInteractionAt: kNow - 60_000,
+                  }),
+                  makeRow(scoped, {
+                    agentId: "main",
+                    lastInteractionAt: kNow - 70_000,
+                  }),
+                ],
+                hasMore: false,
+              };
+            }
+            if (method === "sessions.get" && params.key === bare) {
+              expect(params).toEqual({
+                key: bare,
+                agentId: "ops",
+                limit: kTranscriptTailLimit,
+              });
+              return {
+                messages: [makeUserMsg(kNow - 30 * 60_000), makeAutomationArtifact(kNow - 60_000)],
+              };
+            }
+            if (method === "sessions.get" && params.key === scoped) {
+              expect(params).toEqual({
+                key: scoped,
+                limit: kTranscriptTailLimit,
+              });
+              const err = new Error("INVALID_REQUEST: unknown session");
+              err.gatewayResponded = true;
+              throw err;
+            }
+            return kPreflightSafe;
+          },
+          clawCmd,
+          isGatewayRunning: async () => true,
+          isOnboarded: () => true,
+          getChatActivityCounts: () => ({ live: 0 }),
+          nowMs: () => kNow,
+        },
+        { quietMs: kQuietMs },
+      );
+
+      expect(clawCmd).not.toHaveBeenCalled();
+      expect(wsCalls.map((c) => c.method)).toEqual([
+        "sessions.list",
+        "sessions.get",
+        "sessions.get",
+        "gateway.restart.preflight",
+      ]);
+      expect(probe.quiet).toBe(false);
+      expect(probe.blockedBy).toEqual(["recent_human_activity"]);
+      expect(probe.probeTransport).toBe("ws");
+    });
   });
 });
