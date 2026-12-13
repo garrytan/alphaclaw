@@ -512,11 +512,15 @@ describe("gateway-activity", () => {
       timestamp,
     });
 
-    const makeDeliveryMirror = (timestamp, text = "mirrored update") => ({
+    const makeDeliveryMirror = (
+      timestamp,
+      { text = "mirrored update", kind = "cron-direct-delivery-context" } = {},
+    ) => ({
       role: "assistant",
       api: "openai-responses",
       provider: "openclaw",
       model: "delivery-mirror",
+      ...(kind !== null ? { openclawDeliveryMirror: { kind } } : {}),
       content: [{ type: "text", text }],
       timestamp,
     });
@@ -535,9 +539,21 @@ describe("gateway-activity", () => {
       timestamp,
     });
 
-    it("classifies OpenClaw background artifacts and parses numeric, ISO, and record timestamps strictly", () => {
+    it("classifies OpenClaw background artifacts strictly and parses message and record timestamps safely", () => {
       expect(isOpenClawBackgroundArtifactMessage(makeAutomationArtifact(kNow))).toBe(true);
-      expect(isOpenClawBackgroundArtifactMessage(makeDeliveryMirror(kNow))).toBe(true);
+      expect(isOpenClawBackgroundArtifactMessage(makeDeliveryMirror(kNow, { kind: "cron-direct-delivery-context" }))).toBe(true);
+      expect(isOpenClawBackgroundArtifactMessage(makeDeliveryMirror(kNow, { kind: "subagent-completion-direct" }))).toBe(true);
+      // Foreground human-turn and unlabeled delivery-mirror messages MUST fail closed
+      for (const fgKind of [
+        "channel-final",
+        "channel-final-suppressed",
+        "message-tool-source-reply",
+        "model-fallback",
+        "plugin-notice",
+        null,
+      ]) {
+        expect(isOpenClawBackgroundArtifactMessage(makeDeliveryMirror(kNow, { kind: fgKind }))).toBe(false);
+      }
       expect(isOpenClawBackgroundArtifactMessage(makeUserMsg(kNow))).toBe(false);
       expect(isOpenClawBackgroundArtifactMessage(makeNormalAssistantMsg(kNow))).toBe(false);
       expect(
@@ -569,13 +585,25 @@ describe("gateway-activity", () => {
       expect(extractTranscriptMessageTimestampMs({ timestamp: new Date(kNow).toISOString() })).toBe(kNow);
       expect(extractTranscriptMessageTimestampMs({ timestamp: String(kNow) })).toBe(kNow);
       expect(extractTranscriptMessageTimestampMs({ __openclaw: { recordTimestampMs: kNow } })).toBe(kNow);
-      expect(extractTranscriptMessageTimestampMs({ timestamp: null, __openclaw: { recordTimestampMs: kNow } })).toBeNull();
+      expect(extractTranscriptMessageTimestampMs({ timestamp: null, __openclaw: { recordTimestampMs: kNow } })).toBe(kNow);
+      expect(extractTranscriptMessageTimestampMs({ timestamp: "", __openclaw: { recordTimestampMs: kNow } })).toBe(kNow);
+      // Uses max(message.timestamp, __openclaw.recordTimestampMs) when both exist
+      expect(
+        extractTranscriptMessageTimestampMs({
+          timestamp: kNow - 11 * 60_000,
+          __openclaw: { recordTimestampMs: kNow - 60_000 },
+        }),
+      ).toBe(kNow - 60_000);
+      // Rejects Unix-seconds numbers, year strings, zero, and malformed values
+      expect(extractTranscriptMessageTimestampMs({ timestamp: 1_797_149_541 })).toBeNull();
+      expect(extractTranscriptMessageTimestampMs({ timestamp: "2026" })).toBeNull();
       expect(extractTranscriptMessageTimestampMs({ timestamp: "not-a-timestamp" })).toBeNull();
       expect(extractTranscriptMessageTimestampMs({ timestamp: 0 })).toBeNull();
+      expect(extractTranscriptMessageTimestampMs({ timestamp: 0, __openclaw: { recordTimestampMs: kNow } })).toBeNull();
       expect(extractTranscriptMessageTimestampMs({})).toBeNull();
 
       // Fails closed whenever the returned tail does not strictly predate quietCutoffMs
-      // (covering post-reset replacement transcripts at seq 1, brand-new sessions, and byte-capped short tails)
+      // (covering post-reset replacement transcripts at seq 1, exact cutoff equality, brand-new sessions, and byte-capped tails)
       const byteTruncated = evaluateTranscriptTailForQuietWindow(
         [{ ...makeAutomationArtifact(kNow - 60_000), __openclaw: { seq: 42 } }],
         { quietCutoffMs: kNow - kQuietMs, candidateTs: kNow - 60_000, sampleNow: kNow },
@@ -588,19 +616,65 @@ describe("gateway-activity", () => {
       );
       expect(postResetShortTail).toMatchObject({ discounted: false, reason: "tail_does_not_predate_cutoff" });
 
+      const exactBoundaryTail = evaluateTranscriptTailForQuietWindow(
+        [makeAutomationArtifact(kNow - kQuietMs), makeAutomationArtifact(kNow - 60_000)],
+        { quietCutoffMs: kNow - kQuietMs, candidateTs: kNow - 60_000, sampleNow: kNow },
+      );
+      expect(exactBoundaryTail).toMatchObject({ discounted: false, reason: "tail_does_not_predate_cutoff" });
+
       // Fails closed when no artifact actually exists inside [quietCutoffMs, now] (e.g. silent slash command)
       const noRecentArtifact = evaluateTranscriptTailForQuietWindow(
         [makeUserMsg(kNow - 20 * 60_000)],
-        { quietCutoffMs: kNow - kQuietMs, candidateTs: kNow - 60_000, sampleNow: kNow, limit: kTranscriptTailLimit },
+        { quietCutoffMs: kNow - kQuietMs, candidateTs: kNow - 60_000, sampleNow: kNow },
       );
       expect(noRecentArtifact).toMatchObject({ discounted: false, reason: "no_recent_artifact" });
 
-      // Fails closed when the latest artifact is much older than candidateTs
-      const staleArtifact = evaluateTranscriptTailForQuietWindow(
-        [makeUserMsg(kNow - 20 * 60_000), makeAutomationArtifact(kNow - 6 * 60_000)],
-        { quietCutoffMs: kNow - kQuietMs, candidateTs: kNow - 30_000, sampleNow: kNow, limit: kTranscriptTailLimit },
+      // Fails closed on ANY unexplained candidateTs mismatch: both 4s after an artifact (silent command)
+      // and when a newer artifact lands after an earlier silent-command candidateTs
+      const silentCmdAfterCron = evaluateTranscriptTailForQuietWindow(
+        [makeUserMsg(kNow - 20 * 60_000), makeAutomationArtifact(kNow - 60_000)],
+        { quietCutoffMs: kNow - kQuietMs, candidateTs: kNow - 56_000, sampleNow: kNow },
       );
-      expect(staleArtifact).toMatchObject({ discounted: false, reason: "artifact_older_than_candidate" });
+      expect(silentCmdAfterCron).toMatchObject({ discounted: false, reason: "candidate_timestamp_mismatch" });
+
+      const newerCronAfterSilentCmd = evaluateTranscriptTailForQuietWindow(
+        [makeUserMsg(kNow - 20 * 60_000), makeAutomationArtifact(kNow - 5_000)],
+        { quietCutoffMs: kNow - kQuietMs, candidateTs: kNow - 60_000, sampleNow: kNow },
+      );
+      expect(newerCronAfterSilentCmd).toMatchObject({ discounted: false, reason: "candidate_timestamp_mismatch" });
+
+      // Two back-to-back cron artifacts where the first matches candidateTs still discounts cleanly
+      const concurrentSecondCron = evaluateTranscriptTailForQuietWindow(
+        [
+          makeUserMsg(kNow - 20 * 60_000),
+          makeAutomationArtifact(kNow - 60_000),
+          makeAutomationArtifact(kNow - 5_000),
+        ],
+        { quietCutoffMs: kNow - kQuietMs, candidateTs: kNow - 60_000, sampleNow: kNow },
+      );
+      expect(concurrentSecondCron).toMatchObject({
+        discounted: true,
+        effectiveHumanTs: kNow - 20 * 60_000,
+        reason: "background_artifacts_only",
+      });
+
+      // Delayed human turn whose message.timestamp predates quietCutoffMs while __openclaw.recordTimestampMs
+      // is inside the quiet window MUST fail closed and surface observedHumanTs = recordTimestampMs
+      const delayedUserTurn = evaluateTranscriptTailForQuietWindow(
+        [
+          {
+            ...makeUserMsg(kNow - 11 * 60_000),
+            __openclaw: { recordTimestampMs: kNow - 60_000 },
+          },
+          makeAutomationArtifact(kNow - 30_000),
+        ],
+        { quietCutoffMs: kNow - kQuietMs, candidateTs: kNow - 30_000, sampleNow: kNow },
+      );
+      expect(delayedUserTurn).toMatchObject({
+        discounted: false,
+        observedHumanTs: kNow - 60_000,
+        reason: "recent_non_artifact",
+      });
     });
 
     it("discounts a Telegram forum topic bumped within 2m solely by automation-result / delivery-mirror artifacts and settles quiet: true", async () => {
@@ -798,8 +872,8 @@ describe("gateway-activity", () => {
 
         expect(probe.quiet).toBe(false);
         expect(probe.blockedBy).toEqual(["recent_human_activity"]);
-        expect(probe.lastHumanInteractionAt).toBe(kNow - 3 * 60_000);
-        expect(probe.quietRemainingMs).toBe(7 * 60_000);
+        expect(probe.lastHumanInteractionAt).toBe(kNow - 3 * 60_000 + 500);
+        expect(probe.quietRemainingMs).toBe(7 * 60_000 + 500);
         expect(inspectedKeys).toEqual([bumpedTopic, realDm]);
       }
     });
@@ -1002,6 +1076,208 @@ describe("gateway-activity", () => {
       expect(probe.blockedBy).toEqual([]);
       expect(probe.lastHumanInteractionAt).toBe(kNow - 30 * 60_000);
       expect(clawCmd.mock.calls.some(([c]) => c.includes("sessions.get"))).toBe(true);
+    });
+
+    it("fails closed on foreground delivery-mirror replies, delayed recordTimestampMs turns, and mismatched candidate timestamps", async () => {
+      const topicKey = "agent:main:telegram:group:-100555:topic:9";
+      const failClosedScenarios = [
+        {
+          name: "foreground channel-final delivery-mirror",
+          candidateTs: kNow - 30_000,
+          messages: [
+            makeUserMsg(kNow - 12 * 60_000),
+            makeDeliveryMirror(kNow - 30_000, { kind: "channel-final" }),
+          ],
+        },
+        {
+          name: "unlabeled committed slash-command delivery-mirror",
+          candidateTs: kNow - 30_000,
+          messages: [
+            makeUserMsg(kNow - 12 * 60_000),
+            makeDeliveryMirror(kNow - 30_000, { kind: null }),
+          ],
+        },
+        {
+          name: "silent human command 4s after cron artifact",
+          candidateTs: kNow - 56_000,
+          messages: [
+            makeUserMsg(kNow - 25 * 60_000),
+            makeAutomationArtifact(kNow - 60_000),
+          ],
+        },
+        {
+          name: "unrelated newer cron artifact after earlier silent command",
+          candidateTs: kNow - 60_000,
+          messages: [
+            makeUserMsg(kNow - 25 * 60_000),
+            makeAutomationArtifact(kNow - 5_000),
+          ],
+        },
+        {
+          name: "delayed user turn with pre-cutoff timestamp and in-window recordTimestampMs",
+          candidateTs: kNow - 30_000,
+          messages: [
+            { ...makeUserMsg(kNow - 11 * 60_000), __openclaw: { recordTimestampMs: kNow - 45_000 } },
+            makeAutomationArtifact(kNow - 30_000),
+          ],
+        },
+      ];
+
+      for (const tc of failClosedScenarios) {
+        const probe = await readDeferredRestartProbe(
+          {
+            readGatewayRpc: async (method) => {
+              if (method === "sessions.list") {
+                return { sessions: [makeRow(topicKey, { lastInteractionAt: tc.candidateTs })], hasMore: false };
+              }
+              if (method === "sessions.get") return { messages: tc.messages };
+              return kPreflightSafe;
+            },
+            isGatewayRunning: async () => true,
+            isOnboarded: () => true,
+            getChatActivityCounts: () => ({ live: 0 }),
+            nowMs: () => kNow,
+          },
+          { quietMs: kQuietMs },
+        );
+        expect(probe.quiet, tc.name).toBe(false);
+        expect(probe.blockedBy, tc.name).toEqual(["recent_human_activity"]);
+      }
+    });
+
+    it("preserves newer observed non-artifact timestamps, transcript clock skew, and a consistent startedAt clock across slow RPCs", async () => {
+      const topicKey = "agent:main:telegram:group:-100555:topic:11";
+      // Clock advances by 2,000ms during sessions.get + preflight; row sits 500ms inside quiet window
+      // and transcript contains an even newer assistant reply 40s later.
+      let clock = kNow;
+      const boundaryCandidateTs = kNow - kQuietMs + 500;
+      const newerReplyTs = boundaryCandidateTs + 40_000;
+      const probe = await readDeferredRestartProbe(
+        {
+          readGatewayRpc: async (method) => {
+            if (method === "sessions.list") {
+              clock += 200;
+              return { sessions: [makeRow(topicKey, { lastInteractionAt: boundaryCandidateTs })], hasMore: false };
+            }
+            if (method === "sessions.get") {
+              clock += 1_000;
+              return {
+                messages: [
+                  makeUserMsg(boundaryCandidateTs),
+                  makeNormalAssistantMsg(newerReplyTs),
+                ],
+              };
+            }
+            clock += 1_000;
+            return kPreflightSafe;
+          },
+          isGatewayRunning: async () => true,
+          isOnboarded: () => true,
+          getChatActivityCounts: () => ({ live: 0 }),
+          nowMs: () => clock,
+        },
+        { quietMs: kQuietMs },
+      );
+
+      expect(probe.quiet).toBe(false);
+      expect(probe.blockedBy).toEqual(["recent_human_activity"]);
+      expect(probe.lastHumanInteractionAt).toBe(newerReplyTs);
+      expect(probe.quietRemainingMs).toBe(40_500);
+
+      // Transcript future timestamp sets clockSkewDetected = true on probe
+      const skewProbe = await readDeferredRestartProbe(
+        {
+          readGatewayRpc: async (method) => {
+            if (method === "sessions.list") {
+              return { sessions: [makeRow(topicKey, { lastInteractionAt: kNow - 60_000 })], hasMore: false };
+            }
+            if (method === "sessions.get") {
+              return {
+                messages: [
+                  makeUserMsg(kNow - 20 * 60_000),
+                  makeAutomationArtifact(kNow + 120_000),
+                ],
+              };
+            }
+            return kPreflightSafe;
+          },
+          isGatewayRunning: async () => true,
+          isOnboarded: () => true,
+          getChatActivityCounts: () => ({ live: 0 }),
+          nowMs: () => kNow,
+        },
+        { quietMs: kQuietMs },
+      );
+      expect(skewProbe.quiet).toBe(false);
+      expect(skewProbe.clockSkewDetected).toBe(true);
+      expect(skewProbe.blockedBy).toContain("recent_human_activity");
+    });
+
+    it("latches CLI fallback after sessions.get WS failure, deduplicates shifted keys across pages, and enforces a monotonic per-call deadline", async () => {
+      const topicA = "agent:main:telegram:group:-100888:topic:1";
+      const topicB = "agent:main:telegram:group:-100888:topic:2";
+      let clock = kNow;
+      const wsMethods = [];
+      const cliMethods = [];
+      const readGatewayRpc = vi.fn(async (method) => {
+        wsMethods.push(method);
+        if (method === "sessions.list") {
+          return {
+            sessions: [
+              makeRow(topicA, { lastInteractionAt: kNow - 60_000 }),
+              makeRow(topicB, { lastInteractionAt: kNow - 70_000 }),
+            ],
+            hasMore: true,
+            nextOffset: 2,
+          };
+        }
+        // Simulate WS dropping during first sessions.get (consuming 200ms)
+        clock += 200;
+        throw new Error("ws disconnected");
+      });
+      const clawCmd = vi.fn(async (cmd) => {
+        if (cmd.includes("sessions.list")) {
+          cliMethods.push("sessions.list");
+          // Offset shift repeats topicA with identical lastInteractionAt on page 2
+          return {
+            ok: true,
+            stdout: JSON.stringify({
+              sessions: [makeRow(topicA, { lastInteractionAt: kNow - 60_000 })],
+              hasMore: false,
+            }),
+          };
+        }
+        if (cmd.includes("sessions.get")) {
+          cliMethods.push(cmd.includes("topic:1") ? "sessions.get:1" : "sessions.get:2");
+          const ts = cmd.includes("topic:1") ? kNow - 60_000 : kNow - 70_000;
+          return {
+            ok: true,
+            stdout: JSON.stringify({
+              messages: [makeUserMsg(kNow - 30 * 60_000), makeAutomationArtifact(ts)],
+            }),
+          };
+        }
+        cliMethods.push("gateway.restart.preflight");
+        return { ok: true, stdout: JSON.stringify(kPreflightSafe) };
+      });
+
+      const probe = await readDeferredRestartProbe(
+        {
+          readGatewayRpc,
+          clawCmd,
+          isGatewayRunning: async () => true,
+          isOnboarded: () => true,
+          getChatActivityCounts: () => ({ live: 0 }),
+          nowMs: () => clock,
+        },
+        { quietMs: kQuietMs },
+      );
+
+      expect(probe.quiet).toBe(true);
+      // WS failed on topicA sessions.get -> latched skipWsForRest so topicB, page 2, and preflight went straight to CLI
+      expect(wsMethods).toEqual(["sessions.list", "sessions.get"]);
+      // topicA shifted onto page 2 was served from inspectedCache (never re-queried via CLI)
+      expect(cliMethods).toEqual(["sessions.get:1", "sessions.get:2", "sessions.list", "gateway.restart.preflight"]);
     });
   });
 });

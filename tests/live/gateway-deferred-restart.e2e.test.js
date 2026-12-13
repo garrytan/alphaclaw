@@ -321,7 +321,11 @@ describeLive("live: deferred idle-restart preflight & sessions.list RPC contract
         expect(liveMsg.provider).toBe("openclaw");
         expect(liveMsg.model).toBe("gateway-injected");
         expect(typeof liveMsg.timestamp).toBe("number");
-        expect(extractTranscriptMessageTimestampMs(liveMsg)).toBe(liveMsg.timestamp);
+        const expectedLiveTs = Math.max(
+          liveMsg.timestamp,
+          Number(liveMsg.__openclaw?.recordTimestampMs) || 0,
+        );
+        expect(extractTranscriptMessageTimestampMs(liveMsg)).toBe(expectedLiveTs);
         expect(liveMsg.__openclaw?.seq).toBe(1);
         expect(isOpenClawBackgroundArtifactMessage(liveMsg)).toBe(false);
 
@@ -355,6 +359,20 @@ describeLive("live: deferred idle-restart preflight & sessions.list RPC contract
           { timeoutMs: 15_000 },
         );
         expect(postResetInject.ok, JSON.stringify(postResetInject)).toBe(true);
+
+        const postResetTail = await callGateway(
+          clawCmd,
+          "sessions.get",
+          { key: kNewActive, limit: kTranscriptTailLimit },
+          { timeoutMs: 15_000 },
+        );
+        expect(postResetTail.ok, JSON.stringify(postResetTail)).toBe(true);
+        expect(Array.isArray(postResetTail.body?.messages)).toBe(true);
+        expect(postResetTail.body.messages.length).toBeGreaterThanOrEqual(1);
+        expect(postResetTail.body.messages.length).toBeLessThanOrEqual(2);
+        expect(postResetTail.body.messages[0]?.__openclaw?.seq).toBe(1);
+        expect(JSON.stringify(postResetTail.body.messages)).toContain("post-reset contract check");
+        expect(JSON.stringify(postResetTail.body.messages)).not.toContain("live transcript contract verification");
 
         const postResetProbe = await readDeferredRestartProbe(
           {
