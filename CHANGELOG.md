@@ -13,6 +13,21 @@ Startup now fences gateway launch against lifecycle lease expiry and server shut
 - **Boot gateway launch ownership and shutdown fencing:** `runOnboardedBootSequence` now threads its ownership/abort predicate and cancellation signal through `startGateway` into `requestGatewayLaunch`, tracks the async boot launch inside its lifecycle cleanup barrier (`bootOperation.runWriter`), and refuses to mark `bootPhase` as `ready` or pass a stale child handle when ownership is lost or shutdown cancels boot.
 - **Post-probe shutdown and ownership rechecks before sweeps and spawn:** `requestGatewayLaunch` now cancels launch TCP probes on abort and rechecks both global shutdown (`isGatewayWaitsAborted()`) and caller ownership (`shouldAbort?.()`) immediately after the final `isGatewayRunning()` port probe before running pre-launch sweeps/config mutations and again immediately before detached `openclaw gateway run` spawn, while preserving normal TCP probing for bare `isGatewayRunning()` callers during shutdown stop ladders.
 
+## [0.10.398] - 2026-12-13
+
+Deferred idle gateway restarts no longer stall forever when recurring cron updates or cross-session deliveries post into a human Telegram topic faster than the quiet window.
+
+### Fixed
+- **Idle restart quiet checks ignore background-only topic updates:** When OpenClaw mirrors a cron completion or cross-session delivery into a human topic, it advances that topic's activity timestamp even though no person spoke. AlphaClaw now inspects the recent transcript of any topic inside the quiet window and discounts the bump only when the transcript reaches before the quiet window and every recent entry is a verified OpenClaw background artifact matching the topic's timestamp. Foreground replies, delayed human turns, silent commands, short post-reset transcripts, truncated tails, future timestamps, and read errors all stay blocking so active human conversations are never interrupted.
+
+## [0.10.397] - 2026-12-13
+
+First-run setup now serializes overlapping onboarding and import-promotion requests so double-clicks or multiple open tabs cannot run setup twice or overwrite each other's model selection.
+
+### Fixed
+- **In-process onboarding admission lock:** `POST /api/onboard` and `POST /api/onboard/import/apply` now acquire a synchronous in-process admission lock before touching shared `onboardingProgress`, `.env`, workspace files, or OpenClaw commands, releasing it strictly in `finally`. Overlapping setup or import-apply submissions receive `409` (`onboarding_in_progress`: `"Setup is already in progress"`) without clobbering active progress or running `openclaw onboard`, model selection, initial `git-sync`, or gateway boot a second time; sequential requests after completion still return `"Already onboarded"`, and retries immediately after a failed attempt succeed cleanly.
+- **Initial git-push failure test coverage:** Updated the onboarding initial-push failure test to reject the real `execFileCmd` `alphaclaw git-sync` call instead of the unused `shellCmd` stub and assert that the error-handling branch runs while setup still completes.
+
 ## [0.10.396] - 2026-12-13
 
 Gateway restarts requested via API, agent-admin CLI, relay owner threads, or automated channel mutations now default to queueing until OpenClaw finishes active work and chat has been quiet, coalesce duplicate requests, honor a spawn-verified unchanged-config cooldown, and record honest 4-part caller/executor attribution.
