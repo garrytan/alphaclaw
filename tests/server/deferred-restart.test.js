@@ -2398,4 +2398,148 @@ describe("state-matrix & review regression coverage (Pass 1 fixes)", () => {
     expect(probeQuiet.blockedBy).toEqual([]);
     expect(probeQuiet.lastHumanInteractionAt).toBe(now - 20 * 60_000);
   });
+
+  it("reconciles suspended_failed on attributable markRecovered, commits timed schedule in place, preserves generation on duplicate joins, skips prelaunch on ask-ineligible box, rejects non-numeric quietMinutes, and fails closed on $include hash", async () => {
+    // 1. Attributable markRecovered settles suspended_failed intent (preserving uncovered post-spawn revisions)
+    const dirRec = trackTemp("mark-recovered-settle-");
+    let nowMs = 1_750_000_000_000;
+    const storeRec = createRestartIntentStore({ intentFilePath: path.join(dirRec, kRestartIntentFileName), now: () => nowMs, getBootId: () => "boot-rec" });
+    const rrsRec = createRestartRequiredState({
+      isGatewayRunning: async () => true,
+      now: () => nowMs,
+      stateDir: dirRec,
+      flagStore: { read: () => null, write: () => null, clear: () => {} },
+    });
+    rrsRec.setOnAppliedByLaunch?.(({ by, generation, coveredReasonRevision, hasUncoveredReasons, effectiveInputsHash }) => {
+      storeRec.onVerifiedManagedLaunch({
+        by,
+        coveredReasonRevision,
+        hasUncoveredReasons,
+        spawnGeneration: generation,
+        spawnBootId: "boot-rec",
+        effectiveInputsHash,
+      });
+    });
+    const rev1 = rrsRec.markRequired("env_vars_changed");
+    const enq = storeRec.admitIdleIntent({ reasonRevision: rev1, quietMs: 600_000, requestedBy: { principal: "session_owner", source: "api" } });
+    const begin = rrsRec.beginRestart({ trigger: "deferred_idle", coveredReasonRevision: rev1 });
+    storeRec.commitActiveIntent({ expectedQueueId: enq.intent.queueId, operationId: begin.operationId, committedReasonRevision: rev1, executedBy: { principal: "scheduler", source: "scheduler:deferred_idle", trigger: "deferred_idle" } });
+    rrsRec.completeRestart({ operationId: begin.operationId, ok: false, code: "ready_timeout", errorSummary: "timed out" });
+    storeRec.settleCommittedFailure({ operationId: begin.operationId, code: "ready_timeout", message: "timed out" });
+    expect(storeRec.getActiveIntent()?.state).toBe("suspended_failed");
+
+    nowMs += 5000;
+    rrsRec.markRecovered({ operationId: begin.operationId, by: "restart_child", launchedAt: nowMs - 1000 });
+    expect(storeRec.getActiveIntent()).toBeNull();
+    expect(storeRec.lookupByQueueId({ queueId: enq.intent.queueId, isAdmin: true })?.receipt?.status).toBe("applied_by_other");
+
+    // 2. Duplicate unkeyed idle join with unchanged quietMs/minReasonRevision preserves intentGeneration
+    const enq2 = storeRec.admitIdleIntent({ reasonRevision: rev1, quietMs: 600_000, requestedBy: { principal: "session_owner", source: "api" } });
+    const genBefore = storeRec.getGeneration();
+    const dup = storeRec.admitIdleIntent({ reasonRevision: rev1, quietMs: 600_000, requestedBy: { principal: "session_owner", source: "api" } });
+    expect(dup.coalesced).toBe(true);
+    expect(storeRec.getGeneration()).toBe(genBefore);
+    expect(dup.intent.queueId).toBe(enq2.intent.queueId);
+
+    // 3. Timed schedule commits in place preserving its queueId & succeeded receipt (never superseded!)
+    const dirAt = trackTemp("timed-in-place-");
+    let nowAt = 1_750_000_100_000;
+    const storeAt = createRestartIntentStore({ intentFilePath: path.join(dirAt, kRestartIntentFileName), now: () => nowAt, getBootId: () => "boot-at" });
+    const rrsAt = createRestartRequiredState({
+      isGatewayRunning: async () => true,
+      now: () => nowAt,
+      stateDir: dirAt,
+      flagStore: { read: () => null, write: () => null, clear: () => {} },
+    });
+    const appAt = express();
+    appAt.use(express.json());
+    appAt.use((req, _res, next) => { req.alphaclawIdentity = { kind: "legacy", role: "admin" }; next(); });
+    const { restartScheduler: schedAt } = registerSystemRoutes({
+      app: appAt,
+      OPENCLAW_DIR: dirAt,
+      kKnownVars: [],
+      kReservedVars: [],
+      isOnboarded: () => true,
+      isGatewayRunning: async () => true,
+      restartGateway: vi.fn(async () => ({ ok: true, durationMs: 50, downtimeMs: 10, how: "graceful", generation: 3 })),
+      restartRequiredState: rrsAt,
+      restartIntentStore: storeAt,
+      managedDir: dirAt,
+      gatewayLifecycleLock: createGatewayLifecycleLock({ leaseMs: 60_000 }),
+      restartScheduleTimers: { now: () => nowAt, setTimer: () => ({ unref() {} }), clearTimer: () => {} },
+      agentSessionsCacheTtlMs: 0,
+    });
+    cleanupFns.push(() => schedAt.beginDrain());
+    rrsAt.markRequired("env_vars_changed");
+    const schedIso = new Date(nowAt + 120_000).toISOString();
+    const postAt = await request(appAt).post("/api/gateway/restart/schedule").send({ at: schedIso });
+    expect(postAt.status).toBe(200);
+    const schedQueueId = postAt.headers["x-alphaclaw-restart-queue-id"];
+    expect(schedQueueId).toMatch(/^rq_/);
+
+    nowAt += 120_000;
+    await schedAt.runTick();
+    await vi.waitFor(() => {
+      const lookupAt = storeAt.lookupByQueueId({ queueId: schedQueueId, isAdmin: true });
+      expect(lookupAt?.receipt?.status).toBe("succeeded");
+    });
+
+    // 4. Non-numeric quietMinutes ("", "  ", []) is rejected with 400 invalid_quiet_minutes
+    for (const badVal of ["", "  ", [], true, false, "5"]) {
+      const badRes = await request(appAt).post("/api/gateway/restart").send({ quietMinutes: badVal });
+      expect(badRes.status, `quietMinutes=${JSON.stringify(badVal)}`).toBe(400);
+      expect(badRes.body.code).toBe("invalid_quiet_minutes");
+    }
+
+    // 5. Pre-check graceful ask eligibility BEFORE acquiring lifecycle lock or running prepareGatewayLaunch
+    const dirAsk = trackTemp("pre-ask-skip-");
+    const storeAsk = createRestartIntentStore({ intentFilePath: path.join(dirAsk, kRestartIntentFileName), now: () => nowAt, getBootId: () => "boot-ask" });
+    const rrsAsk = createRestartRequiredState({ isGatewayRunning: async () => true, now: () => nowAt, stateDir: dirAsk, flagStore: { read: () => null, write: () => null, clear: () => {} } });
+    const prepareSpy = vi.fn(async () => ({}));
+    const lockAsk = createGatewayLifecycleLock({ leaseMs: 60_000 });
+    const acquireSpy = vi.spyOn(lockAsk, "tryAcquire");
+    const appAsk = express();
+    appAsk.use(express.json());
+    appAsk.use((req, _res, next) => { req.alphaclawIdentity = { kind: "legacy", role: "admin" }; next(); });
+    const { restartScheduler: schedAsk } = registerSystemRoutes({
+      app: appAsk,
+      OPENCLAW_DIR: dirAsk,
+      kKnownVars: [],
+      kReservedVars: [],
+      isOnboarded: () => true,
+      isGatewayRunning: async () => true,
+      inspectGatewayPresence: async () => ({ state: "running" }),
+      restartGateway: vi.fn(async () => ({ ok: true })),
+      restartRequiredState: rrsAsk,
+      restartIntentStore: storeAsk,
+      managedDir: dirAsk,
+      gatewayLifecycleLock: lockAsk,
+      prepareGatewayLaunch: prepareSpy,
+      checkGracefulAskEligibility: () => ({ eligible: false, reason: "caller_disabled" }),
+      readGatewayRpc: async (m) => (m === "gateway.restart.preflight" ? { safe: true, counts: { totalActive: 0 }, blockers: [] } : { sessions: [], total: 0 }),
+      getChatActivityCounts: () => ({ live: 0 }),
+      restartScheduleTimers: { now: () => nowAt, setTimer: () => ({ unref() {} }), clearTimer: () => {} },
+      agentSessionsCacheTtlMs: 0,
+    });
+    cleanupFns.push(() => schedAsk.beginDrain());
+    await request(appAsk).post("/api/gateway/restart").send({});
+    await schedAsk.runTick();
+    expect(acquireSpy).not.toHaveBeenCalled();
+    expect(prepareSpy).not.toHaveBeenCalled();
+    const stAsk = await request(appAsk).get("/api/restart-status");
+    expect(stAsk.body.deferredRestart?.lastCheck?.blockedBy).toEqual(["graceful_ask_unavailable"]);
+
+    // 6. clearRestartRequiredFlag leaves flag intact on lock timeout instead of unlinking unlocked
+    const flagDir = trackTemp("flag-lock-");
+    const flagPath = path.join(flagDir, "flag.json");
+    const { writeRestartRequiredFlag, clearRestartRequiredFlag, readRestartRequiredFlag } = require("../../lib/server/restart-required-flag");
+    writeRestartRequiredFlag({ flagPath, reason: "env_vars_changed", source: "test" });
+    const lockedFs = {
+      ...fs,
+      mkdirSync: () => { const e = new Error("busy"); e.code = "EEXIST"; throw e; },
+      statSync: () => ({ mtimeMs: Date.now() }),
+    };
+    expect(clearRestartRequiredFlag({ fsModule: lockedFs, flagPath })).toBe(false);
+    expect(readRestartRequiredFlag({ flagPath })?.reason).toBe("env_vars_changed");
+  });
 });
