@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.407] - 2026-12-13
+
+Cancelling a Doctor boot or repair run while AlphaClaw is checking for a stale gateway lock now aborts and reaps the helper process cleanly instead of launching a detached lock-recovery command during shutdown.
+
+### Fixed
+- **Thread operation abort signals into Doctor lock recovery and CLI helpers (GST-6815):** `lib/server/doctor-fix-runner.js` now forwards `operation.signal` (combined with any distinct caller `signal`), an ownership/deadline `shouldAbort` check, `kRepairKillGraceMs`, deadline-bounded `timeoutMs`, and `operation.noteProcess` into `recoverGatewayLock` and `runOpenclawCli`, and `lib/server/openclaw-lock-recovery.js` reports `running`/`terminating`/`cleaned` phases via optional `onProcess` around detached process-group drain. Cancelled Doctor runs now skip `recover-lock --confirm` and reap any active lock-recovery helper process group before lifecycle cleanup settles.
+
 ## [0.10.406] - 2026-12-13
 
 The gateway reap e2e test no longer flakes with an 8-second pidfile timeout when another parallel test is already using the random port it chose.

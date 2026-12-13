@@ -327,4 +327,49 @@ describe("recovering the state locks of a gateway that died in another container
       vi.useRealTimers();
     }
   });
+
+  it("runOpenclawCli reports running, terminating, and cleaned phases via onProcess only after process-group drain", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 6301,
+        stdout: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+        stderr: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+      });
+      let alive = true;
+      const phases = [];
+      const ctrl = new AbortController();
+      const pending = runOpenclawCli({
+        env: {},
+        signal: ctrl.signal,
+        spawnImpl: vi.fn(() => child),
+        killProcess: vi.fn(),
+        processGroupAlive: () => alive,
+        killGraceMs: 50,
+        groupPollMs: 10,
+        onProcess: (info) => phases.push(info),
+      })(["gateway", "recover-lock", "--json"]);
+
+      expect(phases).toEqual([{ pid: 6301, phase: "running" }]);
+      ctrl.abort("shutdown");
+      expect(phases).toEqual([
+        { pid: 6301, phase: "running" },
+        { pid: 6301, phase: "terminating" },
+      ]);
+      child.emit("exit", null, "SIGTERM");
+      await vi.advanceTimersByTimeAsync(25);
+      // Still draining grandchild: must not mark cleaned yet.
+      expect(phases).toHaveLength(2);
+      alive = false;
+      await vi.advanceTimersByTimeAsync(15);
+      await expect(pending).resolves.toMatchObject({ ok: false, code: "ABORT_ERR", aborted: true });
+      expect(phases).toEqual([
+        { pid: 6301, phase: "running" },
+        { pid: 6301, phase: "terminating" },
+        { pid: 6301, phase: "cleaned" },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
