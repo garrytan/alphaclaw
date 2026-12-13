@@ -1063,21 +1063,67 @@ describe("server/chat stop lifecycle", () => {
       gates[0].resolve();
       await waitUntil(() => framesA.some((f) => f.type === "ack"), "wsA claimed cm-dup");
 
-      // Stop arrives while wsA holds the live record and wsB is still awaiting policy.
+      // wsB joined wsA's pending admission, so wsB receives ack and stopping on the live run.
       await svc.handleStop({ ws: wsB, payload: { sessionKey: "st-dup" } });
       expect(framesB).toContainEqual(
-        expect.objectContaining({
-          type: "send-failed",
-          clientMsgId: "cm-dup",
-          code: "unknown_outcome",
-          notSubmitted: false,
-        }),
+        expect.objectContaining({ type: "ack", clientMsgId: "cm-dup" }),
       );
+      expect(framesB).toContainEqual(
+        expect.objectContaining({ type: "stopping", sessionKey: "st-dup" }),
+      );
+      expect(framesB.some((f) => f.type === "send-failed" && f.notSubmitted === true)).toBe(false);
       expect(aborts).toEqual([{ sessionKey: "st-dup" }]);
 
       gates[1].resolve();
       sendGate.resolve();
       await Promise.all([pA, pB]);
+    }
+
+    // (a2) Live-registry race: if a record for (sessionKey, clientMsgId) appears in the registry
+    //      while another admission is still awaiting policy, pending stop fails closed as unknown_outcome.
+    {
+      const registry = createRunRegistry();
+      const framesB = [];
+      const wsA = { id: "A-live" };
+      const wsB = { id: "B-live" };
+      const gate = Promise.withResolvers();
+      const svc = createSendService({
+        registry,
+        store,
+        sendJson: (ws, frame) => {
+          if (ws === wsB) framesB.push(frame);
+        },
+        sendStream: () => {},
+        sendControl: () => {},
+        log: () => {},
+        getSessionPolicy: async () => {
+          await gate.promise;
+          return { readOnly: false };
+        },
+        requestGateway: async () => ({}),
+      });
+      const pB = svc.handleMessage({
+        ws: wsB,
+        payload: { sessionKey: "st-live", clientMsgId: "cm-live", content: "hi" },
+      });
+      registry.createRecord({
+        clientMsgId: "cm-live",
+        sessionKey: "st-live",
+        ws: wsA,
+        messageId: "m-live",
+        now: Date.now(),
+      });
+      await svc.handleStop({ ws: wsB, payload: { sessionKey: "st-live" } });
+      expect(framesB).toContainEqual(
+        expect.objectContaining({
+          type: "send-failed",
+          clientMsgId: "cm-live",
+          code: "unknown_outcome",
+          notSubmitted: false,
+        }),
+      );
+      gate.resolve();
+      await pB;
     }
 
     // (b) Terminal replay on staggered duplicate: ws1 already completed cm-done while ws2 awaits
@@ -1303,5 +1349,346 @@ describe("server/chat stop lifecycle", () => {
 
       expect(sends.map((p) => p.idempotencyKey)).toEqual(["cm-active-1", "cm-active-2"]);
     }
+  });
+
+  it("revokes retry authorization on stop so a disconnected sender cannot auto-dispatch on reconnect while explicit manual resend still works", async () => {
+    const { createSendService } = require("../../lib/server/chat/send-service");
+    const { createRunRegistry } = require("../../lib/server/chat/run-registry");
+    const { createSendOutbox } = await import("../../lib/public/js/components/chat/send-outbox.js");
+    const storeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "chat-stop-revoke-"));
+    cleanups.push(() => fs.rmSync(storeRoot, { recursive: true, force: true }));
+    const store = createDurableTestStore({ cleanups, rootDir: storeRoot });
+    const registry = createRunRegistry();
+    const sent = [];
+    const sends = [];
+    const gates = new Map();
+    const getGate = (k) => {
+      if (!gates.has(k)) gates.set(k, Promise.withResolvers());
+      return gates.get(k);
+    };
+    const emit = (ws, frame) => {
+      if (ws.readyState === 3) return;
+      sent.push({ ws, frame });
+    };
+    const svc = createSendService({
+      registry,
+      store,
+      sendJson: emit,
+      sendStream: (rec, frame) => {
+        for (const ws of rec.sockets) emit(ws, frame);
+      },
+      sendControl: (rec, frame) => {
+        for (const ws of rec.sockets) emit(ws, frame);
+      },
+      log: () => {},
+      getSessionPolicy: async (key) => {
+        await getGate(key).promise;
+        return { readOnly: false };
+      },
+      requestGateway: async (method, params) => {
+        if (method === "chat.abort") return {};
+        sends.push(params);
+        return { runId: `run-${params.idempotencyKey}` };
+      },
+    });
+
+    const makeMemStorage = () => {
+      const m = new Map();
+      return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => m.set(k, v) };
+    };
+
+    // (a) Disconnected sender during cold retry + cross-tab Stop must block reconnect auto-retry.
+    const s1 = "s-rev1";
+    const outbox = createSendOutbox({ storage: makeMemStorage(), storageKey: "k-rev1" });
+    const item = outbox.enqueue({ sessionKey: s1, content: "stop me" });
+    outbox.markInflight(item.clientMsgId);
+    store.claimSend({ sessionKey: s1, clientMsgId: item.clientMsgId, messageId: "m-1" });
+    store.markTerminal({
+      sessionKey: s1,
+      clientMsgId: item.clientMsgId,
+      status: "error",
+      notSubmitted: true,
+    });
+
+    const ws1 = { id: "ws1", readyState: 1 };
+    const wsTab2 = { id: "ws2", readyState: 1 };
+    const pColdRetry = svc.handleMessage({
+      ws: ws1,
+      payload: { sessionKey: s1, clientMsgId: item.clientMsgId, content: item.content, retry: true },
+    });
+    // Tab 1 drops before Stop arrives; outbox requeues inflight item with possiblySubmitted still true.
+    ws1.readyState = 3;
+    outbox.requeueAllInflight();
+
+    await svc.handleStop({ ws: wsTab2, payload: { sessionKey: s1 } });
+    expect(sent.find((e) => e.ws === wsTab2 && e.frame.type === "done")?.frame).toMatchObject({
+      type: "done",
+      sessionKey: s1,
+      reason: "stopped",
+      stopped: true,
+    });
+    expect(store.findRun({ sessionKey: s1, clientMsgId: item.clientMsgId })).toBeNull();
+
+    getGate(s1).resolve();
+    await pColdRetry;
+
+    // Tab 1 reconnects and outbox flushes automatically with retry:true — must NOT dispatch chat.send.
+    const next = outbox.nextEligible(s1);
+    expect(next?.clientMsgId).toBe(item.clientMsgId);
+    expect(next?.possiblySubmitted).toBe(true);
+    outbox.markInflight(next.clientMsgId);
+    const ws1Reconnected = { id: "ws1b", readyState: 1 };
+    await svc.handleMessage({
+      ws: ws1Reconnected,
+      payload: { sessionKey: s1, clientMsgId: next.clientMsgId, content: next.content, retry: true },
+    });
+    expect(
+      sent.filter((e) => e.ws === ws1Reconnected).map((e) => e.frame),
+    ).toEqual([
+      expect.objectContaining({
+        type: "send-failed",
+        clientMsgId: item.clientMsgId,
+        code: "unknown_outcome",
+        retryable: false,
+        notSubmitted: false,
+      }),
+    ]);
+    expect(sends).toHaveLength(0);
+
+    // (b) Connected sender that DOES receive send-failed(stopped, notSubmitted:true) can explicitly resend.
+    const s2 = "s-rev2";
+    const outbox2 = createSendOutbox({ storage: makeMemStorage(), storageKey: "k-rev2" });
+    const item2 = outbox2.enqueue({ sessionKey: s2, content: "resend me" });
+    outbox2.markInflight(item2.clientMsgId);
+    store.claimSend({ sessionKey: s2, clientMsgId: item2.clientMsgId, messageId: "m-2" });
+    store.markTerminal({
+      sessionKey: s2,
+      clientMsgId: item2.clientMsgId,
+      status: "error",
+      notSubmitted: true,
+    });
+
+    const wsOpen = { id: "ws-open", readyState: 1 };
+    const pCold2 = svc.handleMessage({
+      ws: wsOpen,
+      payload: { sessionKey: s2, clientMsgId: item2.clientMsgId, content: item2.content, retry: true },
+    });
+    await svc.handleStop({ ws: wsOpen, payload: { sessionKey: s2 } });
+    getGate(s2).resolve();
+    await pCold2;
+    const stopFrame = sent.find((e) => e.ws === wsOpen && e.frame.clientMsgId === item2.clientMsgId)?.frame;
+    expect(stopFrame).toMatchObject({
+      type: "send-failed",
+      code: "stopped",
+      retryable: false,
+      notSubmitted: true,
+    });
+    outbox2.markFailed(item2.clientMsgId, stopFrame);
+    const resent = outbox2.retry(item2.clientMsgId);
+    expect(resent?.clientMsgId).toBe(item2.clientMsgId);
+    expect(resent?.possiblySubmitted).toBe(false);
+    await svc.handleMessage({
+      ws: wsOpen,
+      payload: { sessionKey: s2, clientMsgId: resent.clientMsgId, content: resent.content, retry: false },
+    });
+    expect(sends.map((p) => p.idempotencyKey)).toEqual([item2.clientMsgId]);
+
+    // (c) Fail closed when store.findRun or store.revokeNotSubmittedRetry throws during pending stop.
+    const sentFail = [];
+    const failGate = Promise.withResolvers();
+    const svcFail = createSendService({
+      registry: createRunRegistry(),
+      store: {
+        ...store,
+        findRun: (key) => {
+          if (key.clientMsgId === "cm-find-err" && failGate.triggered) throw new Error("sqlite busy");
+          return store.findRun(key);
+        },
+        revokeNotSubmittedRetry: (key) => {
+          if (key.clientMsgId === "cm-rev-err") throw new Error("readonly db");
+          return store.revokeNotSubmittedRetry(key);
+        },
+      },
+      sendJson: (ws, frame) => sentFail.push({ ws, frame }),
+      sendStream: () => {},
+      sendControl: () => {},
+      log: () => {},
+      getSessionPolicy: async () => {
+        await failGate.promise;
+        return { readOnly: false };
+      },
+      requestGateway: async () => ({}),
+    });
+    const wsErr = { id: "ws-err", readyState: 1 };
+    store.claimSend({ sessionKey: "s-fe", clientMsgId: "cm-rev-err", messageId: "m-re" });
+    store.markTerminal({ sessionKey: "s-fe", clientMsgId: "cm-rev-err", status: "error", notSubmitted: true });
+    const pFindErr = svcFail.handleMessage({
+      ws: wsErr,
+      payload: { sessionKey: "s-fe", clientMsgId: "cm-find-err", content: "hi" },
+    });
+    const pRevErr = svcFail.handleMessage({
+      ws: wsErr,
+      payload: { sessionKey: "s-fe", clientMsgId: "cm-rev-err", content: "hi", retry: true },
+    });
+    failGate.triggered = true;
+    await svcFail.handleStop({ ws: wsErr, payload: { sessionKey: "s-fe" } });
+    failGate.resolve();
+    await Promise.all([pFindErr, pRevErr]);
+    expect(sentFail.filter((e) => e.frame.clientMsgId === "cm-find-err").map((e) => e.frame)).toEqual([
+      expect.objectContaining({ type: "send-failed", code: "unknown_outcome", notSubmitted: false }),
+    ]);
+    expect(sentFail.filter((e) => e.frame.clientMsgId === "cm-rev-err").map((e) => e.frame)).toEqual([
+      expect.objectContaining({ type: "send-failed", code: "unknown_outcome", notSubmitted: false }),
+    ]);
+  });
+
+  it("joins a reconnecting retry onto an in-flight pending admission so the live stream and Stop stay attached", async () => {
+    const { createSendService } = require("../../lib/server/chat/send-service");
+    const { createRunRegistry } = require("../../lib/server/chat/run-registry");
+    const storeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "chat-stop-join-"));
+    cleanups.push(() => fs.rmSync(storeRoot, { recursive: true, force: true }));
+    const store = createDurableTestStore({ cleanups, rootDir: storeRoot });
+    const registry = createRunRegistry();
+    const sent = [];
+    const sends = [];
+    const aborts = [];
+    const gates = new Map();
+    const getGate = (k) => {
+      if (!gates.has(k)) gates.set(k, Promise.withResolvers());
+      return gates.get(k);
+    };
+    const emit = (ws, frame) => {
+      if (ws.readyState === 3) return;
+      sent.push({ ws, frame });
+    };
+    const svc = createSendService({
+      registry,
+      store,
+      sendJson: emit,
+      sendStream: (rec, frame) => {
+        for (const ws of rec.sockets) emit(ws, frame);
+      },
+      sendControl: (rec, frame) => {
+        for (const ws of rec.sockets) emit(ws, frame);
+      },
+      log: () => {},
+      getSessionPolicy: async (key) => {
+        await getGate(key).promise;
+        if (key === "s-ro-join") return { readOnly: true, message: "Read-only" };
+        return { readOnly: false };
+      },
+      requestGateway: async (method, params) => {
+        if (method === "chat.abort") {
+          aborts.push(params);
+          return {};
+        }
+        sends.push(params);
+        return { runId: `run-${params.idempotencyKey}` };
+      },
+    });
+
+    // (a) Brief disconnect + reconnect with retry:true while sessions.list is still held.
+    const ws1 = { id: "ws1", readyState: 1 };
+    const ws2 = { id: "ws2", readyState: 1 };
+    const pOriginal = svc.handleMessage({
+      ws: ws1,
+      payload: { sessionKey: "s-join", clientMsgId: "cm-join", content: "hello across reconnect" },
+    });
+    ws1.readyState = 3;
+    const pReconnect = svc.handleMessage({
+      ws: ws2,
+      payload: {
+        sessionKey: "s-join",
+        clientMsgId: "cm-join",
+        content: "hello across reconnect",
+        retry: true,
+      },
+    });
+    // Neither has emitted unknown_outcome while policy lookup is in flight.
+    expect(sent.filter((e) => e.ws === ws2)).toHaveLength(0);
+
+    getGate("s-join").resolve();
+    await Promise.all([pOriginal, pReconnect]);
+
+    expect(sends).toHaveLength(1);
+    expect(sends[0].idempotencyKey).toBe("cm-join");
+    const ws2Frames = sent.filter((e) => e.ws === ws2).map((e) => e.frame);
+    expect(ws2Frames.map((f) => f.type)).toEqual(["ack", "started"]);
+    expect(ws2Frames[1]).toMatchObject({
+      type: "started",
+      clientMsgId: "cm-join",
+      runId: "run-cm-join",
+    });
+
+    // Live record transferred ownership to open ws2 (dead ws1 is not retained), so Stop works.
+    const active = registry.getActiveForSession("s-join");
+    expect([...active.sockets]).toEqual([ws2]);
+    await svc.handleStop({ ws: ws2, payload: { sessionKey: "s-join", runId: "run-cm-join" } });
+    expect(aborts).toContainEqual({ sessionKey: "s-join" });
+    expect(
+      sent.some((e) => e.ws === ws2 && e.frame.type === "stopping" && e.frame.runId === "run-cm-join"),
+    ).toBe(true);
+    svc.handleGatewayEvent({
+      event: "agent",
+      payload: {
+        sessionKey: "s-join",
+        runId: "run-cm-join",
+        stream: "lifecycle",
+        data: { phase: "end" },
+      },
+    });
+    expect(
+      sent.some((e) => e.ws === ws2 && e.frame.type === "done" && e.frame.reason === "stopped"),
+    ).toBe(true);
+
+    // (b) Stop arriving after ws2 joined cancels both and notifies ws2 once with notSubmitted:true.
+    const ws3 = { id: "ws3", readyState: 1 };
+    const ws4 = { id: "ws4", readyState: 1 };
+    const pJoinStop1 = svc.handleMessage({
+      ws: ws3,
+      payload: { sessionKey: "s-jstop", clientMsgId: "cm-jstop", content: "hi" },
+    });
+    ws3.readyState = 3;
+    const pJoinStop2 = svc.handleMessage({
+      ws: ws4,
+      payload: { sessionKey: "s-jstop", clientMsgId: "cm-jstop", content: "hi", retry: true },
+    });
+    await svc.handleStop({ ws: ws4, payload: { sessionKey: "s-jstop" } });
+    getGate("s-jstop").resolve();
+    await Promise.all([pJoinStop1, pJoinStop2]);
+    expect(sent.filter((e) => e.ws === ws4).map((e) => e.frame)).toEqual([
+      expect.objectContaining({
+        type: "send-failed",
+        clientMsgId: "cm-jstop",
+        code: "stopped",
+        retryable: false,
+        notSubmitted: true,
+      }),
+    ]);
+    expect(sends).toHaveLength(1);
+
+    // (c) Joined reconnect on a read-only session receives read_only_session, not unknown_outcome.
+    const ws5 = { id: "ws5", readyState: 1 };
+    const ws6 = { id: "ws6", readyState: 1 };
+    const pRo1 = svc.handleMessage({
+      ws: ws5,
+      payload: { sessionKey: "s-ro-join", clientMsgId: "cm-ro-join", content: "hi" },
+    });
+    ws5.readyState = 3;
+    const pRo2 = svc.handleMessage({
+      ws: ws6,
+      payload: { sessionKey: "s-ro-join", clientMsgId: "cm-ro-join", content: "hi", retry: true },
+    });
+    getGate("s-ro-join").resolve();
+    await Promise.all([pRo1, pRo2]);
+    expect(sent.filter((e) => e.ws === ws6).map((e) => e.frame)).toEqual([
+      expect.objectContaining({
+        type: "send-failed",
+        clientMsgId: "cm-ro-join",
+        code: "read_only_session",
+        retryable: false,
+        notSubmitted: true,
+      }),
+    ]);
   });
 });

@@ -167,4 +167,30 @@ describe("chat durable admission", () => {
     expect(registry.finalize(record)).toBe(true);
     expect(record).toMatchObject({ replay: [], replayBytes: 0, resumable: false });
   });
+
+  it("revokeNotSubmittedRetry clears only safe error rows and leaves active or submitted rows intact", () => {
+    expect(claim()).toEqual({ claimed: true });
+    // Active pending row must not be deleted.
+    expect(store.revokeNotSubmittedRetry(kMessage)).toBe(false);
+    expect(store.findRun(kMessage).status).toBe("pending");
+
+    // Pre-submission safe error row IS revoked, blocking retry:true while allowing fresh retry:false.
+    store.markTerminal({ ...kMessage, status: "error", notSubmitted: true });
+    expect(store.revokeNotSubmittedRetry(kMessage)).toBe(true);
+    expect(store.findRun(kMessage)).toBeNull();
+    expect(claim({ retry: true })).toEqual({ claimed: false, reason: "unknown_outcome" });
+    expect(claim({ retry: false })).toEqual({ claimed: true });
+
+    // Submitted or ambiguous terminal rows must never be deleted.
+    store.markRunning({ ...kMessage, runId: "r-keep" });
+    store.markTerminal({ ...kMessage, status: "done", runId: "r-keep" });
+    expect(store.revokeNotSubmittedRetry(kMessage)).toBe(false);
+    expect(store.findRun(kMessage).status).toBe("done");
+
+    const kAmbiguous = { sessionKey: "s", clientMsgId: "c-amb" };
+    expect(claim(kAmbiguous)).toEqual({ claimed: true });
+    store.markTerminal({ ...kAmbiguous, status: "error", notSubmitted: false });
+    expect(store.revokeNotSubmittedRetry(kAmbiguous)).toBe(false);
+    expect(store.findRun(kAmbiguous).status).toBe("error");
+  });
 });
