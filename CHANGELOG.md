@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.405] - 2026-12-13
+
+Successful gateway restarts and restart-child recoveries no longer drop pending restart reminders when a second same-code setting edit or CLI restart flag lands after spawn.
+
+### Fixed
+- **Per-reason revision snapshots and cross-process flag preservation on restart completion:** `lib/server/restart-required-state.js` and `lib/server/restart-required-flag.js` now snapshot per-reason revisions (`reasonRevisionsSnapshot`) alongside `reasonsSnapshot` at `beginRestart` and `updateOperationCoverage`, adopt pending cross-process CLI flags before overwriting or clearing reasons in `markRequired`, `completeRestart`, `clearSyntheticReason`, `checkAndClearIfRecovered`, and attributable `markRecovered`, guard async down-probes against mid-probe revision bumps and restart lifecycle transitions, verify legacy `markedAt` and `writeId` identities under the file lock in `clearRestartRequiredFlag`, and persist `lastSeenFlagIdentity` in `alphaclaw-restart-reasons.json`. Same-code re-marks and new same-code CLI flags written during a restart now survive completion and store reload, while unmodified reasons and flags still clear cleanly.
+
 ## [0.10.404] - 2026-12-13
 
 Startup now fences gateway launch against lifecycle lease expiry and server shutdown across every port probe, pre-launch sweep, and spawn boundary so a superseded or shutting-down boot never spawns a competing gateway or marks startup ready.

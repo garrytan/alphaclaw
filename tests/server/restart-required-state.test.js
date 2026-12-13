@@ -15,6 +15,11 @@ const {
   createRestartRequiredState,
   restartReasonLabelFor,
 } = require("../../lib/server/restart-required-state");
+const {
+  readRestartRequiredFlag,
+  writeRestartRequiredFlag,
+  clearRestartRequiredFlag,
+} = require("../../lib/server/restart-required-flag");
 
 const kTempDirs = [];
 const makeStateDir = () => {
@@ -27,6 +32,12 @@ const nullFlagStore = () => ({
   read: vi.fn(() => null),
   write: vi.fn(),
   clear: vi.fn(),
+});
+
+const makeDiskFlagStore = (flagPath) => ({
+  read: () => readRestartRequiredFlag({ flagPath }),
+  write: (reason, source) => writeRestartRequiredFlag({ flagPath, reason, source }),
+  clear: (opts) => clearRestartRequiredFlag({ flagPath, ...(opts || {}) }),
 });
 
 const makeStore = (overrides = {}) =>
@@ -365,6 +376,382 @@ describe("server/restart-required-state (operation lifecycle)", () => {
     ]);
   });
 
+  it("preserves a same-code re-mark recorded after spawn snapshot across successful completion and store reload", async () => {
+    const stateDir = makeStateDir();
+    const flagPath = path.join(stateDir, "alphaclaw-restart-required.json");
+    const flagStore = makeDiskFlagStore(flagPath);
+    let nowMs = 10_000;
+    const openStore = () =>
+      createRestartRequiredState({
+        isGatewayRunning: async () => true,
+        flagStore,
+        stateDir,
+        now: () => nowMs,
+      });
+
+    const store = openStore();
+    store.markRequired("webhooks");
+    const { operationId } = store.beginRestart();
+    // Pre-spawn edit is absorbed into the spawn coverage snapshot.
+    nowMs = 10_010;
+    store.markRequired("env_vars_changed");
+    const spawnSnap = store.updateOperationCoverage({ operationId });
+    expect(spawnSnap.reasonRevisionsSnapshot).toEqual({
+      webhooks: 1,
+      env_vars_changed: 2,
+    });
+
+    // Second edit with the same code lands after spawn (even inside the same ms).
+    store.markRequired("webhooks");
+    store.completeRestart({ operationId, ok: true });
+
+    expect(store.hasReason("webhooks")).toBe(true);
+    expect(store.hasReason("env_vars_changed")).toBe(false);
+    const snapshot = await store.getSnapshot();
+    expect(snapshot.restartRequired).toBe(true);
+    expect(snapshot.reasons.map((r) => r.code)).toEqual(["webhooks"]);
+    expect(readRestartRequiredFlag({ flagPath })?.reason).toBe("webhooks");
+
+    const reloaded = await openStore().getSnapshot();
+    expect(reloaded.restartRequired).toBe(true);
+    expect(reloaded.reasons.map((r) => r.code)).toEqual(["webhooks"]);
+
+    // Even if a caller passes a stale oversized coveredReasonRevision, the
+    // per-reason snapshot captured at spawn still protects a post-spawn re-mark.
+    const storeB = makeStore({ now: () => nowMs });
+    storeB.markRequired("webhooks");
+    const opB = storeB.beginRestart();
+    storeB.markRequired("webhooks");
+    storeB.completeRestart({ operationId: opB.operationId, ok: true, coveredReasonRevision: 99 });
+    expect((await storeB.getSnapshot()).restartRequired).toBe(true);
+    expect((await storeB.getSnapshot()).reasons.map((r) => r.code)).toEqual(["webhooks"]);
+  });
+
+  it("preserves a new same-code CLI flag written during the restart window without a prior poll and across reload", async () => {
+    const stateDir = makeStateDir();
+    const flagPath = path.join(stateDir, "alphaclaw-restart-required.json");
+    const reasonsFile = path.join(stateDir, "alphaclaw-restart-reasons.json");
+    const flagStore = makeDiskFlagStore(flagPath);
+    let nowMs = 20_000;
+    const openStore = () =>
+      createRestartRequiredState({
+        isGatewayRunning: async () => true,
+        flagStore,
+        stateDir,
+        now: () => nowMs,
+      });
+
+    const store = openStore();
+    store.markRequired("webhooks");
+    const { operationId } = store.beginRestart();
+    store.updateOperationCoverage({ operationId });
+
+    // CLI writes a new flag with the SAME code while the restart is in flight
+    // and before any getSnapshot() poll runs.
+    nowMs = 20_500;
+    writeRestartRequiredFlag({ flagPath, reason: "webhooks", source: "cli" });
+    store.completeRestart({ operationId, ok: true });
+
+    // Persisted reasons and in-memory state must keep the reason immediately,
+    // preserving its original pending-since timestamp and disk flag.
+    expect(store.hasReason("webhooks")).toBe(true);
+    expect(fs.existsSync(reasonsFile)).toBe(true);
+    expect(readRestartRequiredFlag({ flagPath })?.reason).toBe("webhooks");
+
+    const snapshot = await store.getSnapshot();
+    expect(snapshot.restartRequired).toBe(true);
+    expect(snapshot.reasons).toHaveLength(1);
+    expect(snapshot.reasons[0]).toMatchObject({ code: "webhooks", since: 20_000 });
+
+    const reloaded = await openStore().getSnapshot();
+    expect(reloaded.restartRequired).toBe(true);
+    expect(reloaded.reasons.map((r) => r.code)).toEqual(["webhooks"]);
+  });
+
+  it("preserves a new same-code CLI flag written during restart when no disk flag existed at spawn", async () => {
+    const stateDir = makeStateDir();
+    const flagPath = path.join(stateDir, "alphaclaw-restart-required.json");
+    const flagStore = makeDiskFlagStore(flagPath);
+    const openStore = () =>
+      createRestartRequiredState({
+        isGatewayRunning: async () => true,
+        flagStore,
+        stateDir,
+      });
+
+    const store = openStore();
+    store.markRequired("webhooks");
+    store.markRequired("deferred_restart_requested");
+    const { operationId } = store.beginRestart();
+    // Displacing a synthetic deferred reason clears the flag file while
+    // leaving webhooks pending in the restart snapshot.
+    store.clearSyntheticReason("deferred_restart_requested");
+    expect(readRestartRequiredFlag({ flagPath })).toBeNull();
+    store.updateOperationCoverage({ operationId });
+
+    // CLI writes a brand-new same-code flag while waiting for gateway ready.
+    writeRestartRequiredFlag({ flagPath, reason: "webhooks", source: "cli" });
+    store.completeRestart({ operationId, ok: true });
+
+    expect(store.hasReason("webhooks")).toBe(true);
+    expect(readRestartRequiredFlag({ flagPath })?.reason).toBe("webhooks");
+    expect((await store.getSnapshot()).restartRequired).toBe(true);
+    expect((await openStore().getSnapshot()).restartRequired).toBe(true);
+  });
+
+  it("preserves a new legacy same-code CLI flag (no seq/writeId) written during the restart window", async () => {
+    const stateDir = makeStateDir();
+    const flagPath = path.join(stateDir, "alphaclaw-restart-required.json");
+    const flagStore = makeDiskFlagStore(flagPath);
+    const openStore = () =>
+      createRestartRequiredState({
+        isGatewayRunning: async () => true,
+        flagStore,
+        stateDir,
+      });
+
+    // Legacy flag written before restart (no seq / writeId fields).
+    fs.writeFileSync(
+      flagPath,
+      JSON.stringify({ reason: "webhooks", source: "cli", markedAt: 1000 }),
+    );
+    const store = openStore();
+    const { operationId } = store.beginRestart();
+
+    // Newer legacy flag with the same code written mid-restart.
+    fs.writeFileSync(
+      flagPath,
+      JSON.stringify({ reason: "webhooks", source: "cli", markedAt: 2000 }),
+    );
+    store.completeRestart({ operationId, ok: true });
+
+    expect(store.hasReason("webhooks")).toBe(true);
+    expect(readRestartRequiredFlag({ flagPath })?.markedAt).toBe(2000);
+    const snapshot = await store.getSnapshot();
+    expect(snapshot.restartRequired).toBe(true);
+    expect(snapshot.reasons[0]).toMatchObject({ code: "webhooks", addedAt: 2000 });
+    expect((await openStore().getSnapshot()).restartRequired).toBe(true);
+
+    // Same-millisecond legacy flag appearing when no flag existed at beginRestart.
+    const mockFlagStore = nullFlagStore();
+    const storeMock = makeStore({ flagStore: mockFlagStore, now: () => 5000 });
+    storeMock.markRequired("webhooks");
+    const opMock = storeMock.beginRestart();
+    mockFlagStore.read.mockReturnValue({ reason: "webhooks", source: "cli", markedAt: 5000 });
+    storeMock.completeRestart({ operationId: opMock.operationId, ok: true });
+    expect(mockFlagStore.clear).not.toHaveBeenCalled();
+    expect((await storeMock.getSnapshot()).restartRequired).toBe(true);
+  });
+
+  it("clears unmodified reasons and their disk flag cleanly on successful restart across reload", async () => {
+    const stateDir = makeStateDir();
+    const flagPath = path.join(stateDir, "alphaclaw-restart-required.json");
+    const reasonsFile = path.join(stateDir, "alphaclaw-restart-reasons.json");
+    const flagStore = makeDiskFlagStore(flagPath);
+    const openStore = () =>
+      createRestartRequiredState({
+        isGatewayRunning: async () => true,
+        flagStore,
+        stateDir,
+      });
+
+    const store = openStore();
+    store.markRequired("webhooks");
+    const { operationId } = store.beginRestart();
+    store.updateOperationCoverage({ operationId });
+    store.completeRestart({ operationId, ok: true });
+
+    expect(store.hasReason("webhooks")).toBe(false);
+    expect(fs.existsSync(reasonsFile)).toBe(false);
+    expect(readRestartRequiredFlag({ flagPath })).toBeNull();
+    expect((await store.getSnapshot()).restartRequired).toBe(false);
+    expect((await openStore().getSnapshot()).restartRequired).toBe(false);
+
+    // Unmodified legacy CLI flag (no seq/writeId) also clears cleanly.
+    fs.writeFileSync(
+      flagPath,
+      JSON.stringify({ reason: "telegram_actions_enabled", source: "cli", markedAt: 3000 }),
+    );
+    const storeLegacy = openStore();
+    const opLegacy = storeLegacy.beginRestart();
+    storeLegacy.completeRestart({ operationId: opLegacy.operationId, ok: true });
+    expect(readRestartRequiredFlag({ flagPath })).toBeNull();
+    expect((await storeLegacy.getSnapshot()).restartRequired).toBe(false);
+  });
+
+  it("clearSyntheticReason clears a pre-v0.10.401 unobserved disk flag without resurrecting and keeps unrelated CLI flags", async () => {
+    const stateDir = makeStateDir();
+    const flagPath = path.join(stateDir, "alphaclaw-restart-required.json");
+    const reasonsFile = path.join(stateDir, "alphaclaw-restart-reasons.json");
+    const flagStore = makeDiskFlagStore(flagPath);
+
+    // Pre-v0.10.401 reasons file (no lastSeenFlagIdentity) + matching disk flag.
+    fs.writeFileSync(
+      reasonsFile,
+      JSON.stringify({
+        reasonRevision: 1,
+        revisionsByCode: { deferred_restart_requested: 1 },
+        reasons: [
+          {
+            code: "deferred_restart_requested",
+            label: "Gateway restart requested",
+            addedAt: 1000,
+            since: 1000,
+          },
+        ],
+      }),
+    );
+    writeRestartRequiredFlag({
+      flagPath,
+      reason: "deferred_restart_requested",
+      source: "api:restart",
+    });
+
+    const store = createRestartRequiredState({
+      isGatewayRunning: async () => true,
+      flagStore,
+      stateDir,
+    });
+    // Called directly on boot before any getSnapshot() poll (missed_window / schedule cancel).
+    expect(store.clearSyntheticReason("deferred_restart_requested")).toEqual([
+      "deferred_restart_requested",
+    ]);
+    expect(readRestartRequiredFlag({ flagPath })).toBeNull();
+    expect(fs.existsSync(reasonsFile)).toBe(false);
+    expect((await store.getSnapshot()).restartRequired).toBe(false);
+
+    // If an unrelated CLI flag sits on disk, clearing synthetic preserves it.
+    fs.writeFileSync(
+      reasonsFile,
+      JSON.stringify({
+        reasonRevision: 1,
+        revisionsByCode: { deferred_restart_requested: 1 },
+        reasons: [
+          {
+            code: "deferred_restart_requested",
+            label: "Gateway restart requested",
+            addedAt: 1000,
+            since: 1000,
+          },
+        ],
+      }),
+    );
+    writeRestartRequiredFlag({ flagPath, reason: "webhooks", source: "cli" });
+    const storeOther = createRestartRequiredState({
+      isGatewayRunning: async () => true,
+      flagStore,
+      stateDir,
+    });
+    storeOther.clearSyntheticReason("deferred_restart_requested");
+    expect(readRestartRequiredFlag({ flagPath })?.reason).toBe("webhooks");
+    const snapOther = await storeOther.getSnapshot();
+    expect(snapOther.restartRequired).toBe(true);
+    expect(snapOther.reasons.map((r) => r.code)).toEqual(["webhooks"]);
+  });
+
+  it("preserves kFlagAbsent across reload, tolerates flag read throws, and keeps identity when conditional clear returns false", async () => {
+    const stateDir = makeStateDir();
+    let flagVal = null;
+    const mockFlagStore = {
+      read: vi.fn(() => flagVal),
+      write: vi.fn(),
+      clear: vi.fn(() => true),
+    };
+    const openStore = () =>
+      createRestartRequiredState({
+        isGatewayRunning: async () => true,
+        flagStore: mockFlagStore,
+        stateDir,
+        now: () => 5000,
+      });
+
+    // Store A marks with no disk flag (persists lastSeenFlagIdentity: null).
+    const storeA = openStore();
+    storeA.markRequired("webhooks");
+    // Reload into store B: kFlagAbsent must be restored so a same-ms legacy CLI
+    // flag appearing after beginRestart is treated as a new cross-process write.
+    const storeB = openStore();
+    const { operationId } = storeB.beginRestart();
+    flagVal = { reason: "webhooks", source: "cli", markedAt: 5000 };
+    storeB.completeRestart({ operationId, ok: true });
+    expect(mockFlagStore.clear).not.toHaveBeenCalled();
+    expect((await storeB.getSnapshot()).restartRequired).toBe(true);
+
+    // flags.read() throwing in adoptPersistedFlag must not reset lastSeenFlagIdentity
+    // to kFlagAbsent (which would spuriously bump on the next successful read).
+    const revBeforeThrow = storeB.getReasonRevision();
+    mockFlagStore.read.mockImplementationOnce(() => {
+      throw new Error("EIO");
+    });
+    expect(storeB.adoptPersistedFlag()).toBe(false);
+    expect(storeB.getReasonRevision()).toBe(revBeforeThrow);
+
+    // flags.clear() returning false (lock contention / concurrent write) leaves
+    // the flag identity intact rather than marking it absent.
+    const stateDir2 = makeStateDir();
+    let currentFlag = { reason: "webhooks", source: "server", markedAt: 5000, seq: 1, writeId: "w1" };
+    const contendedFlagStore = {
+      read: vi.fn(() => currentFlag),
+      write: vi.fn(() => currentFlag),
+      clear: vi.fn(() => false),
+    };
+    const storeC = createRestartRequiredState({
+      isGatewayRunning: async () => true,
+      flagStore: contendedFlagStore,
+      stateDir: stateDir2,
+      now: () => 5000,
+    });
+    storeC.markRequired("webhooks");
+    const opC = storeC.beginRestart();
+    storeC.completeRestart({ operationId: opC.operationId, ok: true });
+    expect(contendedFlagStore.clear).toHaveBeenCalledTimes(1);
+    // Simulate a newer write that caused clear() to return false; it is adopted cleanly.
+    currentFlag = { reason: "webhooks", source: "cli", markedAt: 5000, seq: 2, writeId: "w2" };
+    expect((await storeC.getSnapshot()).restartRequired).toBe(true);
+
+    // Contended clear in clearRequiredForDismiss and clearRequired must not throw.
+    storeC.clearRequiredForDismiss();
+    storeC.markRequired("webhooks");
+    storeC.clearRequired();
+    expect(contendedFlagStore.clear).toHaveBeenCalledTimes(3);
+  });
+
+  it("round-trips and sanitizes reasonRevisionsSnapshot on operation reload (dropping non-integer/coercible entries)", () => {
+    const stateDir = makeStateDir();
+    const operationFile = path.join(stateDir, "alphaclaw-restart-operation.json");
+    const storeA = makeStore({ stateDir, now: () => 100_000 });
+    storeA.markRequired("webhooks");
+    const { operationId } = storeA.beginRestart();
+    storeA.completeRestart({ operationId, ok: true });
+
+    const reloadedClean = makeStore({ stateDir, now: () => 100_000 });
+    expect(reloadedClean.getLastRestartOperation().reasonRevisionsSnapshot).toEqual({
+      webhooks: 1,
+    });
+
+    // Corrupt with coercible non-numbers, negatives, floats, and reserved keys.
+    const raw = JSON.parse(fs.readFileSync(operationFile, "utf8"));
+    raw.reasonRevisionsSnapshot = {
+      webhooks: 2,
+      nullVal: null,
+      emptyStr: "",
+      falseVal: false,
+      trueVal: true,
+      arrVal: [],
+      negVal: -1,
+      floatVal: 1.5,
+      strNum: "3",
+      constructor: 1,
+      prototype: 1,
+    };
+    fs.writeFileSync(operationFile, JSON.stringify(raw));
+
+    const reloadedSanitized = makeStore({ stateDir, now: () => 100_000 });
+    expect(reloadedSanitized.getLastRestartOperation().reasonRevisionsSnapshot).toEqual({
+      webhooks: 2,
+    });
+  });
+
   it("complete with ok:false marks failed and keeps reasons", async () => {
     const store = makeStore();
     store.markRequired("env_vars_changed");
@@ -444,6 +831,370 @@ describe("server/restart-required-state (failed-restart recovery truth, bug #137
     storeB.markRecovered({ operationId: opB, by: "watchdog_repair", launchedAt: nowMs + 5_000, at: nowMs + 10_000 });
     expect((await storeB.getSnapshot()).restartRequired).toBe(false);
     expect(storeB.getLastRestartOperation().recovered.changesLive).toBe(true);
+  });
+
+  it("markRecovered(watchdog_repair) preserves a new same-code CLI flag written after the recovering launch without a prior poll", async () => {
+    const stateDir = makeStateDir();
+    const flagPath = path.join(stateDir, "alphaclaw-restart-required.json");
+    const flagStore = makeDiskFlagStore(flagPath);
+    let nowMs = 100_000;
+    const store = createRestartRequiredState({
+      isGatewayRunning: async () => true,
+      flagStore,
+      stateDir,
+      now: () => nowMs,
+    });
+    store.markRequired("webhooks");
+    const { operationId } = store.beginRestart();
+    store.completeRestart({ operationId, ok: false, errorSummary: "ready timeout", code: "ready_timeout" });
+
+    // Recovering launch spawns at 130 s; CLI writes a new same-code flag at 140 s.
+    nowMs = 140_000;
+    fs.writeFileSync(
+      flagPath,
+      JSON.stringify({ reason: "webhooks", source: "cli", markedAt: 140_000, seq: 2, writeId: "cli-after-launch" }),
+    );
+    store.markRecovered({ operationId, by: "watchdog_repair", launchedAt: 130_000, at: 150_000 });
+    expect(store.hasReason("webhooks")).toBe(true);
+    expect(readRestartRequiredFlag({ flagPath })?.writeId).toBe("cli-after-launch");
+    expect((await store.getSnapshot()).restartRequired).toBe(true);
+  });
+
+  it("markRecovered(restart_child) preserves post-spawn same-code CLI flags even at equal or later launchFloor", async () => {
+    const stateDir = makeStateDir();
+    const flagPath = path.join(stateDir, "alphaclaw-restart-required.json");
+    const flagStore = makeDiskFlagStore(flagPath);
+    const launchNotices = [];
+    let nowMs = 5000;
+    const store = createRestartRequiredState({
+      isGatewayRunning: async () => true,
+      flagStore,
+      stateDir,
+      now: () => nowMs,
+      onAppliedByLaunch: (payload) => launchNotices.push(payload),
+    });
+    store.markRequired("env_vars_changed");
+    const { operationId } = store.beginRestart();
+    store.updateOperationCoverage({ operationId });
+    // Post-spawn CLI flag written inside the startup window (even before listening time).
+    nowMs = 5000;
+    fs.writeFileSync(
+      flagPath,
+      JSON.stringify({ reason: "env_vars_changed", source: "cli", markedAt: 5000, seq: 2, writeId: "w2" }),
+    );
+    store.completeRestart({ operationId, ok: false, errorSummary: "ready timeout", code: "ready_timeout" });
+    // Even if launchedAt is reported later (e.g. listening time 6000), restart_child
+    // enforces the spawn revision snapshot so post-spawn edits survive and waiting
+    // intents see hasUncoveredReasons: true.
+    store.markRecovered({ operationId, by: "restart_child", launchedAt: 6000, at: 7000 });
+    expect(store.hasPendingReasons()).toBe(true);
+    expect(readRestartRequiredFlag({ flagPath })?.writeId).toBe("w2");
+    expect(launchNotices).toHaveLength(1);
+    expect(launchNotices[0].hasUncoveredReasons).toBe(true);
+    expect(launchNotices[0].codes).toEqual([]);
+  });
+
+  it("preserves a same-code CLI flag written after gateway down-then-up recovery and during the async probe", async () => {
+    // 1. Same-code CLI flag written after down -> up resets sawGatewayDownSincePending.
+    let running = false;
+    let flag = { reason: "telegram_actions_enabled", source: "cli", markedAt: 1000, seq: 1, writeId: "w1" };
+    const flagStore = {
+      read: () => flag,
+      write: () => flag,
+      clear: vi.fn(() => {
+        flag = null;
+        return true;
+      }),
+    };
+    const store = createRestartRequiredState({
+      isGatewayRunning: async () => running,
+      flagStore,
+      stateDir: makeStateDir(),
+      now: () => 5000,
+    });
+    await store.getSnapshot();
+    running = true;
+    flag = { reason: "telegram_actions_enabled", source: "cli", markedAt: 5000, seq: 2, writeId: "w2" };
+    const snap = await store.getSnapshot();
+    expect(snap.restartRequired).toBe(true);
+    expect(flag?.writeId).toBe("w2");
+    expect(flagStore.clear).not.toHaveBeenCalled();
+
+    // 2. Same-code CLI flag written while await isGatewayRunning() is in flight survives.
+    let resolveProbe;
+    let probeRunning = false;
+    let flag2 = { reason: "telegram_actions_enabled", source: "cli", markedAt: 1000, seq: 1, writeId: "a1" };
+    const flagStore2 = {
+      read: () => flag2,
+      write: () => flag2,
+      clear: vi.fn(() => {
+        flag2 = null;
+        return true;
+      }),
+    };
+    const store2 = createRestartRequiredState({
+      isGatewayRunning: () =>
+        probeRunning
+          ? new Promise((resolve) => {
+              resolveProbe = resolve;
+            })
+          : Promise.resolve(false),
+      flagStore: flagStore2,
+      stateDir: makeStateDir(),
+      now: () => 5000,
+    });
+    await store2.getSnapshot();
+    probeRunning = true;
+    const inflight = store2.getSnapshot();
+    await new Promise((r) => setImmediate(r));
+    flag2 = { reason: "telegram_actions_enabled", source: "cli", markedAt: 5000, seq: 2, writeId: "a2" };
+    resolveProbe(true);
+    const snap2 = await inflight;
+    expect(snap2.restartRequired).toBe(true);
+    expect(flag2?.writeId).toBe("a2");
+    expect(flagStore2.clear).not.toHaveBeenCalled();
+  });
+
+  it("ignores a stale failed gateway probe when markRequired or a CLI flag lands while the probe is in flight", async () => {
+    let resolveDownProbe;
+    let probeCall = 0;
+    const store = createRestartRequiredState({
+      isGatewayRunning: () => {
+        probeCall += 1;
+        if (probeCall === 1) {
+          return new Promise((resolve) => {
+            resolveDownProbe = resolve;
+          });
+        }
+        return Promise.resolve(true);
+      },
+      flagStore: nullFlagStore(),
+      stateDir: makeStateDir(),
+      now: () => 5000,
+    });
+    store.markRequired("config_changed");
+    const inflightDown = store.getSnapshot();
+    await new Promise((r) => setImmediate(r));
+    store.markRequired("config_changed");
+    resolveDownProbe(false);
+    await inflightDown;
+    const nextSnap = await store.getSnapshot();
+    expect(nextSnap.restartRequired).toBe(true);
+    expect(nextSnap.reasons.map((r) => r.code)).toEqual(["config_changed"]);
+
+    let resolveDownProbeCli;
+    let cliProbeCall = 0;
+    let flag = { reason: "config_changed", source: "cli", markedAt: 1000, seq: 1, writeId: "c1" };
+    const cliStore = createRestartRequiredState({
+      isGatewayRunning: () => {
+        cliProbeCall += 1;
+        if (cliProbeCall === 1) {
+          return new Promise((resolve) => {
+            resolveDownProbeCli = resolve;
+          });
+        }
+        return Promise.resolve(true);
+      },
+      flagStore: {
+        read: () => flag,
+        write: () => flag,
+        clear: vi.fn(() => {
+          flag = null;
+          return true;
+        }),
+      },
+      stateDir: makeStateDir(),
+      now: () => 5000,
+    });
+    const inflightCliDown = cliStore.getSnapshot();
+    await new Promise((r) => setImmediate(r));
+    flag = { reason: "config_changed", source: "cli", markedAt: 5000, seq: 2, writeId: "c2" };
+    resolveDownProbeCli(false);
+    await inflightCliDown;
+    const nextCliSnap = await cliStore.getSnapshot();
+    expect(nextCliSnap.restartRequired).toBe(true);
+    expect(flag?.writeId).toBe("c2");
+  });
+
+  it("ignores a down probe started during restartInProgress or spanning a failed restart transition", async () => {
+    // 1. Mid-restart probe resolves false right after completeRestart({ ok: true }) preserves a post-spawn edit.
+    let resolveMidRestartProbe;
+    let callCount = 0;
+    const store = createRestartRequiredState({
+      isGatewayRunning: () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Promise((resolve) => {
+            resolveMidRestartProbe = resolve;
+          });
+        }
+        return Promise.resolve(true);
+      },
+      flagStore: nullFlagStore(),
+      stateDir: makeStateDir(),
+      now: () => 5000,
+    });
+    store.markRequired("env_vars_changed");
+    const { operationId } = store.beginRestart({ trigger: "manual" });
+    store.updateOperationCoverage({ operationId });
+    store.markRequired("env_vars_changed");
+    const inflightMidRestart = store.getSnapshot();
+    await new Promise((r) => setImmediate(r));
+    store.completeRestart({ operationId, ok: true });
+    resolveMidRestartProbe(false);
+    await inflightMidRestart;
+    const afterNextPoll = await store.getSnapshot();
+    expect(afterNextPoll.restartRequired).toBe(true);
+    expect(afterNextPoll.reasons.map((r) => r.code)).toEqual(["env_vars_changed"]);
+
+    // 2. Slow down-probe started before a failed restart does not latch across the restart transition.
+    let nowMs = 10_000;
+    let resolvePreFailProbe;
+    let callCount2 = 0;
+    const store2 = createRestartRequiredState({
+      isGatewayRunning: () => {
+        callCount2 += 1;
+        if (callCount2 === 1) {
+          return new Promise((resolve) => {
+            resolvePreFailProbe = resolve;
+          });
+        }
+        return Promise.resolve(true);
+      },
+      flagStore: nullFlagStore(),
+      stateDir: makeStateDir(),
+      now: () => nowMs,
+    });
+    store2.markRequired("config_changed");
+    const inflightPreFail = store2.getSnapshot();
+    await new Promise((r) => setImmediate(r));
+    const { operationId: op2 } = store2.beginRestart({ trigger: "manual" });
+    store2.completeRestart({ operationId: op2, ok: false, errorSummary: "boom" });
+    resolvePreFailProbe(false);
+    await inflightPreFail;
+    nowMs += 15 * 60 * 1000 + 1;
+    const afterHoldExpires = await store2.getSnapshot();
+    expect(afterHoldExpires.restartRequired).toBe(true);
+    expect(afterHoldExpires.reasons.map((r) => r.code)).toEqual(["config_changed"]);
+
+    // 3. Managed launch markAppliedByLaunch resets an earlier booting down-probe and ignores an in-flight down-probe.
+    let nowMs3 = 3000;
+    let running3 = false;
+    const store3 = createRestartRequiredState({
+      isGatewayRunning: async () => running3,
+      flagStore: nullFlagStore(),
+      stateDir: makeStateDir(),
+      now: () => nowMs3,
+    });
+    nowMs3 = 3200;
+    store3.markRequired("env_vars_changed");
+    nowMs3 = 3500;
+    await store3.getSnapshot();
+    nowMs3 = 4000;
+    running3 = true;
+    expect(store3.markAppliedByLaunch({ by: "gateway_launch", launchedAt: 3000, at: 4000 })).toBeNull();
+    nowMs3 = 4500;
+    const afterLaunch = await store3.getSnapshot();
+    expect(afterLaunch.restartRequired).toBe(true);
+    expect(afterLaunch.reasons.map((r) => r.code)).toEqual(["env_vars_changed"]);
+
+    let nowMs4 = 3000;
+    let resolveLaunchProbe;
+    let callCount4 = 0;
+    const store4 = createRestartRequiredState({
+      isGatewayRunning: () => {
+        callCount4 += 1;
+        if (callCount4 === 1) {
+          return new Promise((resolve) => {
+            resolveLaunchProbe = resolve;
+          });
+        }
+        return Promise.resolve(true);
+      },
+      flagStore: nullFlagStore(),
+      stateDir: makeStateDir(),
+      now: () => nowMs4,
+    });
+    nowMs4 = 3200;
+    store4.markRequired("env_vars_changed");
+    const inflightLaunchProbe = store4.getSnapshot();
+    await new Promise((r) => setImmediate(r));
+    store4.markAppliedByLaunch({ by: "gateway_launch", launchedAt: 3000, at: 4000 });
+    resolveLaunchProbe(false);
+    await inflightLaunchProbe;
+    const afterInflightLaunch = await store4.getSnapshot();
+    expect(afterInflightLaunch.restartRequired).toBe(true);
+    expect(afterInflightLaunch.reasons.map((r) => r.code)).toEqual(["env_vars_changed"]);
+  });
+
+  it("markRequired folds an unadopted cross-process CLI flag before overwriting the single-slot flag file", async () => {
+    const dir = makeStateDir();
+    const flagPath = path.join(dir, "alphaclaw-restart-required.json");
+    let nowMs = 1000;
+    const store = createRestartRequiredState({
+      isGatewayRunning: async () => true,
+      flagStore: makeDiskFlagStore(flagPath),
+      stateDir: dir,
+      now: () => nowMs,
+    });
+    store.markRequired("config_changed");
+    const { operationId } = store.beginRestart({ trigger: "manual" });
+    store.updateOperationCoverage({ operationId });
+
+    nowMs = 2000;
+    writeRestartRequiredFlag({ flagPath, reason: "config_changed", source: "cli" });
+    store.markRequired("env_vars_changed");
+    store.completeRestart({ operationId, ok: true });
+
+    const snap = await store.getSnapshot();
+    expect(snap.restartRequired).toBe(true);
+    expect(snap.reasons.map((r) => r.code).sort()).toEqual(["config_changed", "env_vars_changed"]);
+
+    nowMs = 3000;
+    writeRestartRequiredFlag({ flagPath, reason: "telegram_actions_enabled", source: "cli" });
+    store.markRequired("webhooks_changed");
+    const snap2 = await store.getSnapshot();
+    expect(snap2.reasons.map((r) => r.code).sort()).toEqual([
+      "config_changed",
+      "env_vars_changed",
+      "telegram_actions_enabled",
+      "webhooks_changed",
+    ]);
+  });
+
+  it("preserves a concurrent legacy same-code flag rewrite between flags.read and flags.clear", async () => {
+    const dir = makeStateDir();
+    const flagPath = path.join(dir, "alphaclaw-restart-required.json");
+    fs.writeFileSync(flagPath, JSON.stringify({ reason: "config_changed", source: "cli", markedAt: 1000 }));
+    let raced = false;
+    const racingFlagStore = {
+      read: () => readRestartRequiredFlag({ flagPath }),
+      write: (reason, source) => writeRestartRequiredFlag({ flagPath, reason, source }),
+      clear: (opts) => {
+        if (!raced) {
+          raced = true;
+          fs.writeFileSync(flagPath, JSON.stringify({ reason: "config_changed", source: "cli", markedAt: 2000 }));
+        }
+        return clearRestartRequiredFlag({ flagPath, ...(opts || {}) });
+      },
+    };
+    const store = createRestartRequiredState({
+      isGatewayRunning: async () => true,
+      flagStore: racingFlagStore,
+      stateDir: dir,
+      now: () => 1500,
+    });
+    await store.getSnapshot();
+    const { operationId } = store.beginRestart({ trigger: "manual" });
+    store.updateOperationCoverage({ operationId });
+    store.completeRestart({ operationId, ok: true });
+
+    const persisted = readRestartRequiredFlag({ flagPath });
+    expect(persisted).not.toBeNull();
+    expect(persisted.markedAt).toBe(2000);
+    const snapAfter = await store.getSnapshot();
+    expect(snapAfter.restartRequired).toBe(true);
+    expect(snapAfter.reasons.map((r) => r.code)).toEqual(["config_changed"]);
   });
 
   it("markRecovered(unknown) stamps the record but clears nothing; a mismatched or running operation is a no-op; the stamp survives a reload", async () => {
