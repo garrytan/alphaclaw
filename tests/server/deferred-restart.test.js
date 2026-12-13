@@ -1475,13 +1475,21 @@ describe("state-matrix & review regression coverage (Pass 1 fixes)", () => {
     });
     let releasePrepare = null;
     let enteredPrepare = null;
+    let writerExited = false;
     const prepareEntered = new Promise((r) => { enteredPrepare = r; });
-    const prepareGatewayLaunch = vi.fn(async () => {
+    const prepareGatewayLaunch = vi.fn(async ({ signal } = {}) => {
       enteredPrepare();
-      await new Promise((r) => { releasePrepare = r; });
+      await new Promise((r) => {
+        releasePrepare = r;
+        signal?.addEventListener?.("abort", () => r(), { once: true });
+      });
+      writerExited = true;
       return { ok: true };
     });
-    const restartGateway = vi.fn(async () => ({ ok: true, durationMs: 200, downtimeMs: 50, how: "graceful", generation: 2 }));
+    const restartGateway = vi.fn(async () => {
+      expect(writerExited).toBe(true);
+      return { ok: true, durationMs: 200, downtimeMs: 50, how: "graceful", generation: 2 };
+    });
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
@@ -1777,5 +1785,206 @@ describe("state-matrix & review regression coverage (Pass 1 fixes)", () => {
       .send({ source: longSource });
     expect(tagged.status).toBe(202);
     expect(tagged.body.requestedBy?.source).toBe(`api:${longSource}`);
+  });
+
+  it("reconciles orphaned committed intents on status read (interrupted vs box-verified succeeded) without rerunning restartGateway", async () => {
+    const dir = trackTemp("orphan-reconcile-");
+    const intentStore = createRestartIntentStore({
+      intentFilePath: path.join(dir, kRestartIntentFileName),
+      getBootId: () => "boot-1",
+    });
+    const restartRequiredState = createRestartRequiredState({
+      isGatewayRunning: async () => true,
+      stateDir: dir,
+      flagStore: { read: () => null, write: () => null, clear: () => {} },
+    });
+    const restartGateway = vi.fn(async () => ({ ok: true }));
+    let mockBoxRecord = null;
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.alphaclawIdentity = { kind: "legacy", role: "admin" };
+      next();
+    });
+    const { restartScheduler } = registerSystemRoutes({
+      app,
+      OPENCLAW_DIR: dir,
+      kKnownVars: [],
+      kReservedVars: [],
+      isOnboarded: () => true,
+      isGatewayRunning: async () => true,
+      restartGateway,
+      restartRequiredState,
+      restartIntentStore: intentStore,
+      readLastRestartRecord: () => mockBoxRecord,
+      managedDir: dir,
+      agentSessionsCacheTtlMs: 0,
+    });
+    cleanupFns.push(() => restartScheduler.beginDrain());
+
+    // Case A: orphaned committed immediate intent with no verified record -> interrupted/committed_orphaned
+    const c1 = intentStore.commitImmediateIntent({
+      operationId: "op-orphan-1",
+      reasonRevision: 1,
+      requestedBy: { principal: "session_owner", source: "api:restart" },
+      executedBy: { principal: "session_owner", source: "api:restart", trigger: "immediate" },
+    });
+    const st1 = await request(app).get("/api/restart-status");
+    expect(st1.status).toBe(200);
+    expect(intentStore.getActiveIntent()).toBeNull();
+    expect(intentStore.lookupByQueueId({ queueId: c1.intent.queueId, isAdmin: true })?.receipt).toMatchObject({
+      status: "failed",
+      code: "interrupted",
+      lastConfirmedPhase: "committed_orphaned",
+    });
+
+    // Case B: orphaned committed intent verified by box record -> succeeded with box metrics
+    mockBoxRecord = { opId: "op-orphan-2", outcome: "ready", durationMs: 900, downtimeMs: 250, how: "graceful" };
+    const c2 = intentStore.commitImmediateIntent({
+      operationId: "op-orphan-2",
+      reasonRevision: 2,
+      requestedBy: { principal: "session_owner", source: "api:restart" },
+      executedBy: { principal: "session_owner", source: "api:restart", trigger: "immediate" },
+    });
+    const st2 = await request(app).get("/api/restart-status");
+    expect(st2.status).toBe(200);
+    expect(intentStore.getActiveIntent()).toBeNull();
+    expect(intentStore.lookupByQueueId({ queueId: c2.intent.queueId, isAdmin: true })?.receipt).toMatchObject({
+      status: "succeeded",
+      durationMs: 900,
+      downtimeMs: 250,
+      how: "graceful",
+    });
+    expect(restartGateway).not.toHaveBeenCalled();
+  });
+
+  it("covers relay suspended_failed, superseded replay, createRelayRestartRequests ok:false refusal, dismiss write failure, missed_window synthetic clear, and box-only boot metrics", async () => {
+    const dir = trackTemp("p2-edges-");
+    let nowMs = Date.now();
+    const intentStore = createRestartIntentStore({
+      intentFilePath: path.join(dir, kRestartIntentFileName),
+      now: () => nowMs,
+      getBootId: () => "boot-1",
+    });
+    const restartRequiredState = createRestartRequiredState({
+      isGatewayRunning: async () => true,
+      now: () => nowMs,
+      stateDir: dir,
+      flagStore: { read: () => null, write: () => null, clear: () => {} },
+    });
+    const restartGateway = vi.fn(async () => {
+      throw new Error("boom");
+    });
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.alphaclawIdentity = { kind: "legacy", role: "admin" };
+      next();
+    });
+    const { requestGatewayRestart, restartScheduler } = registerSystemRoutes({
+      app,
+      OPENCLAW_DIR: dir,
+      kKnownVars: [],
+      kReservedVars: [],
+      isOnboarded: () => true,
+      isGatewayRunning: async () => true,
+      inspectGatewayPresence: async () => ({ state: "running" }),
+      restartGateway,
+      restartRequiredState,
+      restartIntentStore: intentStore,
+      managedDir: dir,
+      gatewayLifecycleLock: createGatewayLifecycleLock({ leaseMs: 60_000 }),
+      readGatewayRpc: async (method) =>
+        method === "gateway.restart.preflight"
+          ? { safe: true, counts: { totalActive: 0 }, blockers: [] }
+          : { sessions: [], total: 0 },
+      getChatActivityCounts: () => ({ live: 0 }),
+      restartScheduleTimers: { now: () => nowMs, setTimer: () => ({ unref() {} }), clearTimer: () => {} },
+      agentSessionsCacheTtlMs: 0,
+    });
+    cleanupFns.push(() => restartScheduler.beginDrain());
+
+    // 1. Relay suspended_failed replay returns 409 restart_suspended_failed
+    const qFail = await requestGatewayRestart({
+      actor: "relay",
+      source: "relay:ALPH-85",
+      principal: "relay:ALPH-85",
+      when: "idle",
+      idempotencyKey: "relay:msg-susp-1",
+    });
+    await restartScheduler.runTick();
+    expect(intentStore.getActiveIntent()?.state).toBe("suspended_failed");
+    const replaySusp = await requestGatewayRestart({
+      actor: "relay",
+      source: "relay:ALPH-85",
+      principal: "relay:ALPH-85",
+      when: "idle",
+      idempotencyKey: "relay:msg-susp-1",
+    });
+    expect(replaySusp.refusal?.statusCode).toBe(409);
+    expect(replaySusp.refusal?.body?.code).toBe("restart_suspended_failed");
+
+    // 2. Superseded relay replay returns 409 refusal
+    const schedSup = await request(app)
+      .post("/api/gateway/restart/schedule")
+      .send({ at: new Date(nowMs + 60_000).toISOString() });
+    expect(schedSup.status).toBe(200);
+    // Timed schedule keeps hasActiveDeferredIntent true (TCP heuristic protected) while hasActiveIdleIntent is false
+    expect(intentStore.hasActiveDeferredIntent()).toBe(true);
+    expect(intentStore.hasActiveIdleIntent()).toBe(false);
+    const replaySup = await requestGatewayRestart({
+      actor: "relay",
+      source: "relay:ALPH-85",
+      principal: "relay:ALPH-85",
+      when: "idle",
+      idempotencyKey: "relay:msg-susp-1",
+    });
+    expect(replaySup.refusal?.statusCode).toBe(409);
+    expect(replaySup.refusal?.body?.status).toBe("superseded");
+
+    // 3. Timed intent inheriting synthetic reason clears synthetic reason on missed_window expiry
+    nowMs += 20 * 60_000;
+    await restartScheduler.runTick();
+    expect(intentStore.getActiveIntent()).toBeNull();
+    expect((await restartRequiredState.getSnapshot()).restartRequired).toBe(false);
+
+    // 4. Dismiss fails loudly (does not clear reasons) if cancelling timed schedule throws
+    restartRequiredState.markRequired("env_vars_changed");
+    const schedFail = await request(app)
+      .post("/api/gateway/restart/schedule")
+      .send({ at: new Date(nowMs + 3_600_000).toISOString() });
+    expect(schedFail.status).toBe(200);
+    const cancelSpy = vi.spyOn(intentStore, "cancelActiveIntent").mockImplementationOnce(() => {
+      throw new Error("disk full");
+    });
+    const dismissErr = await request(app).post("/api/restart-status/dismiss");
+    cancelSpy.mockRestore();
+    expect(dismissErr.status).toBe(500);
+    expect(intentStore.getActiveIntent()?.mode).toBe("at");
+    expect((await restartRequiredState.getSnapshot()).restartRequired).toBe(true);
+
+    // 5. Boot reconciliation verified by box record alone uses box finishedAt/metrics, ignoring interrupted operation record
+    const dirBox = trackTemp("box-only-boot-");
+    const fpBox = path.join(dirBox, kRestartIntentFileName);
+    const s1 = createRestartIntentStore({ intentFilePath: fpBox, getBootId: () => "b1" });
+    const cBox = s1.commitImmediateIntent({
+      operationId: "op-box-only",
+      reasonRevision: 1,
+      requestedBy: { principal: "session_owner", source: "api:restart" },
+      executedBy: { principal: "session_owner", source: "api:restart", trigger: "immediate" },
+    });
+    const boxFinished = Date.now() - 10_000;
+    const s2 = createRestartIntentStore({ intentFilePath: fpBox, getBootId: () => "b2" });
+    s2.reconcileOnBoot({
+      lastRestartRecord: { opId: "op-box-only", outcome: "ready", finishedAt: new Date(boxFinished).toISOString(), durationMs: 777, downtimeMs: 111, how: "sigterm" },
+      lastOperationRecord: { operationId: "op-box-only", status: "interrupted", completedAt: Date.now(), durationMs: 99999, how: "wrong" },
+    });
+    expect(s2.lookupByQueueId({ queueId: cBox.intent.queueId, isAdmin: true })?.receipt).toMatchObject({
+      status: "succeeded",
+      completedAt: boxFinished,
+      durationMs: 777,
+      downtimeMs: 111,
+      how: "sigterm",
+    });
   });
 });

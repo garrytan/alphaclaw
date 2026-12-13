@@ -2886,6 +2886,7 @@ describe("server/gateway restart behavior", () => {
         startTicks: 4242,
         generation: 1,
         launchedAt: expect.any(Number),
+        effectiveInputsHash: expect.any(String),
         supervision: "managed",
       });
       // launchedAt is the spawn time (the restart-required launch clear's floor).
