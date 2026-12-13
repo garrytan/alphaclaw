@@ -7,10 +7,18 @@ Versions follow this repository's `package.json` release counter.
 
 ## [0.10.401] - 2026-12-13
 
-Successful gateway restarts and post-failure recoveries no longer drop pending restart reminders when a second same-code setting edit or CLI restart flag lands after spawn.
+Successful gateway restarts and restart-child recoveries no longer drop pending restart reminders when a second same-code setting edit or CLI restart flag lands after spawn.
 
 ### Fixed
-- **Per-reason revision snapshots and cross-process flag preservation on restart completion:** `lib/server/restart-required-state.js` now snapshots per-reason revisions (`reasonRevisionsSnapshot`) alongside `reasonsSnapshot` at `beginRestart` and `updateOperationCoverage`, adopts pending cross-process CLI flags before clearing reasons in `completeRestart` and attributable `markRecovered`, distinguishes absent vs. unobserved vs. seen flag identities (and persists `lastSeenFlagIdentity` in `alphaclaw-restart-reasons.json`), and treats legacy flags without positive `seq`/`writeId` using their `legacy:<code>:<markedAt>` identity rather than colliding on `0:`. Same-code re-marks and new same-code CLI flags written during a restart now survive completion and store reload, while unmodified reasons and flags still clear cleanly.
+- **Per-reason revision snapshots and cross-process flag preservation on restart completion:** `lib/server/restart-required-state.js` and `lib/server/restart-required-flag.js` now snapshot per-reason revisions (`reasonRevisionsSnapshot`) alongside `reasonsSnapshot` at `beginRestart` and `updateOperationCoverage`, adopt pending cross-process CLI flags before overwriting or clearing reasons in `markRequired`, `completeRestart`, `clearSyntheticReason`, `checkAndClearIfRecovered`, and attributable `markRecovered`, guard async down-probes against mid-probe revision bumps, verify legacy `markedAt` and `writeId` identities under the file lock in `clearRestartRequiredFlag`, and persist `lastSeenFlagIdentity` in `alphaclaw-restart-reasons.json`. Same-code re-marks and new same-code CLI flags written during a restart now survive completion and store reload, while unmodified reasons and flags still clear cleanly.
+
+## [0.10.397] - 2026-12-13
+
+First-run setup now serializes overlapping onboarding and import-promotion requests so double-clicks or multiple open tabs cannot run setup twice or overwrite each other's model selection.
+
+### Fixed
+- **In-process onboarding admission lock:** `POST /api/onboard` and `POST /api/onboard/import/apply` now acquire a synchronous in-process admission lock before touching shared `onboardingProgress`, `.env`, workspace files, or OpenClaw commands, releasing it strictly in `finally`. Overlapping setup or import-apply submissions receive `409` (`onboarding_in_progress`: `"Setup is already in progress"`) without clobbering active progress or running `openclaw onboard`, model selection, initial `git-sync`, or gateway boot a second time; sequential requests after completion still return `"Already onboarded"`, and retries immediately after a failed attempt succeed cleanly.
+- **Initial git-push failure test coverage:** Updated the onboarding initial-push failure test to reject the real `execFileCmd` `alphaclaw git-sync` call instead of the unused `shellCmd` stub and assert that the error-handling branch runs while setup still completes.
 
 ## [0.10.396] - 2026-12-13
 
