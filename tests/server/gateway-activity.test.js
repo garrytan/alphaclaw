@@ -2409,6 +2409,183 @@ describe("gateway-activity", () => {
       expect(malformedUserBoundaryProbe.blockedBy).toEqual(["recent_human_activity"]);
       expect(malformedUserBoundaryProbe.lastHumanInteractionAt).toBe(freshMalformedTs);
       expect(malformedUserBoundaryProbe.quietRemainingMs).toBe(kQuietMs - 5_000);
+
+      // Cron user carrying its own execution idempotencyKey ("A:user", distinct from provenance.runId)
+      // MUST reject a delayed human assistant reply on runId "H" even when human "H:user" fell just outside the 20-record tail.
+      const delayedReplyTs = kNow - 90_000;
+      const tail21Full = [
+        { ...makeHumanUser(kNow - 15 * 60_000), idempotencyKey: "run-H-outside:user" },
+        {
+          ...makeCronUser(kNow - 12 * 60_000, { jobId: "job-id-a", cronRunId: "job-id-a:1" }),
+          idempotencyKey: "run-A-exec:user",
+        },
+        makeHumanAssistant(delayedReplyTs, "run-H-outside"),
+        makeAutomationResult(delayedReplyTs + 5_000, { jobId: "job-id-a", cronRunId: "job-id-a:1" }),
+        makeCronUser(kNow - 60_000, { jobId: "job-id-b", cronRunId: "job-id-b:1" }),
+        ...Array.from({ length: 15 }, (_, idx) =>
+          makeToolResult(kNow - 55_000 + idx * 1_000, "run-B-exec"),
+        ),
+        makeAutomationResult(kNow - 30_000, { jobId: "job-id-b", cronRunId: "job-id-b:1" }),
+      ];
+      expect(tail21Full).toHaveLength(21);
+      const tail20Window = tail21Full.slice(-kTranscriptTailLimit);
+      const cronExecConflictDirect = evaluateTranscriptTailForQuietWindow(tail20Window, {
+        quietCutoffMs: kNow - kQuietMs,
+        candidateTs: kNow - 30_000,
+        sampleNow: kNow,
+      });
+      expect(cronExecConflictDirect).toMatchObject({
+        discounted: false,
+        observedHumanTs: delayedReplyTs,
+        reason: "recent_non_artifact",
+      });
+      const cronExecConflictProbe = await readDeferredRestartProbe(
+        {
+          readGatewayRpc: async (method, params) => {
+            if (method === "sessions.list") {
+              return { sessions: [makeRow(topicKey, { lastInteractionAt: kNow - 30_000 })], hasMore: false };
+            }
+            if (method === "sessions.get") {
+              return { messages: tail21Full.slice(-Number(params?.limit || kTranscriptTailLimit)) };
+            }
+            return kPreflightSafe;
+          },
+          isGatewayRunning: async () => true,
+          isOnboarded: () => true,
+          getChatActivityCounts: () => ({ live: 0 }),
+          nowMs: () => kNow,
+        },
+        { quietMs: kQuietMs },
+      );
+      expect(cronExecConflictProbe.quiet).toBe(false);
+      expect(cronExecConflictProbe.blockedBy).toEqual(["recent_human_activity"]);
+
+      // Positive control: cron user with idempotencyKey matching its own steps ("run-A-exec:user", distinct from provenance.runId) still discounts.
+      const matchingExecDirect = evaluateTranscriptTailForQuietWindow(
+        [
+          makeHumanUser(kNow - 30 * 60_000),
+          {
+            ...makeCronUser(kNow - 40_000, { jobId: "job-id-a", cronRunId: "job-id-a:2" }),
+            idempotencyKey: "run-A-exec:user",
+          },
+          makeCronAssistant(kNow - 35_000, "run-A-exec"),
+          makeToolResult(kNow - 32_000, "run-A-exec"),
+          makeAutomationResult(kNow - 30_000, { jobId: "job-id-a", cronRunId: "job-id-a:2" }),
+        ],
+        {
+          quietCutoffMs: kNow - kQuietMs,
+          candidateTs: kNow - 30_000,
+          sampleNow: kNow,
+        },
+      );
+      expect(matchingExecDirect).toMatchObject({
+        discounted: true,
+        effectiveHumanTs: kNow - 30 * 60_000,
+        reason: "background_artifacts_only",
+      });
+
+      // Conflicting execution runIds or steerTargetRunId on a cron user message fail closed.
+      for (const badCronUser of [
+        {
+          ...makeCronUser(kNow - 40_000),
+          idempotencyKey: "run-A:user",
+          __openclaw: { recordTimestampMs: kNow - 40_000, runId: "run-B" },
+        },
+        {
+          ...makeCronUser(kNow - 40_000),
+          __openclaw: { recordTimestampMs: kNow - 40_000, steerTargetRunId: "run-H-steered" },
+        },
+      ]) {
+        const res = evaluateTranscriptTailForQuietWindow(
+          [
+            makeHumanUser(kNow - 30 * 60_000),
+            badCronUser,
+            makeCronAssistant(kNow - 35_000, "run-A"),
+            makeAutomationResult(kNow - 30_000),
+          ],
+          {
+            quietCutoffMs: kNow - kQuietMs,
+            candidateTs: kNow - 30_000,
+            sampleNow: kNow,
+          },
+        );
+        expect(res.discounted).toBe(false);
+        expect(res.reason).toBe("recent_non_artifact");
+      }
+
+      // When lastInteractionAt sits exactly at quietCutoffMs and a non-predating 20-record tail
+      // holds provisionally discounted cron steps ending 8s ago, a timed-out 100-record expansion
+      // MUST retain the unverified step timestamp and block instead of returning quiet:true.
+      const unverifiedStepEndTs = kNow - 8_000;
+      const cutoffNonPredatingTail = [
+        makeAutomationResult(cutoffCandidateTs),
+        makeCronUser(cutoffCandidateTs + 10_000),
+        ...Array.from({ length: 18 }, (_, idx) =>
+          makeToolResult(unverifiedStepEndTs - (17 - idx) * 1_000, "run-unverified-1"),
+        ),
+      ];
+      expect(cutoffNonPredatingTail).toHaveLength(kTranscriptTailLimit);
+      const cutoffExpandFailProbe = await readDeferredRestartProbe(
+        {
+          readGatewayRpc: async (method, params) => {
+            if (method === "sessions.list") {
+              return { sessions: [makeRow(topicKey, { lastInteractionAt: cutoffCandidateTs })], hasMore: false };
+            }
+            if (method === "sessions.get") {
+              if (Number(params?.limit) > kTranscriptTailLimit) {
+                throw new Error("ETIMEDOUT");
+              }
+              return { messages: cutoffNonPredatingTail };
+            }
+            return kPreflightSafe;
+          },
+          isGatewayRunning: async () => true,
+          isOnboarded: () => true,
+          getChatActivityCounts: () => ({ live: 0 }),
+          nowMs: () => kNow,
+        },
+        { quietMs: kQuietMs },
+      );
+      expect(cutoffExpandFailProbe.quiet).toBe(false);
+      expect(cutoffExpandFailProbe.blockedBy).toEqual(["recent_human_activity"]);
+      expect(cutoffExpandFailProbe.lastHumanInteractionAt).toBe(unverifiedStepEndTs);
+      expect(cutoffExpandFailProbe.quietRemainingMs).toBe(kQuietMs - 8_000);
+
+      // Same cutoff case when expanded fetch returns an inconsistent tail containing an even newer
+      // provisionally discounted step at kNow - 2_000 MUST also fail closed with kNow - 2_000.
+      const newerInconsistentStepTs = kNow - 2_000;
+      const cutoffExpandInconsistentProbe = await readDeferredRestartProbe(
+        {
+          readGatewayRpc: async (method, params) => {
+            if (method === "sessions.list") {
+              return { sessions: [makeRow(topicKey, { lastInteractionAt: cutoffCandidateTs })], hasMore: false };
+            }
+            if (method === "sessions.get") {
+              if (Number(params?.limit) > kTranscriptTailLimit) {
+                return {
+                  messages: [
+                    makeHumanUser(kNow - 30 * 60_000),
+                    makeCronUser(newerInconsistentStepTs - 5_000),
+                    makeCronAssistant(newerInconsistentStepTs, "run-different-tail"),
+                    makeAutomationResult(newerInconsistentStepTs + 500),
+                  ],
+                };
+              }
+              return { messages: cutoffNonPredatingTail };
+            }
+            return kPreflightSafe;
+          },
+          isGatewayRunning: async () => true,
+          isOnboarded: () => true,
+          getChatActivityCounts: () => ({ live: 0 }),
+          nowMs: () => kNow,
+        },
+        { quietMs: kQuietMs },
+      );
+      expect(cutoffExpandInconsistentProbe.quiet).toBe(false);
+      expect(cutoffExpandInconsistentProbe.blockedBy).toEqual(["recent_human_activity"]);
+      expect(cutoffExpandInconsistentProbe.lastHumanInteractionAt).toBe(newerInconsistentStepTs);
+      expect(cutoffExpandInconsistentProbe.quietRemainingMs).toBe(kQuietMs - 2_000);
     });
 
     it("keeps blocking on active runs (hasActiveRun / preflight totalActive / chat bridge) even when all topic transcripts discount as automation", async () => {
