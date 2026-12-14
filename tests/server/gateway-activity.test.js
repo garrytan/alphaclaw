@@ -2251,7 +2251,8 @@ describe("gateway-activity", () => {
       const leadingPreCutoffRunH = [
         makeHumanAssistant(kNow - 12 * 60_000, "run-trunc-H", { stopReason: "toolUse" }),
         makeCronUser(kNow - 90_000),
-        makeToolResult(kNow - 80_000, "run-trunc-H", { display: undefined }),
+        makeHumanAssistant(kNow - 80_000, "run-trunc-H"),
+        makeToolResult(kNow - 75_000, "run-trunc-H", { display: undefined }),
         makeHumanAssistant(kNow - 70_000, "run-trunc-H"),
         makeAutomationResult(candidateTs),
       ];
@@ -2422,7 +2423,8 @@ describe("gateway-activity", () => {
         makeHumanAssistant(delayedReplyTs, "run-H-outside"),
         makeAutomationResult(delayedReplyTs + 5_000, { jobId: "job-id-a", cronRunId: "job-id-a:1" }),
         makeCronUser(kNow - 60_000, { jobId: "job-id-b", cronRunId: "job-id-b:1" }),
-        ...Array.from({ length: 15 }, (_, idx) =>
+        makeCronAssistant(kNow - 56_000, "run-B-exec"),
+        ...Array.from({ length: 14 }, (_, idx) =>
           makeToolResult(kNow - 55_000 + idx * 1_000, "run-B-exec"),
         ),
         makeAutomationResult(kNow - 30_000, { jobId: "job-id-b", cronRunId: "job-id-b:1" }),
@@ -2520,8 +2522,9 @@ describe("gateway-activity", () => {
       const cutoffNonPredatingTail = [
         makeAutomationResult(cutoffCandidateTs),
         makeCronUser(cutoffCandidateTs + 10_000),
-        ...Array.from({ length: 18 }, (_, idx) =>
-          makeToolResult(unverifiedStepEndTs - (17 - idx) * 1_000, "run-unverified-1"),
+        makeCronAssistant(unverifiedStepEndTs - 17_000, "run-unverified-1"),
+        ...Array.from({ length: 17 }, (_, idx) =>
+          makeToolResult(unverifiedStepEndTs - (16 - idx) * 1_000, "run-unverified-1"),
         ),
       ];
       expect(cutoffNonPredatingTail).toHaveLength(kTranscriptTailLimit);
@@ -2595,10 +2598,11 @@ describe("gateway-activity", () => {
         { ...makeHumanUser(kNow - 15 * 60_000), idempotencyKey: "channel-user:v1:abc123" },
         makeHumanAssistant(kNow - 14 * 60_000, "run-H-hidden", { stopReason: "toolUse" }),
         makeCronUser(kNow - 12 * 60_000, { jobId: "job-lead", cronRunId: "job-lead:1" }),
-        makeToolResult(hiddenHumanToolResultTs, "run-H-hidden"),
+        makeHumanAssistant(hiddenHumanToolResultTs, "run-H-hidden"),
         makeAutomationResult(hiddenHumanToolResultTs + 5_000, { jobId: "job-lead", cronRunId: "job-lead:1" }),
         makeCronUser(kNow - 60_000, { jobId: "job-lead", cronRunId: "job-lead:2" }),
-        ...Array.from({ length: 15 }, (_, idx) =>
+        makeCronAssistant(kNow - 56_000, "run-C-legit"),
+        ...Array.from({ length: 14 }, (_, idx) =>
           makeToolResult(kNow - 55_000 + idx * 1_000, "run-C-legit"),
         ),
         makeAutomationResult(kNow - 30_000, { jobId: "job-lead", cronRunId: "job-lead:2" }),
@@ -2785,9 +2789,53 @@ describe("gateway-activity", () => {
         },
         { quietMs: kQuietMs },
       );
-      expect(afterOldCronLimits).toEqual([kTranscriptTailLimit, kTranscriptExpandedTailLimit]);
+      // Orphan toolResult immediately after an ID-less cron user fails closed immediately on the initial read.
+      expect(afterOldCronLimits).toEqual([kTranscriptTailLimit]);
       expect(afterOldCronProbe.quiet).toBe(false);
       expect(afterOldCronProbe.blockedBy).toEqual(["recent_human_activity"]);
+
+      // Even with 80+ pre-cutoff tool results pushing the human owner beyond limit:100, an orphan
+      // delayed human toolResult after an ID-less cron user MUST fail closed immediately.
+      const tail102AfterOldCron = [
+        { ...makeHumanUser(kNow - 40 * 60_000), idempotencyKey: "channel-user:v1:old102" },
+        makeHumanAssistant(kNow - 39 * 60_000, "run-H-102", { stopReason: "toolUse" }),
+        makeCronUser(kNow - 35 * 60_000, { jobId: "job-old", cronRunId: "job-old:102" }),
+        makeCronAssistant(kNow - 34 * 60_000, "run-old-102"),
+        ...Array.from({ length: 80 }, (_, idx) =>
+          makeToolResult(kNow - 33 * 60_000 + idx * 1_000, "run-old-102"),
+        ),
+        makeAutomationResult(kNow - 20 * 60_000, { jobId: "job-old", cronRunId: "job-old:102" }),
+        makeCronUser(kNow - 11 * 60_000, { jobId: "job-second", cronRunId: "job-second:102" }),
+        makeToolResult(hiddenHumanToolResultTs, "run-H-102"),
+        makeAutomationResult(hiddenHumanToolResultTs + 5_000, { jobId: "job-second", cronRunId: "job-second:102" }),
+        makeCronUser(kNow - 60_000, { jobId: "job-third", cronRunId: "job-third:102" }),
+        makeCronAssistant(kNow - 56_000, "run-third-102"),
+        ...Array.from({ length: 11 }, (_, idx) =>
+          makeToolResult(kNow - 55_000 + idx * 1_000, "run-third-102"),
+        ),
+        makeAutomationResult(kNow - 30_000, { jobId: "job-third", cronRunId: "job-third:102" }),
+      ];
+      const tail102Probe = await readDeferredRestartProbe(
+        {
+          readGatewayRpc: async (method, params) => {
+            if (method === "sessions.list") {
+              return { sessions: [makeRow(topicKey, { lastInteractionAt: kNow - 30_000 })], hasMore: false };
+            }
+            if (method === "sessions.get") {
+              const lim = Number(params?.limit || kTranscriptTailLimit);
+              return { messages: tail102AfterOldCron.slice(-lim) };
+            }
+            return kPreflightSafe;
+          },
+          isGatewayRunning: async () => true,
+          isOnboarded: () => true,
+          getChatActivityCounts: () => ({ live: 0 }),
+          nowMs: () => kNow,
+        },
+        { quietMs: kQuietMs },
+      );
+      expect(tail102Probe.quiet).toBe(false);
+      expect(tail102Probe.blockedBy).toEqual(["recent_human_activity"]);
 
       // Byte/line-capped 3-record tail starting at __openclaw.seq: 23 MUST be recognized as truncated
       // (omitted prefix) even when fewer than 20 messages are returned, expanding and failing closed
@@ -2798,7 +2846,7 @@ describe("gateway-activity", () => {
           __openclaw: { seq: 23, recordTimestampMs: kNow - 12 * 60_000 },
         },
         {
-          ...makeToolResult(hiddenHumanToolResultTs, "run-H-seq"),
+          ...makeHumanAssistant(hiddenHumanToolResultTs, "run-H-seq"),
           __openclaw: { seq: 24, runId: "run-H-seq", recordTimestampMs: hiddenHumanToolResultTs },
         },
         {
@@ -2846,7 +2894,7 @@ describe("gateway-activity", () => {
             __openclaw: { runId: "run-other-conflict", recordTimestampMs: kNow - 19 * 60_000 },
           },
           makeCronUser(kNow - 12 * 60_000),
-          makeToolResult(hiddenHumanToolResultTs, "run-H-conflict"),
+          makeHumanAssistant(hiddenHumanToolResultTs, "run-H-conflict"),
           makeAutomationResult(hiddenHumanToolResultTs + 5_000),
         ],
         {
@@ -2968,6 +3016,134 @@ describe("gateway-activity", () => {
         expect(expandedBadProbe.blockedBy).toEqual(["recent_human_activity"]);
         expect(expandedBadProbe.lastHumanInteractionAt).toBe(unverifiedStepEndTs);
       }
+
+      // Expanded tail whose prefix has non-monotonic seq (1, 22, 2..21) or record timestamp post-dating
+      // the start of the initial tail MUST be rejected as expanded_tail_inconsistent.
+      const seqInitial20 = Array.from({ length: kTranscriptTailLimit }, (_, idx) => {
+        const seq = idx + 2;
+        const ts = kNow - 5 * 60_000 + idx * 1_000;
+        if (idx === kTranscriptTailLimit - 1) {
+          return { ...makeAutomationResult(ts), __openclaw: { seq, recordTimestampMs: ts } };
+        }
+        return {
+          ...makeCronAssistant(ts, "run-seq-order"),
+          __openclaw: { seq, runId: "run-seq-order", recordTimestampMs: ts },
+        };
+      });
+      const seqOutOfOrderExpanded = [
+        { ...makeHumanUser(kNow - 20 * 60_000), __openclaw: { seq: 1, recordTimestampMs: kNow - 20 * 60_000 } },
+        {
+          ...makeCronUser(kNow - 5 * 60_000 + 30_000),
+          __openclaw: { seq: 22, recordTimestampMs: kNow - 5 * 60_000 + 30_000 },
+        },
+        ...seqInitial20,
+      ];
+      const seqOutOfOrderProbe = await readDeferredRestartProbe(
+        {
+          readGatewayRpc: async (method, params) => {
+            if (method === "sessions.list") {
+              return {
+                sessions: [makeRow(topicKey, { lastInteractionAt: seqInitial20[seqInitial20.length - 1].timestamp })],
+                hasMore: false,
+              };
+            }
+            if (method === "sessions.get") {
+              return {
+                messages: Number(params?.limit) > kTranscriptTailLimit ? seqOutOfOrderExpanded : seqInitial20,
+              };
+            }
+            return kPreflightSafe;
+          },
+          isGatewayRunning: async () => true,
+          isOnboarded: () => true,
+          getChatActivityCounts: () => ({ live: 0 }),
+          nowMs: () => kNow,
+        },
+        { quietMs: kQuietMs },
+      );
+      expect(seqOutOfOrderProbe.quiet).toBe(false);
+      expect(seqOutOfOrderProbe.blockedBy).toEqual(["recent_human_activity"]);
+
+      // Six recurring 27-record automation-only topics each spanning the quiet cutoff MUST all discount
+      // within a single limit:20 inspection each (6 <= 10 inspection cap) instead of exhausting the cap.
+      const sixTopicRows = [];
+      const sixTopicTranscripts = new Map();
+      const sixTopicCalls = [];
+      for (let topicNum = 1; topicNum <= 6; topicNum += 1) {
+        const tKey = `agent:main:telegram:group:-100999:topic:${2000 + topicNum}`;
+        const recs = [];
+        for (let turn = 8; turn >= 0; turn -= 1) {
+          const baseTs = kNow - 30_000 - turn * 4 * 60_000;
+          const runId = `run-6t-${topicNum}-${turn}`;
+          recs.push(
+            {
+              ...makeCronUser(baseTs - 10_000, { jobId: `job-6t-${topicNum}`, cronRunId: `job-6t-${topicNum}:${turn}` }),
+              idempotencyKey: `channel-user:v1:6t-${topicNum}-${turn}`,
+            },
+            makeCronAssistant(baseTs - 5_000, runId),
+            makeAutomationResult(baseTs, { jobId: `job-6t-${topicNum}`, cronRunId: `job-6t-${topicNum}:${turn}` }),
+          );
+        }
+        const latestTs = recs[recs.length - 1].timestamp;
+        sixTopicRows.push(makeRow(tKey, { lastInteractionAt: latestTs }));
+        sixTopicTranscripts.set(tKey, recs);
+      }
+      const sixTopicProbe = await readDeferredRestartProbe(
+        {
+          readGatewayRpc: async (method, params) => {
+            if (method === "sessions.list") {
+              return { sessions: sixTopicRows, hasMore: false };
+            }
+            if (method === "sessions.get") {
+              const lim = Number(params?.limit || kTranscriptTailLimit);
+              sixTopicCalls.push({ key: params.key, limit: lim });
+              return { messages: sixTopicTranscripts.get(params.key).slice(-lim) };
+            }
+            return kPreflightSafe;
+          },
+          isGatewayRunning: async () => true,
+          isOnboarded: () => true,
+          getChatActivityCounts: () => ({ live: 0 }),
+          nowMs: () => kNow,
+        },
+        { quietMs: kQuietMs },
+      );
+      expect(sixTopicProbe.quiet).toBe(true);
+      expect(sixTopicProbe.blockedBy).toEqual([]);
+      expect(sixTopicCalls).toHaveLength(6);
+
+      // A complete 4-message transcript starting at seq:2 (hidden seq:1 filtered by projection)
+      // with an earlier human turn and an ID-less cron turn MUST still discount in one read.
+      const seq2CompleteCalls = [];
+      const seq2CompleteProbe = await readDeferredRestartProbe(
+        {
+          readGatewayRpc: async (method, params) => {
+            if (method === "sessions.list") {
+              return { sessions: [makeRow(topicKey, { lastInteractionAt: kNow - 30_000 })], hasMore: false };
+            }
+            if (method === "sessions.get") {
+              seq2CompleteCalls.push(Number(params?.limit || kTranscriptTailLimit));
+              return {
+                messages: [
+                  { ...makeHumanUser(kNow - 20 * 60_000), __openclaw: { seq: 2, recordTimestampMs: kNow - 20 * 60_000 } },
+                  { ...makeCronUser(kNow - 40_000), __openclaw: { seq: 3, recordTimestampMs: kNow - 40_000 } },
+                  { ...makeCronAssistant(kNow - 35_000, "run-seq2"), __openclaw: { seq: 4, runId: "run-seq2", recordTimestampMs: kNow - 35_000 } },
+                  { ...makeAutomationResult(kNow - 30_000), __openclaw: { seq: 5, recordTimestampMs: kNow - 30_000 } },
+                ],
+              };
+            }
+            return kPreflightSafe;
+          },
+          isGatewayRunning: async () => true,
+          isOnboarded: () => true,
+          getChatActivityCounts: () => ({ live: 0 }),
+          nowMs: () => kNow,
+        },
+        { quietMs: kQuietMs },
+      );
+      expect(seq2CompleteProbe.quiet).toBe(true);
+      expect(seq2CompleteProbe.blockedBy).toEqual([]);
+      expect(seq2CompleteCalls).toEqual([kTranscriptTailLimit]);
     });
 
     it("keeps blocking on active runs (hasActiveRun / preflight totalActive / chat bridge) even when all topic transcripts discount as automation", async () => {
