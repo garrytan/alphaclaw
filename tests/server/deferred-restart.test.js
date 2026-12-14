@@ -2698,4 +2698,314 @@ describe("state-matrix & review regression coverage (Pass 1 fixes)", () => {
     await scheduler.runTick();
     expect(committedOps).toHaveLength(1);
   });
+
+  it("handles end-to-end Protocol-2 idle restart across busy preflight, cancel, mixed human+automation quiet deferral, and repeated topic automations (GST-6851)", async () => {
+    const dir = trackTemp("topic-auto-e2e-");
+    let nowMs = 1_797_156_000_000;
+    const quietMs = 10 * 60_000;
+    const topic = "agent:main:telegram:group:-100999:topic:1001";
+    const humanDm = "agent:main:telegram:dm:5001";
+    const oldHumanTs = nowMs - 30 * 60_000;
+    let topicHumanTs = nowMs - 4 * 60_000;
+    let topicAutomationTs = nowMs - 60_000;
+    let activeRunCount = 1;
+    let preflightActive = 1;
+    let includeTopicHumanInWindow = true;
+    let automationSeq = 1;
+
+    const buildTopicMessages = () => {
+      const msgs = [
+        { role: "user", content: [{ type: "text", text: "old ping" }], timestamp: oldHumanTs },
+      ];
+      if (includeTopicHumanInWindow) {
+        msgs.push(
+          { role: "user", content: [{ type: "text", text: "human follow-up" }], timestamp: topicHumanTs - 5_000 },
+          {
+            role: "assistant",
+            provider: "openai",
+            model: "gpt-6.3-astra",
+            content: [{ type: "text", text: "human reply" }],
+            stopReason: "stop",
+            timestamp: topicHumanTs,
+            __openclaw: { runId: "human-turn-1", recordTimestampMs: topicHumanTs },
+          },
+        );
+      }
+      const runId = `auto-run-${automationSeq}`;
+      msgs.push(
+        {
+          role: "user",
+          display: false,
+          provenance: {
+            kind: "internal_system",
+            sourceTool: "cron_execution",
+            jobId: "job-topic-1",
+            runId: `job-topic-1:${automationSeq}`,
+            sourceSessionKey: topic,
+          },
+          content: "Scheduled check",
+          timestamp: topicAutomationTs - 12_000,
+          __openclaw: { recordTimestampMs: topicAutomationTs - 12_000 },
+        },
+        {
+          role: "assistant",
+          provider: "openai",
+          model: "gpt-6.3-astra",
+          display: false,
+          stopReason: "toolUse",
+          content: [{ type: "toolCall", id: "c1", name: "code_mode", arguments: {} }],
+          timestamp: topicAutomationTs - 10_000,
+          __openclaw: { runId, recordTimestampMs: topicAutomationTs - 10_000 },
+        },
+        {
+          role: "custom",
+          customType: "openclaw.nested-tool.v1",
+          display: true,
+          excludeFromContext: true,
+          content: "",
+          details: {
+            runId,
+            toolName: "check_feed",
+            startedAt: topicAutomationTs - 8_000,
+            timestamp: topicAutomationTs - 8_000,
+          },
+          timestamp: topicAutomationTs - 8_000,
+          __openclaw: { recordTimestampMs: topicAutomationTs - 8_000 },
+        },
+        {
+          role: "toolResult",
+          display: false,
+          isError: false,
+          content: [{ type: "text", text: "ok" }],
+          timestamp: topicAutomationTs - 6_000,
+          __openclaw: { runId, recordTimestampMs: topicAutomationTs - 6_000 },
+        },
+        {
+          role: "assistant",
+          provider: "openai",
+          model: "gpt-6.3-astra",
+          display: false,
+          stopReason: "stop",
+          content: [{ type: "text", text: "done" }],
+          timestamp: topicAutomationTs - 2_000,
+          __openclaw: { runId, recordTimestampMs: topicAutomationTs - 2_000 },
+        },
+        {
+          role: "assistant",
+          api: "openclaw-transcript",
+          provider: "openclaw",
+          model: "automation-result",
+          openclawAutomation: { kind: "cron", jobId: "job-topic-1", runId: `job-topic-1:${automationSeq}` },
+          excludeFromContext: true,
+          content: [{ type: "text", text: "Posted update" }],
+          timestamp: topicAutomationTs,
+          __openclaw: { recordTimestampMs: topicAutomationTs },
+        },
+      );
+      return msgs;
+    };
+
+    const readGatewayRpc = vi.fn(async (method, params) => {
+      if (method === "sessions.list") {
+        return {
+          sessions: [
+            {
+              key: topic,
+              lastInteractionAt: topicAutomationTs,
+              lastActivityAt: topicAutomationTs,
+              hasActiveRun: activeRunCount > 0,
+              activeRunIds: activeRunCount > 0 ? ["live-human-req-1"] : [],
+            },
+            {
+              key: humanDm,
+              lastInteractionAt: oldHumanTs,
+              lastActivityAt: oldHumanTs,
+              hasActiveRun: false,
+            },
+          ],
+          hasMore: false,
+        };
+      }
+      if (method === "sessions.get" && params.key === topic) {
+        return { messages: buildTopicMessages() };
+      }
+      if (method === "gateway.restart.preflight") {
+        return {
+          safe: preflightActive === 0,
+          counts: { embeddedRuns: preflightActive, totalActive: preflightActive },
+          blockers: preflightActive > 0 ? ["embeddedRuns"] : [],
+        };
+      }
+      throw new Error("unexpected rpc " + method);
+    });
+
+    const timers = [];
+    const setTimer = (fn, ms) => {
+      const entry = { fn, ms, cleared: false };
+      timers.push(entry);
+      return entry;
+    };
+    const clearTimer = (entry) => {
+      if (entry) entry.cleared = true;
+    };
+
+    const restartRequiredState = createRestartRequiredState({
+      isGatewayRunning: async () => true,
+      stateDir: dir,
+      flagStore: { read: () => null, write: () => {}, clear: () => {} },
+      now: () => nowMs,
+      getBootId: () => "boot-auto-e2e",
+    });
+    restartRequiredState.reconcileOnBoot();
+
+    const lastRestartStore = createLastRestartStore({
+      managedDir: dir,
+      bootId: "boot-auto-e2e",
+      now: () => nowMs,
+    });
+
+    const intentStore = createRestartIntentStore({
+      managedDir: dir,
+      now: () => nowMs,
+      getBootId: () => "boot-auto-e2e",
+    });
+    intentStore.reconcileOnBoot({});
+
+    let managedGen = 1;
+    const restartGateway = vi.fn(async (opts) => {
+      managedGen += 1;
+      opts?.onSpawn?.({
+        generation: managedGen,
+        bootId: "boot-auto-e2e",
+        effectiveInputsHash: "hash-e2e",
+        spawnedAt: nowMs,
+      });
+      return {
+        ok: true,
+        durationMs: 800,
+        downtimeMs: 200,
+        how: "graceful",
+        spawnGeneration: managedGen,
+        spawnBootId: "boot-auto-e2e",
+        effectiveInputsHash: "hash-e2e",
+      };
+    });
+
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.alphaclawIdentity = { kind: "legacy", role: "admin" };
+      next();
+    });
+
+    const { restartScheduler } = registerSystemRoutes({
+      app,
+      OPENCLAW_DIR: dir,
+      managedDir: dir,
+      kKnownVars: [],
+      kReservedVars: [],
+      isOnboarded: () => true,
+      isGatewayRunning: async () => true,
+      inspectGatewayPresence: async () => ({ state: "running", pid: 43210, detail: "managed" }),
+      restartGateway,
+      restartRequiredState,
+      restartIntentStore: intentStore,
+      gatewayLifecycleLock: createGatewayLifecycleLock({ leaseMs: 60_000 }),
+      watchdog: {
+        getStatus: vi.fn(() => ({ lifecycle: "running", degraded: false })),
+        onExpectedRestart: vi.fn(),
+        onExpectedRestartSettled: vi.fn(),
+        recordOperationEvent: vi.fn(),
+      },
+      operationEvents: {
+        createOperation: vi.fn(),
+        publish: vi.fn(),
+        complete: vi.fn(),
+        fail: vi.fn(),
+      },
+      readGatewayRpc,
+      getChatActivityCounts: () => ({ live: 0 }),
+      getManagedGatewayGeneration: () => managedGen,
+      computeCurrentLaunchInputsHash: () => "hash-e2e",
+      readLastRestartRecord: () => lastRestartStore.read(),
+      getBootId: () => "boot-auto-e2e",
+      restartScheduleTimers: { now: () => nowMs, setTimer, clearTimer },
+      agentSessionsCacheTtlMs: 0,
+    });
+    cleanupFns.push(() => restartScheduler?.beginDrain?.());
+
+    // 1. Queue Protocol-2 idle restart while active human request + busy preflight exist -> stays queued & blocked on active_work + recent_human_activity
+    const q1 = await request(app)
+      .post("/api/gateway/restart?async=1")
+      .set("X-AlphaClaw-Restart-Protocol", "2")
+      .set("Idempotency-Key", "e2e-auto-busy-1")
+      .send({ when: "idle", quietMinutes: 10 });
+    expect(q1.status).toBe(202);
+    expect(q1.body).toMatchObject({
+      ok: true,
+      status: "queued",
+      restartStatus: "queued",
+    });
+    expect(q1.body.queueId).toMatch(/^rq_/);
+
+    await restartScheduler.runTick();
+    expect(restartGateway).not.toHaveBeenCalled();
+    const statusBusy = await request(app).get("/api/restart-status");
+    expect(statusBusy.status).toBe(200);
+    expect(statusBusy.body.deferredRestart.lastCheck.quiet).toBe(false);
+    expect(statusBusy.body.deferredRestart.lastCheck.blockedBy).toEqual(
+      expect.arrayContaining(["active_work", "recent_human_activity"]),
+    );
+
+    // 2. Cancel queued restart cleanly via DELETE /api/gateway/restart/schedule?queueId=...
+    const cancelRes = await request(app)
+      .delete(`/api/gateway/restart/schedule?queueId=${encodeURIComponent(q1.body.queueId)}`);
+    expect(cancelRes.status).toBe(200);
+    expect(cancelRes.body.ok).toBe(true);
+    expect(restartGateway).not.toHaveBeenCalled();
+
+    // 3. Re-queue idle restart once active work clears, while mixed human + automation topic is still inside quietMs -> defers without committing
+    activeRunCount = 0;
+    preflightActive = 0;
+
+    const q2 = await request(app)
+      .post("/api/gateway/restart?async=1")
+      .set("X-AlphaClaw-Restart-Protocol", "2")
+      .set("Idempotency-Key", "e2e-auto-quiet-2")
+      .send({ when: "idle", quietMinutes: 10 });
+    expect(q2.status).toBe(202);
+
+    await restartScheduler.runTick();
+    expect(restartGateway).not.toHaveBeenCalled();
+    const statusMixed = await request(app).get("/api/restart-status");
+    expect(statusMixed.status).toBe(200);
+    expect(statusMixed.body.deferredRestart.lastCheck.quiet).toBe(false);
+    expect(statusMixed.body.deferredRestart.lastCheck.blockedBy).toEqual(["recent_human_activity"]);
+
+    // 4. At topicHumanTs + quietMs + 5s, a fresh automation fires inside the new window.
+    // The earlier mixed-window safety watermark (initialMixedAutomationTs) stays bounded and is NOT extended by the fresh automation.
+    const initialMixedAutomationTs = topicAutomationTs;
+    nowMs = topicHumanTs + quietMs + 5_000;
+    automationSeq += 1;
+    topicAutomationTs = nowMs - 30_000;
+
+    await restartScheduler.runTick();
+    expect(restartGateway).not.toHaveBeenCalled();
+    const statusWatermarkBounded = await request(app).get("/api/restart-status");
+    expect(statusWatermarkBounded.status).toBe(200);
+    expect(statusWatermarkBounded.body.deferredRestart.lastCheck.lastHumanInteractionAt).toBe(
+      initialMixedAutomationTs,
+    );
+
+    // 5. Once that bounded watermark expires, even with a third topic automation inside the new quiet window -> discounts and commits cleanly
+    nowMs = initialMixedAutomationTs + quietMs + 5_000;
+    automationSeq += 1;
+    topicAutomationTs = nowMs - 15_000;
+
+    await restartScheduler.runTick();
+    expect(restartGateway).toHaveBeenCalledTimes(1);
+    const statusAfter = await request(app).get("/api/restart-status");
+    expect(statusAfter.status).toBe(200);
+    expect(statusAfter.body.deferredRestart).toBeNull();
+  });
 });
