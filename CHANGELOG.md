@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.410] - 2026-12-13
+
+Scheduled OpenClaw automations running inside Telegram forum topics no longer starve deferred `when: "idle"` gateway restarts by resetting the quiet-window timer, while genuine human turns and active requests still fail closed.
+
+### Fixed
+- **Attribute OpenClaw 2026.12.4 topic scheduled-automation execution steps in `evaluateTranscriptTailForQuietWindow` (GST-6851):** `lib/server/gateway-activity.js` now tracks chronological turn provenance across `sessions.get` tails so `assistant`, `toolResult`, compaction, and `custom/openclaw.nested-tool.v1` records are discounted only when anchored to a host-generated automation user turn (`provenance.kind === "internal_system"` with `sourceTool` in `cron_execution` / `cron` / `cron_failure_repair`) and sharing one consistent non-empty execution `runId` across the turn's steps (including `automation-result` followed by subsequent `no_change` automation runs). Every discounted execution step requires a non-empty `runId` that has never been observed on a human turn in the transcript. When a 20-message tail is truncated before the quiet cutoff or mid-turn with no definite human activity, `readDeferredRestartProbe` performs one bounded expansion fetch (`limit: 100`, counted against the existing inspection cap and 3500ms budget), requires the expanded fetch to contiguously preserve the initial tail with strictly earlier prefix evidence, and fails closed on genuine human turns (including `display: false` human turns and human `openclaw.nested-tool.v1` calls), mixed in-window human activity, missing/mismatched/human-shared `runId`, untagged/foreground `delivery-mirror`, truncated/inconsistent/unreadable tails, and active runs.
+
 ## [0.10.409] - 2026-12-13
 
 Config edits saved while the watchdog is cold-booting a replacement gateway now keep their pending restart reminder instead of being cleared as already applied.
