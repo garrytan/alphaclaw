@@ -2860,6 +2860,114 @@ describe("gateway-activity", () => {
         observedHumanTs: hiddenHumanToolResultTs,
         reason: "recent_non_artifact",
       });
+
+      // Long-lived recurring topic automations (99, 100 starting at seq:1, 102, 105, 108, and 250 records,
+      // every 4 minutes with channel-user/UUID keys rather than "<execRunId>:user") MUST still discount cleanly
+      // after bounded limit:100 expansion instead of starving once the transcript reaches 100 records.
+      for (const totalRecords of [99, 100, 102, 105, 108, 250]) {
+        const turns = Math.ceil(totalRecords / 3);
+        const allRecords = [];
+        let seq = 1;
+        for (let t = turns - 1; t >= 0; t -= 1) {
+          const baseTs = kNow - 30_000 - t * 4 * 60_000;
+          const execRunId = `run-recurring-${totalRecords}-${t}`;
+          allRecords.push(
+            {
+              ...makeCronUser(baseTs - 10_000, { jobId: "job-rec", cronRunId: `job-rec:${t}` }),
+              idempotencyKey: `channel-user:v1:hash-${t}`,
+              __openclaw: { seq: seq++, recordTimestampMs: baseTs - 10_000 },
+            },
+            {
+              ...makeCronAssistant(baseTs - 5_000, execRunId),
+              __openclaw: { seq: seq++, runId: execRunId, recordTimestampMs: baseTs - 5_000 },
+            },
+            {
+              ...makeAutomationResult(baseTs, { jobId: "job-rec", cronRunId: `job-rec:${t}` }),
+              __openclaw: { seq: seq++, recordTimestampMs: baseTs },
+            },
+          );
+        }
+        const trimmed = allRecords.slice(-totalRecords).map((m, idx) => ({
+          ...m,
+          __openclaw: { ...m.__openclaw, seq: idx + 1 },
+        }));
+        const latestTs = trimmed[trimmed.length - 1].timestamp;
+        const longLivedProbe = await readDeferredRestartProbe(
+          {
+            readGatewayRpc: async (method, params) => {
+              if (method === "sessions.list") {
+                return { sessions: [makeRow(topicKey, { lastInteractionAt: latestTs })], hasMore: false };
+              }
+              if (method === "sessions.get") {
+                const lim = Number(params?.limit || kTranscriptTailLimit);
+                return { messages: trimmed.slice(-lim) };
+              }
+              return kPreflightSafe;
+            },
+            isGatewayRunning: async () => true,
+            isOnboarded: () => true,
+            getChatActivityCounts: () => ({ live: 0 }),
+            nowMs: () => kNow,
+          },
+          { quietMs: kQuietMs },
+        );
+        expect(longLivedProbe.quiet, `totalRecords=${totalRecords}`).toBe(true);
+        expect(longLivedProbe.blockedBy, `totalRecords=${totalRecords}`).toEqual([]);
+      }
+
+      // Malformed transcript elements (null, primitive, array) MUST NOT throw TypeError in either
+      // initial or expanded reads, and MUST fail closed while preserving the latest human watermark.
+      const recentAfterNullTs = kNow - 20_000;
+      for (const badEl of [null, 42, []]) {
+        const initialBadProbe = await readDeferredRestartProbe(
+          {
+            readGatewayRpc: async (method) => {
+              if (method === "sessions.list") {
+                return { sessions: [makeRow(topicKey, { lastInteractionAt: cutoffCandidateTs })], hasMore: false };
+              }
+              if (method === "sessions.get") {
+                return { messages: [badEl, makeHumanUser(recentAfterNullTs)] };
+              }
+              return kPreflightSafe;
+            },
+            isGatewayRunning: async () => true,
+            isOnboarded: () => true,
+            getChatActivityCounts: () => ({ live: 0 }),
+            nowMs: () => kNow,
+          },
+          { quietMs: kQuietMs },
+        );
+        expect(initialBadProbe.quiet).toBe(false);
+        expect(initialBadProbe.blockedBy).toEqual(["recent_human_activity"]);
+        expect(initialBadProbe.lastHumanInteractionAt).toBe(recentAfterNullTs);
+
+        const expandedBadProbe = await readDeferredRestartProbe(
+          {
+            readGatewayRpc: async (method, params) => {
+              if (method === "sessions.list") {
+                return { sessions: [makeRow(topicKey, { lastInteractionAt: cutoffCandidateTs })], hasMore: false };
+              }
+              if (method === "sessions.get") {
+                if (Number(params?.limit) > kTranscriptTailLimit) {
+                  return {
+                    messages: [badEl, makeHumanUser(recentAfterNullTs), ...cutoffNonPredatingTail],
+                  };
+                }
+                return { messages: cutoffNonPredatingTail };
+              }
+              return kPreflightSafe;
+            },
+            isGatewayRunning: async () => true,
+            isOnboarded: () => true,
+            getChatActivityCounts: () => ({ live: 0 }),
+            nowMs: () => kNow,
+          },
+          { quietMs: kQuietMs },
+        );
+        expect(expandedBadProbe.quiet).toBe(false);
+        expect(expandedBadProbe.blockedBy).toEqual(["recent_human_activity"]);
+        expect(expandedBadProbe.lastHumanInteractionAt).toBe(unverifiedStepEndTs);
+      }
     });
 
     it("keeps blocking on active runs (hasActiveRun / preflight totalActive / chat bridge) even when all topic transcripts discount as automation", async () => {
