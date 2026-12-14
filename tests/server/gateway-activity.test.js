@@ -2586,6 +2586,165 @@ describe("gateway-activity", () => {
       expect(cutoffExpandInconsistentProbe.blockedBy).toEqual(["recent_human_activity"]);
       expect(cutoffExpandInconsistentProbe.lastHumanInteractionAt).toBe(newerInconsistentStepTs);
       expect(cutoffExpandInconsistentProbe.quietRemainingMs).toBe(kQuietMs - 2_000);
+
+      // Leading pre-cutoff cron user with NO explicit execution ID on a full 20-record tail
+      // MUST expand to 100 records when its inferred runId has an in-window step so a hidden
+      // human owner ("run-H-hidden") just outside the 20-record tail cannot be discounted.
+      const hiddenHumanToolResultTs = kNow - 90_000;
+      const tail22HiddenHuman = [
+        { ...makeHumanUser(kNow - 15 * 60_000), idempotencyKey: "channel-user:v1:abc123" },
+        makeHumanAssistant(kNow - 14 * 60_000, "run-H-hidden", { stopReason: "toolUse" }),
+        makeCronUser(kNow - 12 * 60_000, { jobId: "job-lead", cronRunId: "job-lead:1" }),
+        makeToolResult(hiddenHumanToolResultTs, "run-H-hidden"),
+        makeAutomationResult(hiddenHumanToolResultTs + 5_000, { jobId: "job-lead", cronRunId: "job-lead:1" }),
+        makeCronUser(kNow - 60_000, { jobId: "job-lead", cronRunId: "job-lead:2" }),
+        ...Array.from({ length: 15 }, (_, idx) =>
+          makeToolResult(kNow - 55_000 + idx * 1_000, "run-C-legit"),
+        ),
+        makeAutomationResult(kNow - 30_000, { jobId: "job-lead", cronRunId: "job-lead:2" }),
+      ];
+      expect(tail22HiddenHuman).toHaveLength(22);
+      const hiddenOwnerLimits = [];
+      const hiddenOwnerProbe = await readDeferredRestartProbe(
+        {
+          readGatewayRpc: async (method, params) => {
+            if (method === "sessions.list") {
+              return { sessions: [makeRow(topicKey, { lastInteractionAt: kNow - 30_000 })], hasMore: false };
+            }
+            if (method === "sessions.get") {
+              const lim = Number(params?.limit || kTranscriptTailLimit);
+              hiddenOwnerLimits.push(lim);
+              return { messages: tail22HiddenHuman.slice(-lim) };
+            }
+            return kPreflightSafe;
+          },
+          isGatewayRunning: async () => true,
+          isOnboarded: () => true,
+          getChatActivityCounts: () => ({ live: 0 }),
+          nowMs: () => kNow,
+        },
+        { quietMs: kQuietMs },
+      );
+      expect(hiddenOwnerLimits).toEqual([kTranscriptTailLimit, kTranscriptExpandedTailLimit]);
+      expect(hiddenOwnerProbe.quiet).toBe(false);
+      expect(hiddenOwnerProbe.blockedBy).toEqual(["recent_human_activity"]);
+
+      // Same 22-record leading-inferred case when expansion times out MUST still fail closed.
+      const hiddenOwnerExpandFailProbe = await readDeferredRestartProbe(
+        {
+          readGatewayRpc: async (method, params) => {
+            if (method === "sessions.list") {
+              return { sessions: [makeRow(topicKey, { lastInteractionAt: kNow - 30_000 })], hasMore: false };
+            }
+            if (method === "sessions.get") {
+              const lim = Number(params?.limit || kTranscriptTailLimit);
+              if (lim > kTranscriptTailLimit) throw new Error("ETIMEDOUT");
+              return { messages: tail22HiddenHuman.slice(-lim) };
+            }
+            return kPreflightSafe;
+          },
+          isGatewayRunning: async () => true,
+          isOnboarded: () => true,
+          getChatActivityCounts: () => ({ live: 0 }),
+          nowMs: () => kNow,
+        },
+        { quietMs: kQuietMs },
+      );
+      expect(hiddenOwnerExpandFailProbe.quiet).toBe(false);
+      expect(hiddenOwnerExpandFailProbe.blockedBy).toEqual(["recent_human_activity"]);
+
+      // Compaction replay idempotencyKey ("<runId>:user:replay:<compaction-id>") MUST retain execution runId
+      // for both cron user turns and human user turns.
+      const replaySwitchTs = kNow - 35_000;
+      const cronReplaySwitchVerdict = evaluateTranscriptTailForQuietWindow(
+        [
+          makeHumanUser(kNow - 30 * 60_000),
+          {
+            ...makeCronUser(kNow - 50_000, { jobId: "job-rep", cronRunId: "job-rep:1" }),
+            idempotencyKey: "run-A-replay:user",
+          },
+          makeCronAssistant(kNow - 45_000, "run-A-replay"),
+          {
+            role: "system",
+            content: [{ type: "text", text: "compacted" }],
+            timestamp: kNow - 42_000,
+            __openclaw: { kind: "compaction", runId: "run-A-replay", recordTimestampMs: kNow - 42_000 },
+          },
+          {
+            ...makeCronUser(kNow - 40_000, { jobId: "job-rep", cronRunId: "job-rep:1" }),
+            idempotencyKey: "run-A-replay:user:replay:comp-1",
+          },
+          makeHumanAssistant(replaySwitchTs, "run-H-interleaved"),
+          makeAutomationResult(kNow - 30_000, { jobId: "job-rep", cronRunId: "job-rep:1" }),
+        ],
+        {
+          quietCutoffMs: kNow - kQuietMs,
+          candidateTs: kNow - 30_000,
+          sampleNow: kNow,
+        },
+      );
+      expect(cronReplaySwitchVerdict).toMatchObject({
+        discounted: false,
+        observedHumanTs: replaySwitchTs,
+        reason: "recent_non_artifact",
+      });
+
+      // Positive control: cron compaction replay staying on "run-A-replay" still discounts cleanly.
+      const cronReplaySameRunVerdict = evaluateTranscriptTailForQuietWindow(
+        [
+          makeHumanUser(kNow - 30 * 60_000),
+          {
+            ...makeCronUser(kNow - 50_000, { jobId: "job-rep", cronRunId: "job-rep:1" }),
+            idempotencyKey: "run-A-replay:user",
+          },
+          makeCronAssistant(kNow - 45_000, "run-A-replay"),
+          {
+            role: "system",
+            content: [{ type: "text", text: "compacted" }],
+            timestamp: kNow - 42_000,
+            __openclaw: { kind: "compaction", runId: "run-A-replay", recordTimestampMs: kNow - 42_000 },
+          },
+          {
+            ...makeCronUser(kNow - 40_000, { jobId: "job-rep", cronRunId: "job-rep:1" }),
+            idempotencyKey: "run-A-replay:user:replay:comp-1",
+          },
+          makeCronAssistant(replaySwitchTs, "run-A-replay"),
+          makeAutomationResult(kNow - 30_000, { jobId: "job-rep", cronRunId: "job-rep:1" }),
+        ],
+        {
+          quietCutoffMs: kNow - kQuietMs,
+          candidateTs: kNow - 30_000,
+          sampleNow: kNow,
+        },
+      );
+      expect(cronReplaySameRunVerdict).toMatchObject({
+        discounted: true,
+        effectiveHumanTs: kNow - 30 * 60_000,
+        reason: "background_artifacts_only",
+      });
+
+      // Human compaction replay ("run-H-replay:user:replay:comp-2") taints run-H-replay in humanRunIds.
+      const humanReplayTaintVerdict = evaluateTranscriptTailForQuietWindow(
+        [
+          {
+            ...makeHumanUser(kNow - 20 * 60_000),
+            idempotencyKey: "run-H-replay:user:replay:comp-2",
+          },
+          makeCronUser(kNow - 40_000),
+          makeHumanAssistant(replaySwitchTs, "run-H-replay"),
+          makeAutomationResult(kNow - 30_000),
+        ],
+        {
+          quietCutoffMs: kNow - kQuietMs,
+          candidateTs: kNow - 30_000,
+          sampleNow: kNow,
+        },
+      );
+      expect(humanReplayTaintVerdict).toMatchObject({
+        discounted: false,
+        observedHumanTs: replaySwitchTs,
+        reason: "recent_non_artifact",
+      });
     });
 
     it("keeps blocking on active runs (hasActiveRun / preflight totalActive / chat bridge) even when all topic transcripts discount as automation", async () => {
