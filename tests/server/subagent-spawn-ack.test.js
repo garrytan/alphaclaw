@@ -391,7 +391,9 @@ describe("subagent-ack plugin", () => {
     const { handlers, lines } = registerPlugin({ now: () => clock });
     lines.length = 0;
 
-    for (let i = 0; i < subagentAckPlugin.kMaxDeliveryDestinations + 150; i += 1) {
+    const deliveryBurst = 650;
+    const trackedBurst = 1150;
+    for (let i = 0; i < deliveryBurst; i += 1) {
       clock += 10;
       const key = "agent:main:telegram:group:" + kGroup + ":topic:" + (10_000 + i);
       handlers.message_sent(
@@ -399,7 +401,7 @@ describe("subagent-ack plugin", () => {
         { channelId: "telegram", accountId: "default", conversationId: kGroup, sessionKey: key },
       );
     }
-    for (let i = 0; i < subagentAckPlugin.kMaxTrackedEntries + 150; i += 1) {
+    for (let i = 0; i < trackedBurst; i += 1) {
       clock += 10;
       handlers.after_tool_call(
         {
@@ -412,20 +414,167 @@ describe("subagent-ack plugin", () => {
       );
     }
 
-    // Most recent suppressed child is still suppressed; a fresh detached child on a quiet topic still works.
-    const lastIdx = subagentAckPlugin.kMaxTrackedEntries + 149;
+    // Total elapsed is ~18s (well within 60s delivery and 30m suppression TTLs).
+    // Most recent entries remain tracked, while oldest index-0 entries were evicted by the map cap.
+    const lastDeliveryTopic = 10_000 + deliveryBurst - 1;
+    const lastDeliveryKey = "agent:main:telegram:group:" + kGroup + ":topic:" + lastDeliveryTopic;
+    const evictedDeliveryKey = "agent:main:telegram:group:" + kGroup + ":topic:10000";
+    const lastTrackedIdx = trackedBurst - 1;
     const beforeLines = lines.length;
+
     handlers.subagent_spawned(
-      { runId: "r-b-" + lastIdx, childSessionKey: "agent:main:subagent:b-" + lastIdx, requester: { channel: "telegram", accountId: "default", to: "telegram:" + kGroup, threadId: Number(kTopic) } },
-      { runId: "r-b-" + lastIdx, childSessionKey: "agent:main:subagent:b-" + lastIdx, requesterSessionKey: kTopicKey },
+      { runId: "r-recent-delivery", requester: { channel: "telegram", accountId: "default", to: "telegram:" + kGroup, threadId: lastDeliveryTopic } },
+      { runId: "r-recent-delivery", requesterSessionKey: lastDeliveryKey },
+    );
+    handlers.subagent_spawned(
+      { runId: "r-b-" + lastTrackedIdx, childSessionKey: "agent:main:subagent:b-" + lastTrackedIdx, requester: { channel: "telegram", accountId: "default", to: "telegram:" + kGroup, threadId: Number(kTopic) } },
+      { runId: "r-b-" + lastTrackedIdx, childSessionKey: "agent:main:subagent:b-" + lastTrackedIdx, requesterSessionKey: kTopicKey },
     );
     expect(lines.length).toBe(beforeLines);
 
+    // Index-0 delivery topic and index-0 suppressed child were evicted -> both emit spawned.
     handlers.subagent_spawned(
-      { runId: "r-fresh-detached", childSessionKey: "agent:main:subagent:fresh", requester: { channel: "telegram", accountId: "default", to: "telegram:" + kGroup, threadId: Number(kTopic) } },
-      { runId: "r-fresh-detached", childSessionKey: "agent:main:subagent:fresh", requesterSessionKey: kTopicKey },
+      { runId: "r-evicted-topic", requester: { channel: "telegram", accountId: "default", to: "telegram:" + kGroup, threadId: 10_000 } },
+      { runId: "r-evicted-topic", requesterSessionKey: evictedDeliveryKey },
     );
     expect(lines.length).toBe(beforeLines + 1);
+
+    handlers.subagent_spawned(
+      { runId: "r-b-0", childSessionKey: "agent:main:subagent:b-0", requester: { channel: "telegram", accountId: "default", to: "telegram:" + kGroup, threadId: Number(kTopic) } },
+      { runId: "r-b-0", childSessionKey: "agent:main:subagent:b-0", requesterSessionKey: kTopicKey },
+    );
+    expect(lines.length).toBe(beforeLines + 2);
+  });
+
+  it("preserves out-of-order pending message_sending correlation, isolates shared buckets, unwraps flat dispatch_action envelopes, and resolves DM private topics", () => {
+    let clock = Date.parse("2026-12-07T18:55:00.000Z");
+    const { handlers, lines } = registerPlugin({ now: () => clock });
+    lines.length = 0;
+
+    // 1. Out-of-order concurrent sessionless message_sending -> message_sent preserves earlier topic entry.
+    handlers.message_sending(
+      { to: kGroup, content: "msg-a", threadId: Number(kTopic) },
+      { channelId: "telegram", accountId: "default", conversationId: kGroup },
+    );
+    handlers.message_sending(
+      { to: kGroup, content: "msg-b", threadId: Number(kOtherTopic) },
+      { channelId: "telegram", accountId: "default", conversationId: kGroup },
+    );
+    // Background or failed sends must not drain pending foreground entries.
+    handlers.message_sent(
+      { to: kGroup, content: "msg-a", success: true, messageId: "bg-1", sessionKey: "agent:main:cron:daily" },
+      { channelId: "telegram", accountId: "default", conversationId: kGroup, sessionKey: "agent:main:cron:daily" },
+    );
+    handlers.message_sent(
+      { to: kGroup, content: "other-failed", success: false },
+      { channelId: "telegram", accountId: "default", conversationId: kGroup },
+    );
+    // Streaming preview reply in Topic A (no message_sending) must use sessionTarget and NEVER steal msg-b from shared bucket.
+    handlers.message_sent(
+      { to: kGroup, content: "preview-finalized-a", success: true, messageId: "prev-1", sessionKey: kTopicKey },
+      { channelId: "telegram", accountId: "default", conversationId: kGroup, sessionKey: kTopicKey },
+    );
+    expect(lines).toEqual([
+      "[subagent-ack] delivered chat=" +
+        subagentAckPlugin.sessionKeyHash(kTopicKey) +
+        " dst=" +
+        subagentAckPlugin.targetKeyHash({ chatId: kGroup, threadId: kTopic, accountId: "default" }),
+    ]);
+
+    // Threadless group-root sessionless send must NOT steal msg-b or msg-a (requires exact contentHash match).
+    handlers.message_sent(
+      { to: kGroup, content: "root-only-msg", success: true, messageId: "root-1" },
+      { channelId: "telegram", accountId: "default", conversationId: kGroup },
+    );
+    expect(lines[1]).toBe(
+      "[subagent-ack] delivered dst=" +
+        subagentAckPlugin.targetKeyHash({ chatId: kGroup, threadId: "", accountId: "default" }),
+    );
+
+    // Now msg-b finishes BEFORE msg-a -> both keep their exact topic dst hashes!
+    handlers.message_sent(
+      { to: kGroup, content: "msg-b", success: true, messageId: "2" },
+      { channelId: "telegram", accountId: "default", conversationId: kGroup },
+    );
+    handlers.message_sent(
+      { to: kGroup, content: "msg-a", success: true, messageId: "1" },
+      { channelId: "telegram", accountId: "default", conversationId: kGroup },
+    );
+    expect(lines[2]).toBe(
+      "[subagent-ack] delivered dst=" +
+        subagentAckPlugin.targetKeyHash({ chatId: kGroup, threadId: kOtherTopic, accountId: "default" }),
+    );
+    expect(lines[3]).toBe(
+      "[subagent-ack] delivered dst=" +
+        subagentAckPlugin.targetKeyHash({ chatId: kGroup, threadId: kTopic, accountId: "default" }),
+    );
+
+    // Sessionless dst delivery suppresses matching topic spawn within 60s.
+    const countBeforeSpawn = lines.length;
+    handlers.subagent_spawned(
+      { runId: "r-dst-sup", requester: { channel: "telegram", accountId: "default", to: "telegram:" + kGroup, threadId: Number(kOtherTopic) } },
+      { runId: "r-dst-sup", requesterSessionKey: kOtherTopicKey },
+    );
+    expect(lines.length).toBe(countBeforeSpawn);
+
+    // 2. Flat top-level / args.* / empty-args dispatch_action params + nested wrapper result envelope.
+    clock += 70_000;
+    const req = { channel: "telegram", accountId: "default", to: "telegram:" + kGroup, threadId: Number(kTopic) };
+    handlers.before_tool_call(
+      { toolName: "dispatch_action", toolCallId: "tc-flat-1", params: { id: "sessions_spawn", args: {}, task: "flat collector", collect: true } },
+      { sessionKey: kTopicKey, toolCallId: "tc-flat-1" },
+    );
+    handlers.subagent_spawned(
+      { runId: "r-flat-col", childSessionKey: "agent:main:subagent:flat-1", requester: req },
+      { runId: "r-flat-col", childSessionKey: "agent:main:subagent:flat-1", requesterSessionKey: kTopicKey },
+    );
+    handlers.after_tool_call(
+      {
+        toolName: "dispatch_action",
+        toolCallId: "tc-flat-1",
+        params: { id: "sessions_spawn", "args.collect": true },
+        result: {
+          details: {
+            tool: { id: "openclaw:core:sessions_spawn", name: "sessions_spawn", source: "openclaw" },
+            result: {
+              content: [{ type: "text", text: JSON.stringify({ status: "accepted", childSessionKey: "agent:main:subagent:flat-queued", runId: "r-flat-prov", expectsCompletionMessage: false, groupId: "swarm:flat" }) }],
+              details: { status: "accepted", childSessionKey: "agent:main:subagent:flat-queued", runId: "r-flat-prov", expectsCompletionMessage: false, groupId: "swarm:flat" },
+            },
+          },
+        },
+      },
+      { sessionKey: kTopicKey, toolCallId: "tc-flat-1" },
+    );
+    // Queued child from wrapped dispatch_action result stays suppressed on later launch.
+    handlers.subagent_spawned(
+      { runId: "r-flat-gw", childSessionKey: "agent:main:subagent:flat-queued", requester: req },
+      { runId: "r-flat-gw", childSessionKey: "agent:main:subagent:flat-queued", requesterSessionKey: kTopicKey },
+    );
+    expect(lines.length).toBe(countBeforeSpawn);
+
+    // 3. DM private-topic session keys (:direct:<id>:thread:<id>:<topic> and :main:thread:<id>:<topic>) + omitted ctx.accountId named account.
+    const dmTopicKey = "agent:main:telegram:ops:direct:" + kOwner + ":thread:" + kOwner + ":77";
+    handlers.message_sent(
+      { to: kOwner, content: "dm topic preview", success: true, messageId: "dm-77", sessionKey: dmTopicKey },
+      { channelId: "telegram", conversationId: kOwner, sessionKey: dmTopicKey },
+    );
+    expect(lines[lines.length - 1]).toBe(
+      "[subagent-ack] delivered chat=" +
+        subagentAckPlugin.sessionKeyHash(dmTopicKey) +
+        " dst=" +
+        subagentAckPlugin.targetKeyHash({ chatId: kOwner, threadId: "77", accountId: "ops" }),
+    );
+    const mainDmTopicKey = "agent:main:main:thread:" + kOwner + ":91";
+    handlers.message_sent(
+      { to: kOwner, content: "main dm topic", success: true, messageId: "dm-91", sessionKey: mainDmTopicKey },
+      { channelId: "telegram", accountId: "default", conversationId: kOwner, sessionKey: mainDmTopicKey },
+    );
+    expect(lines[lines.length - 1]).toBe(
+      "[subagent-ack] delivered chat=" +
+        subagentAckPlugin.sessionKeyHash(mainDmTopicKey) +
+        " dst=" +
+        subagentAckPlugin.targetKeyHash({ chatId: kOwner, threadId: "91", accountId: "default" }),
+    );
   });
 });
 
@@ -1058,6 +1207,33 @@ describe("server/subagent-spawn-ack", () => {
     await ack.settled();
     expect(sendTelegram).toHaveBeenCalledTimes(1);
     expect(logger.log.mock.calls.map((c) => c[0]).join("\n")).toContain("skipped status=recent_delivery count=1");
+  });
+
+  it("suppresses matching dst and cancels pending batches when delivered marker omits chat hash while keeping other topics independent", async () => {
+    const topicATarget = { chatId: kGroup, threadId: kTopic, accountId: "default" };
+    const topicBTarget = { chatId: kGroup, threadId: kOtherTopic, accountId: "default" };
+
+    // Pending batch in Topic A cancelled by chat-less delivered marker for Topic A, while Topic B stays pending.
+    ack.observeGatewayOutput(
+      spawnMarkerLine(kTopicKey, "r-chatless-a1", topicATarget) +
+        spawnMarkerLine(kOtherTopicKey, "r-chatless-b1", topicBTarget) +
+        deliveredMarkerLine("", topicATarget),
+    );
+    fireNextTimer();
+    await ack.settled();
+    expect(sendTelegram).toHaveBeenCalledTimes(1);
+    expect(sendTelegram).toHaveBeenLastCalledWith({
+      accountId: "default",
+      chatId: kGroup,
+      threadId: kOtherTopic,
+      text: kSingleSubagentAckText,
+    });
+
+    // Subsequent spawn in Topic A within 60s is also suppressed by the dst-only delivery record.
+    clock += 10_000;
+    ack.observeGatewayOutput(spawnMarkerLine(kTopicKey, "r-chatless-a2", topicATarget));
+    expect(timers.filter((t) => !t.cancelled)).toHaveLength(0);
+    expect(sendTelegram).toHaveBeenCalledTimes(1);
   });
 
   it("isolates recent-delivery suppression across two owners sharing dmScope main and prevents storms across large concurrent fan-outs", async () => {
