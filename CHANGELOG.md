@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.416] - 2026-12-15
+
+Telegram subagent-spawn acknowledgments now stay quiet on in-turn collector fan-outs and when the requester already replied to the same chat or forum topic within the last 60 seconds, while preserving acknowledgments for quiet detached background launches.
+
+### Fixed
+- **Skip non-announcing collector spawns and recent same-topic deliveries in Telegram subagent-spawn acknowledgments (`lib/plugin/subagent-ack/index.js`, `lib/server/subagent-spawn-ack.js`):** Track `sessions_spawn` tool lifecycle hooks (including `dispatch_action` wrappers and queued swarm collector launches) to suppress `collect: true`, `expectsCompletionMessage: false`, `outputSchema`, and `groupId` fan-outs without affecting detached announcing subagents. Observe foreground Telegram `message_sending` and `message_sent` hooks to suppress duplicate acknowledgments for 60 seconds in that same chat or forum topic (including cancelling pending debounce batches and re-checking after `sessions.list`) while keeping other topics and shared-DM owners independent, all with bounded TTL-pruned state and redacted hash-only markers.
+
 ## [0.10.415] - 2026-12-15
 
 ### Fixed
