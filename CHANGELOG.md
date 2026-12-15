@@ -14,6 +14,13 @@ Prepare AlphaClaw's Doctor trace tracking and OpenClaw live tests for upcoming O
 - **Migrate live auth-store probe to the async runtime API (`tests/live/openclaw-live-auth-migration.e2e.test.js`):** Switched the sole repository call site of deprecated `loadAuthProfileStoreForRuntime` to `loadAuthProfileStoreForRuntimeAsync` ahead of OpenClaw's 2026-12-31 compatibility cutoff.
 - **Widen live session-lifecycle chunk discovery (`tests/live/session-wedge-sweep.e2e.test.js`):** Scan both `session-entry-patch-operation-*.mjs` and `session-run-lifecycle-projection-*.mjs` when loading `derivePersistedSessionLifecyclePatch`, failing with an explicit diagnostic listing scanned chunks if neither exports it.
 
+## [0.10.413] - 2026-12-15
+
+Stale environment scans no longer flag freshly restarted gateway workers as holding leftover keys when OpenClaw loads those keys from the linked `.env` file at startup (thanks to @exGeni for reporting #567).
+
+### Fixed
+- **Compare `.env`-loaded gateway keys against `.env` in stale-process scans (#567, reported by @exGeni):** `GET /api/env/stale-processes` and post-save `staleProcesses` scans now forward key reachability (`classifyEnvKeyReach` / `stateDirEnvIsEnvFile`) into `findStaleEnvProcesses`. Keys absent from the launch env that reach the gateway through the linked `<state dir>/.env` (`next_gateway_start` keys and blank admitted `KEY=` template entries) are compared against `.env` values without flagging absence as `missing` on the gateway launcher or pre-dotenv gateway process, so fresh workers stay clean, outdated workers report `differs`, deleted keys report `still_set`, and launched, blanked, and unlinked keys keep their existing checks.
+
 ## [0.10.411] - 2026-12-15
 
 Add the Agent Relay v2 peer-mailbox core client library and standalone CLI (`scripts/peer-mailbox-client.mjs`) covering request signing, E2EE envelope crypto, SSE streaming, Standard Webhooks verification, and a mode-`0600` SQLite state store.
