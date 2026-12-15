@@ -53,7 +53,11 @@ const kOwnerId = "100000001";
 const kMemberId = "200000002";
 const kForumGroupId = "-10012345";
 const kTopicId = "42001";
+const kCollectorTopicId = "88888";
+const kIndependentTopicId = "99999";
 const kTopicKey = "agent:main:telegram:group:" + kForumGroupId + ":topic:" + kTopicId;
+const kCollectorTopicKey = "agent:main:telegram:group:" + kForumGroupId + ":topic:" + kCollectorTopicId;
+const kIndependentTopicKey = "agent:main:telegram:group:" + kForumGroupId + ":topic:" + kIndependentTopicId;
 const kBotToken = "700001:LIVEfakeTOKENforQUEUEDandSUBAGENT000";
 
 const textOf = (content) =>
@@ -75,6 +79,10 @@ describeLive("LIVE queued-message-notice and subagent-spawn-ack against the " + 
   let releaseHold = null;
   let holdStarted = false;
   let spawnedInitialCall = false;
+  let spawnedCollectorCall = false;
+  let spawnedRecentCall = false;
+  let spawnedOtherTopicCall = false;
+  let recentChildRan = false;
   const gatewayLines = [];
   const noticeLogs = [];
   const ackLogs = [];
@@ -106,10 +114,23 @@ describeLive("LIVE queued-message-notice and subagent-spawn-ack against the " + 
           .map((m) => textOf(m.content))
           .join("\n");
         const lastRole = messages[messages.length - 1]?.role || "";
+        const hasParentTrigger =
+          allUserText.includes("LIVE_SPAWN_TRIGGER") ||
+          allUserText.includes("LIVE_COLLECTOR_TRIGGER") ||
+          allUserText.includes("LIVE_RECENT_SPAWN_TRIGGER") ||
+          allUserText.includes("LIVE_OTHER_TOPIC_SPAWN_TRIGGER");
         const isChild =
-          (allUserText.includes("LIVE_TRACK_1") || allUserText.includes("LIVE_TRACK_2")) &&
-          !allUserText.includes("LIVE_SPAWN_TRIGGER");
+          (allUserText.includes("LIVE_TRACK_1") ||
+            allUserText.includes("LIVE_TRACK_2") ||
+            allUserText.includes("LIVE_COL_1") ||
+            allUserText.includes("LIVE_COL_2") ||
+            allUserText.includes("LIVE_RECENT_CHILD") ||
+            allUserText.includes("LIVE_OTHER_CHILD")) &&
+          !hasParentTrigger;
         const isInitialTopic = !isChild && !spawnedInitialCall && allUserText.includes("LIVE_SPAWN_TRIGGER");
+        const isCollectorTurn = !isChild && !spawnedCollectorCall && allUserText.includes("LIVE_COLLECTOR_TRIGGER");
+        const isRecentSpawnTurn = !isChild && !spawnedRecentCall && allUserText.includes("LIVE_RECENT_SPAWN_TRIGGER");
+        const isOtherTopicSpawnTurn = !isChild && !spawnedOtherTopicCall && allUserText.includes("LIVE_OTHER_TOPIC_SPAWN_TRIGGER");
         const isHoldTurn = !isChild && !holdStarted && allUserText.includes("LIVE_HOLD_TOPIC");
         const isFollowup = !isChild && allUserText.includes("LIVE_QUEUED_FOLLOWUP");
 
@@ -117,6 +138,9 @@ describeLive("LIVE queued-message-notice and subagent-spawn-ack against the " + 
           at: Date.now(),
           isChild,
           isInitialTopic,
+          isCollectorTurn,
+          isRecentSpawnTurn,
+          isOtherTopicSpawnTurn,
           isHoldTurn,
           isFollowup,
           lastRole,
@@ -141,42 +165,81 @@ describeLive("LIVE queued-message-notice and subagent-spawn-ack against the " + 
           res.end("data: [DONE]\n\n");
         };
 
+        const makeSpawnCall = (idx, args, idPrefix = "call_spawn_") => {
+          if (tools.includes("sessions_spawn")) {
+            return {
+              index: idx,
+              id: idPrefix + idx,
+              type: "function",
+              function: { name: "sessions_spawn", arguments: JSON.stringify(args) },
+            };
+          }
+          return {
+            index: idx,
+            id: idPrefix + idx,
+            type: "function",
+            function: {
+              name: "dispatch_action",
+              arguments: JSON.stringify({ id: "sessions_spawn", args }),
+            },
+          };
+        };
+
+        const respondWithToolCalls = (toolCalls) => {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.write(chunk({ role: "assistant", tool_calls: toolCalls }));
+          res.write(chunk({}, "tool_calls"));
+          res.end("data: [DONE]\n\n");
+        };
+
         if (isChild) {
-          const track = allUserText.includes("LIVE_TRACK_1") ? "track-1" : "track-2";
-          setTimeout(() => finishText("Result from " + track), 1_200);
+          if (allUserText.includes("LIVE_RECENT_CHILD")) recentChildRan = true;
+          const label = allUserText.includes("LIVE_TRACK_1")
+            ? "track-1"
+            : allUserText.includes("LIVE_TRACK_2")
+              ? "track-2"
+              : allUserText.includes("LIVE_COL_1")
+                ? "col-1"
+                : allUserText.includes("LIVE_COL_2")
+                  ? "col-2"
+                  : allUserText.includes("LIVE_RECENT_CHILD")
+                    ? "recent-child"
+                    : "other-child";
+          setTimeout(() => finishText("Result from " + label), 800);
           return;
         }
 
         if (isInitialTopic && lastRole === "user" && !spawnedInitialCall) {
           spawnedInitialCall = true;
-          const makeCall = (idx, task) => {
-            if (tools.includes("sessions_spawn")) {
-              return {
-                index: idx,
-                id: "call_spawn_" + idx,
-                type: "function",
-                function: { name: "sessions_spawn", arguments: JSON.stringify({ task, label: "track-" + (idx + 1) }) },
-              };
-            }
-            return {
-              index: idx,
-              id: "call_spawn_" + idx,
-              type: "function",
-              function: {
-                name: "dispatch_action",
-                arguments: JSON.stringify({ id: "sessions_spawn", args: { task, label: "track-" + (idx + 1) } }),
-              },
-            };
-          };
-          res.writeHead(200, { "content-type": "text/event-stream" });
-          res.write(
-            chunk({
-              role: "assistant",
-              tool_calls: [makeCall(0, "LIVE_TRACK_1 return short summary"), makeCall(1, "LIVE_TRACK_2 return short summary")],
-            }),
-          );
-          res.write(chunk({}, "tool_calls"));
-          res.end("data: [DONE]\n\n");
+          respondWithToolCalls([
+            makeSpawnCall(0, { task: "LIVE_TRACK_1 return short summary", label: "track-1" }),
+            makeSpawnCall(1, { task: "LIVE_TRACK_2 return short summary", label: "track-2" }),
+          ]);
+          return;
+        }
+
+        if (isCollectorTurn && lastRole === "user" && !spawnedCollectorCall) {
+          spawnedCollectorCall = true;
+          respondWithToolCalls([
+            makeSpawnCall(0, { task: "LIVE_COL_1 collect part 1", label: "col-1", collect: true, groupId: "swarm:live-col" }, "call_col_"),
+            makeSpawnCall(1, { task: "LIVE_COL_2 collect part 2", label: "col-2", collect: true, groupId: "swarm:live-col" }, "call_col_"),
+          ]);
+          return;
+        }
+
+        if (isRecentSpawnTurn && lastRole === "user" && !spawnedRecentCall) {
+          spawnedRecentCall = true;
+          respondWithToolCalls([
+            makeSpawnCall(0, { task: "LIVE_RECENT_CHILD run background task", label: "recent-child" }, "call_rec_"),
+          ]);
+          return;
+        }
+
+        if (isOtherTopicSpawnTurn && lastRole === "user" && !spawnedOtherTopicCall) {
+          spawnedOtherTopicCall = true;
+          respondWithToolCalls([
+            makeSpawnCall(0, { task: "LIVE_OTHER_CHILD run independent task", label: "other-child" }, "call_oth_"),
+          ]);
           return;
         }
 
@@ -198,7 +261,14 @@ describeLive("LIVE queued-message-notice and subagent-spawn-ack against the " + 
           return;
         }
 
-        finishText("Spawned both tracks.");
+        if (allUserText.includes("LIVE_COLLECTOR_TRIGGER") && !allUserText.includes("LIVE_RECENT_SPAWN_TRIGGER")) {
+          finishText("Collector summary ready.");
+          return;
+        }
+
+        // Silent reply after detached spawns so AlphaClaw's deterministic ack fires
+        // when no recent agent message was sent to the topic.
+        finishText("NO_REPLY");
       });
     });
     await new Promise((resolve) => model.listen(0, "127.0.0.1", resolve));
@@ -359,7 +429,7 @@ describeLive("LIVE queued-message-notice and subagent-spawn-ack against the " + 
       const { ownerInboundKey } = require("../../lib/plugin/group-guard");
       const { sessionKeyHash, targetKeyHash } = require("../../lib/plugin/subagent-ack");
       const { kTopicNoticeText } = require("../../lib/server/queued-message-notice");
-      const { formatSubagentAckText } = require("../../lib/server/subagent-spawn-ack");
+      const { formatSubagentAckText, kSingleSubagentAckText } = require("../../lib/server/subagent-spawn-ack");
 
       // 1. Verify OpenClaw 2026.12.3 loads subagent-ack cleanly.
       const inspectEnv = {
@@ -403,8 +473,62 @@ describeLive("LIVE queued-message-notice and subagent-spawn-ack against the " + 
         expect.objectContaining({ eventType: "subagent_spawn_ack", status: "sent", details: { channel: "telegram", chat: "topic", count: 2 } }),
       );
 
-      // Wait briefly for the initial spawn turn & child announces to settle before starting the held turn.
+      // Wait briefly for the initial spawn turn & child announces to settle.
       await new Promise((resolve) => setTimeout(resolve, 4_000));
+
+      // 2b. Collector fan-out (collect=true) in quiet topic 88888 produces ZERO acks,
+      // and its final reply emits a redacted delivered marker with zero IDs/content.
+      const collectorChatHash = sessionKeyHash(kCollectorTopicKey);
+      const collectorDstHash = targetKeyHash({ chatId: kForumGroupId, threadId: kCollectorTopicId, accountId: "default" });
+      telegram.inject({ from: kOwnerId, chat: kForumGroupId, topic: kCollectorTopicId, text: "LIVE_COLLECTOR_TRIGGER run swarm" });
+      await waitFor(
+        async () => telegram.delivered.some((m) => m.chat === kForumGroupId && m.threadId === kCollectorTopicId && m.text.includes("Collector summary ready.")),
+        60_000,
+        "collector turn final reply in topic 88888",
+      );
+      await waitFor(
+        async () => gatewayLines.some((line) => line.includes("[subagent-ack] delivered chat=" + collectorChatHash + " dst=" + collectorDstHash)),
+        15_000,
+        "redacted delivered marker for topic 88888",
+      );
+      const deliveredLines = gatewayLines.filter((line) => line.includes("[subagent-ack] delivered "));
+      for (const line of deliveredLines) {
+        expect(line).not.toContain(kForumGroupId);
+        expect(line).not.toContain(kCollectorTopicId);
+        expect(line).not.toContain("Collector summary");
+      }
+      expect(gatewayLines.filter((line) => line.includes("[subagent-ack] spawned chat=" + collectorChatHash))).toEqual([]);
+      expect(
+        telegram.delivered.filter(
+          (m) => m.chat === kForumGroupId && m.threadId === kCollectorTopicId && m.text.startsWith("On it — kicked off "),
+        ),
+      ).toEqual([]);
+
+      // 2c. Detached announcing spawn in topic 88888 within 60s of that reply is suppressed,
+      // while an immediate detached announcing spawn in unrelated topic 99999 still acks!
+      telegram.inject({ from: kOwnerId, chat: kForumGroupId, topic: kCollectorTopicId, text: "LIVE_RECENT_SPAWN_TRIGGER run detached after reply" });
+      await waitFor(async () => recentChildRan, 60_000, "detached child launched in topic 88888 after recent delivery");
+      await new Promise((resolve) => setTimeout(resolve, 3_500));
+      expect(gatewayLines.filter((line) => line.includes("[subagent-ack] spawned chat=" + collectorChatHash))).toEqual([]);
+      expect(
+        telegram.delivered.filter(
+          (m) => m.chat === kForumGroupId && m.threadId === kCollectorTopicId && m.text.startsWith("On it — kicked off "),
+        ),
+      ).toEqual([]);
+
+      telegram.inject({ from: kOwnerId, chat: kForumGroupId, topic: kIndependentTopicId, text: "LIVE_OTHER_TOPIC_SPAWN_TRIGGER run detached in fresh topic" });
+      await waitFor(
+        async () => telegram.delivered.some((m) => m.chat === kForumGroupId && m.threadId === kIndependentTopicId && m.text === kSingleSubagentAckText),
+        60_000,
+        "detached subagent-spawn ack in independent topic 99999",
+      );
+      const independentChatHash = sessionKeyHash(kIndependentTopicKey);
+      const independentDstHash = targetKeyHash({ chatId: kForumGroupId, threadId: kIndependentTopicId, accountId: "default" });
+      expect(
+        gatewayLines.some((line) =>
+          line.includes("[subagent-ack] spawned chat=" + independentChatHash) && line.includes("dst=" + independentDstHash),
+        ),
+      ).toBe(true);
 
       // 3. Another group member starts a turn that holds topic 42001's lock.
       telegram.inject({ from: kMemberId, chat: kForumGroupId, topic: kTopicId, text: "LIVE_HOLD_TOPIC hold lock" });
