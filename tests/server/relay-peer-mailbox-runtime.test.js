@@ -1774,4 +1774,74 @@ describe("relay-v2-mailbox-1 peer-mailbox persistent runtime", () => {
     await new Promise((r) => setTimeout(r, 120));
     expect(pollCalls).toBe(pollsAfterStop);
   });
+
+  it("delivers falsy JSON e2ee_v1 replies (false, 0, empty string) without discarding them", async () => {
+    const env = await setupTwoPeers({ requireE2ee: true });
+    const responses = [false, 0, ""];
+    let idx = 0;
+    const rt = createPeerMailboxRuntime({
+      client: env.clientB,
+      stateStore: env.storeB,
+      useSse: false,
+      safetyPollMs: 0,
+      onMessage: async () => ({ reply: responses[idx++] }),
+    });
+    openRuntimes.push(rt);
+
+    for (let i = 0; i < responses.length; i += 1) {
+      await env.clientA.send({
+        toPrincipalId: "peer-b",
+        contentMode: "e2ee_v1",
+        body: { ask: i },
+      });
+    }
+    await rt.drainOnce();
+
+    const polled = await env.clientA.poll({ afterSeq: 0, autoDecrypt: true });
+    expect(polled.messages.map((m) => m.decryptedBody)).toEqual([false, 0, ""]);
+    expect(rt.getMetrics().repliesSent).toBe(3);
+  });
+
+  it("runs a fresh drain after overlapping stop()/start() while an aborted prior-generation drain is still settling", async () => {
+    const env = await setupTwoPeers({ requireE2ee: false });
+    let releaseFirstHandler;
+    let notifyFirstStarted;
+    const firstStarted = new Promise((r) => { notifyFirstStarted = r; });
+    const firstGate = new Promise((r) => { releaseFirstHandler = r; });
+
+    const seen = [];
+    const rt = createPeerMailboxRuntime({
+      client: env.clientB,
+      stateStore: env.storeB,
+      useSse: true,
+      safetyPollMs: 0,
+      onMessage: async (msg) => {
+        seen.push(msg.decryptedBody.tag);
+        if (msg.decryptedBody.tag === "first") {
+          notifyFirstStarted();
+          await firstGate;
+        }
+        return {};
+      },
+    });
+    openRuntimes.push(rt);
+
+    await rt.start({ waitForSseOpen: true });
+    await env.clientA.send({ toPrincipalId: "peer-b", body: { tag: "first" } });
+    await firstStarted;
+
+    // Trigger stop() WITHOUT awaiting so gen-1 drainPromise is still settling inside onMessage,
+    // immediately restart (gen-3) with safetyPollMs: 0, and send a second message.
+    const stopPromise = rt.stop();
+    await rt.start({ waitForSseOpen: true });
+    await env.clientA.send({ toPrincipalId: "peer-b", body: { tag: "second-after-overlap" } });
+
+    // Unblock gen-1 handler: gen-3's waiting drain MUST execute a fresh poll and deliver "second-after-overlap"!
+    releaseFirstHandler();
+    await stopPromise;
+
+    await waitUntil(() => seen.includes("second-after-overlap"), { timeoutMs: 3_000 });
+    expect(seen).toEqual(["first", "second-after-overlap"]);
+    await rt.stop();
+  });
 });
