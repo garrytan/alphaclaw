@@ -125,9 +125,7 @@ const main = async () => {
     usage(command ? `unknown command: ${command}` : "missing command");
   }
 
-  const { values } = parseArgs({
-    args: rest,
-    options: {
+  const kCliOptions = {
       "out-key-file": { type: "string" },
       "relay-url": { type: "string" },
       audience: { type: "string" },
@@ -160,7 +158,34 @@ const main = async () => {
       "x25519-pubkey": { type: "string" },
       "ed25519-pubkey": { type: "string" },
       signature: { type: "string" },
-    },
+    };
+
+  const normalizedArgs = [];
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if (arg === "--") {
+      normalizedArgs.push(...rest.slice(i));
+      break;
+    }
+    if (arg.startsWith("--") && !arg.includes("=")) {
+      const optName = arg.slice(2);
+      if (kCliOptions[optName]?.type === "string" && i + 1 < rest.length) {
+        const nextArg = rest[i + 1];
+        const nextIsKnownFlag =
+          nextArg.startsWith("--") && Boolean(kCliOptions[nextArg.slice(2).split("=")[0]]);
+        if (nextArg.startsWith("-") && !nextIsKnownFlag) {
+          normalizedArgs.push(`${arg}=${nextArg}`);
+          i += 1;
+          continue;
+        }
+      }
+    }
+    normalizedArgs.push(arg);
+  }
+
+  const { values } = parseArgs({
+    args: normalizedArgs,
+    options: kCliOptions,
     strict: true,
   });
 

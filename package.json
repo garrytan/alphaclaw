@@ -19,7 +19,8 @@
   },
   "files": [
     "bin/",
-    "lib/"
+    "lib/",
+    "scripts/peer-mailbox-client.mjs"
   ],
   "scripts": {
     "start": "node bin/alphaclaw.js start",

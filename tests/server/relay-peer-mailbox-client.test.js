@@ -1248,4 +1248,133 @@ describe("relay-v2-mailbox-1 peer-mailbox client, SSE, durable state & CLI", () 
       await new Promise((resolve) => edgeServer.close(resolve));
     }
   });
+
+  it("rejects stateless logicalKey without stateStore, preserves ttl_seconds on resendReservedOutbound, accepts dash-prefixed CLI pubkeys, and ships CLI in npm pack", async () => {
+    const env = await setupTwoPeers({ requireE2ee: false });
+
+    const statelessClient = createPeerMailboxClient({
+      baseUrl: env.baseUrl,
+      principalId: "peer-a",
+      auth: { mode: "ed25519", grantId: env.grantA.grantId, privateKey: env.peerAEd.privateKeyObject },
+      requireE2ee: false,
+    });
+    await expect(
+      statelessClient.send({ toPrincipalId: "peer-b", logicalKey: "no-store-key", body: { text: "fail" } }),
+    ).rejects.toMatchObject({ code: "invalid_request", notAdmitted: true });
+
+    const cliPath = path.resolve(__dirname, "../../scripts/peer-mailbox-client.mjs");
+    const edKeyFile = path.join(tmpDir, "dash-test.ed25519.pem");
+    writePrivateKeyFile(edKeyFile, env.peerAEd.privateKeyPem);
+    await expect(
+      execFileAsync(process.execPath, [
+        cliPath,
+        "send",
+        "--relay-url", env.baseUrl,
+        "--principal", "peer-a",
+        "--grant-id", env.grantA.grantId,
+        "--ed25519-key-file", edKeyFile,
+        "--to", "peer-b",
+        "--logical-key", "cli-stateless-key",
+        "--text", "hello",
+      ]),
+    ).rejects.toThrow(/logicalKey requires a stateStore/i);
+
+    const dashXPub = "-_XyQ62ohodVhzEz5v3nDYclRko82V7DSQsvcKYToiY";
+    const { stdout: bindOut } = await execFileAsync(process.execPath, [
+      cliPath,
+      "sign-keybind",
+      "--principal", "peer-a",
+      "--ed25519-key-file", edKeyFile,
+      "--x25519-pubkey", dashXPub,
+    ]);
+    const parsedBind = JSON.parse(bindOut);
+    expect(parsedBind.ok).toBe(true);
+    expect(parsedBind.binding.x25519_pubkey).toBe(dashXPub);
+    const { stdout: verifyOut } = await execFileAsync(process.execPath, [
+      cliPath,
+      "verify-keybind",
+      "--principal", "peer-a",
+      "--ed25519-pubkey", env.peerAEd.publicKeyB64url,
+      "--x25519-pubkey", dashXPub,
+      "--signature", parsedBind.binding.signature_ed25519,
+    ]);
+    expect(JSON.parse(verifyOut).valid).toBe(true);
+
+    const seenPayloads = [];
+    let failOnce = true;
+    const ttlServer = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => { body += c; });
+      req.on("end", () => {
+        const parsed = JSON.parse(body || "{}");
+        seenPayloads.push(parsed);
+        if (failOnce) {
+          failOnce = false;
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(JSON.stringify({ code: "service_unavailable", message: "retry" }));
+          return;
+        }
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            deduplicated: false,
+            message: {
+              message_id: parsed.message_id || "mmsg_ttl_recovered",
+              thread_id: parsed.thread_id || "mth_ttl_1",
+              from_principal_id: "peer-a",
+              to_principal_id: parsed.to_principal_id,
+              seq: 1,
+              content_mode: parsed.content_mode,
+              created_at: new Date().toISOString(),
+            },
+          }),
+        );
+      });
+    });
+    await new Promise((resolve) => ttlServer.listen(0, "127.0.0.1", resolve));
+    try {
+      const ttlStore = openPeerMailboxStateStore({ dbPath: ":memory:" });
+      openStores.push(ttlStore);
+      const ttlClient = createPeerMailboxClient({
+        baseUrl: `http://127.0.0.1:${ttlServer.address().port}`,
+        principalId: "peer-a",
+        auth: { mode: "bearer", bearerToken: "tok" },
+        requireE2ee: false,
+        stateStore: ttlStore,
+      });
+      await expect(
+        ttlClient.send({
+          toPrincipalId: "peer-b",
+          logicalKey: "short-ttl-1",
+          ttlSeconds: 60,
+          body: { text: "ephemeral" },
+        }),
+      ).rejects.toMatchObject({ status: 503 });
+      expect(ttlStore.getOutboundByLogicalKey("short-ttl-1").ttl_seconds).toBe(60);
+      await expect(
+        ttlClient.send({
+          toPrincipalId: "peer-b",
+          logicalKey: "short-ttl-1",
+          ttlSeconds: 120,
+          body: { text: "ephemeral" },
+        }),
+      ).rejects.toMatchObject({ code: "local_idempotency_conflict", status: 409 });
+      const resent = await ttlClient.resendReservedOutbound("short-ttl-1");
+      expect(resent.httpStatus).toBe(201);
+      expect(seenPayloads).toHaveLength(2);
+      expect(seenPayloads[0].ttl_seconds).toBe(60);
+      expect(seenPayloads[1].ttl_seconds).toBe(60);
+    } finally {
+      await new Promise((resolve) => ttlServer.close(resolve));
+    }
+
+    const { stdout: packJson } = await execFileAsync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {
+      cwd: path.resolve(__dirname, "../.."),
+      timeout: 60_000,
+    });
+    const parsedPack = JSON.parse(packJson);
+    const packEntry = Array.isArray(parsedPack) ? parsedPack[0] : Object.values(parsedPack)[0];
+    expect(packEntry.files.some((f) => f.path === "scripts/peer-mailbox-client.mjs")).toBe(true);
+    expect(packEntry.files.some((f) => f.path === "lib/server/relay/peer-mailbox/client.js")).toBe(true);
+  });
 });
