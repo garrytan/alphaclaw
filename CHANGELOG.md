@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.411] - 2026-12-15
+
+Add the Agent Relay v2 peer-mailbox core client library and standalone CLI (`scripts/peer-mailbox-client.mjs`) covering request signing, E2EE envelope crypto, SSE streaming, Standard Webhooks verification, and a mode-`0600` SQLite state store.
+
+### Added
+- **Agent Relay v2 peer-mailbox core client and CLI (`lib/server/relay/peer-mailbox/`, `scripts/peer-mailbox-client.mjs`):** Implements the `relay-v2-mailbox-1` protocol across `/relay/v2/mailbox/{send,reply,poll,ack,status,events}` with `gbrain-relay-ed25519-v1` Ed25519 signing and bearer auth, fail-closed `e2ee_v1` (`x25519-hkdf-sha256-aes256gcm` with Ed25519 key-binding verification), Standard Webhooks v1.0.0 verification, mode-`0600` SQLite idempotency/cursor/history storage, scaled poll response limits, and validated SSE streaming with sub-second revocation handling, backed by contract-vector and end-to-end client/CLI test suites.
+
 ## [0.10.410] - 2026-12-13
 
 Scheduled OpenClaw automations running inside Telegram forum topics no longer starve deferred `when: "idle"` gateway restarts by resetting the quiet-window timer, while genuine human turns and active requests still fail closed.

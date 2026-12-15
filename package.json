@@ -1,6 +1,6 @@
 {
   "name": "alphaclaw",
-  "version": "0.10.410",
+  "version": "0.10.411",
   "publishConfig": {
     "access": "public"
   },
@@ -19,7 +19,8 @@
   },
   "files": [
     "bin/",
-    "lib/"
+    "lib/",
+    "scripts/peer-mailbox-client.mjs"
   ],
   "scripts": {
     "start": "node bin/alphaclaw.js start",
