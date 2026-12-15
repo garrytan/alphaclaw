@@ -10,7 +10,7 @@ Versions follow this repository's `package.json` release counter.
 Stale environment scans no longer flag freshly restarted gateway workers as holding leftover keys when OpenClaw loads those keys from the linked `.env` file at startup (thanks to @exGeni for reporting #567).
 
 ### Fixed
-- **Compare `.env`-loaded gateway keys against `.env` in stale-process scans (#567, reported by @exGeni):** `GET /api/env/stale-processes` and post-save `staleProcesses` scans now forward key reachability (`classifyEnvKeyReach` / `stateDirEnvIsEnvFile`) into `findStaleEnvProcesses`. Keys that reach the gateway through the linked `<state dir>/.env` (`next_gateway_start`) are compared against `.env` values without flagging absence as `missing` on the gateway launcher or pre-dotenv gateway process, so fresh workers stay clean, outdated workers report `differs`, deleted keys report `still_set`, and launched, blanked, and unlinked keys keep their existing checks.
+- **Compare `.env`-loaded gateway keys against `.env` in stale-process scans (#567, reported by @exGeni):** `GET /api/env/stale-processes` and post-save `staleProcesses` scans now forward key reachability (`classifyEnvKeyReach` / `stateDirEnvIsEnvFile`) into `findStaleEnvProcesses`. Keys absent from the launch env that reach the gateway through the linked `<state dir>/.env` (`next_gateway_start` keys and blank admitted `KEY=` template entries) are compared against `.env` values without flagging absence as `missing` on the gateway launcher or pre-dotenv gateway process, so fresh workers stay clean, outdated workers report `differs`, deleted keys report `still_set`, and launched, blanked, and unlinked keys keep their existing checks.
 
 ## [0.10.411] - 2026-12-15
 

@@ -246,6 +246,7 @@ describe("stale processes after an env save", () => {
     expect(call.envFileValues.has("GONE")).toBe(false);
     expect(call.gatewayEnv).toMatchObject({ OPENAI_API_KEY: "sk-new" });
     expect(typeof call.resolveEnvKeyReach).toBe("function");
+    expect(typeof call.stateDirEnvLinked).toBe("boolean");
     expect(res.body.staleProcesses.stale.map((row) => row.key)).toEqual(["GONE", "NEW", "OPENAI_API_KEY"]);
   });
 
@@ -292,6 +293,7 @@ describe("GET /api/env/stale-processes", () => {
     expect(res.body.ok).toBe(true);
     expect(deps.scanStaleEnvProcesses.mock.calls[0][0].keys).toEqual(["A", "B"]);
     expect(typeof deps.scanStaleEnvProcesses.mock.calls[0][0].resolveEnvKeyReach).toBe("function");
+    expect(typeof deps.scanStaleEnvProcesses.mock.calls[0][0].stateDirEnvLinked).toBe("boolean");
     expect(JSON.stringify(res.body)).not.toContain('"1"');
   });
 

@@ -9,6 +9,7 @@ const kDeleted = `ALPH_STALE_DELETED_${suffix}`;
 const kAdded = `ALPH_STALE_ADDED_${suffix}`;
 const kNextStart = `ALPH_STALE_NEXT_START_${suffix}`;
 const kNextStartClean = `ALPH_STALE_NEXT_START_CLEAN_${suffix}`;
+const kAdmittedEmpty = `ALPH_STALE_ADMITTED_${suffix}_API_KEY`;
 const kBlankedKey = "SETUP_PASSWORD";
 const kOldValue = "old-synthetic-value-1";
 const kNewValue = "new-synthetic-value-2";
@@ -300,6 +301,106 @@ describe.runIf(kLinux)("findStaleEnvProcesses (real /proc)", () => {
       { pid: staleWorkerPid, command: "sleep", gateway: true, state: "differs" },
     ]);
     expect(entry.processes.some((row) => row.pid === freshWorkerPid)).toBe(false);
+  });
+
+  it("keeps fresh gateway workers clean for empty admitted (KEY=) .env entries when linked, while flagging stale, deleted, and unlinked cases", async () => {
+    const { rootPid, workerPids } = await startGatewayTree({}, [
+      {},
+      { [kAdmittedEmpty]: "" },
+      { [kAdmittedEmpty]: kOldValue },
+    ]);
+    const [preDotenvPid, freshBlankPid, staleValuePid] = workerPids;
+
+    const linkedResult = findStaleEnvProcesses({
+      keys: [kAdmittedEmpty],
+      envFileValues: new Map([[kAdmittedEmpty, ""]]),
+      gatewayEnv: {},
+      stateDirEnvLinked: true,
+      getGatewayRootPid: () => rootPid,
+    });
+    const linkedRows = (linkedResult.stale.find((row) => row.key === kAdmittedEmpty)?.processes || []).filter(
+      (row) => row.gateway,
+    );
+    expect(linkedRows).toEqual([{ pid: staleValuePid, command: "sleep", gateway: true, state: "differs" }]);
+    expect(linkedRows.some((row) => row.pid === rootPid || row.pid === preDotenvPid || row.pid === freshBlankPid)).toBe(
+      false,
+    );
+
+    const deletedResult = findStaleEnvProcesses({
+      keys: [kAdmittedEmpty],
+      envFileValues: new Map(),
+      gatewayEnv: {},
+      stateDirEnvLinked: true,
+      getGatewayRootPid: () => rootPid,
+    });
+    const deletedRows = (deletedResult.stale.find((row) => row.key === kAdmittedEmpty)?.processes || []).filter(
+      (row) => row.gateway,
+    );
+    expect(deletedRows).toEqual(
+      expect.arrayContaining([
+        { pid: freshBlankPid, command: "sleep", gateway: true, state: "still_set" },
+        { pid: staleValuePid, command: "sleep", gateway: true, state: "still_set" },
+      ]),
+    );
+    expect(deletedRows).toHaveLength(2);
+
+    const unlinkedResult = findStaleEnvProcesses({
+      keys: [kAdmittedEmpty],
+      envFileValues: new Map([[kAdmittedEmpty, ""]]),
+      gatewayEnv: {},
+      stateDirEnvLinked: false,
+      getGatewayRootPid: () => rootPid,
+    });
+    const unlinkedRows = (unlinkedResult.stale.find((row) => row.key === kAdmittedEmpty)?.processes || []).filter(
+      (row) => row.gateway,
+    );
+    expect(unlinkedRows).toEqual(
+      expect.arrayContaining([
+        { pid: freshBlankPid, command: "sleep", gateway: true, state: "still_set" },
+        { pid: staleValuePid, command: "sleep", gateway: true, state: "still_set" },
+      ]),
+    );
+    expect(unlinkedRows).toHaveLength(2);
+  });
+
+  it("auto-detects state-dir .env linkage via fsModule when stateDirEnvLinked and resolveEnvKeyReach are omitted", () => {
+    const procFiles = {
+      "/proc/100/stat": "100 (node) S 1 100 100 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 10",
+      "/proc/101/stat": "101 (sleep) S 100 100 100 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 11",
+      "/proc/100/environ": Buffer.from("PATH=/usr/bin\0"),
+      "/proc/101/environ": Buffer.from(`${kNextStart}=${kNewValue}\0${kAdmittedEmpty}=\0`),
+      "/proc/101/comm": "sleep\n",
+    };
+    const makeFs = (linked) => ({
+      readdirSync: (p) => (p === "/proc" ? ["100", "101"] : []),
+      statSync: () => ({ uid: 1000 }),
+      readFileSync: (p) => {
+        if (!Object.prototype.hasOwnProperty.call(procFiles, p)) {
+          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        }
+        const value = procFiles[p];
+        return Buffer.isBuffer(value) ? Buffer.from(value) : value;
+      },
+      realpathSync: (p) => (linked ? "/data/.env" : p),
+    });
+    const base = {
+      keys: [kNextStart, kAdmittedEmpty],
+      envFileValues: new Map([
+        [kNextStart, kNewValue],
+        [kAdmittedEmpty, ""],
+      ]),
+      gatewayEnv: {},
+      getGatewayRootPid: () => 100,
+      selfPid: 999,
+      uid: 1000,
+    };
+
+    expect(findStaleEnvProcesses({ ...base, fsModule: makeFs(true) }).stale).toEqual([]);
+    const unlinked = findStaleEnvProcesses({ ...base, fsModule: makeFs(false) }).stale;
+    expect(unlinked).toEqual([
+      { key: kNextStart, processes: [{ pid: 101, command: "sleep", gateway: true, state: "still_set" }] },
+      { key: kAdmittedEmpty, processes: [{ pid: 101, command: "sleep", gateway: true, state: "still_set" }] },
+    ]);
   });
 
   it("skips its own process, whose env reloadEnv updates in place", () => {
