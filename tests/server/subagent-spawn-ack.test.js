@@ -510,7 +510,7 @@ describe("subagent-ack plugin", () => {
               type: "text",
               text: JSON.stringify({
                 status: "accepted",
-                childSessionKey: "agent:main:subagent:flat-queued",
+                childSessionKey: "agent:main:subagent:example-flat",
                 runId: "r-flat-prov",
                 expectsCompletionMessage: false,
                 groupId: "swarm:flat",
@@ -523,8 +523,8 @@ describe("subagent-ack plugin", () => {
     );
     // Queued child from status-only wrapped content JSON stays suppressed on later launch.
     handlers.subagent_spawned(
-      { runId: "r-flat-gw", childSessionKey: "agent:main:subagent:flat-queued", requester: req },
-      { runId: "r-flat-gw", childSessionKey: "agent:main:subagent:flat-queued", requesterSessionKey: kTopicKey },
+      { runId: "r-flat-gw", childSessionKey: "agent:main:subagent:example-flat", requester: req },
+      { runId: "r-flat-gw", childSessionKey: "agent:main:subagent:example-flat", requesterSessionKey: kTopicKey },
     );
     expect(lines.length).toBe(countBeforeSpawn);
 
