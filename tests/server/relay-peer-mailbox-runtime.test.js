@@ -1533,5 +1533,245 @@ describe("relay-v2-mailbox-1 peer-mailbox persistent runtime", () => {
     openStores.push(migratedStore);
     expect(migratedStore.getInbound("mmsg_legacy_1").handler_attempts).toBe(0);
     expect(migratedStore.incrementInboundHandlerAttempts("mmsg_legacy_1")).toBe(1);
+    expect(migratedStore.decrementInboundHandlerAttempts("mmsg_legacy_1")).toBe(0);
+  });
+
+  it("Progress (steady traffic + unclamped leaseMs): never starves oversized leased batches when small messages or mid-lease safety polls run", async () => {
+    const env = await setupTwoPeers({ requireE2ee: false });
+    const largeIds = [];
+    for (let i = 0; i < 4; i += 1) {
+      const sent = await env.clientA.send({
+        toPrincipalId: "peer-b",
+        body: { kind: "large", idx: i, pad: "z".repeat(24_000) },
+      });
+      largeIds.push(sent.message.message_id);
+    }
+
+    const tightClientB = createPeerMailboxClient({
+      baseUrl: env.baseUrl,
+      principalId: "peer-b",
+      auth: { mode: "ed25519", grantId: env.grantB.grantId, privateKey: env.peerBEd.privateKeyObject },
+      requireE2ee: false,
+      maxResponseBytes: 60_000,
+      stateStore: env.storeB,
+    });
+
+    const receivedLarge = [];
+    const receivedSmall = [];
+    const rt = createPeerMailboxRuntime({
+      client: tightClientB,
+      stateStore: env.storeB,
+      useSse: true,
+      pollLimit: 4,
+      // Deliberately pass sub-minimum leaseMs (300ms < kMinLeaseMs 1000ms) to prove clamping matches client.poll.
+      leaseMs: 300,
+      safetyPollMs: 150,
+      onError: () => {},
+      onMessage: async (msg) => {
+        if (msg.decryptedBody.kind === "large") receivedLarge.push(msg.decryptedBody.idx);
+        else receivedSmall.push(msg.decryptedBody.idx);
+        return {};
+      },
+    });
+    openRuntimes.push(rt);
+    await rt.start({ waitForSseOpen: true });
+
+    // Steadily send small messages throughout the real 1000ms lease window so mid-lease drains observe traffic + empty polls.
+    for (let s = 0; s < 5; s += 1) {
+      await new Promise((r) => setTimeout(r, 250));
+      await env.clientA.send({
+        toPrincipalId: "peer-b",
+        body: { kind: "small", idx: s },
+      });
+    }
+
+    await waitUntil(() => receivedLarge.length === 4 && receivedSmall.length === 5, { timeoutMs: 4_000 });
+    expect(receivedLarge.sort((a, b) => a - b)).toEqual([0, 1, 2, 3]);
+    expect(receivedSmall.sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4]);
+    for (const id of largeIds) {
+      expect(server.getMessageRow(id).status).toBe("acked");
+    }
+    await rt.stop();
+  });
+
+  it("Multi-peer SSE route_revoked isolation: keeps remaining active inbound routes alive and revokes only when zero routes remain", async () => {
+    const env = await setupTwoPeers({ requireE2ee: false });
+    const peerCEd = generateEd25519Keypair();
+    const peerCX = generateX25519Keypair();
+    const grantC = server.createGrant({
+      principalId: "peer-c",
+      role: "peer",
+      ed25519Pubkey: peerCEd.publicKeyB64url,
+      x25519Pubkey: peerCX.publicKeyB64url,
+    });
+    const routeCB = server.createRoute({ fromPrincipalId: "peer-c", toPrincipalId: "peer-b" });
+    const storeC = openPeerMailboxStateStore({ dbPath: ":memory:" });
+    openStores.push(storeC);
+    const clientC = createPeerMailboxClient({
+      baseUrl: env.baseUrl,
+      principalId: "peer-c",
+      auth: { mode: "ed25519", grantId: grantC.grantId, privateKey: peerCEd.privateKeyObject },
+      requireE2ee: false,
+      stateStore: storeC,
+    });
+
+    const got = [];
+    const routeRevokes = [];
+    let terminalRevoke = null;
+    const rtB = createPeerMailboxRuntime({
+      client: env.clientB,
+      stateStore: env.storeB,
+      useSse: true,
+      safetyPollMs: 0,
+      onError: (err, meta) => {
+        if (meta?.stage === "sse_route_revoked") routeRevokes.push(meta.payload);
+      },
+      onRevoked: (info) => {
+        terminalRevoke = info;
+      },
+      onMessage: async (msg) => {
+        got.push(`${msg.from_principal_id}:${msg.decryptedBody.text}`);
+        return {};
+      },
+    });
+    openRuntimes.push(rtB);
+    await rtB.start({ waitForSseOpen: true });
+
+    await env.clientA.send({ toPrincipalId: "peer-b", body: { text: "a1" } });
+    await clientC.send({ toPrincipalId: "peer-b", body: { text: "c1" } });
+    await waitUntil(() => got.includes("peer-a:a1") && got.includes("peer-c:c1"), { timeoutMs: 3_000 });
+
+    // Revoke only route A -> B: unscoped runtime MUST stay running for peer-c!
+    server.revokeRoute(env.routeAB.routeId);
+    await waitUntil(() => routeRevokes.length === 1 && rtB.getMetrics().sseConnects >= 2, { timeoutMs: 3_000 });
+    expect(rtB.isRevoked()).toBe(false);
+    expect(rtB.isRunning()).toBe(true);
+    expect(terminalRevoke).toBeNull();
+
+    await clientC.send({ toPrincipalId: "peer-b", body: { text: "c2-after-a-revoked" } });
+    await waitUntil(() => got.includes("peer-c:c2-after-a-revoked"), { timeoutMs: 3_000 });
+
+    // Now revoke the LAST remaining inbound route C -> B: runtime MUST transition to terminal revoked!
+    server.revokeRoute(routeCB.routeId);
+    await waitUntil(() => rtB.isRevoked() && terminalRevoke !== null, { timeoutMs: 2_500 });
+    expect(rtB.isRunning()).toBe(false);
+    expect(terminalRevoke.reason).toBe("route_revoked");
+  });
+
+  it("Message preservation (outbound e2ee_recipient_unpinned): transient reply prepare deferral never consumes handler_attempts or dead-letters", async () => {
+    const env = await setupTwoPeers({ requireE2ee: false });
+    // Fresh peer-b store without peer-a's X25519 key pinned, but handler forces e2ee_v1 reply.
+    const storeB2 = openPeerMailboxStateStore({ dbPath: ":memory:" });
+    openStores.push(storeB2);
+    const clientB2 = createPeerMailboxClient({
+      baseUrl: env.baseUrl,
+      principalId: "peer-b",
+      auth: { mode: "ed25519", grantId: env.grantB.grantId, privateKey: env.peerBEd.privateKeyObject },
+      x25519PrivateKey: env.peerBX.privateKeyObject,
+      requireE2ee: false,
+      stateStore: storeB2,
+    });
+
+    const deadLetters = [];
+    const rt = createPeerMailboxRuntime({
+      client: clientB2,
+      stateStore: storeB2,
+      useSse: false,
+      leaseMs: 1_000,
+      safetyPollMs: 0,
+      maxDeliveryAttempts: 3,
+      ackPoisonMessages: true,
+      onError: (err, meta) => {
+        if (meta?.stage === "dead_letter") deadLetters.push(err);
+      },
+      onMessage: async (msg) => ({
+        contentMode: "e2ee_v1",
+        reply: { ok: true, echo: msg.decryptedBody.text },
+      }),
+    });
+    openRuntimes.push(rt);
+
+    const sent = await env.clientA.send({
+      toPrincipalId: "peer-b",
+      contentMode: "plaintext",
+      body: { text: "wait-for-recipient-pin" },
+    });
+
+    // 5 rounds (> maxDeliveryAttempts = 3) while peer-a's X25519 key is unpinned on peer-b.
+    for (let i = 0; i < 5; i += 1) {
+      server.expireAllLeases();
+      await rt.drainOnce();
+    }
+    expect(deadLetters).toEqual([]);
+    expect(storeB2.getInbound(sent.message.message_id)).toMatchObject({
+      state: "processing",
+      handler_attempts: 0,
+    });
+    expect(server.getMessageRow(sent.message.message_id).status).not.toBe("acked");
+
+    // Pin peer-a's X25519 key -> next redelivery encrypts reply, sends, and acks cleanly!
+    const bindA = signX25519KeyBinding({
+      principalId: "peer-a",
+      x25519Pubkey: env.peerAX.publicKeyB64url,
+      ed25519PrivateKey: env.peerAEd.privateKeyObject,
+    });
+    clientB2.pinPeerWithKeyBinding({
+      principalId: bindA.principal_id,
+      ed25519Pubkey: bindA.ed25519_pubkey,
+      x25519Pubkey: bindA.x25519_pubkey,
+      signatureEd25519: bindA.signature_ed25519,
+    });
+    server.expireAllLeases();
+    await rt.drainOnce();
+    expect(storeB2.getInbound(sent.message.message_id)).toMatchObject({
+      state: "acked",
+      handler_attempts: 1,
+    });
+    const replyPoll = await env.clientA.poll({ afterSeq: 0, autoDecrypt: true });
+    expect(replyPoll.messages).toHaveLength(1);
+    expect(replyPoll.messages[0].decryptedBody).toEqual({ ok: true, echo: "wait-for-recipient-pin" });
+  });
+
+  it("Recoverability (generation fencing): rapid stop/start overlaps never duplicate or leak safety timers or tear down the newer run", async () => {
+    const store = openPeerMailboxStateStore({ dbPath: ":memory:" });
+    openStores.push(store);
+    let pollCalls = 0;
+    const fastClient = {
+      stateStore: store,
+      requireE2ee: false,
+      poll: async () => {
+        pollCalls += 1;
+        return { messages: [], has_more: false, highest_acked_seq: 0, _timing: { deliveryMs: 1 } };
+      },
+      ack: async () => ({ ok: true, acked_at: new Date().toISOString() }),
+    };
+
+    const rt = createPeerMailboxRuntime({
+      client: fastClient,
+      stateStore: store,
+      useSse: false,
+      safetyPollMs: 40,
+      onMessage: async () => ({}),
+    });
+    openRuntimes.push(rt);
+
+    await rt.start();
+    // Rapidly bounce stop/start across active safety-poll ticks.
+    for (let i = 0; i < 6; i += 1) {
+      await new Promise((r) => setTimeout(r, 45));
+      await rt.stop();
+      await rt.start();
+    }
+    expect(rt.isRunning()).toBe(true);
+    const pollsBeforeWindow = pollCalls;
+    await new Promise((r) => setTimeout(r, 175));
+    const pollsInWindow = pollCalls - pollsBeforeWindow;
+    // With a single 40ms safety timer, 175ms produces ~3-5 polls (never 2x duplicate timers).
+    expect(pollsInWindow).toBeLessThanOrEqual(6);
+
+    await rt.stop();
+    const pollsAfterStop = pollCalls;
+    await new Promise((r) => setTimeout(r, 120));
+    expect(pollCalls).toBe(pollsAfterStop);
   });
 });
