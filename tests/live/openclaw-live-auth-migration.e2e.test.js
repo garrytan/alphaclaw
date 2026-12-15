@@ -98,7 +98,7 @@ describeLive("live: pinned auth connect, runtime read, gateway activation and re
     const { resolveCodexMigrationBuild, loadOpenclawMigrationApi } = require("../../lib/server/openclaw-codex-migration-runtime");
     const build = resolveCodexMigrationBuild();
     expect(build.version).toBe(require("../../package.json").dependencies.openclaw);
-    runtime = await loadOpenclawMigrationApi({ build, prefix: "store-runtime", functionNames: ["loadAuthProfileStoreForRuntime", "createAuthProfileStoreReadScope"] });
+    runtime = await loadOpenclawMigrationApi({ build, prefix: "store-runtime", functionNames: ["loadAuthProfileStoreForRuntimeAsync", "createAuthProfileStoreReadScope"] });
   }, 120_000);
   afterAll(async () => { await stop(); if (provider) await new Promise((resolve) => provider.close(resolve)); }, 60_000);
 
@@ -119,7 +119,7 @@ describeLive("live: pinned auth connect, runtime read, gateway activation and re
     } finally { fetchSpy.mockRestore(); }
     expect((await request(app).get("/api/codex/status")).body.connected).toBe(true);
     expect(fs.existsSync(path.join(stateDir, "agents/main/agent/auth-profiles.json"))).toBe(false);
-    expect(Object.values(runtime.loadAuthProfileStoreForRuntime(undefined, { readOnly: true }).profiles).some((profile) => profile.access === "synthetic-access")).toBe(true);
+    expect(Object.values((await runtime.loadAuthProfileStoreForRuntimeAsync(undefined, { readOnly: true })).profiles).some((profile) => profile.access === "synthetic-access")).toBe(true);
     const scope = runtime.createAuthProfileStoreReadScope(undefined, JSON.parse(fs.readFileSync(configPath, "utf8")));
     ap.upsertCodexProfile({ access: "synthetic-edited", refresh: "synthetic-refresh", expires: Date.now() + 7 * 24 * 3600_000 });
     expect(Object.values(scope.read().profiles).some((profile) => profile.access === "synthetic-edited")).toBe(true);

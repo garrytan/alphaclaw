@@ -26,6 +26,17 @@ describe("Codex migration executing build", () => {
     expect(fs.existsSync(resolved.bin)).toBe(true);
   });
 
+  it("loads loadAuthProfileStoreForRuntimeAsync from the pinned package", async () => {
+    const resolved = resolveCodexMigrationBuild();
+    const api = await loadOpenclawMigrationApi({
+      build: resolved,
+      prefix: "store-runtime",
+      functionNames: ["loadAuthProfileStoreForRuntimeAsync"],
+    });
+    expect(typeof api.loadAuthProfileStoreForRuntimeAsync).toBe("function");
+    expect(api.loadAuthProfileStoreForRuntimeAsync.name).toBe("loadAuthProfileStoreForRuntimeAsync");
+  }, 15_000);
+
   it.each(["js", "mjs"])("imports the installed package's .%s chunks without a package main export", async (extension) => {
     writeApi("installed", extension);
     expect((await loadApi(build)).readFixture()).toBe("installed");
