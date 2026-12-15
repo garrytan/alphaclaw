@@ -9,6 +9,9 @@ const path = require("path");
 const {
   generateEd25519Keypair,
   generateX25519Keypair,
+  encryptE2eeV1,
+  openMailboxEventsStream,
+  PeerMailboxError,
   signX25519KeyBinding,
   writePrivateKeyFile,
   openPeerMailboxStateStore,
@@ -175,12 +178,17 @@ describe("relay-v2-mailbox-1 peer-mailbox client, SSE, durable state & CLI", () 
     ).rejects.toMatchObject({ code: "relay_mailbox_e2ee_required", status: 403 });
 
     // 2. Probing server with plaintext returns 403 relay_mailbox_e2ee_required and writes 0 rows.
+    const probeClientA = createPeerMailboxClient({
+      baseUrl: env.baseUrl,
+      principalId: "peer-a",
+      auth: { mode: "ed25519", grantId: env.grantA.grantId, privateKey: env.peerAEd.privateKeyObject },
+      requireE2ee: false,
+    });
     await expect(
-      env.clientA.send({
+      probeClientA.send({
         toPrincipalId: "peer-b",
         contentMode: "plaintext",
         body: { text: "server must reject" },
-        allowPlaintextProbe: true,
       }),
     ).rejects.toMatchObject({ code: "relay_mailbox_e2ee_required", status: 403 });
     expect(server.getMessageCount()).toBe(0);
@@ -293,9 +301,26 @@ describe("relay-v2-mailbox-1 peer-mailbox client, SSE, durable state & CLI", () 
     let handlerExecutions = 0;
     let crashMode = "before_reply";
 
+    const makeFaultInjectingClient = (innerClient) => ({
+      ...innerClient,
+      reply: async (params) => {
+        if (crashMode === "before_reply") {
+          throw new Error("Simulated crash after handler commit before reply send");
+        }
+        return innerClient.reply(params);
+      },
+      ack: async (params) => {
+        if (crashMode === "before_ack") {
+          throw new Error("Simulated crash after reply send before ack");
+        }
+        return innerClient.ack(params);
+      },
+    });
+
     const makeRuntimeB = (storeB, clientB) => {
+      const wrappedClientB = makeFaultInjectingClient(clientB);
       const rt = createPeerMailboxRuntime({
-        client: clientB,
+        client: wrappedClientB,
         stateStore: storeB,
         useSse: true,
         leaseMs: 1000,
@@ -306,8 +331,6 @@ describe("relay-v2-mailbox-1 peer-mailbox client, SSE, durable state & CLI", () 
           return {
             reply: { text: `Reply to: ${msg.decryptedBody.text}` },
             effectId: `eff_${msg.message_id}`,
-            simulateCrashBeforeReplySend: crashMode === "before_reply",
-            simulateCrashBeforeAck: crashMode === "before_ack",
           };
         },
       });
@@ -712,6 +735,7 @@ describe("relay-v2-mailbox-1 peer-mailbox client, SSE, durable state & CLI", () 
     expect(polled.messages[0].e2eeVerified).toBe(true);
     expect(polled.messages[0].decryptedBody).toEqual({ text: "Hello via CLI e2ee" });
 
+    const stateDbPath = path.join(tmpDir, "cli-state.sqlite");
     const acked = await runCli([
       "ack",
       "--relay-url",
@@ -722,11 +746,397 @@ describe("relay-v2-mailbox-1 peer-mailbox client, SSE, durable state & CLI", () 
       grantB.grantId,
       "--ed25519-key-file",
       edKeyB,
+      "--state-db",
+      stateDbPath,
       "--message-id",
       polled.messages[0].message_id,
       "--lease-id",
       polled.messages[0].lease_id,
     ]);
     expect(acked.status).toBe("acked");
+
+    // CLI enforces 0600 mode on --bearer-token-file.
+    const looseBearer = path.join(tmpDir, "loose.token");
+    fs.writeFileSync(looseBearer, "bearer-test-val\n", { mode: 0o644 });
+    fs.chmodSync(looseBearer, 0o644);
+    await expect(
+      runCli([
+        "status",
+        "--relay-url",
+        baseUrl,
+        "--principal",
+        "peer-b",
+        "--bearer-token-file",
+        looseBearer,
+      ]),
+    ).rejects.toThrow(/0600|group\/world/);
+  });
+
+  it("enforces inbound recipient binding, key-pin overwrite protection, e2ee string parity, and state-store invariants", async () => {
+    const env = await setupTwoPeers({ requireE2ee: false });
+
+    // 1) decryptInboundMessage rejects envelopes addressed to a different to_principal_id and invalid content_mode.
+    const senderEd25519PrivateKey = env.peerAEd.privateKeyObject;
+    const wrongRecipientEnv = encryptE2eeV1({
+      plaintext: Buffer.from(JSON.stringify({ text: "cross-delivered" }), "utf8"),
+      threadId: "mth_00000000000000000000000000000001",
+      messageId: "mmsg_00000000000000000000000000000001",
+      fromPrincipalId: "peer-a",
+      toPrincipalId: "peer-other",
+      senderEd25519PrivateKey,
+      recipientX25519Pubkey: env.peerBX.publicKeyB64url,
+    });
+    const crossDelivered = env.clientB.decryptInboundMessage({
+      message_id: "mmsg_00000000000000000000000000000001",
+      thread_id: "mth_00000000000000000000000000000001",
+      from_principal_id: "peer-a",
+      to_principal_id: "peer-other",
+      content_mode: "e2ee_v1",
+      body: wrongRecipientEnv,
+    });
+    expect(crossDelivered.e2eeVerified).toBe(false);
+    expect(crossDelivered.decryptError?.code).toBe("e2ee_recipient_mismatch");
+
+    const unknownMode = env.clientB.decryptInboundMessage({
+      message_id: "mmsg_00000000000000000000000000000002",
+      thread_id: "mth_00000000000000000000000000000001",
+      from_principal_id: "peer-a",
+      to_principal_id: "peer-b",
+      content_mode: "e2ee_v2",
+      body: { raw: 1 },
+    });
+    expect(unknownMode.decryptError?.code).toBe("invalid_content_mode");
+
+    // 2) pinPeerWithKeyBinding refuses to overwrite an already-pinned Ed25519 key without allowKeyRotation.
+    const attackerEd = generateEd25519Keypair();
+    const attackerX = generateX25519Keypair();
+    const edKeyObj = attackerEd.privateKeyObject;
+    const forgedBind = signX25519KeyBinding({
+      principalId: "peer-a",
+      x25519Pubkey: attackerX.publicKeyB64url,
+      ed25519PrivateKey: edKeyObj,
+    });
+    expect(() =>
+      env.clientB.pinPeerWithKeyBinding({
+        principalId: "peer-a",
+        ed25519Pubkey: forgedBind.ed25519_pubkey,
+        x25519Pubkey: forgedBind.x25519_pubkey,
+        signatureEd25519: forgedBind.signature_ed25519,
+      }),
+    ).toThrow(/Refusing to overwrite/);
+    expect(
+      env.clientB.pinPeerWithKeyBinding({
+        principalId: "peer-a",
+        ed25519Pubkey: forgedBind.ed25519_pubkey,
+        x25519Pubkey: forgedBind.x25519_pubkey,
+        signatureEd25519: forgedBind.signature_ed25519,
+        allowKeyRotation: true,
+      }),
+    ).toBe(true);
+    // Restore peer-a pin for subsequent assertions.
+    env.clientB.pinPeer("peer-a", {
+      ed25519Pubkey: env.peerAEd.publicKeyB64url,
+      x25519Pubkey: env.peerAX.publicKeyB64url,
+    });
+
+    // 3) e2ee_v1 string body round-trips plain strings & JSON-syntax strings without type confusion.
+    await env.clientA.send({
+      toPrincipalId: "peer-b",
+      contentMode: "e2ee_v1",
+      body: "hello plain string",
+    });
+    await env.clientA.send({
+      toPrincipalId: "peer-b",
+      contentMode: "e2ee_v1",
+      body: '{"injected":true}',
+    });
+    const polledStrings = await env.clientB.poll({ afterSeq: 0, limit: 10 });
+    expect(polledStrings.messages).toHaveLength(2);
+    expect(polledStrings.messages[0].e2eeVerified).toBe(true);
+    expect(polledStrings.messages[0].decryptedBody).toBe("hello plain string");
+    expect(typeof polledStrings.messages[1].decryptedBody).toBe("string");
+    expect(polledStrings.messages[1].decryptedBody).toBe('{"injected":true}');
+
+    // 4) Plaintext reply omitting toPrincipalId deduplicates cleanly on retry (no spurious 409) & markOutboundFailed preserves 'sent'.
+    const firstMsg = polledStrings.messages[0];
+    const r1 = await env.clientB.reply({
+      threadId: firstMsg.thread_id,
+      inReplyTo: firstMsg.message_id,
+      logicalKey: "plain-reply-omit-to",
+      contentMode: "plaintext",
+      body: { text: "ok" },
+    });
+    const r2 = await env.clientB.reply({
+      threadId: firstMsg.thread_id,
+      inReplyTo: firstMsg.message_id,
+      logicalKey: "plain-reply-omit-to",
+      contentMode: "plaintext",
+      body: { text: "ok" },
+    });
+    expect(r2.httpStatus).toBe(200);
+    expect(r2.deduplicated).toBe(true);
+    expect(r2.message.message_id).toBe(r1.message.message_id);
+    env.storeB.markOutboundFailed({ logicalKey: "plain-reply-omit-to", errorCode: "timeout", permanent: true });
+    expect(env.storeB.getOutboundByLogicalKey("plain-reply-omit-to").status).toBe("sent");
+
+    // 5) reserveOutbound enforces local_idempotency_conflict on conflicting payload OR duplicate explicit idempotencyKey.
+    expect(() =>
+      env.clientB.prepareOutboundEnvelope({
+        op: "reply",
+        threadId: firstMsg.thread_id,
+        inReplyTo: firstMsg.message_id,
+        logicalKey: "plain-reply-omit-to",
+        contentMode: "plaintext",
+        body: { text: "mutated" },
+      }),
+    ).toThrow(/different payload intent/);
+    expect(() =>
+      env.clientB.prepareOutboundEnvelope({
+        op: "reply",
+        threadId: firstMsg.thread_id,
+        inReplyTo: firstMsg.message_id,
+        logicalKey: "distinct-logical-key-same-idem",
+        idempotencyKey: r1.idempotencyKey,
+        contentMode: "plaintext",
+        body: { text: "other" },
+      }),
+    ).toThrow(/already reserved/);
+
+    // 6) State store invariants: latest-N getThreadHistory (>50 msgs), non-downgrading acked rows, contiguous highest_acked_seq.
+    const histStore = openPeerMailboxStateStore({ dbPath: ":memory:" });
+    openStores.push(histStore);
+    for (let i = 1; i <= 60; i += 1) {
+      histStore.recordMessageHistory({
+        messageId: `mmsg_hist_${String(i).padStart(4, "0")}`,
+        threadId: "mth_long",
+        direction: "inbound",
+        fromPrincipalId: "peer-a",
+        toPrincipalId: "peer-b",
+        seq: i,
+        contentMode: "plaintext",
+        plaintextBody: { idx: i },
+      });
+    }
+    const latest50 = histStore.getThreadHistory("mth_long", { limit: 50 });
+    expect(latest50).toHaveLength(50);
+    expect(latest50[0].body.idx).toBe(11);
+    expect(latest50[49].body.idx).toBe(60);
+
+    // Out-of-order acks keep highest_acked_seq contiguous until lower seq arrives.
+    histStore.beginInboundProcessing({
+      messageId: "mmsg_seq1",
+      seq: 1,
+      threadId: "mth_seq",
+      fromPrincipalId: "peer-a",
+      toPrincipalId: "peer-b",
+      contentMode: "plaintext",
+    });
+    histStore.beginInboundProcessing({
+      messageId: "mmsg_seq2",
+      seq: 2,
+      threadId: "mth_seq",
+      fromPrincipalId: "peer-a",
+      toPrincipalId: "peer-b",
+      contentMode: "plaintext",
+    });
+    histStore.markInboundAcked({ messageId: "mmsg_seq2", seq: 2 });
+    expect(histStore.getHighestAckedSeq()).toBe(0);
+    histStore.markInboundAcked({ messageId: "mmsg_seq1", seq: 1 });
+    expect(histStore.getHighestAckedSeq()).toBe(2);
+    // Acked rows cannot be downgraded by markInboundProcessed or markInboundRejected.
+    histStore.markInboundProcessed({ messageId: "mmsg_seq1", effectId: "late" });
+    histStore.markInboundRejected({ messageId: "mmsg_seq1", errorCode: "late_err" });
+    expect(histStore.getInbound("mmsg_seq1").state).toBe("acked");
+
+    // 7) Client rejects >kMaxBodyBytes (256 KiB) body with 413 and oversized metadata.
+    await expect(
+      env.clientA.send({
+        toPrincipalId: "peer-b",
+        body: { blob: "a".repeat(270_000) },
+      }),
+    ).rejects.toMatchObject({ code: "payload_too_large", status: 413 });
+    await expect(
+      env.clientA.send({
+        toPrincipalId: "peer-b",
+        body: { text: "ok" },
+        metadata: Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`k${i}`, "v"])),
+      }),
+    ).rejects.toThrow(/metadata/i);
+  });
+
+  it("isolates per-message errors, avoids unhandledRejections, recovers unpinned E2EE, enforces store parity, and handles SSE/HTTP boundary failures", async () => {
+    const env = await setupTwoPeers({ requireE2ee: true });
+
+    // 1) createPeerMailboxRuntime rejects mismatched client/runtime stateStore.
+    const otherStore = openPeerMailboxStateStore({ dbPath: ":memory:" });
+    openStores.push(otherStore);
+    expect(() =>
+      createPeerMailboxRuntime({
+        client: env.clientB,
+        stateStore: otherStore,
+        onMessage: async () => ({}),
+      }),
+    ).toThrow(/same stateStore/);
+
+    // 2) Per-message exception does not deadlock healthy msg #2 in the same batch, and omitted onError causes 0 unhandledRejections.
+    let unhandledCount = 0;
+    const onUnhandled = () => {
+      unhandledCount += 1;
+    };
+    process.on("unhandledRejection", onUnhandled);
+    const seen = [];
+    const rtSafe = createPeerMailboxRuntime({
+      client: env.clientB,
+      stateStore: env.storeB,
+      useSse: true,
+      safetyPollMs: 0,
+      maxMetricsRecords: 1,
+      onMessage: async (msg) => {
+        if (msg.decryptedBody.text === "boom") {
+          throw new Error("handler boom");
+        }
+        seen.push(msg.decryptedBody.text);
+        return {};
+      },
+    });
+    openRuntimes.push(rtSafe);
+    await rtSafe.start({ waitForSseOpen: true });
+    await env.clientA.send({ toPrincipalId: "peer-b", body: { text: "boom" } });
+    await env.clientA.send({ toPrincipalId: "peer-b", body: { text: "healthy-1" } });
+    await env.clientA.send({ toPrincipalId: "peer-b", body: { text: "healthy-2" } });
+    await waitUntil(() => seen.length === 2);
+    expect(seen).toEqual(["healthy-1", "healthy-2"]);
+    // Bounded metrics.records ring buffer respected (maxMetricsRecords: 1).
+    expect(rtSafe.getMetrics().records).toHaveLength(1);
+    await rtSafe.stop();
+    process.off("unhandledRejection", onUnhandled);
+    expect(unhandledCount).toBe(0);
+
+    // 3) Transient e2ee_sender_unpinned does NOT trap message in skip_rejected: pinning key lets redelivery succeed.
+    const unpinnedStore = openPeerMailboxStateStore({ dbPath: ":memory:" });
+    openStores.push(unpinnedStore);
+    const unpinnedX = { x25519PrivateKey: env.peerBX.privateKeyObject };
+    const unpinnedClientB = createPeerMailboxClient({
+      baseUrl: env.baseUrl,
+      principalId: "peer-b",
+      auth: { mode: "ed25519", grantId: env.grantB.grantId, privateKey: env.peerBEd.privateKeyObject },
+      ...unpinnedX,
+      requireE2ee: true,
+      stateStore: unpinnedStore,
+    });
+    const deliveredAfterPin = [];
+    const rtUnpinned = createPeerMailboxRuntime({
+      client: unpinnedClientB,
+      stateStore: unpinnedStore,
+      useSse: false,
+      leaseMs: 1000,
+      safetyPollMs: 0,
+      onError: () => {},
+      onMessage: async (msg) => {
+        deliveredAfterPin.push(msg.decryptedBody.text);
+        return {};
+      },
+    });
+    openRuntimes.push(rtUnpinned);
+    await env.clientA.send({ toPrincipalId: "peer-b", body: { text: "wait-for-pin" } });
+    await rtUnpinned.drainOnce();
+    expect(deliveredAfterPin).toHaveLength(0);
+    unpinnedClientB.pinPeer("peer-a", {
+      ed25519Pubkey: env.peerAEd.publicKeyB64url,
+      x25519Pubkey: env.peerAX.publicKeyB64url,
+    });
+    server.expireAllLeases();
+    await rtUnpinned.drainOnce();
+    expect(deliveredAfterPin).toContain("wait-for-pin");
+
+    // 4) Outbound reply HTTP 403 grant_revoked triggers handleRevocation immediately.
+    const revStore = openPeerMailboxStateStore({ dbPath: ":memory:" });
+    openStores.push(revStore);
+    const revX = { x25519PrivateKey: env.peerBX.privateKeyObject };
+    const revClientBase = createPeerMailboxClient({
+      baseUrl: env.baseUrl,
+      principalId: "peer-b",
+      auth: { mode: "ed25519", grantId: env.grantB.grantId, privateKey: env.peerBEd.privateKeyObject },
+      ...revX,
+      requireE2ee: true,
+      peers: {
+        "peer-a": {
+          ed25519Pubkey: env.peerAEd.publicKeyB64url,
+          x25519Pubkey: env.peerAX.publicKeyB64url,
+        },
+      },
+      stateStore: revStore,
+    });
+    const revClient = {
+      ...revClientBase,
+      reply: async () => {
+        throw new PeerMailboxError("grant_revoked", "Grant revoked", { status: 403 });
+      },
+    };
+    const rtRev = createPeerMailboxRuntime({
+      client: revClient,
+      stateStore: revStore,
+      useSse: false,
+      safetyPollMs: 0,
+      onMessage: async () => ({ reply: { text: "reply-blocked" } }),
+    });
+    openRuntimes.push(rtRev);
+    await env.clientA.send({ toPrincipalId: "peer-b", body: { text: "trigger-grant-revoke" } });
+    await rtRev.drainOnce();
+    expect(rtRev.isRevoked()).toBe(true);
+
+    // 5) Bad-proxy HTTP 200 HTML (non-JSON & non-text/event-stream) fails cleanly, pre-connect SSE abort rejects ready, and failed start() resets isRunning().
+    const badProxy = http.createServer((req, res) => {
+      if (req.url.startsWith("/slow")) {
+        // Hold open until client aborts.
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<html><body>WAF interstitial</body></html>");
+    });
+    await new Promise((resolve) => badProxy.listen(0, "127.0.0.1", resolve));
+    const badPort = badProxy.address().port;
+    const badBase = `http://127.0.0.1:${badPort}`;
+    try {
+      const proxyStore = openPeerMailboxStateStore({ dbPath: ":memory:" });
+      openStores.push(proxyStore);
+      const proxyClient = createPeerMailboxClient({
+        baseUrl: badBase,
+        principalId: "peer-a",
+        auth: { mode: "bearer", bearerToken: "test-bearer" },
+        requireE2ee: false,
+        stateStore: proxyStore,
+      });
+      // Non-JSON 200 HTML must reject with retryable invalid_response and MUST NOT mark outbound 'sent'.
+      await expect(
+        proxyClient.send({ toPrincipalId: "peer-b", logicalKey: "waf-1", body: { text: "hi" } }),
+      ).rejects.toMatchObject({ code: "invalid_response", retryable: true });
+      expect(proxyStore.getOutboundByLogicalKey("waf-1").status).toBe("pending");
+
+      // SSE 200 text/html rejects ready instead of looping onOpen; runtime.start resets isRunning().
+      const rtBad = createPeerMailboxRuntime({
+        client: proxyClient,
+        stateStore: proxyStore,
+        useSse: true,
+        safetyPollMs: 0,
+        onError: () => {},
+        onMessage: async () => ({}),
+      });
+      await expect(rtBad.start({ waitForSseOpen: true })).rejects.toMatchObject({ code: "invalid_response" });
+      expect(rtBad.isRunning()).toBe(false);
+
+      // Pre-connect SSE abort rejects stream.ready instead of hanging forever.
+      const ac = new AbortController();
+      const slowStream = openMailboxEventsStream({
+        baseUrl: badBase,
+        auth: { mode: "bearer", bearerToken: "test-bearer" },
+        signal: ac.signal,
+        connectTimeoutMs: 5_000,
+      });
+      ac.abort();
+      await expect(slowStream.ready).rejects.toMatchObject({ code: "aborted" });
+    } finally {
+      await new Promise((resolve) => badProxy.close(resolve));
+    }
   });
 });

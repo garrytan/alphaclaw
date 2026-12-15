@@ -66,19 +66,32 @@ const buildClient = (values) => {
   if (!baseUrl) usage("--relay-url is required");
   if (!principalId) usage("--principal is required");
 
+  const enforceMode = !values["allow-loose-key-mode"];
+  const edKeyFile = values["ed25519-key-file"] || process.env.RELAY_V2_ED25519_KEY_FILE;
+
   let auth;
   if (values["bearer-token-file"]) {
-    const token = fs.readFileSync(values["bearer-token-file"], "utf8").trim();
-    auth = { mode: "bearer", bearerToken: token };
+    const tokenPath = path.resolve(values["bearer-token-file"]);
+    if (enforceMode && process.platform !== "win32") {
+      const st = fs.statSync(tokenPath);
+      if ((st.mode & 0o077) !== 0) {
+        throw new Error(`Bearer token file ${tokenPath} must not be group/world readable (expected 0600)`);
+      }
+    }
+    const bearerToken = fs.readFileSync(tokenPath, "utf8").trim();
+    if (!bearerToken) {
+      usage("--bearer-token-file is empty");
+    }
+    const ed25519PrivateKey = edKeyFile
+      ? readPrivateKeyFile(edKeyFile, "ed25519", { enforceMode })
+      : null;
+    auth = { mode: "bearer", bearerToken, ...(ed25519PrivateKey ? { ed25519PrivateKey } : {}) };
   } else {
     const grantId = values["grant-id"] || process.env.RELAY_V2_GRANT_ID;
-    const keyFile = values["ed25519-key-file"] || process.env.RELAY_V2_ED25519_KEY_FILE;
-    if (!grantId || !keyFile) {
+    if (!grantId || !edKeyFile) {
       usage("--grant-id and --ed25519-key-file (or --bearer-token-file) are required");
     }
-    const privateKey = readPrivateKeyFile(keyFile, "ed25519", {
-      enforceMode: !values["allow-loose-key-mode"],
-    });
+    const privateKey = readPrivateKeyFile(edKeyFile, "ed25519", { enforceMode });
     auth = { mode: "ed25519", grantId, privateKey };
   }
 
@@ -226,13 +239,31 @@ const main = async () => {
 
     if (command === "poll") {
       const res = await client.poll({
-        afterSeq: values["after-seq"] ? Number(values["after-seq"]) : stateStore?.getHighestAckedSeq() || 0,
+        afterSeq: values["after-seq"] !== undefined ? Number(values["after-seq"]) : stateStore?.getHighestAckedSeq() || 0,
         limit: values.limit ? Number(values.limit) : undefined,
         leaseMs: values["lease-ms"] ? Number(values["lease-ms"]) : undefined,
         waitMs: values["wait-ms"] ? Number(values["wait-ms"]) : 0,
         threadId: values.thread || null,
         fromPrincipalId: values.from || null,
       });
+      if (stateStore) {
+        if (typeof res.highest_acked_seq === "number") {
+          stateStore.advanceHighestAckedSeq(res.highest_acked_seq);
+        }
+        for (const msg of res.messages || []) {
+          stateStore.beginInboundProcessing({
+            messageId: msg.message_id,
+            seq: msg.seq,
+            threadId: msg.thread_id,
+            inReplyTo: msg.in_reply_to ?? null,
+            fromPrincipalId: msg.from_principal_id,
+            toPrincipalId: msg.to_principal_id,
+            contentMode: msg.content_mode,
+            leaseId: msg.lease_id,
+            deliveryCount: msg.delivery_count || 1,
+          });
+        }
+      }
       process.stdout.write(`${JSON.stringify(res)}\n`);
       return;
     }
@@ -242,6 +273,15 @@ const main = async () => {
         messageId: values["message-id"],
         leaseId: values["lease-id"],
       });
+      if (stateStore && values["message-id"]) {
+        const existing = stateStore.getInbound(values["message-id"]);
+        stateStore.markInboundAcked({
+          messageId: values["message-id"],
+          seq: existing?.seq ?? null,
+          leaseId: values["lease-id"],
+          ackedAt: res.acked_at || new Date().toISOString(),
+        });
+      }
       process.stdout.write(`${JSON.stringify(res)}\n`);
       return;
     }
@@ -257,9 +297,14 @@ const main = async () => {
     }
 
     if (command === "watch") {
+      const explicitAfterSeq = values["after-seq"] !== undefined ? Number(values["after-seq"]) : null;
+      const explicitLastEventId = values["last-event-id"] || null;
+      const storedLastEventId = stateStore?.getLastEventId() || null;
+      const watchLastEventId = explicitLastEventId || (explicitAfterSeq !== null ? null : storedLastEventId);
+      const watchAfterSeq = watchLastEventId !== null ? null : (explicitAfterSeq ?? (stateStore?.getHighestAckedSeq() || null));
       const stream = client.openEventsStream({
-        afterSeq: values["after-seq"] ? Number(values["after-seq"]) : null,
-        lastEventId: values["last-event-id"] || stateStore?.getLastEventId() || null,
+        afterSeq: watchAfterSeq,
+        lastEventId: watchLastEventId,
         fromPrincipalId: values.from || null,
         threadId: values.thread || null,
         onHeartbeat: (hb) => {

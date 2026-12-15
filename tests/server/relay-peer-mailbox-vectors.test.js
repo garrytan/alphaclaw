@@ -1,5 +1,11 @@
 const crypto = require("crypto");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
 const {
+  generateEd25519Keypair,
+  generateX25519Keypair,
+  readPrivateKeyFile,
   ed25519PrivateKeyFromSeed,
   x25519PrivateKeyFromSeed,
   x25519PublicKeyFromB64Url,
@@ -14,6 +20,7 @@ const {
   signStandardWebhook,
   verifyStandardWebhook,
   createMailboxWebhookVerifier,
+  createSseFrameParser,
   canonicalJson,
   computeMailboxRequestHash,
 } = require("../../lib/server/relay/peer-mailbox");
@@ -337,5 +344,149 @@ describe("relay-v2-mailbox-1 deterministic node:crypto test vectors", () => {
         signatureEd25519: binding.signature_ed25519,
       }),
     ).toBe(false);
+  });
+
+  it("enforces fail-closed audience verification, toJSON canonicalization, 0600 key mode, webhook guards, and UTF-8 SSE framing", () => {
+    const privateKey = peerAEdPriv;
+    const headers = signEd25519RequestHeaders({
+      grantId: "gr_00000000000000000000000000000001",
+      audience: "https://other.example.test",
+      method: "GET",
+      pathWithQuery: "/relay/v2/mailbox/status",
+      rawBody: null,
+      privateKey,
+      timestamp: kVectorTimestamp,
+    });
+    expect(
+      verifyEd25519RequestHeaders({
+        headers,
+        method: "GET",
+        pathWithQuery: "/relay/v2/mailbox/status",
+        expectedAudience: undefined,
+        publicKeyB64url: kExpectedPeerAEdPub,
+        nowSeconds: kVectorTimestamp,
+      }),
+    ).toEqual({ ok: false, reason: "missing_expected_audience" });
+    expect(
+      verifyEd25519RequestHeaders({
+        headers,
+        method: "GET",
+        pathWithQuery: "/relay/v2/mailbox/status",
+        expectedAudience: "",
+        publicKeyB64url: kExpectedPeerAEdPub,
+        nowSeconds: kVectorTimestamp,
+      }),
+    ).toEqual({ ok: false, reason: "missing_expected_audience" });
+
+    const dt = new Date("2026-12-15T00:00:00.000Z");
+    expect(canonicalJson({ b: dt, a: 1 })).toBe('{"a":1,"b":"2026-12-15T00:00:00.000Z"}');
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "peer-mb-mode-"));
+    try {
+      const kp = generateEd25519Keypair();
+      const looseFile = path.join(tmpDir, "loose.pem");
+      fs.writeFileSync(looseFile, kp.privateKeyPem, { mode: 0o644 });
+      fs.chmodSync(looseFile, 0o644);
+      expect(() => readPrivateKeyFile(looseFile, "ed25519")).toThrow(/0600|insecure/);
+      expect(() => readPrivateKeyFile(looseFile, "ed25519", { enforceMode: false })).not.toThrow();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    const wrongRecipient = generateX25519Keypair();
+    const senderEd25519PrivateKey = peerAEdPriv;
+    const ctx = {
+      threadId: "mth_00000000000000000000000000000001",
+      messageId: "mmsg_00000000000000000000000000000009",
+      fromPrincipalId: "peer-a",
+      toPrincipalId: "peer-b",
+    };
+    const env = encryptE2eeV1({
+      plaintext: Buffer.from(JSON.stringify({ ok: true }), "utf8"),
+      ...ctx,
+      senderEd25519PrivateKey,
+      recipientX25519Pubkey: kExpectedPeerBXPub,
+    });
+    const recipientX25519PrivateKey = wrongRecipient.privateKeyObject;
+    expect(() =>
+      decryptE2eeV1({
+        envelope: env,
+        ...ctx,
+        expectedSenderEd25519Pubkey: kExpectedPeerAEdPub,
+        recipientX25519PrivateKey,
+      }),
+    ).toThrow(/recipient_x25519_pubkey/);
+    const otherEd = generateEd25519Keypair();
+    const realRecipOpts = { recipientX25519PrivateKey: peerBXPriv };
+    expect(() =>
+      decryptE2eeV1({
+        envelope: env,
+        ...ctx,
+        expectedSenderEd25519Pubkey: otherEd.publicKeyB64url,
+        ...realRecipOpts,
+      }),
+    ).toThrow(/signature|pinned/i);
+
+    const whKey = "whsec_" + Buffer.from(Array.from({ length: 32 }, (_, i) => 0x20 + i)).toString("base64");
+    const verifier = createMailboxWebhookVerifier({ secret: whKey, nowSeconds: () => kVectorTimestamp });
+    const badJsonBody = "{not-json";
+    const badJsonSig = signStandardWebhook({
+      secret: whKey,
+      webhookId: "msg_bad_json",
+      webhookTimestamp: kVectorTimestamp,
+      rawBody: badJsonBody,
+    });
+    expect(() =>
+      verifier.verify({
+        headers: {
+          "webhook-id": "msg_bad_json",
+          "webhook-timestamp": kVectorTimestampStr,
+          "webhook-signature": badJsonSig,
+        },
+        rawBody: badJsonBody,
+      }),
+    ).toThrow(/JSON/);
+    const unsupportedBody = JSON.stringify({ type: "mailbox.unknown", data: {} });
+    const unsupportedSig = signStandardWebhook({
+      secret: whKey,
+      webhookId: "msg_bad_type",
+      webhookTimestamp: kVectorTimestamp,
+      rawBody: unsupportedBody,
+    });
+    expect(() =>
+      verifier.verify({
+        headers: {
+          "webhook-id": "msg_bad_type",
+          "webhook-timestamp": kVectorTimestampStr,
+          "webhook-signature": unsupportedSig,
+        },
+        rawBody: unsupportedBody,
+      }),
+    ).toThrow(/Unsupported/);
+    expect(
+      verifyStandardWebhook({
+        secret: whKey,
+        headers: {
+          "webhook-id": "msg_expired",
+          "webhook-timestamp": String(kVectorTimestamp - 600),
+          "webhook-signature": unsupportedSig,
+        },
+        rawBody: unsupportedBody,
+        nowSeconds: kVectorTimestamp,
+      }).ok,
+    ).toBe(false);
+
+    const frames = [];
+    const parser = createSseFrameParser({ onEvent: (f) => frames.push(f), maxBufferBytes: 128 });
+    const emojiFrame = Buffer.from("event: mailbox.message\nid: 7\ndata: hi 🚀 ok\n\n", "utf8");
+    const emojiIdx = emojiFrame.indexOf(0xf0);
+    parser.feed(emojiFrame.subarray(0, emojiIdx + 2));
+    parser.feed(emojiFrame.subarray(emojiIdx + 2));
+    expect(frames).toHaveLength(1);
+    expect(frames[0].data).toBe("hi 🚀 ok");
+    parser.feed(Buffer.from("event: revoked\ndata: {\"reason\":\"partial\"", "utf8"));
+    parser.flush();
+    expect(frames).toHaveLength(1);
+    expect(() => parser.feed("data: " + "x".repeat(200))).toThrow(/exceeded/);
   });
 });
