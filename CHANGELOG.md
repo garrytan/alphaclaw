@@ -5,6 +5,15 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.414] - 2026-12-15
+
+Prepare AlphaClaw's Doctor trace tracking and OpenClaw live tests for upcoming OpenClaw 2026.12.12+ releases while keeping the pinned OpenClaw version on 2026.12.4.
+
+### Changed
+- **Raise the Doctor startup trace step limit (`lib/server/doctor-progress.js`):** Increased `kMaxTraceSteps` from 200 to 400 so late startup trace steps such as `doctor.maintenance.release` are preserved when Doctor emits more than 200 unique steps, while keeping trace storage bounded.
+- **Migrate live auth-store probe to the async runtime API (`tests/live/openclaw-live-auth-migration.e2e.test.js`):** Switched the sole repository call site of deprecated `loadAuthProfileStoreForRuntime` to `loadAuthProfileStoreForRuntimeAsync` ahead of OpenClaw's 2026-12-31 compatibility cutoff.
+- **Widen live session-lifecycle chunk discovery (`tests/live/session-wedge-sweep.e2e.test.js`):** Scan both `session-entry-patch-operation-*.mjs` and `session-run-lifecycle-projection-*.mjs` when loading `derivePersistedSessionLifecyclePatch`, failing with an explicit diagnostic listing scanned chunks if neither exports it.
+
 ## [0.10.411] - 2026-12-15
 
 Add the Agent Relay v2 peer-mailbox core client library and standalone CLI (`scripts/peer-mailbox-client.mjs`) covering request signing, E2EE envelope crypto, SSE streaming, Standard Webhooks verification, and a mode-`0600` SQLite state store.
