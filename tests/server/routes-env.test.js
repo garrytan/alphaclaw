@@ -245,7 +245,19 @@ describe("stale processes after an env save", () => {
     expect(call.envFileValues.get("OPENAI_API_KEY")).toBe("sk-new");
     expect(call.envFileValues.has("GONE")).toBe(false);
     expect(call.gatewayEnv).toMatchObject({ OPENAI_API_KEY: "sk-new" });
+    expect(typeof call.resolveEnvKeyReach).toBe("function");
+    expect(typeof call.stateDirEnvLinked).toBe("boolean");
     expect(res.body.staleProcesses.stale.map((row) => row.key)).toEqual(["GONE", "NEW", "OPENAI_API_KEY"]);
+  });
+
+  it("forwards resolveEnvKeyReach to scanStaleEnvProcesses on PATCH save", async () => {
+    const deps = createDeps([{ key: "CUSTOM_TOKEN", value: "old" }]);
+    const customReach = vi.fn(() => "next_gateway_start");
+    deps.resolveEnvKeyReach = customReach;
+    const res = await request(createApp(deps)).patch("/api/env").send({ key: "CUSTOM_TOKEN", value: "new" });
+
+    expect(res.status).toBe(200);
+    expect(deps.scanStaleEnvProcesses.mock.calls[0][0].resolveEnvKeyReach).toBe(customReach);
   });
 
   it("does not scan when nothing changed", async () => {
@@ -280,7 +292,19 @@ describe("GET /api/env/stale-processes", () => {
     expect(res.status).toBe(200);
     expect(res.body.ok).toBe(true);
     expect(deps.scanStaleEnvProcesses.mock.calls[0][0].keys).toEqual(["A", "B"]);
+    expect(typeof deps.scanStaleEnvProcesses.mock.calls[0][0].resolveEnvKeyReach).toBe("function");
+    expect(typeof deps.scanStaleEnvProcesses.mock.calls[0][0].stateDirEnvLinked).toBe("boolean");
     expect(JSON.stringify(res.body)).not.toContain('"1"');
+  });
+
+  it("forwards an injected resolveEnvKeyReach to scanStaleEnvProcesses", async () => {
+    const deps = createDeps([{ key: "CUSTOM_TOKEN", value: "1" }]);
+    const customReach = vi.fn(() => "next_gateway_start");
+    deps.resolveEnvKeyReach = customReach;
+    const res = await request(createApp(deps)).get("/api/env/stale-processes");
+
+    expect(res.status).toBe(200);
+    expect(deps.scanStaleEnvProcesses.mock.calls[0][0].resolveEnvKeyReach).toBe(customReach);
   });
 
   it("checks the requested keys and refuses a malformed one", async () => {
