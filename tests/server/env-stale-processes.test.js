@@ -174,10 +174,7 @@ describe.runIf(kLinux)("findStaleEnvProcesses (real /proc)", () => {
     });
 
     expect(result.stale).toEqual([
-      {
-        key: kNextStart,
-        processes: [{ pid: staleWorkerPid, command: "sleep", gateway: true, state: "differs" }],
-      },
+      { key: kNextStart, processes: [{ pid: staleWorkerPid, command: "sleep", gateway: true, state: "differs" }] },
     ]);
     const reportedPids = result.stale[0].processes.map((row) => row.pid);
     expect(reportedPids).not.toContain(rootPid);
