@@ -1299,6 +1299,10 @@ describe("relay-v2-mailbox-1 peer-mailbox client, SSE, durable state & CLI", () 
       "--signature", parsedBind.binding.signature_ed25519,
     ]);
     expect(JSON.parse(verifyOut).valid).toBe(true);
+    await expect(
+      execFileAsync(process.execPath, [cliPath, "keygen-ed25519", "--out-key-file", "--"], { cwd: tmpDir }),
+    ).rejects.toThrow(/ERR_PARSE_ARGS_INVALID_OPTION_VALUE/);
+    expect(fs.existsSync(path.join(tmpDir, "--"))).toBe(false);
 
     const seenPayloads = [];
     let failOnce = true;

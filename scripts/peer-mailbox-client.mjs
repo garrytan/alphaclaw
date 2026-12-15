@@ -169,11 +169,12 @@ const main = async () => {
     }
     if (arg.startsWith("--") && !arg.includes("=")) {
       const optName = arg.slice(2);
-      if (kCliOptions[optName]?.type === "string" && i + 1 < rest.length) {
+      if (Object.hasOwn(kCliOptions, optName) && kCliOptions[optName]?.type === "string" && i + 1 < rest.length) {
         const nextArg = rest[i + 1];
-        const nextIsKnownFlag =
-          nextArg.startsWith("--") && Boolean(kCliOptions[nextArg.slice(2).split("=")[0]]);
-        if (nextArg.startsWith("-") && !nextIsKnownFlag) {
+        const nextIsFlagOrTerminator =
+          nextArg === "--" ||
+          (nextArg.startsWith("--") && Object.hasOwn(kCliOptions, nextArg.slice(2).split("=")[0]));
+        if (nextArg.startsWith("-") && !nextIsFlagOrTerminator) {
           normalizedArgs.push(`${arg}=${nextArg}`);
           i += 1;
           continue;
