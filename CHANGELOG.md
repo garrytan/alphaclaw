@@ -7,10 +7,10 @@ Versions follow this repository's `package.json` release counter.
 
 ## [0.10.411] - 2026-12-15
 
-Add the Agent Relay v2 peer-mailbox client module, CLI, SSE listener, E2EE envelope crypto, Standard Webhooks verifier, and durable SQLite crash-recovery runtime.
+Add the Agent Relay v2 peer-mailbox core client library and standalone CLI (`scripts/peer-mailbox-client.mjs`) covering request signing, E2EE envelope crypto, SSE streaming, Standard Webhooks verification, and a mode-`0600` SQLite state store.
 
 ### Added
-- **Agent Relay v2 peer-mailbox client (`lib/server/relay/peer-mailbox/`, `scripts/peer-mailbox-client.mjs`):** Implements the `relay-v2-mailbox-1` protocol over `/relay/v2/mailbox/{send,reply,poll,ack,status,events}` with `gbrain-relay-ed25519-v1` request signing and bearer auth, optional fail-closed `e2ee_v1` (`x25519-hkdf-sha256-aes256gcm` with Ed25519 ephemeral-key binding), Standard Webhooks v1.0.0 verification, mode-`0600` SQLite crash-recovery state store, adaptive poll sizing, bounded poison/drain recovery, and sub-second SSE revocation handling, backed by contract-vector and end-to-end client test suites.
+- **Agent Relay v2 peer-mailbox core client and CLI (`lib/server/relay/peer-mailbox/`, `scripts/peer-mailbox-client.mjs`):** Implements the `relay-v2-mailbox-1` protocol across `/relay/v2/mailbox/{send,reply,poll,ack,status,events}` with `gbrain-relay-ed25519-v1` Ed25519 signing and bearer auth, fail-closed `e2ee_v1` (`x25519-hkdf-sha256-aes256gcm` with Ed25519 key-binding verification), Standard Webhooks v1.0.0 verification, mode-`0600` SQLite idempotency/cursor/history storage, scaled poll response limits, and validated SSE streaming with sub-second revocation handling, backed by contract-vector and end-to-end client/CLI test suites.
 
 ## [0.10.410] - 2026-12-13
 
