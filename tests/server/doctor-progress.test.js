@@ -7,6 +7,7 @@ const {
   createDoctorProgressReader,
   describeDoctorProgress,
 } = require("../../lib/server/doctor-progress");
+const { buildDoctorReport } = require("../../lib/server/doctor-report");
 
 // Lines and order from a real OpenClaw 2026.10.6 doctor --fix on 16 GB of
 // 2026.10.4 state (ALPH-23, Ubicloud standard-8): silent for 411 s, then
@@ -58,6 +59,37 @@ describe("doctor phase tracker (ALPH-23)", () => {
     const tracker = createDoctorPhaseTracker();
     tracker.onOutput("Original state capture was unavailable: not enough free space\n");
     expect(tracker.snapshot().phase).toBe("backup");
+  });
+
+  it("retains startup trace steps past 200 including doctor.maintenance.release", () => {
+    const tracker = createDoctorPhaseTracker();
+    for (let i = 1; i <= 249; i += 1) {
+      tracker.onOutput(`[gateway] startup trace: doctor.contribution.doctor:check-${i} ${i}.0ms\n`, "stderr");
+    }
+    tracker.onOutput("[gateway] startup trace: doctor.maintenance.release 1.5ms\n", "stderr");
+    tracker.drain();
+
+    const traced = tracker.report();
+    expect(traced.steps.size).toBe(250);
+    expect(traced.steps.get("doctor.maintenance.release")).toBe(1.5);
+    const report = buildDoctorReport({ traced, totalMs: 5_000 });
+    expect(report.steps).toContainEqual({ step: "maintenance.release", ms: 2, nested: [] });
+  });
+
+  it("caps unique startup trace steps at 400 while still updating already-recorded steps", () => {
+    const tracker = createDoctorPhaseTracker();
+    for (let i = 1; i <= 450; i += 1) {
+      tracker.onOutput(`[gateway] startup trace: doctor.step-${i} ${i}.0ms\n`, "stderr");
+    }
+    tracker.onOutput("[gateway] startup trace: doctor.step-1 99.5ms\n", "stderr");
+    tracker.drain();
+
+    const { steps } = tracker.report();
+    expect(steps.size).toBe(400);
+    expect(steps.get("doctor.step-400")).toBe(400);
+    expect(steps.has("doctor.step-401")).toBe(false);
+    expect(steps.has("doctor.step-450")).toBe(false);
+    expect(steps.get("doctor.step-1")).toBe(99.5);
   });
 });
 

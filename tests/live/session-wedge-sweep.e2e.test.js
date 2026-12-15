@@ -13,6 +13,7 @@
 const fs = require("fs");
 const http = require("http");
 const path = require("path");
+const { pathToFileURL } = require("url");
 
 const liveHelpers = require("./live-helpers");
 const kRootDir = liveHelpers.mkTemp("alphaclaw-live-sweep-root-");
@@ -193,14 +194,31 @@ describeLive(`LIVE wedge sweep against the ${kCandidateBinDir ? "candidate" : re
 
   it("the pin's own restart-end patch for a run nothing resumed (status killed, ended after the launch) counts as lost; one ended before the launch does not", async () => {
     const distDir = path.dirname(require.resolve("openclaw", kCandidateBinDir ? { paths: [path.dirname(kCandidateBinDir)] } : undefined));
-    const candidates = fs.readdirSync(distDir).filter((name) => /^session-entry-patch-operation-.*\.mjs$/.test(name));
+    const kLifecyclePatchChunkPattern = /^(?:session-entry-patch-operation|session-run-lifecycle-projection)-.*\.mjs$/;
+    const candidates = fs.readdirSync(distDir)
+      .filter((name) => kLifecyclePatchChunkPattern.test(name))
+      .sort();
     let derive = null;
     for (const name of candidates) {
-      const text = fs.readFileSync(path.join(distDir, name), "utf8");
-      const alias = /derivePersistedSessionLifecyclePatch as ([\w$]+)/.exec(text)?.[1];
-      if (alias) derive = (await import(path.join(distDir, name)))[alias];
+      const filePath = path.join(distDir, name);
+      const text = fs.readFileSync(filePath, "utf8");
+      if (!text.includes("derivePersistedSessionLifecyclePatch")) continue;
+      const exportMatch = /export\s*\{[^}]*\bderivePersistedSessionLifecyclePatch(?:\s+as\s+([\w$]+))?\b/.exec(text);
+      const exportedName = exportMatch ? (exportMatch[1] || "derivePersistedSessionLifecyclePatch") : null;
+      const mod = await import(pathToFileURL(filePath).href);
+      const candidate = (exportedName && typeof mod[exportedName] === "function" ? mod[exportedName] : null)
+        || (typeof mod.derivePersistedSessionLifecyclePatch === "function" ? mod.derivePersistedSessionLifecyclePatch : null)
+        || Object.values(mod).find((value) => typeof value === "function" && value.name === "derivePersistedSessionLifecyclePatch")
+        || null;
+      if (candidate) {
+        derive = candidate;
+        break;
+      }
     }
-    expect(typeof derive, "the pin's derivePersistedSessionLifecyclePatch").toBe("function");
+    expect(
+      typeof derive,
+      `derivePersistedSessionLifecyclePatch not exported in ${distDir} across session-entry-patch-operation-*.mjs or session-run-lifecycle-projection-*.mjs (scanned: ${candidates.length ? candidates.join(", ") : "none"})`,
+    ).toBe("function");
     const launchAt = Date.now();
     const { classifySessions } = require("../../lib/server/session-wedge-sweep");
     // What 2026.11.10's session-restart-resume writes at start for a run the
