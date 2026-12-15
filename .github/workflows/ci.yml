@@ -79,9 +79,25 @@ jobs:
 
       # tests/server/relay-guard-inert-notes.test.js runs the relay guard's
       # allowed shell shapes in real bash, zsh and dash; the runner image
-      # may have no zsh.
+      # may have no zsh. Scope apt-get strictly to official Ubuntu sources so
+      # broken third-party runner repositories (such as packages.microsoft.com
+      # returning 403 on ubuntu-latest) never break CI.
       - name: Install zsh
-        run: command -v zsh || (sudo apt-get update -qq && sudo apt-get install -y -qq zsh)
+        run: |
+          set -euo pipefail
+          if command -v zsh >/dev/null 2>&1; then
+            zsh --version
+            exit 0
+          fi
+          apt_opts=()
+          if [ -s /etc/apt/sources.list.d/ubuntu.sources ]; then
+            apt_opts=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          elif [ -s /etc/apt/sources.list ] && grep -qE '^[[:space:]]*deb[[:space:]]' /etc/apt/sources.list; then
+            apt_opts=(-o Dir::Etc::sourcelist=/etc/apt/sources.list -o Dir::Etc::sourceparts=-)
+          fi
+          sudo apt-get update -qq -o APT::Get::List-Cleanup=0 ${apt_opts[@]+"${apt_opts[@]}"}
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ${apt_opts[@]+"${apt_opts[@]}"} zsh
+          zsh --version
 
       # The JSON report is this run's test inventory (tests/setup-inventory.js
       # adds assertion and retry counts). On pushes to main, collect v8

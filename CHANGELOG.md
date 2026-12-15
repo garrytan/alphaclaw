@@ -5,6 +5,11 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.415] - 2026-12-15
+
+### Fixed
+- **Scope CI `zsh` installation to official Ubuntu apt sources (`.github/workflows/ci.yml`):** Restrict `apt-get update` and `apt-get install --no-install-recommends zsh` to official Ubuntu sources (`/etc/apt/sources.list.d/ubuntu.sources` or `/etc/apt/sources.list` with `-o Dir::Etc::sourceparts=-`) so failing third-party runner repositories do not break CI.
+
 ## [0.10.414] - 2026-12-15
 
 Prepare AlphaClaw's Doctor trace tracking and OpenClaw live tests for upcoming OpenClaw 2026.12.12+ releases while keeping the pinned OpenClaw version on 2026.12.4.

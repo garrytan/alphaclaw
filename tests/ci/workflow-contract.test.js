@@ -35,6 +35,19 @@ describe("ci/merge-gate workflow contract", () => {
     expect(ci).toMatch(/if:\s*github\.event_name == 'pull_request' && matrix\.node-version == 24/);
   });
 
+  it("ci.yml scopes the Install zsh apt-get step to official Ubuntu sources and no sibling workflow runs unscoped apt-get update", () => {
+    const ci = wf("ci.yml");
+    const step = ci.split("name: Install zsh")[1].split(/\n\s{6}- /)[0];
+    expect(step).toContain("/etc/apt/sources.list.d/ubuntu.sources");
+    expect(step).toContain("Dir::Etc::sourcelist=");
+    expect(step).toContain("-o Dir::Etc::sourceparts=-");
+    expect(step).toContain("--no-install-recommends");
+    expect(step).toContain("APT::Get::List-Cleanup=0");
+    for (const name of ["container-e2e.yml", "live-e2e.yml", "tag-release.yml"]) {
+      expect(wf(name), name).not.toMatch(/\bapt-get\s+update\b/);
+    }
+  });
+
   it("every live/container workflow runs the Node the pinned OpenClaw requires (>=24.22.1)", () => {
     // OpenClaw 2026.10.6 declares `>=24.22.1 <25 || >=26.12.1`; a lane below
     // it spawns a CLI whose `gateway run` exits 1 and fails every real install.
