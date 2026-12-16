@@ -1328,4 +1328,102 @@ describe("server/routes/proxy gateway passthrough body handling", () => {
       }
     });
   });
+
+  describe("gateway OAuth callback forwarding", () => {
+    let upstream;
+    let proxy;
+
+    afterEach(async () => {
+      if (proxy) {
+        proxy.close();
+        proxy = null;
+      }
+      if (upstream) {
+        await close(upstream);
+        upstream = null;
+      }
+    });
+
+    it("createIsProxiedPath matches exact gateway OAuth callback routes only", () => {
+      const isProxied = createIsProxiedPath([]);
+      expect(isProxied({ path: "/oauth/provider/callback" })).toBe(true);
+      expect(isProxied({ path: "/oauth/mcp/callback" })).toBe(true);
+      expect(isProxied({ path: "/oauth/provider/callback/extra" })).toBe(false);
+      expect(isProxied({ path: "/oauth/mcp/callback/extra" })).toBe(false);
+      expect(isProxied({ path: "/oauth/other/callback" })).toBe(false);
+      expect(isProxied({ path: "/oauth/google/callback" })).toBe(false);
+      expect(isProxied({ path: "/oauth/provider/callback/.." })).toBe(false);
+    });
+
+    it("proxies GET /oauth/provider/callback and /oauth/mcp/callback verbatim to gateway with client IP, without setup auth, and rejects POST/non-exact paths", async () => {
+      const seen = [];
+      upstream = http.createServer((req, res) => {
+        seen.push({
+          method: req.method,
+          url: req.url,
+          xff: req.headers["x-forwarded-for"] || null,
+          reqCookie: req.headers.cookie || null,
+        });
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end("ok:" + req.url);
+      });
+      const upstreamPort = await listen(upstream);
+      proxy = httpProxy.createProxyServer({ changeOrigin: true, ws: true });
+      const app = express();
+      app.set("trust proxy", 1);
+      registerProxyRoutes({
+        app,
+        proxy,
+        getGatewayUrl: () => "http://127.0.0.1:" + upstreamPort,
+        getGatewayToken: () => "gateway-token",
+        isOpenAiCompatApiEnabled: () => false,
+        SETUP_API_PREFIXES: [],
+        requireAuth: (_req, res) => res.status(401).json({ error: "Unauthorized" }),
+        isAuthorizedRequest: () => false,
+        oauthCallbackMiddleware: (_req, res) => res.status(204).end(),
+        webhookMiddleware: (_req, res) => res.status(204).end(),
+      });
+
+      const providerRes = await request(app)
+        .get("/oauth/provider/callback?code=synthetic-1&state=state-1")
+        .set("X-Forwarded-For", "203.0.113.10");
+      expect(providerRes.status).toBe(200);
+      expect(providerRes.text).toBe("ok:/oauth/provider/callback?code=synthetic-1&state=state-1");
+
+      const mcpRes = await request(app)
+        .get("/oauth/mcp/callback?code=synthetic-2&state=state-2")
+        .set("X-Forwarded-For", "203.0.113.11");
+      expect(mcpRes.status).toBe(200);
+      expect(mcpRes.text).toBe("ok:/oauth/mcp/callback?code=synthetic-2&state=state-2");
+
+      expect(seen).toEqual([
+        {
+          method: "GET",
+          url: "/oauth/provider/callback?code=synthetic-1&state=state-1",
+          xff: "203.0.113.10",
+          reqCookie: null,
+        },
+        {
+          method: "GET",
+          url: "/oauth/mcp/callback?code=synthetic-2&state=state-2",
+          xff: "203.0.113.11",
+          reqCookie: null,
+        },
+      ]);
+
+      const postProvider = await request(app).post("/oauth/provider/callback").send({ code: "x" });
+      expect(postProvider.status).toBe(404);
+      const postMcp = await request(app).post("/oauth/mcp/callback").send({ code: "x" });
+      expect(postMcp.status).toBe(404);
+      const extraPath = await request(app).get("/oauth/provider/callback/extra");
+      expect(extraPath.status).toBe(404);
+      const otherOauth = await request(app).get("/oauth/other/callback");
+      expect(otherOauth.status).toBe(404);
+      const traversal = await request(app).get("/oauth/provider/callback%2f..%2fsecret");
+      expect([400, 404]).toContain(traversal.status);
+      const unauthControlUi = await request(app).get("/openclaw");
+      expect(unauthControlUi.status).toBe(401);
+      expect(seen).toHaveLength(2);
+    });
+  });
 });

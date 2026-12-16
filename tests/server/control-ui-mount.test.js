@@ -489,4 +489,69 @@ describe("control-ui-mount: resolveGatewayBrowserOrigin (same-origin Control UI 
       resolve({ origin: "https://claw.example.com", host: "claw.example.com", "x-forwarded-proto": "http" }),
     ).toBe(trustedOrigin);
   });
+
+  it("rejects plain HTTP downgrade of the canonical HTTPS origin even without X-Forwarded-Proto", () => {
+    expect(resolve({ origin: "http://myclaw.up.railway.app", host: "myclaw.up.railway.app" })).toBeNull();
+    expect(
+      resolve({
+        origin: "http://myclaw.up.railway.app",
+        host: "myclaw.up.railway.app",
+        "x-forwarded-proto": "http",
+      }),
+    ).toBeNull();
+    expect(
+      resolve({
+        origin: "http://MYCLAW.UP.RAILWAY.APP",
+        host: "myclaw.up.railway.app",
+      }),
+    ).toBeNull();
+    expect(
+      mount.classifyBrowserOrigin({
+        headers: { origin: "http://myclaw.up.railway.app", host: "myclaw.up.railway.app" },
+        trustedOrigin,
+      }),
+    ).toBe("cross");
+  });
+
+  it("ignores untrusted X-Forwarded-Host and conflicting X-Forwarded-Host when Host matches canonical", () => {
+    expect(
+      resolveGatewayBrowserOrigin({
+        headers: {
+          origin: "https://evil.example",
+          host: "internal-svc:8080",
+          "x-forwarded-host": "evil.example",
+        },
+        trustedOrigin,
+        trustForwardedHost: false,
+      }),
+    ).toBeNull();
+    expect(
+      resolve({
+        origin: "https://evil.example",
+        host: "myclaw.up.railway.app",
+        "x-forwarded-host": "evil.example",
+      }),
+    ).toBeNull();
+    expect(
+      resolveGatewayBrowserOrigin({
+        headers: {
+          origin: trustedOrigin,
+          host: "internal-svc:8080",
+        },
+        trustedOrigin,
+        trustForwardedHost: false,
+      }),
+    ).toBe(trustedOrigin);
+    expect(
+      mount.classifyBrowserOrigin({
+        headers: {
+          origin: "https://evil.example",
+          host: "internal-svc:8080",
+          "x-forwarded-host": "evil.example",
+        },
+        trustedOrigin,
+        trustForwardedHost: false,
+      }),
+    ).toBe("cross");
+  });
 });

@@ -1607,3 +1607,191 @@ describe("logout closes open sockets (real process)", () => {
     expect(gatewayState.wsMessages).toEqual(["before-logout"]);
   }, 30000);
 });
+
+describe("e2e: HTTPS canonical origin WS host/origin forwarding and gateway OAuth callbacks", () => {
+  const kCanonicalOrigin = "https://app.example.test";
+  const kCanonicalHost = "app.example.test";
+  let serverPort = 0;
+  let server = null;
+  let tmpDir = null;
+  let cookie = "";
+
+  beforeAll(async () => {
+    const root = createServerRoot("ac-https-oauth-e2e-");
+    tmpDir = root.tmpDir;
+    serverPort = await acquirePort();
+    server = spawnServerChild({
+      rootDir: root.rootDir,
+      port: serverPort,
+      env: {
+        ALPHACLAW_SETUP_URL: kCanonicalOrigin,
+      },
+    });
+    await waitForHealthy(serverPort, server);
+    cookie = await loginForCookie(serverPort);
+  }, 25000);
+
+  afterAll(async () => {
+    const exitResult = await stopServerChild(server);
+    await removeTmpDir(tmpDir);
+    if (exitResult && exitResult !== "timeout") {
+      expect(exitResult.code).toBe(0);
+    }
+  }, 20000);
+
+  const openWsWithHeaders = (pathname, headers) =>
+    new Promise((resolve, reject) => {
+      const ws = new WebSocket("ws://127.0.0.1:" + serverPort + pathname, { headers });
+      ws.once("open", () => {
+        ws.close();
+        resolve({ status: 101 });
+      });
+      ws.once("unexpected-response", (_req, res) => {
+        res.resume();
+        resolve({ status: res.statusCode });
+      });
+      ws.once("error", (err) => reject(err));
+    });
+
+  it("preserves canonical HTTPS Origin and matching Host on authenticated /openclaw WS upgrades", async () => {
+    resetGatewayState();
+    const res = await openWsWithHeaders("/openclaw", {
+      cookie,
+      host: kCanonicalHost,
+      origin: kCanonicalOrigin,
+      "x-forwarded-proto": "https",
+    });
+    expect(res.status).toBe(101);
+    expect(gatewayState.wsUpgradeHeaders).toHaveLength(1);
+    expect(gatewayState.wsUpgradeHeaders[0].origin).toBe(kCanonicalOrigin);
+    expect(gatewayState.wsUpgradeHeaders[0].host).toBe(kCanonicalHost);
+  });
+
+  it("does not vouch or forward matching Host for cross-origin, HTTP downgrade, or spoofed X-Forwarded-Host", async () => {
+    resetGatewayState();
+    const evilOrigin = await openWsWithHeaders("/openclaw", {
+      cookie,
+      host: kCanonicalHost,
+      origin: "https://evil.example",
+      "x-forwarded-proto": "https",
+    });
+    expect(evilOrigin.status).toBe(101);
+
+    const httpDowngrade = await openWsWithHeaders("/openclaw", {
+      cookie,
+      host: kCanonicalHost,
+      origin: "http://" + kCanonicalHost,
+    });
+    expect(httpDowngrade.status).toBe(101);
+
+    const spoofedForwardedHost = await openWsWithHeaders("/openclaw", {
+      cookie,
+      host: kCanonicalHost,
+      "x-forwarded-host": "evil.example",
+      origin: "https://evil.example",
+      "x-forwarded-proto": "https",
+    });
+    expect(spoofedForwardedHost.status).toBe(101);
+
+    expect(gatewayState.wsUpgradeHeaders).toHaveLength(3);
+    expect(gatewayState.wsUpgradeHeaders[0].origin).toBe("https://evil.example");
+    expect(gatewayState.wsUpgradeHeaders[0].host).toBe("127.0.0.1:" + gatewayPort);
+    expect(gatewayState.wsUpgradeHeaders[1].origin).toBe("http://" + kCanonicalHost);
+    expect(gatewayState.wsUpgradeHeaders[1].host).toBe("127.0.0.1:" + gatewayPort);
+    expect(gatewayState.wsUpgradeHeaders[2].origin).toBe("https://evil.example");
+    expect(gatewayState.wsUpgradeHeaders[2].host).toBe("127.0.0.1:" + gatewayPort);
+  });
+
+  it("keeps unauthenticated /openclaw document, asset/subresource, and WS upgrades closed without reaching gateway", async () => {
+    resetGatewayState();
+    const docRes = await httpRequest(serverPort, {
+      path: "/openclaw",
+      method: "GET",
+      headers: { host: kCanonicalHost, "x-forwarded-proto": "https" },
+    });
+    expect(docRes.status).toBe(302);
+    expect(docRes.headers.location).toContain("/login");
+
+    const assetRes = await httpRequest(serverPort, {
+      path: "/openclaw/assets/index-abc.css",
+      method: "GET",
+      headers: { host: kCanonicalHost, "x-forwarded-proto": "https" },
+    });
+    expect(assetRes.status).toBe(401);
+
+    const subresourceRes = await httpRequest(serverPort, {
+      path: "/openclaw",
+      method: "GET",
+      headers: {
+        host: kCanonicalHost,
+        "x-forwarded-proto": "https",
+        "sec-fetch-dest": "empty",
+      },
+    });
+    expect(subresourceRes.status).toBe(401);
+
+    const wsRes = await openWsWithHeaders("/openclaw", {
+      host: kCanonicalHost,
+      origin: kCanonicalOrigin,
+      "x-forwarded-proto": "https",
+    });
+    expect(wsRes.status).toBe(401);
+    expect(gatewayState.requests).toHaveLength(0);
+    expect(gatewayState.wsUpgradeHeaders).toHaveLength(0);
+  });
+
+  it("forwards GET /oauth/provider/callback and /oauth/mcp/callback to gateway without setup auth, and blocks POST/other /oauth paths", async () => {
+    resetGatewayState();
+    const providerRes = await httpRequest(serverPort, {
+      path: "/oauth/provider/callback?code=c1&state=s1",
+      method: "GET",
+      headers: {
+        host: kCanonicalHost,
+        "x-forwarded-proto": "https",
+        "x-forwarded-for": "203.0.113.42",
+      },
+    });
+    expect(providerRes.status).toBe(200);
+
+    const mcpRes = await httpRequest(serverPort, {
+      path: "/oauth/mcp/callback?code=c2&state=s2",
+      method: "GET",
+      headers: {
+        host: kCanonicalHost,
+        "x-forwarded-proto": "https",
+        "x-forwarded-for": "203.0.113.43",
+      },
+    });
+    expect(mcpRes.status).toBe(200);
+
+    const postProvider = await httpRequest(
+      serverPort,
+      {
+        path: "/oauth/provider/callback",
+        method: "POST",
+        headers: {
+          host: kCanonicalHost,
+          "content-type": "application/json",
+          "x-forwarded-for": "203.0.113.44",
+        },
+      },
+      "{}",
+    );
+    expect(postProvider.status).toBe(404);
+
+    const otherOauth = await httpRequest(serverPort, {
+      path: "/oauth/other/callback?code=c3&state=s3",
+      method: "GET",
+      headers: {
+        host: kCanonicalHost,
+        "x-forwarded-for": "203.0.113.45",
+      },
+    });
+    expect(otherOauth.status).toBe(404);
+
+    expect(gatewayState.requests.map((r) => ({ method: r.method, url: r.url, xff: r.headers["x-forwarded-for"] }))).toEqual([
+      { method: "GET", url: "/oauth/provider/callback?code=c1&state=s1", xff: "203.0.113.42" },
+      { method: "GET", url: "/oauth/mcp/callback?code=c2&state=s2", xff: "203.0.113.43" },
+    ]);
+  });
+});

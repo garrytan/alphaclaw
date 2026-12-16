@@ -75,7 +75,13 @@ const startMockModel = async () => {
   return { server, port };
 };
 
-const startControlUiInstall = async ({ label, setupPassword, gatewayToken, extraEnv = {} }) => {
+const startControlUiInstall = async ({
+  label,
+  setupPassword,
+  gatewayToken,
+  extraEnv = {},
+  mutateConfig = null,
+}) => {
   const rootDir = mkTemp(`alphaclaw-live-${label}-`);
   const openclawDir = path.join(rootDir, ".openclaw");
   const workspaceDir = path.join(rootDir, "workspace");
@@ -157,6 +163,7 @@ const startControlUiInstall = async ({ label, setupPassword, gatewayToken, extra
   };
   cfg.agents = cfg.agents || {};
   cfg.agents.defaults = { ...(cfg.agents.defaults || {}), model: { primary: "mock/echo" } };
+  if (typeof mutateConfig === "function") mutateConfig(cfg);
   fs.writeFileSync(openclawConfigPath, JSON.stringify(cfg, null, 2));
   fs.writeFileSync(
     path.join(rootDir, "onboarded.json"),
