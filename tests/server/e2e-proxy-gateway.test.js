@@ -1684,22 +1684,38 @@ describe("e2e: HTTPS canonical origin WS host/origin forwarding and gateway OAut
     });
     expect(httpDowngrade.status).toBe(101);
 
-    const spoofedForwardedHost = await openWsWithHeaders("/openclaw", {
+    const spoofedForwardedHeaders = await openWsWithHeaders("/openclaw", {
       cookie,
       host: kCanonicalHost,
       "x-forwarded-host": "evil.example",
-      origin: "https://evil.example",
-      "x-forwarded-proto": "https",
+      "x-forwarded-proto": "http",
+      origin: kCanonicalOrigin,
     });
-    expect(spoofedForwardedHost.status).toBe(101);
+    expect(spoofedForwardedHeaders.status).toBe(101);
 
-    expect(gatewayState.wsUpgradeHeaders).toHaveLength(3);
+    const cdnCustomDomain = await openWsWithHeaders("/openclaw", {
+      cookie,
+      host: kCanonicalHost,
+      "x-forwarded-host": "custom.example.test",
+      "x-forwarded-proto": "https",
+      origin: "https://custom.example.test",
+    });
+    expect(cdnCustomDomain.status).toBe(101);
+
+    expect(gatewayState.wsUpgradeHeaders).toHaveLength(4);
     expect(gatewayState.wsUpgradeHeaders[0].origin).toBe("https://evil.example");
     expect(gatewayState.wsUpgradeHeaders[0].host).toBe("127.0.0.1:" + gatewayPort);
     expect(gatewayState.wsUpgradeHeaders[1].origin).toBe("http://" + kCanonicalHost);
     expect(gatewayState.wsUpgradeHeaders[1].host).toBe("127.0.0.1:" + gatewayPort);
-    expect(gatewayState.wsUpgradeHeaders[2].origin).toBe("https://evil.example");
-    expect(gatewayState.wsUpgradeHeaders[2].host).toBe("127.0.0.1:" + gatewayPort);
+    // Forwarded headers on a canonical session are stripped and never override canonical origin/host.
+    expect(gatewayState.wsUpgradeHeaders[2].origin).toBe(kCanonicalOrigin);
+    expect(gatewayState.wsUpgradeHeaders[2].host).toBe(kCanonicalHost);
+    expect(gatewayState.wsUpgradeHeaders[2]["x-forwarded-host"]).toBeUndefined();
+    expect(gatewayState.wsUpgradeHeaders[2]["x-forwarded-proto"]).toBeUndefined();
+    // Trusted proxy CDN custom domain vouches to the canonical HTTPS origin and host.
+    expect(gatewayState.wsUpgradeHeaders[3].origin).toBe(kCanonicalOrigin);
+    expect(gatewayState.wsUpgradeHeaders[3].host).toBe(kCanonicalHost);
+    expect(gatewayState.wsUpgradeHeaders[3]["x-forwarded-host"]).toBeUndefined();
   });
 
   it("keeps unauthenticated /openclaw document, asset/subresource, and WS upgrades closed without reaching gateway", async () => {

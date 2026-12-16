@@ -513,7 +513,7 @@ describe("control-ui-mount: resolveGatewayBrowserOrigin (same-origin Control UI 
     ).toBe("cross");
   });
 
-  it("ignores untrusted X-Forwarded-Host and conflicting X-Forwarded-Host when Host matches canonical", () => {
+  it("ignores untrusted X-Forwarded-Host while honoring trusted proxy rewrites on loopback and CDN-fronted PaaS hosts", () => {
     expect(
       resolveGatewayBrowserOrigin({
         headers: {
@@ -526,10 +526,14 @@ describe("control-ui-mount: resolveGatewayBrowserOrigin (same-origin Control UI 
       }),
     ).toBeNull();
     expect(
-      resolve({
-        origin: "https://evil.example",
-        host: "myclaw.up.railway.app",
-        "x-forwarded-host": "evil.example",
+      resolveGatewayBrowserOrigin({
+        headers: {
+          origin: "https://evil.example",
+          host: "myclaw.up.railway.app",
+          "x-forwarded-host": "evil.example",
+        },
+        trustedOrigin,
+        trustForwardedHost: false,
       }),
     ).toBeNull();
     expect(
@@ -553,5 +557,176 @@ describe("control-ui-mount: resolveGatewayBrowserOrigin (same-origin Control UI 
         trustForwardedHost: false,
       }),
     ).toBe("cross");
+
+    // Zero-config nginx/Apache loopback proxy where Host is localhost:3000 and
+    // resolveSetupUrl() falls back to http://localhost:3000.
+    expect(
+      resolveGatewayBrowserOrigin({
+        headers: {
+          host: "localhost:3000",
+          "x-forwarded-host": "my-vps.example.com",
+          "x-forwarded-proto": "https",
+          origin: "https://my-vps.example.com",
+        },
+        trustedOrigin: "http://localhost:3000",
+        trustForwardedHost: true,
+      }),
+    ).toBe("http://localhost:3000");
+    expect(
+      mount.classifyBrowserOrigin({
+        headers: {
+          host: "localhost:3000",
+          "x-forwarded-host": "my-vps.example.com",
+          "x-forwarded-proto": "https",
+          origin: "https://my-vps.example.com",
+        },
+        trustedOrigin: "http://localhost:3000",
+        trustForwardedHost: true,
+      }),
+    ).toBe("same");
+
+    // CDN/front-proxy fronting Render/Railway on a custom domain where Host is
+    // rewritten to the PaaS backend host and X-Forwarded-Host carries the custom domain.
+    expect(
+      resolveGatewayBrowserOrigin({
+        headers: {
+          host: "myclaw.up.railway.app",
+          "x-forwarded-host": "claw.mycompany.com",
+          "x-forwarded-proto": "https",
+          origin: "https://claw.mycompany.com",
+        },
+        trustedOrigin,
+        trustForwardedHost: true,
+      }),
+    ).toBe(trustedOrigin);
+    expect(
+      mount.classifyBrowserOrigin({
+        headers: {
+          host: "myclaw.up.railway.app",
+          "x-forwarded-host": "claw.mycompany.com",
+          "x-forwarded-proto": "https",
+          origin: "https://claw.mycompany.com",
+        },
+        trustedOrigin,
+        trustForwardedHost: true,
+      }),
+    ).toBe("same");
+  });
+});
+
+describe("control-ui-mount: resolveGatewayForwardedHost", () => {
+  const { resolveGatewayForwardedHost } = mount;
+
+  it("returns the canonical host for HTTPS canonical origins including custom ports and CDN domains", () => {
+    expect(
+      resolveGatewayForwardedHost({
+        gatewayOrigin: "https://app.example.test",
+        headers: { host: "app.example.test", origin: "https://app.example.test", "x-forwarded-proto": "https" },
+        remoteAddress: "10.0.0.5",
+      }),
+    ).toBe("app.example.test");
+    expect(
+      resolveGatewayForwardedHost({
+        gatewayOrigin: "https://app.example.test:8443",
+        headers: { host: "app.example.test:8443", origin: "https://app.example.test:8443" },
+        remoteAddress: "10.0.0.5",
+      }),
+    ).toBe("app.example.test:8443");
+    expect(
+      resolveGatewayForwardedHost({
+        gatewayOrigin: "https://my-app.onrender.com",
+        headers: {
+          host: "my-app.onrender.com",
+          "x-forwarded-host": "claw.mycompany.com",
+          "x-forwarded-proto": "https",
+          origin: "https://claw.mycompany.com",
+        },
+        remoteAddress: "10.0.0.5",
+      }),
+    ).toBe("my-app.onrender.com");
+  });
+
+  it("does not forward http://localhost:3000 Host for remote HTTPS fallback, non-3000 ports, or proxied peers", () => {
+    // Remote HTTPS operator when ALPHACLAW_SETUP_URL is unset (fallback http://localhost:3000).
+    expect(
+      resolveGatewayForwardedHost({
+        gatewayOrigin: "http://localhost:3000",
+        headers: {
+          host: "my-vps.example.com",
+          "x-forwarded-proto": "https",
+          origin: "https://my-vps.example.com",
+        },
+        remoteAddress: "127.0.0.1",
+      }),
+    ).toBeNull();
+    // Local operator on non-3000 PORT=8080 mapped onto http://localhost:3000 fallback.
+    expect(
+      resolveGatewayForwardedHost({
+        gatewayOrigin: "http://localhost:3000",
+        headers: {
+          host: "localhost:8080",
+          origin: "http://localhost:8080",
+        },
+        remoteAddress: "127.0.0.1",
+      }),
+    ).toBeNull();
+    // Proxied request arriving over loopback with X-Forwarded-For even when Origin matches.
+    expect(
+      resolveGatewayForwardedHost({
+        gatewayOrigin: "http://localhost:3000",
+        headers: {
+          host: "localhost:3000",
+          origin: "http://localhost:3000",
+          "x-forwarded-for": "203.0.113.10",
+        },
+        remoteAddress: "127.0.0.1",
+      }),
+    ).toBeNull();
+    // Non-loopback TCP peer claiming http://localhost:3000.
+    expect(
+      resolveGatewayForwardedHost({
+        gatewayOrigin: "http://localhost:3000",
+        headers: {
+          host: "localhost:3000",
+          origin: "http://localhost:3000",
+        },
+        remoteAddress: "10.0.0.5",
+      }),
+    ).toBeNull();
+    // Non-loopback plain HTTP origin.
+    expect(
+      resolveGatewayForwardedHost({
+        gatewayOrigin: "http://203.0.113.9:3000",
+        headers: {
+          host: "203.0.113.9:3000",
+          origin: "http://203.0.113.9:3000",
+        },
+        remoteAddress: "127.0.0.1",
+      }),
+    ).toBeNull();
+  });
+
+  it("forwards Host for a direct loopback browser on its exact http loopback origin with no proxy headers", () => {
+    expect(
+      resolveGatewayForwardedHost({
+        gatewayOrigin: "http://localhost:3000",
+        headers: { host: "localhost:3000", origin: "http://localhost:3000" },
+        remoteAddress: "127.0.0.1",
+      }),
+    ).toBe("localhost:3000");
+    expect(
+      resolveGatewayForwardedHost({
+        gatewayOrigin: "http://127.0.0.1:8080",
+        headers: { host: "127.0.0.1:8080", origin: "http://127.0.0.1:8080" },
+        remoteAddress: "::ffff:127.0.0.1",
+      }),
+    ).toBe("127.0.0.1:8080");
+    expect(
+      resolveGatewayForwardedHost({
+        gatewayOrigin: "http://[::1]:3000",
+        headers: { host: "[::1]:3000", origin: "http://[::1]:3000" },
+        remoteAddress: "::1",
+      }),
+    ).toBe("[::1]:3000");
   });
 });

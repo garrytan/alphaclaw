@@ -212,6 +212,8 @@ describe("server/login-client-ip", () => {
     expect(isTrustedProxyPeer({ socket: { remoteAddress: "::ffff:198.51.100.7" } })).toBe(false);
     expect(isTrustedProxyPeer({ socket: { remoteAddress: "" } })).toBe(false);
     expect(isTrustedProxyPeer({ socket: null })).toBe(false);
+    expect(isTrustedProxyPeer({})).toBe(false);
+    expect(isTrustedProxyPeer({}, { trustProxyHops: 1, trustProxyHopsDeclared: true })).toBe(false);
     expect(isTrustedProxyPeer(null)).toBe(false);
     expect(isTrustedProxyPeer(null, { trustProxyHops: 1, trustProxyHopsDeclared: true })).toBe(false);
     expect(

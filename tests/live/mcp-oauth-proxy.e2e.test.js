@@ -92,7 +92,8 @@ const createSyntheticProvider = async (tlsDir) => {
       });
       req.on("end", () => {
         if (u.pathname.startsWith("/.well-known/oauth-protected-resource")) {
-          const resourcePath = u.pathname.endsWith("/mcp-link") ? "/mcp-link" : "/mcp";
+          const suffix = u.pathname.slice("/.well-known/oauth-protected-resource".length);
+          const resourcePath = suffix && suffix.startsWith("/") ? suffix : "/mcp";
           res.writeHead(200, { "content-type": "application/json" });
           return res.end(
             JSON.stringify({
@@ -141,7 +142,7 @@ const createSyntheticProvider = async (tlsDir) => {
             }),
           );
         }
-        if (u.pathname === "/mcp" || u.pathname === "/mcp-link") {
+        if (u.pathname === "/mcp" || u.pathname === "/mcp-link" || u.pathname === "/mcp-spoof-check") {
           const authHeader = String(req.headers.authorization || "");
           if (authHeader.startsWith("Bearer " + "tok-")) {
             const msg = JSON.parse(body || "{}");
@@ -323,6 +324,11 @@ describeLive("live: HTTPS proxy MCP OAuth sign-in, callbacks, and origin securit
             },
             "example-mcp-link": {
               url: `${provider.providerOrigin}/mcp-link`,
+              auth: "oauth",
+              sslVerify: false,
+            },
+            "example-mcp-spoof-check": {
+              url: `${provider.providerOrigin}/mcp-spoof-check`,
               auth: "oauth",
               sslVerify: false,
             },
@@ -615,23 +621,102 @@ describeLive("live: HTTPS proxy MCP OAuth sign-in, callbacks, and origin securit
   itLive(
     "Negative Control 3: ignores spoofed X-Forwarded-Host / X-Forwarded-Proto and keeps unauthenticated /openclaw and non-GET/other /oauth routes closed",
     async () => {
-      const spoofedHost = await connectControlUi({
+      // 3a. On a canonical HTTPS proxy, spoofed X-Forwarded-Host / X-Forwarded-Proto
+      // never override the canonical public origin emitted by MCP OAuth sign-in.
+      const spoofedHeadersSession = await connectControlUi({
         port: install.port,
         gatewayToken,
         headers: {
           Host: kCanonicalHost,
           "X-Forwarded-Host": "evil.example",
-          Origin: "https://evil.example",
-          "X-Forwarded-Proto": "https",
+          "X-Forwarded-Proto": "http",
+          Origin: kCanonicalOrigin,
           "X-Forwarded-For": "203.0.113.10",
           ["Cookie"]: setupCookie,
         },
       });
       try {
-        expect(spoofedHost.connect?.ok).not.toBe(true);
-        expect(JSON.stringify(spoofedHost.connect || spoofedHost.close)).toContain(kOriginRejectedCode);
+        expect(spoofedHeadersSession.connect?.ok).toBe(true);
+        const linkStart = await spoofedHeadersSession.rpc("mcp.authLogin", {
+          serverName: "example-mcp-spoof-check",
+        });
+        expect(linkStart.ok, JSON.stringify(linkStart)).toBe(true);
+        expect(linkStart.payload?.redirectUrl).toBe(`${kCanonicalOrigin}/oauth/mcp/callback`);
+        const authUrl = new URL(linkStart.payload.authorizationUrl);
+        expect(authUrl.searchParams.get("redirect_uri")).toBe(`${kCanonicalOrigin}/oauth/mcp/callback`);
       } finally {
-        spoofedHost.ws?.close();
+        spoofedHeadersSession.ws?.close();
+      }
+
+      // 3b. From an untrusted direct peer (TRUST_PROXY_HOPS=0), spoofed
+      // X-Forwarded-Host cannot bypass origin validation.
+      const directScratch = mkTemp("alphaclaw-live-mcp-oauth-direct-");
+      const directGatewayToken = `live-mcp-direct-${Date.now().toString(36)}-token`;
+      const directInstall = await startControlUiInstall({
+        label: "mcp-oauth-direct",
+        setupPassword: kSetupPassword,
+        gatewayToken: directGatewayToken,
+        extraEnv: () => ({
+          ALPHACLAW_SETUP_URL: kCanonicalOrigin,
+          TRUST_PROXY_HOPS: "0",
+          ALPHACLAW_GIT_SHIM_PATH: path.join(directScratch, "git"),
+          ALPHACLAW_OPENCLAW_WRAPPER_PATH: path.join(directScratch, "openclaw"),
+          ALPHACLAW_PROFILE_SNIPPET_PATH: path.join(directScratch, "profile.sh"),
+          ALPHACLAW_CONTAINER_ID_PATH: path.join(directScratch, "container-id"),
+          ALPHACLAW_SKIP_SYSTEM_CRON_INSTALL: "true",
+        }),
+      });
+      try {
+        const directLogin = await httpRequest(
+          directInstall.port,
+          "POST",
+          "/api/auth/login",
+          {
+            host: kCanonicalHost,
+            origin: kCanonicalOrigin,
+            "content-type": "application/json",
+          },
+          JSON.stringify({ password: kSetupPassword }),
+        );
+        expect(directLogin.status).toBe(200);
+        const directCookie = String(directLogin.headers["set-cookie"]?.[0] || "").split(";")[0];
+        expect(directCookie).toBeTruthy();
+
+        let spoofedRes = null;
+        await waitFor(
+          async () => {
+            const attempt = await connectControlUi({
+              port: directInstall.port,
+              gatewayToken: directGatewayToken,
+              headers: {
+                Host: kCanonicalHost,
+                "X-Forwarded-Host": "evil.example",
+                Origin: "https://evil.example",
+                "X-Forwarded-Proto": "https",
+                ["Cookie"]: directCookie,
+              },
+              timeoutMs: 10_000,
+            });
+            if (attempt.connect || attempt.close?.reason) {
+              spoofedRes = attempt;
+              return true;
+            }
+            try {
+              attempt.ws?.close();
+            } catch {}
+            return false;
+          },
+          kBootTimeoutMs,
+          "untrusted peer spoofed X-Forwarded-Host rejection",
+        );
+        try {
+          expect(spoofedRes.connect?.ok).not.toBe(true);
+          expect(JSON.stringify(spoofedRes.connect || spoofedRes.close)).toContain(kOriginRejectedCode);
+        } finally {
+          spoofedRes?.ws?.close();
+        }
+      } finally {
+        await directInstall.stop();
       }
 
       const spoofedProtoDowngrade = await connectControlUi({
@@ -640,7 +725,7 @@ describeLive("live: HTTPS proxy MCP OAuth sign-in, callbacks, and origin securit
         headers: {
           Host: kCanonicalHost,
           Origin: `http://${kCanonicalHost}`,
-          "X-Forwarded-Proto": "https",
+          "X-Forwarded-Proto": "http",
           "X-Forwarded-For": "203.0.113.10",
           ["Cookie"]: setupCookie,
         },

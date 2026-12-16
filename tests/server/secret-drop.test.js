@@ -724,9 +724,10 @@ it("refuses a save it cannot record on disk, so a restart can never reopen it", 
 });
 
 describe("isSameOriginRequest (shared by secret-drop, relay-confirm, slack-connect)", () => {
-  const reqWith = (headers = {}, { secure = false } = {}) => ({
+  const reqWith = (headers = {}, { secure = false, socket = { remoteAddress: "127.0.0.1" }, omitSocket = false } = {}) => ({
     headers: Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v])),
     secure,
+    ...(omitSocket ? {} : { socket }),
     get(name) {
       return this.headers[String(name || "").toLowerCase()];
     },
@@ -785,6 +786,34 @@ describe("isSameOriginRequest (shared by secret-drop, relay-confirm, slack-conne
           "x-forwarded-proto": "https",
           origin: "http://custom.example.com",
         }),
+        "http://localhost:3000",
+      ),
+    ).toBe(false);
+    expect(
+      isSameOriginRequest(
+        reqWith(
+          {
+            host: "127.0.0.1:3000",
+            "x-forwarded-host": "evil.example",
+            "x-forwarded-proto": "https",
+            origin: "https://evil.example",
+          },
+          { socket: { remoteAddress: "198.51.100.7" } },
+        ),
+        "http://localhost:3000",
+      ),
+    ).toBe(false);
+    expect(
+      isSameOriginRequest(
+        reqWith(
+          {
+            host: "127.0.0.1:3000",
+            "x-forwarded-host": "evil.example",
+            "x-forwarded-proto": "https",
+            origin: "https://evil.example",
+          },
+          { omitSocket: true },
+        ),
         "http://localhost:3000",
       ),
     ).toBe(false);
