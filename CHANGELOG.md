@@ -5,6 +5,14 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.417] - 2026-12-16
+
+Users opening the OpenClaw Control UI over HTTPS behind a reverse proxy can now sign in to MCP servers with OAuth and finish the callback flow without hitting a secure-origin error.
+
+### Fixed
+- **Enable HTTPS MCP OAuth sign-in and callbacks through the reverse proxy (`lib/server/control-ui-mount.js`, `lib/server/routes/proxy.js`):** Forward canonical HTTPS host and proto headers on authenticated Control UI requests so OpenClaw sees a secure origin, and route browser `GET /oauth/*` callbacks through the proxy to the local gateway.
+- **Harden proxy origin and WebSocket upgrade boundary checks (`lib/server/control-ui-mount.js`, `lib/server/watchdog-terminal-ws.js`, `lib/server/login-client-ip.js`):** Reject plain-HTTP and trailing-dot downgrades against a configured HTTPS setup origin, ignore spoofed forwarded host and proto headers from untrusted clients, and prevent unauthenticated non-`/openclaw` WebSocket upgrades from receiving canonical HTTPS origin or host rewriting.
+
 ## [0.10.416] - 2026-12-15
 
 Telegram subagent-spawn acknowledgments now stay quiet on in-turn collector fan-outs and when the requester already replied to the same chat or forum topic within the last 60 seconds, while preserving acknowledgments for quiet detached background launches.
