@@ -201,10 +201,10 @@ const httpRequest = (port, method, requestPath, headers = {}, payload = null) =>
     req.end();
   });
 
-const connectControlUi = ({ port, gatewayToken, headers, timeoutMs = 20_000 }) =>
+const connectControlUi = ({ port, gatewayToken, headers, requestPath = "/openclaw", timeoutMs = 20_000 }) =>
   new Promise((resolve, reject) => {
     const device = newDevice();
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/openclaw`, { headers });
+    const ws = new WebSocket(`ws://127.0.0.1:${port}${requestPath}`, { headers });
     const pending = new Map();
     let seq = 0;
     let settled = false;
@@ -596,23 +596,25 @@ describeLive("live: HTTPS proxy MCP OAuth sign-in, callbacks, and origin securit
   );
 
   itLive(
-    "Negative Control 2: rejects plain HTTP downgrade of the canonical HTTPS origin (http://app.example.test) even without X-Forwarded-Proto",
+    "Negative Control 2: rejects plain HTTP and trailing-dot downgrade of the canonical HTTPS origin even without X-Forwarded-Proto",
     async () => {
-      const res = await connectControlUi({
-        port: install.port,
-        gatewayToken,
-        headers: {
-          Host: kCanonicalHost,
-          Origin: `http://${kCanonicalHost}`,
-          "X-Forwarded-For": "203.0.113.10",
-          ["Cookie"]: setupCookie,
-        },
-      });
-      try {
-        expect(res.connect?.ok).not.toBe(true);
-        expect(JSON.stringify(res.connect || res.close)).toContain(kOriginRejectedCode);
-      } finally {
-        res.ws?.close();
+      for (const downgradeHost of [kCanonicalHost, `${kCanonicalHost}.`]) {
+        const res = await connectControlUi({
+          port: install.port,
+          gatewayToken,
+          headers: {
+            Host: downgradeHost,
+            Origin: `http://${downgradeHost}`,
+            "X-Forwarded-For": "203.0.113.10",
+            ["Cookie"]: setupCookie,
+          },
+        });
+        try {
+          expect(res.connect?.ok, downgradeHost).not.toBe(true);
+          expect(JSON.stringify(res.connect || res.close), downgradeHost).toContain(kOriginRejectedCode);
+        } finally {
+          res.ws?.close();
+        }
       }
     },
     kTestTimeoutMs,
@@ -697,7 +699,10 @@ describeLive("live: HTTPS proxy MCP OAuth sign-in, callbacks, and origin securit
               },
               timeoutMs: 10_000,
             });
-            if (attempt.connect || attempt.close?.reason) {
+            if (
+              attempt.connect ||
+              (attempt.close?.code != null && attempt.close.reason && attempt.close.reason !== "timeout")
+            ) {
               spoofedRes = attempt;
               return true;
             }
@@ -775,6 +780,31 @@ describeLive("live: HTTPS proxy MCP OAuth sign-in, callbacks, and origin securit
         "x-forwarded-proto": "https",
       });
       expect(otherOauth.status).toBe(404);
+    },
+    kBootTimeoutMs + 120_000,
+  );
+
+  itLive(
+    "Negative Control 4: unauthenticated sessionless non-/openclaw WS upgrade never receives canonical HTTPS Origin/Host rewriting",
+    async () => {
+      for (const origin of ["http://rebind.example.test", "https://rebind.example.test"]) {
+        const res = await connectControlUi({
+          port: install.port,
+          gatewayToken,
+          requestPath: "/",
+          headers: {
+            Host: "rebind.example.test",
+            Origin: origin,
+            "X-Forwarded-For": "203.0.113.10",
+          },
+        });
+        try {
+          expect(res.connect?.ok, origin).not.toBe(true);
+          expect(JSON.stringify(res.connect || res.close), origin).toContain(kOriginRejectedCode);
+        } finally {
+          res.ws?.close();
+        }
+      }
     },
     kTestTimeoutMs,
   );

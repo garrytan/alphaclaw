@@ -1639,9 +1639,9 @@ describe("e2e: HTTPS canonical origin WS host/origin forwarding and gateway OAut
     }
   }, 20000);
 
-  const openWsWithHeaders = (pathname, headers) =>
+  const openWsWithHeaders = (pathname, headers, port = serverPort) =>
     new Promise((resolve, reject) => {
-      const ws = new WebSocket("ws://127.0.0.1:" + serverPort + pathname, { headers });
+      const ws = new WebSocket("ws://127.0.0.1:" + port + pathname, { headers });
       ws.once("open", () => {
         ws.close();
         resolve({ status: 101 });
@@ -1667,7 +1667,7 @@ describe("e2e: HTTPS canonical origin WS host/origin forwarding and gateway OAut
     expect(gatewayState.wsUpgradeHeaders[0].host).toBe(kCanonicalHost);
   });
 
-  it("does not vouch or forward matching Host for cross-origin, HTTP downgrade, or spoofed X-Forwarded-Host", async () => {
+  it("refuses vouching for cross-origin, HTTP/trailing-dot downgrade, and sessionless non-/openclaw WS while keeping canonical and trusted CDN sessions working", async () => {
     resetGatewayState();
     const evilOrigin = await openWsWithHeaders("/openclaw", {
       cookie,
@@ -1683,6 +1683,19 @@ describe("e2e: HTTPS canonical origin WS host/origin forwarding and gateway OAut
       origin: "http://" + kCanonicalHost,
     });
     expect(httpDowngrade.status).toBe(101);
+
+    const trailingDotDowngrade = await openWsWithHeaders("/openclaw", {
+      cookie,
+      host: kCanonicalHost + ".",
+      origin: "http://" + kCanonicalHost + ".",
+    });
+    expect(trailingDotDowngrade.status).toBe(101);
+
+    const sessionlessRoot = await openWsWithHeaders("/", {
+      host: "rebind.example.test",
+      origin: "https://rebind.example.test",
+    });
+    expect(sessionlessRoot.status).toBe(101);
 
     const spoofedForwardedHeaders = await openWsWithHeaders("/openclaw", {
       cookie,
@@ -1702,21 +1715,63 @@ describe("e2e: HTTPS canonical origin WS host/origin forwarding and gateway OAut
     });
     expect(cdnCustomDomain.status).toBe(101);
 
-    expect(gatewayState.wsUpgradeHeaders).toHaveLength(4);
+    expect(gatewayState.wsUpgradeHeaders).toHaveLength(6);
     expect(gatewayState.wsUpgradeHeaders[0].origin).toBe("https://evil.example");
     expect(gatewayState.wsUpgradeHeaders[0].host).toBe("127.0.0.1:" + gatewayPort);
     expect(gatewayState.wsUpgradeHeaders[1].origin).toBe("http://" + kCanonicalHost);
     expect(gatewayState.wsUpgradeHeaders[1].host).toBe("127.0.0.1:" + gatewayPort);
+    expect(gatewayState.wsUpgradeHeaders[2].origin).toBe("http://" + kCanonicalHost + ".");
+    expect(gatewayState.wsUpgradeHeaders[2].host).toBe("127.0.0.1:" + gatewayPort);
+    // Unauthenticated sessionless non-/openclaw WS upgrade never gets canonical Origin or Host.
+    expect(gatewayState.wsUpgradeHeaders[3].origin).toBe("https://rebind.example.test");
+    expect(gatewayState.wsUpgradeHeaders[3].host).toBe("127.0.0.1:" + gatewayPort);
     // Forwarded headers on a canonical session are stripped and never override canonical origin/host.
-    expect(gatewayState.wsUpgradeHeaders[2].origin).toBe(kCanonicalOrigin);
-    expect(gatewayState.wsUpgradeHeaders[2].host).toBe(kCanonicalHost);
-    expect(gatewayState.wsUpgradeHeaders[2]["x-forwarded-host"]).toBeUndefined();
-    expect(gatewayState.wsUpgradeHeaders[2]["x-forwarded-proto"]).toBeUndefined();
+    expect(gatewayState.wsUpgradeHeaders[4].origin).toBe(kCanonicalOrigin);
+    expect(gatewayState.wsUpgradeHeaders[4].host).toBe(kCanonicalHost);
+    expect(gatewayState.wsUpgradeHeaders[4]["x-forwarded-host"]).toBeUndefined();
+    expect(gatewayState.wsUpgradeHeaders[4]["x-forwarded-proto"]).toBeUndefined();
     // Trusted proxy CDN custom domain vouches to the canonical HTTPS origin and host.
-    expect(gatewayState.wsUpgradeHeaders[3].origin).toBe(kCanonicalOrigin);
-    expect(gatewayState.wsUpgradeHeaders[3].host).toBe(kCanonicalHost);
-    expect(gatewayState.wsUpgradeHeaders[3]["x-forwarded-host"]).toBeUndefined();
+    expect(gatewayState.wsUpgradeHeaders[5].origin).toBe(kCanonicalOrigin);
+    expect(gatewayState.wsUpgradeHeaders[5].host).toBe(kCanonicalHost);
+    expect(gatewayState.wsUpgradeHeaders[5]["x-forwarded-host"]).toBeUndefined();
   });
+
+  it("does not vouch spoofed X-Forwarded-Host when TRUST_PROXY_HOPS=0", async () => {
+    const directRoot = createServerRoot("ac-https-oauth-direct-");
+    const directPort = await acquirePort();
+    const directServer = spawnServerChild({
+      rootDir: directRoot.rootDir,
+      port: directPort,
+      env: {
+        ALPHACLAW_SETUP_URL: kCanonicalOrigin,
+        TRUST_PROXY_HOPS: "0",
+      },
+    });
+    try {
+      await waitForHealthy(directPort, directServer);
+      const session = await loginForCookie(directPort);
+      resetGatewayState();
+      const wsRes = await openWsWithHeaders(
+        "/openclaw",
+        {
+          cookie: session,
+          host: kCanonicalHost,
+          "x-forwarded-host": "evil.example",
+          "x-forwarded-proto": "https",
+          origin: "https://evil.example",
+        },
+        directPort,
+      );
+      expect(wsRes.status).toBe(101);
+      expect(gatewayState.wsUpgradeHeaders).toHaveLength(1);
+      expect(gatewayState.wsUpgradeHeaders[0].origin).toBe("https://evil.example");
+      expect(gatewayState.wsUpgradeHeaders[0].host).toBe("127.0.0.1:" + gatewayPort);
+      expect(gatewayState.wsUpgradeHeaders[0]["x-forwarded-host"]).toBeUndefined();
+    } finally {
+      await stopServerChild(directServer);
+      await removeTmpDir(directRoot.tmpDir);
+    }
+  }, 25000);
 
   it("keeps unauthenticated /openclaw document, asset/subresource, and WS upgrades closed without reaching gateway", async () => {
     resetGatewayState();

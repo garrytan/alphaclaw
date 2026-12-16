@@ -506,8 +506,26 @@ describe("control-ui-mount: resolveGatewayBrowserOrigin (same-origin Control UI 
       }),
     ).toBeNull();
     expect(
+      resolve({
+        origin: "http://myclaw.up.railway.app.",
+        host: "myclaw.up.railway.app.",
+      }),
+    ).toBeNull();
+    expect(
+      resolve({
+        origin: "http://myclaw.up.railway.app..",
+        host: "myclaw.up.railway.app..",
+      }),
+    ).toBeNull();
+    expect(
       mount.classifyBrowserOrigin({
         headers: { origin: "http://myclaw.up.railway.app", host: "myclaw.up.railway.app" },
+        trustedOrigin,
+      }),
+    ).toBe("cross");
+    expect(
+      mount.classifyBrowserOrigin({
+        headers: { origin: "http://myclaw.up.railway.app.", host: "myclaw.up.railway.app." },
         trustedOrigin,
       }),
     ).toBe("cross");
@@ -728,5 +746,81 @@ describe("control-ui-mount: resolveGatewayForwardedHost", () => {
         remoteAddress: "::1",
       }),
     ).toBe("[::1]:3000");
+  });
+
+  it("refuses canonical HTTPS Host forwarding for plain-HTTP or missing origins and rejects malformed/proxied inputs", () => {
+    // Plain-HTTP non-canonical LAN IP, custom domain, or trailing-dot origin must NOT get HTTPS Host.
+    expect(
+      resolveGatewayForwardedHost({
+        gatewayOrigin: "https://app.example.test",
+        headers: { host: "203.0.113.9:3000", origin: "http://203.0.113.9:3000" },
+        remoteAddress: "127.0.0.1",
+      }),
+    ).toBeNull();
+    expect(
+      resolveGatewayForwardedHost({
+        gatewayOrigin: "https://app.example.test",
+        headers: { host: "custom.example.com", origin: "http://custom.example.com" },
+        remoteAddress: "10.0.0.5",
+      }),
+    ).toBeNull();
+    expect(
+      resolveGatewayForwardedHost({
+        gatewayOrigin: "https://app.example.test",
+        headers: { host: "app.example.test.", origin: "http://app.example.test." },
+        remoteAddress: "127.0.0.1",
+      }),
+    ).toBeNull();
+    expect(
+      resolveGatewayForwardedHost({
+        gatewayOrigin: "https://app.example.test",
+        headers: { host: "app.example.test" },
+        remoteAddress: "127.0.0.1",
+      }),
+    ).toBeNull();
+    expect(
+      resolveGatewayForwardedHost({
+        gatewayOrigin: "https://app.example.test",
+        headers: { host: "app.example.test", origin: "not-an-origin" },
+        remoteAddress: "127.0.0.1",
+      }),
+    ).toBeNull();
+    // Invalid gatewayOrigin, missing/invalid loopback peers, and all proxy forwarding headers (incl. empty values).
+    expect(resolveGatewayForwardedHost()).toBeNull();
+    expect(resolveGatewayForwardedHost({ gatewayOrigin: "ftp://localhost:3000" })).toBeNull();
+    expect(
+      resolveGatewayForwardedHost({
+        gatewayOrigin: "http://localhost:3000",
+        headers: { origin: "http://localhost:3000" },
+        remoteAddress: "",
+      }),
+    ).toBeNull();
+    for (const badPeer of ["127.0.0.256", "127.0.0.01"]) {
+      expect(
+        resolveGatewayForwardedHost({
+          gatewayOrigin: "http://localhost:3000",
+          headers: { origin: "http://localhost:3000" },
+          remoteAddress: badPeer,
+        }),
+        badPeer,
+      ).toBeNull();
+    }
+    for (const proxyHeader of [
+      { forwarded: "for=203.0.113.10" },
+      { "x-real-ip": "203.0.113.10" },
+      { "cf-visitor": '{"scheme":"https"}' },
+      { "cf-connecting-ip": "203.0.113.10" },
+      { "x-forwarded-for": "" },
+      { "x-forwarded-for": "   " },
+    ]) {
+      expect(
+        resolveGatewayForwardedHost({
+          gatewayOrigin: "http://localhost:3000",
+          headers: { origin: "http://localhost:3000", ...proxyHeader },
+          remoteAddress: "127.0.0.1",
+        }),
+        JSON.stringify(proxyHeader),
+      ).toBeNull();
+    }
   });
 });

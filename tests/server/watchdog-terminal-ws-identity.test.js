@@ -7,6 +7,7 @@ const { kIdentityUserHeader } = require("../../lib/server/proxy-identity");
 
 const createBridge = ({
   resolveProxyIdentity,
+  resolveRequestIdentity = () => null,
   isAuthorizedRequest = vi.fn(() => true),
   getTrustedBrowserOrigin = () => "https://myclaw.up.railway.app",
 }) => {
@@ -25,6 +26,7 @@ const createBridge = ({
     watchdogTerminal: { createOrReuseSession: () => null, subscribe: () => ({}) },
     chatWsService: null,
     resolveProxyIdentity,
+    resolveRequestIdentity,
     getTrustedBrowserOrigin,
   });
   return { server, proxy, proxied, isAuthorizedRequest };
@@ -190,6 +192,12 @@ describe("server/watchdog-terminal-ws catch-all browser Origin", () => {
         expectedOrigin: "http://myclaw.up.railway.app",
       },
       {
+        label: "trailing-dot http downgrade of canonical https origin",
+        socket: { remoteAddress: "127.0.0.1" },
+        headers: { host: "myclaw.up.railway.app.", origin: "http://myclaw.up.railway.app." },
+        expectedOrigin: "http://myclaw.up.railway.app.",
+      },
+      {
         label: "untrusted public peer spoofing X-Forwarded-Host",
         socket: { remoteAddress: "198.51.100.7" },
         headers: {
@@ -312,6 +320,77 @@ describe("server/watchdog-terminal-ws catch-all browser Origin", () => {
     expect(cdn.proxied[0].headers.host).toBe("my-app.onrender.com");
     expect(cdn.proxied[0].options.changeOrigin).toBe(false);
     expect(cdn.proxied[0].headers["x-forwarded-host"]).toBeUndefined();
+  });
+
+  it("does not forward canonical HTTPS Host on plain-HTTP non-canonical /openclaw upgrades", () => {
+    const { server, proxied } = createBridge({ resolveProxyIdentity: () => null });
+    server.emit(
+      "upgrade",
+      {
+        url: "/openclaw",
+        socket: { remoteAddress: "127.0.0.1" },
+        headers: {
+          host: "203.0.113.9:3000",
+          origin: "http://203.0.113.9:3000",
+        },
+      },
+      createSocket(),
+      Buffer.alloc(0),
+    );
+    expect(proxied).toHaveLength(1);
+    expect(proxied[0].headers.origin).toBe("https://myclaw.up.railway.app");
+    expect(proxied[0].headers.host).toBe("203.0.113.9:3000");
+    expect(proxied[0].options.changeOrigin).toBeUndefined();
+  });
+
+  it("never rewrites Origin or Host on unauthenticated sessionless non-/openclaw WS upgrades", () => {
+    for (const pathname of ["/", "/__openclaw__/ws", "/desktop/observe", "/browser/screencast", "/node-desktop/attach"]) {
+      const { server, proxied } = createBridge({
+        resolveProxyIdentity: () => null,
+        resolveRequestIdentity: () => null,
+      });
+      server.emit(
+        "upgrade",
+        {
+          url: pathname,
+          socket: { remoteAddress: "127.0.0.1" },
+          headers: {
+            host: "rebind.attacker.example:3000",
+            origin: "http://rebind.attacker.example:3000",
+          },
+        },
+        createSocket(),
+        Buffer.alloc(0),
+      );
+      expect(proxied, pathname).toHaveLength(1);
+      expect(proxied[0].headers.origin, pathname).toBe("http://rebind.attacker.example:3000");
+      expect(proxied[0].headers.host, pathname).toBe("rebind.attacker.example:3000");
+      expect(proxied[0].options.changeOrigin, pathname).toBeUndefined();
+    }
+
+    // A session-bearing non-/openclaw upgrade over HTTPS still vouches canonical Origin + Host.
+    const authed = createBridge({
+      resolveProxyIdentity: () => null,
+      resolveRequestIdentity: () => ({ memberId: "m1" }),
+    });
+    authed.server.emit(
+      "upgrade",
+      {
+        url: "/",
+        socket: { remoteAddress: "127.0.0.1" },
+        headers: {
+          host: "claw.example.com",
+          origin: "https://claw.example.com",
+          "x-forwarded-proto": "https",
+        },
+      },
+      createSocket({ once: vi.fn() }),
+      Buffer.alloc(0),
+    );
+    expect(authed.proxied).toHaveLength(1);
+    expect(authed.proxied[0].headers.origin).toBe("https://myclaw.up.railway.app");
+    expect(authed.proxied[0].headers.host).toBe("myclaw.up.railway.app");
+    expect(authed.proxied[0].options.changeOrigin).toBe(false);
   });
 });
 
