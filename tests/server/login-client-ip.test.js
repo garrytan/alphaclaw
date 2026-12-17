@@ -203,4 +203,30 @@ describe("server/login-client-ip", () => {
     expect(resolveLoginClientIp(fakeRequest({ peer: "::ffff:a00:2", ip: "203.0.113.9" }))).toBe("203.0.113.9");
     expect(resolveLoginClientIp(fakeRequest({ peer: "64:ff9b::198.51.100.7", ip: "203.0.113.9" }))).toBe("64:ff9b::198.51.100.7");
   });
+
+  it("isTrustedProxyPeer trusts only loopback/private hops by default and fails closed on missing or public peers", () => {
+    const { isTrustedProxyPeer } = require(kModulePath);
+    expect(isTrustedProxyPeer({ socket: { remoteAddress: "127.0.0.1" } })).toBe(true);
+    expect(isTrustedProxyPeer({ socket: { remoteAddress: "::ffff:10.0.0.5" } })).toBe(true);
+    expect(isTrustedProxyPeer({ socket: { remoteAddress: "198.51.100.7" } })).toBe(false);
+    expect(isTrustedProxyPeer({ socket: { remoteAddress: "::ffff:198.51.100.7" } })).toBe(false);
+    expect(isTrustedProxyPeer({ socket: { remoteAddress: "" } })).toBe(false);
+    expect(isTrustedProxyPeer({ socket: null })).toBe(false);
+    expect(isTrustedProxyPeer({})).toBe(false);
+    expect(isTrustedProxyPeer({}, { trustProxyHops: 1, trustProxyHopsDeclared: true })).toBe(false);
+    expect(isTrustedProxyPeer(null)).toBe(false);
+    expect(isTrustedProxyPeer(null, { trustProxyHops: 1, trustProxyHopsDeclared: true })).toBe(false);
+    expect(
+      isTrustedProxyPeer(
+        { socket: { remoteAddress: "127.0.0.1" } },
+        { trustProxyHops: 0, trustProxyHopsDeclared: true },
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedProxyPeer(
+        { socket: { remoteAddress: "198.51.100.7" } },
+        { trustProxyHops: 1, trustProxyHopsDeclared: true },
+      ),
+    ).toBe(true);
+  });
 });

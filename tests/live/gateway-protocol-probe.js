@@ -91,7 +91,13 @@ const connectGateway = ({
       const res = await request("connect", {
         minProtocol: 4,
         maxProtocol: 4,
-        client: { id: clientId, version: "live-test", platform, mode: clientMode },
+        client: {
+          id: clientId,
+          version: "live-test",
+          platform,
+          mode: clientMode,
+          ...(clientId === "openclaw-control-ui" ? { buildId: "dev" } : {}),
+        },
         role,
         scopes,
         caps: [],

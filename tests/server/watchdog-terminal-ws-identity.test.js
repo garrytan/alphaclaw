@@ -7,13 +7,15 @@ const { kIdentityUserHeader } = require("../../lib/server/proxy-identity");
 
 const createBridge = ({
   resolveProxyIdentity,
+  resolveRequestIdentity = () => null,
   isAuthorizedRequest = vi.fn(() => true),
+  getTrustedBrowserOrigin = () => "https://myclaw.up.railway.app",
 }) => {
   const server = new EventEmitter();
   const proxied = [];
   const proxy = {
-    ws: vi.fn((req) => {
-      proxied.push({ url: req.url, headers: { ...req.headers } });
+    ws: vi.fn((req, _socket, _head, options) => {
+      proxied.push({ url: req.url, headers: { ...req.headers }, options: { ...options } });
     }),
   };
   createWatchdogTerminalWsBridge({
@@ -24,7 +26,8 @@ const createBridge = ({
     watchdogTerminal: { createOrReuseSession: () => null, subscribe: () => ({}) },
     chatWsService: null,
     resolveProxyIdentity,
-    getTrustedBrowserOrigin: () => "https://myclaw.up.railway.app",
+    resolveRequestIdentity,
+    getTrustedBrowserOrigin,
   });
   return { server, proxy, proxied, isAuthorizedRequest };
 };
@@ -123,9 +126,9 @@ describe("server/watchdog-terminal-ws catch-all client locality", () => {
 });
 
 describe("server/watchdog-terminal-ws catch-all browser Origin", () => {
-  const upgrade = (headers) => {
+  const upgrade = (headers, { socket = { remoteAddress: "127.0.0.1" } } = {}) => {
     const { server, proxied } = createBridge({ resolveProxyIdentity: () => null });
-    server.emit("upgrade", { url: "/openclaw", headers }, createSocket(), Buffer.alloc(0));
+    server.emit("upgrade", { url: "/openclaw", socket, headers }, createSocket(), Buffer.alloc(0));
     expect(proxied).toHaveLength(1);
     return proxied[0].headers;
   };
@@ -150,6 +153,244 @@ describe("server/watchdog-terminal-ws catch-all browser Origin", () => {
     expect(upgrade({ host: "claw.example.com", origin: "https://evil.example" }).origin).toBe(
       "https://evil.example",
     );
+  });
+
+  it("preserves the vouched canonical Host with changeOrigin:false so gateway same-host browser auth passes", () => {
+    const { server, proxied } = createBridge({ resolveProxyIdentity: () => null });
+    server.emit(
+      "upgrade",
+      {
+        url: "/openclaw",
+        socket: { remoteAddress: "127.0.0.1" },
+        headers: {
+          host: "myclaw.up.railway.app",
+          origin: "https://myclaw.up.railway.app",
+          "x-forwarded-proto": "https",
+        },
+      },
+      createSocket(),
+      Buffer.alloc(0),
+    );
+    expect(proxied).toHaveLength(1);
+    expect(proxied[0].headers.origin).toBe("https://myclaw.up.railway.app");
+    expect(proxied[0].headers.host).toBe("myclaw.up.railway.app");
+    expect(proxied[0].options.changeOrigin).toBe(false);
+  });
+
+  it("does not vouch or preserve Host for cross-origin, HTTP downgrade, or untrusted X-Forwarded-Host", () => {
+    const cases = [
+      {
+        label: "cross-origin",
+        socket: { remoteAddress: "127.0.0.1" },
+        headers: { host: "myclaw.up.railway.app", origin: "https://evil.example" },
+        expectedOrigin: "https://evil.example",
+      },
+      {
+        label: "http downgrade of canonical https origin",
+        socket: { remoteAddress: "127.0.0.1" },
+        headers: { host: "myclaw.up.railway.app", origin: "http://myclaw.up.railway.app" },
+        expectedOrigin: "http://myclaw.up.railway.app",
+      },
+      {
+        label: "trailing-dot http downgrade of canonical https origin",
+        socket: { remoteAddress: "127.0.0.1" },
+        headers: { host: "myclaw.up.railway.app.", origin: "http://myclaw.up.railway.app." },
+        expectedOrigin: "http://myclaw.up.railway.app.",
+      },
+      {
+        label: "untrusted public peer spoofing X-Forwarded-Host",
+        socket: { remoteAddress: "198.51.100.7" },
+        headers: {
+          host: "internal-svc:8080",
+          "x-forwarded-host": "evil.example",
+          origin: "https://evil.example",
+        },
+        expectedOrigin: "https://evil.example",
+      },
+      {
+        label: "socket-less request spoofing X-Forwarded-Host fails closed",
+        socket: undefined,
+        headers: {
+          host: "internal-svc:8080",
+          "x-forwarded-host": "evil.example",
+          origin: "https://evil.example",
+        },
+        expectedOrigin: "https://evil.example",
+      },
+    ];
+    for (const tc of cases) {
+      const { server, proxied } = createBridge({ resolveProxyIdentity: () => null });
+      server.emit("upgrade", { url: "/openclaw", ...(tc.socket ? { socket: tc.socket } : {}), headers: tc.headers }, createSocket(), Buffer.alloc(0));
+      expect(proxied, tc.label).toHaveLength(1);
+      expect(proxied[0].headers.origin, tc.label).toBe(tc.expectedOrigin);
+      expect(proxied[0].options.changeOrigin, tc.label).toBeUndefined();
+      expect(proxied[0].headers["x-forwarded-host"], tc.label).toBeUndefined();
+    }
+  });
+
+  it("keeps changeOrigin default when remote HTTPS or non-3000 port maps onto http://localhost:3000 fallback", () => {
+    const cases = [
+      {
+        label: "remote HTTPS behind nginx without ALPHACLAW_SETUP_URL",
+        headers: {
+          host: "localhost:3000",
+          "x-forwarded-host": "my-vps.example.com",
+          "x-forwarded-proto": "https",
+          origin: "https://my-vps.example.com",
+        },
+        expectedHost: "localhost:3000",
+      },
+      {
+        label: "remote HTTPS preserving Host without ALPHACLAW_SETUP_URL",
+        headers: {
+          host: "my-vps.example.com",
+          "x-forwarded-proto": "https",
+          origin: "https://my-vps.example.com",
+        },
+        expectedHost: "my-vps.example.com",
+      },
+      {
+        label: "local non-3000 port mapped onto localhost:3000 fallback",
+        headers: {
+          host: "localhost:8080",
+          origin: "http://localhost:8080",
+        },
+        expectedHost: "localhost:8080",
+      },
+    ];
+    for (const tc of cases) {
+      const { server, proxied } = createBridge({
+        resolveProxyIdentity: () => null,
+        getTrustedBrowserOrigin: () => "http://localhost:3000",
+      });
+      server.emit(
+        "upgrade",
+        { url: "/openclaw", socket: { remoteAddress: "127.0.0.1" }, headers: tc.headers },
+        createSocket(),
+        Buffer.alloc(0),
+      );
+      expect(proxied, tc.label).toHaveLength(1);
+      expect(proxied[0].headers.origin, tc.label).toBe("http://localhost:3000");
+      expect(proxied[0].headers.host, tc.label).toBe(tc.expectedHost);
+      expect(proxied[0].options.changeOrigin, tc.label).toBeUndefined();
+    }
+  });
+
+  it("preserves Host for direct loopback on exact http://localhost:3000 and CDN-fronted HTTPS PaaS custom domains", () => {
+    const local = createBridge({
+      resolveProxyIdentity: () => null,
+      getTrustedBrowserOrigin: () => "http://localhost:3000",
+    });
+    local.server.emit(
+      "upgrade",
+      {
+        url: "/openclaw",
+        socket: { remoteAddress: "127.0.0.1" },
+        headers: { host: "localhost:3000", origin: "http://localhost:3000" },
+      },
+      createSocket(),
+      Buffer.alloc(0),
+    );
+    expect(local.proxied).toHaveLength(1);
+    expect(local.proxied[0].headers.origin).toBe("http://localhost:3000");
+    expect(local.proxied[0].headers.host).toBe("localhost:3000");
+    expect(local.proxied[0].options.changeOrigin).toBe(false);
+
+    const cdn = createBridge({
+      resolveProxyIdentity: () => null,
+      getTrustedBrowserOrigin: () => "https://my-app.onrender.com",
+    });
+    cdn.server.emit(
+      "upgrade",
+      {
+        url: "/openclaw",
+        socket: { remoteAddress: "10.0.0.5" },
+        headers: {
+          host: "my-app.onrender.com",
+          "x-forwarded-host": "claw.mycompany.com",
+          "x-forwarded-proto": "https",
+          origin: "https://claw.mycompany.com",
+        },
+      },
+      createSocket(),
+      Buffer.alloc(0),
+    );
+    expect(cdn.proxied).toHaveLength(1);
+    expect(cdn.proxied[0].headers.origin).toBe("https://my-app.onrender.com");
+    expect(cdn.proxied[0].headers.host).toBe("my-app.onrender.com");
+    expect(cdn.proxied[0].options.changeOrigin).toBe(false);
+    expect(cdn.proxied[0].headers["x-forwarded-host"]).toBeUndefined();
+  });
+
+  it("does not forward canonical HTTPS Host on plain-HTTP non-canonical /openclaw upgrades", () => {
+    const { server, proxied } = createBridge({ resolveProxyIdentity: () => null });
+    server.emit(
+      "upgrade",
+      {
+        url: "/openclaw",
+        socket: { remoteAddress: "127.0.0.1" },
+        headers: {
+          host: "203.0.113.9:3000",
+          origin: "http://203.0.113.9:3000",
+        },
+      },
+      createSocket(),
+      Buffer.alloc(0),
+    );
+    expect(proxied).toHaveLength(1);
+    expect(proxied[0].headers.origin).toBe("https://myclaw.up.railway.app");
+    expect(proxied[0].headers.host).toBe("203.0.113.9:3000");
+    expect(proxied[0].options.changeOrigin).toBeUndefined();
+  });
+
+  it("never rewrites Origin or Host on unauthenticated sessionless non-/openclaw WS upgrades", () => {
+    for (const pathname of ["/", "/__openclaw__/ws", "/desktop/observe", "/browser/screencast", "/node-desktop/attach"]) {
+      const { server, proxied } = createBridge({
+        resolveProxyIdentity: () => null,
+        resolveRequestIdentity: () => null,
+      });
+      server.emit(
+        "upgrade",
+        {
+          url: pathname,
+          socket: { remoteAddress: "127.0.0.1" },
+          headers: {
+            host: "rebind.attacker.example:3000",
+            origin: "http://rebind.attacker.example:3000",
+          },
+        },
+        createSocket(),
+        Buffer.alloc(0),
+      );
+      expect(proxied, pathname).toHaveLength(1);
+      expect(proxied[0].headers.origin, pathname).toBe("http://rebind.attacker.example:3000");
+      expect(proxied[0].headers.host, pathname).toBe("rebind.attacker.example:3000");
+      expect(proxied[0].options.changeOrigin, pathname).toBeUndefined();
+    }
+
+    // A session-bearing non-/openclaw upgrade over HTTPS still vouches canonical Origin + Host.
+    const authed = createBridge({
+      resolveProxyIdentity: () => null,
+      resolveRequestIdentity: () => ({ memberId: "m1" }),
+    });
+    authed.server.emit(
+      "upgrade",
+      {
+        url: "/",
+        socket: { remoteAddress: "127.0.0.1" },
+        headers: {
+          host: "claw.example.com",
+          origin: "https://claw.example.com",
+          "x-forwarded-proto": "https",
+        },
+      },
+      createSocket({ once: vi.fn() }),
+      Buffer.alloc(0),
+    );
+    expect(authed.proxied).toHaveLength(1);
+    expect(authed.proxied[0].headers.origin).toBe("https://myclaw.up.railway.app");
+    expect(authed.proxied[0].headers.host).toBe("myclaw.up.railway.app");
+    expect(authed.proxied[0].options.changeOrigin).toBe(false);
   });
 });
 

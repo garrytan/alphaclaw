@@ -5,6 +5,14 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.417] - 2026-12-16
+
+Users opening the OpenClaw Control UI over HTTPS behind a reverse proxy can now sign in to MCP servers with OAuth and finish the callback flow without hitting a secure-origin error.
+
+### Fixed
+- **Enable HTTPS MCP OAuth sign-in and callbacks through the reverse proxy (`lib/server/control-ui-mount.js`, `lib/server/routes/proxy.js`, `lib/server/watchdog-terminal-ws.js`):** Rewrite `Origin` on proxied Control UI requests and forward canonical `Origin` and `Host` (with `changeOrigin: false`, without forwarding `X-Forwarded-Proto`) on authenticated Control UI WebSocket upgrades so OpenClaw recognizes the configured HTTPS origin, and route browser `GET /oauth/provider/callback` and `GET /oauth/mcp/callback` requests to the local gateway while leaving other `/oauth/:id` routes local.
+- **Harden proxy origin and WebSocket upgrade boundary checks (`lib/server/control-ui-mount.js`, `lib/server/watchdog-terminal-ws.js`, `lib/server/login-client-ip.js`, `lib/server/routes/{auth,codex,google,secret-drop}.js`):** Reject plain-HTTP and trailing-dot downgrades against a configured HTTPS setup origin, ignore spoofed `X-Forwarded-Host` headers from untrusted peers via `isTrustedProxyPeer` across Control UI, sign-in, Codex, Google, and secret-drop origin checks (while keeping forwarded proto headers fail-closed against HTTP downgrades), and prevent unauthenticated non-`/openclaw` WebSocket upgrades from receiving canonical HTTPS `Origin` or `Host` rewriting.
+
 ## [0.10.416] - 2026-12-15
 
 Telegram subagent-spawn acknowledgments now stay quiet on in-turn collector fan-outs and when the requester already replied to the same chat or forum topic within the last 60 seconds, while preserving acknowledgments for quiet detached background launches.
