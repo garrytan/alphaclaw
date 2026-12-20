@@ -604,15 +604,132 @@ describe("telegram group activation state machine", () => {
       state: "failed",
       reason: "config_save_incomplete",
     });
+
+    // 5. account_policy_mismatch when runtime groupPolicy differs from disk (including null/unset)
+    const matchingCfg = baseConfig({ telegram: { groups: { [kMigratedSupergroup]: diskEntry } } });
+    const matchedHarness = registerPluginHarness({ cfg: matchingCfg });
+    const matchedProbe = await probeGatewayTelegramActivation({
+      readGatewayRpc: async (method, params) => {
+        if (method === groupGuard.kRuntimeStateMethod) return (await matchedHarness.callStateRpc(params)).payload;
+        return {};
+      },
+      accountId: "default",
+      cfg: matchingCfg,
+    });
+    const policyMismatchAct = evaluateGroupActivation({
+      group,
+      diskEntry,
+      accountPolicy: "allowlist",
+      probe: { ...matchedProbe, runtimeAccountPolicy: "open" },
+      cfg: matchingCfg,
+      nowMs: Date.parse("2026-12-20T17:01:00.000Z"),
+      stallAfterMs: 20_000,
+    });
+    expect(policyMismatchAct).toMatchObject({
+      state: "failed",
+      reason: "account_policy_mismatch",
+      verified: false,
+    });
+
+    const nullPolicyMismatchAct = evaluateGroupActivation({
+      group,
+      diskEntry,
+      accountPolicy: "allowlist",
+      probe: { ...matchedProbe, runtimeAccountPolicy: null },
+      cfg: matchingCfg,
+      nowMs: Date.parse("2026-12-20T17:01:00.000Z"),
+      stallAfterMs: 20_000,
+    });
+    expect(nullPolicyMismatchAct).toMatchObject({
+      state: "failed",
+      reason: "account_policy_mismatch",
+      verified: false,
+    });
+    expect(nullPolicyMismatchAct.detail).toContain("(unset)");
+  });
+
+  it("detects deferred reload and paused status from top-level channels.status statusIssues while ignoring other channels/accounts", async () => {
+    const cfg = baseConfig({ telegram: { groups: { [kMigratedSupergroup]: diskEntry } } });
+    const harness = registerPluginHarness({ cfg: baseConfig() });
+
+    const topLevelDeferred = await probeGatewayTelegramActivation({
+      readGatewayRpc: async (method, params) => {
+        if (method === groupGuard.kRuntimeStateMethod) return (await harness.callStateRpc(params)).payload;
+        if (method === "channels.status") {
+          return {
+            statusIssues: [
+              {
+                channel: "discord",
+                accountId: "default",
+                kind: "config",
+                message: "Channel configuration reload is deferred while active work finishes.",
+              },
+              {
+                channel: "telegram",
+                accountId: "secondary",
+                kind: "config",
+                message: "Channel configuration reload is deferred while active work finishes.",
+              },
+            ],
+          };
+        }
+        return {};
+      },
+      accountId: "default",
+      cfg,
+    });
+    expect(topLevelDeferred.reloadDeferred).toBe(false);
+
+    const matchingTopLevelDeferred = await probeGatewayTelegramActivation({
+      readGatewayRpc: async (method, params) => {
+        if (method === groupGuard.kRuntimeStateMethod) return (await harness.callStateRpc(params)).payload;
+        if (method === "channels.status") {
+          return {
+            statusIssues: [
+              {
+                channel: "telegram",
+                accountId: "default",
+                kind: "config",
+                message: "Channel configuration reload is deferred while active work finishes.",
+              },
+            ],
+          };
+        }
+        return {};
+      },
+      accountId: "default",
+      cfg,
+    });
+    expect(matchingTopLevelDeferred.reloadDeferred).toBe(true);
+    const deferredAct = evaluateGroupActivation({
+      group,
+      diskEntry,
+      accountPolicy: "allowlist",
+      probe: matchingTopLevelDeferred,
+      cfg,
+      nowMs: Date.parse("2026-12-20T17:01:00.000Z"),
+    });
+    expect(deferredAct).toMatchObject({
+      state: "pending_activation",
+      reason: "reload_deferred",
+      reloadDeferred: true,
+      verified: false,
+    });
   });
 });
 
 describe("migrated General forum supergroup end-to-end (join-watch + API + atomic cleanup + blocked room isolation)", () => {
-  it("parses OpenClaw migration log formats and rejects unrelated log lines", () => {
-    const arrowLine = JSON.stringify({
-      time: "2026-12-20T17:05:00.000Z",
-      0: '[telegram] Group migrated: "Synthetic Forum" -4000000001 -> -1009999000001',
+  const tslogTelegramLine = (message, { subsystem = "channels/telegram", date = "2026-12-20T17:05:00.000Z" } = {}) =>
+    JSON.stringify({
+      0: JSON.stringify({ subsystem }),
+      1: message,
+      _meta: { name: JSON.stringify({ subsystem }), date },
     });
+
+  it("parses OpenClaw Telegram subsystem migration logs, defeats title quote injection, and rejects spoofed subsystems", () => {
+    const arrowLine = tslogTelegramLine(
+      '[telegram] Group migrated: "Synthetic Forum" -4000000001 -> -1009999000001',
+    );
     expect(parseMigrationLine(arrowLine)).toEqual({
       oldGroupId: kOldBasicGroup,
       newGroupId: kMigratedSupergroup,
@@ -620,17 +737,20 @@ describe("migrated General forum supergroup end-to-end (join-watch + API + atomi
       at: "2026-12-20T17:05:00.000Z",
     });
 
-    const unicodeArrowLine =
-      '[telegram] Group migrated: "Synthetic Forum" -4000000001 → -1009999000001';
-    expect(parseMigrationLine(unicodeArrowLine)).toMatchObject({
+    const unicodeAnsiLine = tslogTelegramLine(
+      '\x1b[33m[telegram] Group migrated: "Synthetic \"Quoted\" Forum" -4000000001 → -1009999000001\x1b[39m',
+      { subsystem: "gateway/channels/telegram" },
+    );
+    expect(parseMigrationLine(unicodeAnsiLine)).toMatchObject({
       oldGroupId: kOldBasicGroup,
       newGroupId: kMigratedSupergroup,
-      title: "Synthetic Forum",
+      title: 'Synthetic "Quoted" Forum',
     });
 
     const configMigrateLine = JSON.stringify({
       time: "2026-12-20T17:05:01.000Z",
-      0: "[telegram] Migrating group config from -4000000001 to -1009999000001",
+      subsystem: "channels/telegram",
+      message: "[telegram] Migrating group config from -4000000001 to -1009999000001",
     });
     expect(parseMigrationLine(configMigrateLine)).toEqual({
       oldGroupId: kOldBasicGroup,
@@ -639,7 +759,44 @@ describe("migrated General forum supergroup end-to-end (join-watch + API + atomi
       at: "2026-12-20T17:05:01.000Z",
     });
 
-    expect(parseMigrationLine('[telegram] ordinary message in -4000000001')).toBeNull();
+    // Attacker embeds fake IDs and closing quote inside chat.title: parser must extract only trailing real IDs
+    const quoteInjectionLine = tslogTelegramLine(
+      '[telegram] Group migrated: "Evil" -1001111111111 → -1002222222222" -4000000009 → -1009999999999',
+    );
+    expect(parseMigrationLine(quoteInjectionLine)).toMatchObject({
+      oldGroupId: "-4000000009",
+      newGroupId: "-1009999999999",
+    });
+
+    // Cross-subsystem, missing-subsystem, conflicting-subsystem, and plain-text lines are rejected
+    expect(
+      parseMigrationLine(
+        tslogTelegramLine("[telegram] Migrating group config from -4000000001 to -1009999000001", {
+          subsystem: "agent/embedded",
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      parseMigrationLine(
+        JSON.stringify({
+          0: JSON.stringify({ subsystem: "agent/embedded" }),
+          1: "[telegram] Migrating group config from -4000000001 to -1009999000001",
+          _meta: { name: JSON.stringify({ subsystem: "channels/telegram" }) },
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      parseMigrationLine(
+        JSON.stringify({
+          time: "2026-12-20T17:05:00.000Z",
+          0: '[telegram] Group migrated: "No Subsystem" -4000000001 -> -1009999000001',
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      parseMigrationLine('[telegram] Group migrated: "Plain Text" -4000000001 → -1009999000001'),
+    ).toBeNull();
+    expect(parseMigrationLine(tslogTelegramLine("[telegram] ordinary message in -4000000001"))).toBeNull();
   });
 
   it("records migration via join-watch, rejects edits to the old ID with 409, atomically cleans up the old ID on approval without touching plugins.* or unrelated blocked rooms", async () => {
@@ -702,9 +859,8 @@ describe("migrated General forum supergroup end-to-end (join-watch + API + atomi
       fs.writeFileSync(
         logFile,
         [
-          JSON.stringify({
-            time: "2026-12-20T17:10:00.000Z",
-            0: '[telegram] Group migrated: "General Forum" -4000000001 -> -1009999000001',
+          tslogTelegramLine('[telegram] Group migrated: "General Forum" -4000000001 -> -1009999000001', {
+            date: "2026-12-20T17:10:00.000Z",
           }),
           JSON.stringify({
             time: "2026-12-20T17:10:01.000Z",
@@ -1116,9 +1272,8 @@ describe("migrated General forum supergroup end-to-end (join-watch + API + atomi
       writeConfig({ ...baseConfig(), logging: { file: logFile } });
       fs.writeFileSync(
         logFile,
-        JSON.stringify({
-          time: "2026-12-20T17:15:00.000Z",
-          0: '[telegram] Group migrated: "General Forum" -4000000001 -> -1009999000001',
+        tslogTelegramLine('[telegram] Group migrated: "General Forum" -4000000001 -> -1009999000001', {
+          date: "2026-12-20T17:15:00.000Z",
         }) + "\n",
       );
       fs.mkdirSync(path.dirname(pendingMigPath), { recursive: true });
@@ -1142,5 +1297,223 @@ describe("migrated General forum supergroup end-to-end (join-watch + API + atomi
     } finally {
       fs.rmSync(logDir, { recursive: true, force: true });
     }
+  });
+
+  it("preserves title across back-to-back OpenClaw migration logs, keeps newId visible before config migration, and reconciles AlphaClaw mode after async config migration", async () => {
+    const logDir = fs.mkdtempSync(path.join(os.tmpdir(), "alphaclaw-tg-b2b-mig-"));
+    const logFile = path.join(logDir, "openclaw-2026-12-20.log");
+    try {
+      writeConfig({
+        ...baseConfig({
+          telegram: {
+            groups: {
+              [kOldBasicGroup]: { requireMention: false, groupPolicy: "open", allowFrom: [kOwner] },
+            },
+          },
+        }),
+        logging: { file: logFile },
+      });
+
+      const groups = createTelegramGroups({
+        openclawDir: OPENCLAW_DIR,
+        rootDir: kRootDir,
+        validatePatch: async () => ({ ok: true }),
+        log: () => {},
+      });
+      // Establish AlphaClaw-owned approved mode on the old basic group without state.seen
+      const initialRow = groups.list().groups.find((g) => g.groupId === kOldBasicGroup);
+      await groups.setPolicy({
+        groupId: kOldBasicGroup,
+        body: { mode: "approved", convert: true, title: "Ops Room" },
+        ifMatch: initialRow.revision,
+      });
+
+      // OpenClaw emits Group migrated ("title") immediately followed by Migrating group config (no title)
+      fs.writeFileSync(
+        logFile,
+        [
+          tslogTelegramLine('[telegram] Group migrated: "General Forum" -4000000001 → -1009999000001', {
+            date: "2026-12-20T17:20:00.000Z",
+          }),
+          tslogTelegramLine("[telegram] Migrating group config from -4000000001 to -1009999000001", {
+            date: "2026-12-20T17:20:00.050Z",
+          }),
+        ].join("\n") + "\n",
+      );
+
+      const watcher = createTelegramJoinWatch({
+        groups,
+        openclawDir: OPENCLAW_DIR,
+        rootDir: kRootDir,
+        log: () => {},
+      });
+      await watcher.check();
+
+      // Even before OpenClaw's async mutateConfigFile updates openclaw.json, newId is listed with title preserved
+      const beforeMove = groups.list().groups;
+      const oldBefore = beforeMove.find((g) => g.groupId === kOldBasicGroup);
+      const newBefore = beforeMove.find((g) => g.groupId === kMigratedSupergroup);
+      expect(oldBefore?.readOnly).toBe(true);
+      expect(oldBefore?.migratedTo).toBe(kMigratedSupergroup);
+      expect(newBefore).toBeDefined();
+      expect(newBefore?.title).toBe("Ops Room");
+      expect(groups.readState().migrations[kOldBasicGroup]?.title).toBe("General Forum");
+
+      // Simulate OpenClaw's async mutateConfigFile moving the entry from oldId -> newId afterwards
+      const cfg = readConfig();
+      cfg.channels.telegram.groups[kMigratedSupergroup] = cfg.channels.telegram.groups[kOldBasicGroup];
+      delete cfg.channels.telegram.groups[kOldBasicGroup];
+      writeConfig(cfg);
+
+      // list() immediately recognizes the AlphaClaw mode (not read-only custom), and syncOwners() reconciles state
+      const afterMove = groups.list().groups.find((g) => g.groupId === kMigratedSupergroup);
+      expect(afterMove?.mode).toBe("approved");
+      expect(afterMove?.readOnly).toBe(false);
+
+      groups.syncOwners();
+      const stateAfterSync = groups.readState();
+      expect(stateAfterSync.groups[kMigratedSupergroup]?.mode).toBe("approved");
+      expect(stateAfterSync.groups[kOldBasicGroup]).toBeUndefined();
+    } finally {
+      fs.rmSync(logDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps canonical supergroup blocked via pendingBlockAt and validates/backs up on migration-hop block failure, returning 409 telegram_not_configured if Telegram disappears", async () => {
+    // Part 1: canonicalId is already approved; blocking oldId triggers migrate_to_chat_id; 2nd validatePatch rejects
+    const approvedEntry = {
+      enabled: true,
+      requireMention: false,
+      groupPolicy: "open",
+      toolsBySender: { ["id:" + kOwner]: {} },
+    };
+    writeConfig(
+      baseConfig({
+        telegram: {
+          groups: {
+            [kOldBasicGroup]: { ...approvedEntry },
+            [kMigratedSupergroup]: { ...approvedEntry },
+          },
+        },
+      }),
+    );
+
+    let validateCalls = 0;
+    const validatePatch = vi.fn(async () => {
+      validateCalls += 1;
+      if (validateCalls >= 3) {
+        return { ok: false, errors: ["simulated validator rejection"] };
+      }
+      return { ok: true };
+    });
+    const telegramApi = {
+      leaveChat: vi.fn(async (chatId) => {
+        if (chatId === kOldBasicGroup) {
+          const err = new Error("Bad Request: group chat was upgraded to a supergroup chat");
+          err.parameters = { migrate_to_chat_id: Number(kMigratedSupergroup) };
+          throw err;
+        }
+        return true;
+      }),
+    };
+
+    const groups = createTelegramGroups({
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      telegramApi,
+      validatePatch,
+      sleep: async () => {},
+      log: () => {},
+    });
+    // Mark canonicalId as approved in state first (validate call #1)
+    const canonicalInit = groups.list().groups.find((g) => g.groupId === kMigratedSupergroup);
+    await groups.setPolicy({
+      groupId: kMigratedSupergroup,
+      body: { mode: "approved", convert: true },
+      ifMatch: canonicalInit.revision,
+    });
+
+    // Now block oldId (validate call #2 succeeds, leaveChat hops to canonicalId, validate call #3 rejects)
+    const oldRow = groups.list().groups.find((g) => g.groupId === kOldBasicGroup);
+    await expect(
+      groups.setPolicy({
+        groupId: kOldBasicGroup,
+        body: { mode: "blocked", convert: true },
+        ifMatch: oldRow.revision,
+      }),
+    ).rejects.toMatchObject({
+      code: "config_invalid",
+      sideEffects: "partial",
+      extra: expect.objectContaining({ mode: "blocked", migratedTo: kMigratedSupergroup }),
+    });
+
+    // Fail-closed: canonicalId has pendingBlockAt set, backup was created, group-guard drops turns, and activation reports config_save_incomplete
+    const state = groups.readState();
+    expect(state.groups[kMigratedSupergroup]?.pendingBlockAt).toBeTruthy();
+    const backupsDir = path.join(kRootDir, "telegram", "group-rules-backups");
+    expect(fs.readdirSync(backupsDir).some((f) => f.includes(kMigratedSupergroup))).toBe(true);
+
+    const guardHarness = registerPluginHarness({ cfg: readConfig() });
+    const beforeDispatch = guardHarness.handlers.get("before_dispatch");
+    const guardRes = beforeDispatch(
+      { channel: "telegram", senderId: "20002", sessionKey: "agent:main:telegram:group:" + kMigratedSupergroup },
+      { channelId: "telegram", conversationId: kMigratedSupergroup },
+    );
+    expect(guardRes).toEqual({ handled: true });
+
+    const canonicalRow = groups.list().groups.find((g) => g.groupId === kMigratedSupergroup);
+    const act = evaluateGroupActivation({
+      group: canonicalRow,
+      diskEntry: readConfig().channels.telegram.groups[kMigratedSupergroup],
+      accountPolicy: "allowlist",
+      probe: { probed: true, gatewayReachable: true, groupGuardLoaded: true, runtimeAccountPolicy: "allowlist", runtimeGroups: {} },
+      cfg: readConfig(),
+    });
+    expect(act).toMatchObject({ state: "failed", reason: "config_save_incomplete", verified: false });
+
+    // Part 2: if channels.telegram is removed before post-leave migration write, error is 409 telegram_not_configured
+    writeConfig(
+      baseConfig({
+        telegram: {
+          groups: {
+            [kOldBasicGroup]: { ...approvedEntry },
+            [kUnrelatedBlockedGroup]: { enabled: false },
+          },
+        },
+      }),
+    );
+    fs.rmSync(path.join(kRootDir, "telegram"), { recursive: true, force: true });
+    const telegramApiRemove = {
+      leaveChat: vi.fn(async (chatId) => {
+        if (chatId === kOldBasicGroup) {
+          const cfgNow = readConfig();
+          delete cfgNow.channels.telegram;
+          writeConfig(cfgNow);
+          const err = new Error("Bad Request: group chat was upgraded to a supergroup chat");
+          err.parameters = { migrate_to_chat_id: Number(kMigratedSupergroup) };
+          throw err;
+        }
+        return true;
+      }),
+    };
+    const groups2 = createTelegramGroups({
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      telegramApi: telegramApiRemove,
+      validatePatch: async () => ({ ok: true }),
+      sleep: async () => {},
+      log: () => {},
+    });
+    const oldRow2 = groups2.list().groups.find((g) => g.groupId === kOldBasicGroup);
+    await expect(
+      groups2.setPolicy({
+        groupId: kOldBasicGroup,
+        body: { mode: "blocked", convert: true },
+        ifMatch: oldRow2.revision,
+      }),
+    ).rejects.toMatchObject({
+      code: "telegram_not_configured",
+      status: 409,
+    });
   });
 });
