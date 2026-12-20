@@ -66,6 +66,22 @@ describe("server/telegram-api", () => {
     expect(err.telegramErrorCode).toBe(400);
   });
 
+  it("preserves telegram error parameters such as migrate_to_chat_id on failure", async () => {
+    fetchMock.mockResolvedValueOnce({
+      json: async () => ({
+        ok: false,
+        description: "Bad Request: group chat was upgraded to a supergroup chat",
+        error_code: 400,
+        parameters: { migrate_to_chat_id: -1009999000001 },
+      }),
+    });
+    const api = createTelegramApi("t");
+    const err = await api.leaveChat("-4000000001").catch((e) => e);
+    expect(err.message).toBe("Bad Request: group chat was upgraded to a supergroup chat");
+    expect(err.telegramErrorCode).toBe(400);
+    expect(err.parameters).toEqual({ migrate_to_chat_id: -1009999000001 });
+  });
+
   it("falls back to a generic error message when description is missing", async () => {
     fetchMock.mockResolvedValueOnce({ json: async () => ({ ok: false }) });
     const api = createTelegramApi("t");
