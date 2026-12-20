@@ -31,6 +31,7 @@ const kExpectedSnapshotSha256 =
   "f92f0c62b14873ea21581531c8daf3bada2b2865a110912b2840789089eb9657";
 const kExpectedVectorsSha256 =
   "d03fcf1053d5ce9552c80969a9fd4f66ad039db5f8e47d2887f2046d4a9b3544";
+const kFixedTestNow = () => Date.parse("2026-12-20T20:30:00.000Z");
 
 const sha256File = (filePath) =>
   crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
@@ -123,7 +124,7 @@ describe("PR-A1: RAM-only telegram-discovery.v1 snapshot consumer", () => {
   it("COO mandatory regression: suppresses unselected migration counterparts and rejects smuggled unselected IDs fail-closed", () => {
     const frozen = loadFrozenSnapshot();
     const vectors = loadFrozenVectors();
-    const store = createTelegramDirectorySnapshotStore();
+    const store = createTelegramDirectorySnapshotStore({ now: kFixedTestNow });
 
     store.importSnapshot({ botAccountId: "default", snapshot: frozen });
     const listed = store.listGroups({ botAccountId: "default" });
@@ -221,7 +222,7 @@ describe("PR-A1: RAM-only telegram-discovery.v1 snapshot consumer", () => {
     ];
     snapB.topicsByChatId = {};
 
-    const store = createTelegramDirectorySnapshotStore();
+    const store = createTelegramDirectorySnapshotStore({ now: kFixedTestNow });
 
     // Import snapA into bot "ops-bot" and snapB (same grantId, different directory accountId) into "ops-bot"
     const resA = store.importSnapshot({ botAccountId: "ops-bot", snapshot: snapA });
@@ -487,6 +488,7 @@ describe("PR-A1: RAM-only telegram-discovery.v1 snapshot consumer", () => {
             ? next()
             : res.status(403).json({ ok: false, code: "admin_required" }),
         telegramGroups: null,
+        directoryStore: createTelegramDirectorySnapshotStore({ now: kFixedTestNow }),
       });
 
       const frozen = loadFrozenSnapshot();
@@ -691,6 +693,7 @@ describe("PR-A1: RAM-only telegram-discovery.v1 snapshot consumer", () => {
       app,
       requireAuth: (req, res, next) => next(),
       requireAdmin: (req, res, next) => next(),
+      directoryStore: createTelegramDirectorySnapshotStore({ now: kFixedTestNow }),
       authSessionEvents,
     });
 
@@ -842,5 +845,138 @@ describe("PR-A1: RAM-only telegram-discovery.v1 snapshot consumer", () => {
     expect(badDelete.headers["cache-control"]).toBe("private, no-store");
     expect(badDelete.body.code).toBe("invalid_field");
     expect(store.listRamKeys("default")).toEqual(["acct_synth_01::grant_rot_fresh"]);
+
+    // Explicit "unknown" membership state keeps liveBotCheckPerformed false
+    const listedUnknown = store.listGroups({
+      botAccountId: "default",
+      botMembershipByChatId: { [firstChatId]: "unknown" },
+    });
+    expect(listedUnknown.items.find((g) => g.chatId === firstChatId).botStatus.liveBotCheckPerformed).toBe(false);
+
+    // Mistyped DELETE JSON body key fails closed with 422 without wiping cached grants
+    const typoDelete = await request(app)
+      .delete("/api/telegram/directory/snapshot")
+      .send({ grant_id: "grant_rot_fresh" });
+    expect(typoDelete.status).toBe(422);
+    expect(typoDelete.body.code).toBe("unexpected_field");
+    expect(store.listRamKeys("default")).toEqual(["acct_synth_01::grant_rot_fresh"]);
+
+    // DELETE JSON body { allAccounts: true } clears non-default bot accounts
+    store.importSnapshot({
+      botAccountId: "secondary-bot",
+      snapshot: { ...frozen, grantId: "grant_secondary_1", recommendedExpiresAt: "2026-12-20T22:00:00.000Z" },
+    });
+    const delAllBody = await request(app)
+      .delete("/api/telegram/directory/snapshot")
+      .send({ allAccounts: true });
+    expect(delAllBody.status).toBe(200);
+    expect(delAllBody.body.purgedCount).toBe(2);
+    expect(store.listRamKeys("default")).toEqual([]);
+    expect(store.listRamKeys("secondary-bot")).toEqual([]);
+  });
+
+  it("preserves new-principal imports when global-cap eviction runs, leaks no empty buckets on 429, and picks freshest grant in getTopics", () => {
+    let clockMs = Date.parse("2026-12-20T20:30:00.000Z");
+    const store = createTelegramDirectorySnapshotStore({ now: () => clockMs });
+    const frozen = loadFrozenSnapshot();
+
+    // Fill global cap (128 grants across 4 principals x 2 bot accounts x 16 grants)
+    for (let p = 0; p < 4; p += 1) {
+      for (let b = 0; b < 2; b += 1) {
+        for (let g = 0; g < 16; g += 1) {
+          store.importSnapshot({
+            principalKey: `member:m${p}`,
+            botAccountId: `bot-${b}`,
+            snapshot: {
+              ...frozen,
+              grantId: `g_${p}_${b}_${g}`,
+              recommendedExpiresAt: "2026-12-20T21:00:00.000Z",
+            },
+          });
+        }
+      }
+    }
+
+    // 429 on a full principal (32 grants) for a new botAccountId must NOT leak empty bot buckets
+    for (let k = 0; k < 20; k += 1) {
+      expect(() =>
+        store.importSnapshot({
+          principalKey: "member:m0",
+          botAccountId: `extra-bot-${k}`,
+          snapshot: { ...frozen, grantId: `overflow_${k}`, recommendedExpiresAt: "2026-12-20T21:00:00.000Z" },
+        }),
+      ).toThrow(/At most 32/);
+    }
+    store.disconnect({ principalKey: "member:m0", botAccountId: "bot-0" });
+    const afterFree = store.importSnapshot({
+      principalKey: "member:m0",
+      botAccountId: "extra-bot-0",
+      snapshot: { ...frozen, grantId: "grant_after_free", recommendedExpiresAt: "2026-12-20T21:00:00.000Z" },
+    });
+    expect(afterFree.imported).toBe(true);
+    // Refill back to 128 global grants
+    for (let g = 1; g < 16; g += 1) {
+      store.importSnapshot({
+        principalKey: "member:m0",
+        botAccountId: "bot-0",
+        snapshot: { ...frozen, grantId: `g_refill_${g}`, recommendedExpiresAt: "2026-12-20T21:00:00.000Z" },
+      });
+    }
+
+    // Advance clock past expiry and import into a brand-new 5th principal's bot bucket
+    clockMs = Date.parse("2026-12-20T21:05:00.000Z");
+    const newPrincipalRes = store.importSnapshot({
+      principalKey: "member:new_admin",
+      botAccountId: "default",
+      snapshot: {
+        ...frozen,
+        grantId: "grant_fresh_p5",
+        fetchedAt: "2026-12-20T21:04:00.000Z",
+        recommendedExpiresAt: "2026-12-20T22:00:00.000Z",
+      },
+    });
+    expect(newPrincipalRes.imported).toBe(true);
+    expect(store.listRamKeys("default", { principalKey: "member:new_admin" })).toEqual([
+      "acct_synth_01::grant_fresh_p5",
+    ]);
+    expect(store.listGroups({ principalKey: "member:new_admin", botAccountId: "default" }).total).toBe(8);
+
+    // getTopics prefers freshest fetchedAt grant when multiple grants cover the same forum chatId
+    const forumChatId = Object.keys(frozen.topicsByChatId)[0];
+    const olderTopicsSnap = {
+      ...frozen,
+      grantId: "grant_topics_older",
+      fetchedAt: "2026-12-20T21:01:00.000Z",
+      recommendedExpiresAt: "2026-12-20T22:00:00.000Z",
+      topicsByChatId: {
+        [forumChatId]: {
+          fetchedAt: "2026-12-20T21:01:00.000Z",
+          complete: true,
+          partialReason: null,
+          missedPages: false,
+          topics: [{ topicId: 1, title: "Older General", isGeneral: true, closed: false, hidden: false }],
+        },
+      },
+    };
+    const newerTopicsSnap = {
+      ...frozen,
+      grantId: "grant_topics_newer",
+      fetchedAt: "2026-12-20T21:04:30.000Z",
+      recommendedExpiresAt: "2026-12-20T22:00:00.000Z",
+      topicsByChatId: {
+        [forumChatId]: {
+          fetchedAt: "2026-12-20T21:04:30.000Z",
+          complete: true,
+          partialReason: null,
+          missedPages: false,
+          topics: [{ topicId: 1, title: "Newer General", isGeneral: true, closed: false, hidden: false }],
+        },
+      },
+    };
+    store.importSnapshot({ principalKey: "member:topics_check", botAccountId: "default", snapshot: olderTopicsSnap });
+    store.importSnapshot({ principalKey: "member:topics_check", botAccountId: "default", snapshot: newerTopicsSnap });
+    const topicRes = store.getTopics({ principalKey: "member:topics_check", botAccountId: "default", chatId: forumChatId });
+    expect(topicRes.grantId).toBe("grant_topics_newer");
+    expect(topicRes.topics[0].title).toBe("Newer General");
   });
 });
