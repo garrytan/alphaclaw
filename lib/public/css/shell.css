@@ -1556,18 +1556,41 @@
 
 }
 
+.ac-env-row,
+.ac-env-add-row {
+  display: grid;
+  grid-template-columns: minmax(180px, 42%) minmax(0, 1fr);
+  align-items: start;
+  gap: 16px;
+}
+
+.ac-env-row-key,
+.ac-env-add-key {
+  min-width: 0;
+}
+
 .ac-env-row-key {
-  width: 200px;
+  padding-top: 7px;
+}
+
+.ac-env-row-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ac-env-row-dot {
+  margin-top: 7px;
 }
 
 @media (max-width: 767px) {
-  .ac-env-row {
-    flex-direction: column;
+  .ac-env-row,
+  .ac-env-add-row {
+    grid-template-columns: minmax(0, 1fr);
     gap: 8px;
   }
 
-  .ac-env-row > * {
-    width: 100%;
+  .ac-env-row-key {
+    padding-top: 0;
   }
 }
 

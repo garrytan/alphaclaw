@@ -57,10 +57,13 @@ vi.mock("../../lib/public/js/hooks/use-cached-fetch.js", () => ({
   useCachedFetch: vi.fn(),
 }));
 
+import fs from "node:fs";
+import path from "node:path";
 import * as preactHooks from "preact/hooks";
 import { useCachedFetch } from "../../lib/public/js/hooks/use-cached-fetch.js";
 import { ActionButton } from "../../lib/public/js/components/action-button.js";
 import { InlineErrorChip } from "../../lib/public/js/components/inline-error-chip.js";
+import { PaneShell } from "../../lib/public/js/components/pane-shell.js";
 import { Envars, computeEnvVarChanges } from "../../lib/public/js/components/envars.js";
 import { EnvarsStaleProcesses } from "../../lib/public/js/components/envars-stale-processes.js";
 import { patchEnvVars } from "../../lib/public/js/lib/api.js";
@@ -382,5 +385,155 @@ describe("frontend/envars component", () => {
       { key: "CUSTOM_ADD", value: "fresh" },
       { key: "CUSTOM_DEL", delete: true },
     ]);
+  });
+
+  it("renders full long environment variable names without truncation classes on wide PaneShell", () => {
+    const longKeys = [
+      "ACME_PROVIDER_API_VERSION",
+      "ACME_PROVIDER_DEPLOYMENT_NAME",
+      "STORAGE_SERVICE_APPLICATION_KEY",
+      "STORAGE_SERVICE_APPLICATION_KEY_ID",
+      "VERY_LONG_CUSTOM_INTEGRATION_WEBHOOK_SIGNING_SECRET_KEY_V2",
+    ];
+    const payload = {
+      vars: longKeys.map((key) => ({
+        key,
+        value: "example-value",
+        label: key,
+        group: "custom",
+        hint: "",
+        source: "env_file",
+        editable: true,
+      })),
+      reservedKeys: [],
+      deploymentOnlyKeys: [],
+    };
+    useCachedFetch.mockReturnValue({
+      data: payload,
+      error: null,
+      loading: false,
+      refresh: vi.fn(async () => payload),
+    });
+
+    renderEnvars();
+    for (const effect of [...harness.effects]) {
+      try {
+        effect?.();
+      } catch {}
+    }
+    const tree = renderEnvars();
+    const nodes = collectNodes(tree);
+
+    const shells = findAllByType(tree, PaneShell);
+    expect(shells.length).toBeGreaterThan(0);
+    for (const shell of shells) {
+      expect(shell.props.wide).toBe(true);
+    }
+
+    const forbiddenClasses = new Set([
+      "truncate",
+      "text-ellipsis",
+      "overflow-hidden",
+      "whitespace-nowrap",
+    ]);
+    const codeNodes = nodes.filter(
+      (vnode) =>
+        vnode.type === "code" &&
+        typeof vnode.props?.children === "string" &&
+        longKeys.includes(vnode.props.children),
+    );
+    const renderedKeys = new Set(codeNodes.map((vnode) => vnode.props.children));
+    for (const key of longKeys) {
+      expect(renderedKeys.has(key)).toBe(true);
+    }
+    for (const codeNode of codeNodes) {
+      const classes = String(codeNode.props?.class || codeNode.props?.className || "")
+        .split(/\s+/)
+        .filter(Boolean);
+      expect(classes).toContain("ac-env-row-name");
+      for (const cls of classes) {
+        expect(forbiddenClasses.has(cls)).toBe(false);
+      }
+    }
+
+    const addRow = nodes.find((vnode) =>
+      String(vnode.props?.class || "").split(/\s+/).includes("ac-env-add-row"),
+    );
+    expect(addRow).toBeTruthy();
+    const addKeyCol = nodes.find((vnode) =>
+      String(vnode.props?.class || "").split(/\s+/).includes("ac-env-add-key"),
+    );
+    expect(addKeyCol).toBeTruthy();
+    const keyInput = nodes.find(
+      (vnode) => vnode.type === "input" && vnode.props?.placeholder === "KEY",
+    );
+    expect(keyInput).toBeTruthy();
+    const keyInputClasses = String(keyInput.props?.class || "").split(/\s+/);
+    expect(keyInputClasses).toContain("w-full");
+    expect(keyInputClasses).not.toContain("sm:w-[200px]");
+  });
+
+  it("keeps wide PaneShell in loading and error states so layout does not jump", () => {
+    useCachedFetch.mockReturnValue({
+      data: null,
+      error: null,
+      loading: true,
+      refresh: vi.fn(),
+    });
+    const loadingShells = findAllByType(renderEnvars(), PaneShell);
+    expect(loadingShells.length).toBeGreaterThan(0);
+    expect(loadingShells[0].props.wide).toBe(true);
+
+    harness.reset();
+    useCachedFetch.mockReturnValue({
+      data: null,
+      error: new Error("load failed"),
+      loading: false,
+      refresh: vi.fn(),
+    });
+    const errorShells = findAllByType(renderEnvars(), PaneShell);
+    expect(errorShells.length).toBeGreaterThan(0);
+    expect(errorShells[0].props.wide).toBe(true);
+  });
+
+  it("wraps long stale-process environment variable names without clipping", () => {
+    const longKey = "VERY_LONG_CUSTOM_INTEGRATION_WEBHOOK_SIGNING_SECRET_KEY_V2";
+    const tree = expandTree(
+      EnvarsStaleProcesses({
+        report: {
+          available: true,
+          stale: [
+            {
+              key: longKey,
+              processes: [{ pid: 4242, command: "node", gateway: true, state: "differs" }],
+            },
+          ],
+        },
+        onDismiss: vi.fn(),
+      }),
+    );
+    const keySpan = collectNodes(tree).find(
+      (vnode) => vnode.type === "span" && vnode.props?.children === longKey,
+    );
+    expect(keySpan).toBeTruthy();
+    const classes = String(keySpan.props?.class || "").split(/\s+/).filter(Boolean);
+    expect(classes).toContain("ac-env-row-name");
+    expect(classes).not.toContain("truncate");
+    expect(classes).not.toContain("whitespace-nowrap");
+  });
+
+  it("keeps env row CSS wrapping instead of fixed-width clipping", () => {
+    const css = fs.readFileSync(
+      path.join(process.cwd(), "lib/public/css/shell.css"),
+      "utf8",
+    );
+    const nameBlock = css.match(/\.ac-env-row-name\s*\{[^}]*\}/);
+    expect(nameBlock).toBeTruthy();
+    expect(nameBlock[0]).toMatch(/overflow-wrap:\s*anywhere/);
+    expect(nameBlock[0]).not.toMatch(/text-overflow:\s*ellipsis/);
+    expect(nameBlock[0]).not.toMatch(/white-space:\s*nowrap/);
+    expect(css).not.toMatch(/\.ac-env-row-key\s*\{[^}]*width:\s*200px/);
+    expect(css).toMatch(/\.ac-env-row,\s*\.ac-env-add-row\s*\{[^}]*display:\s*grid/);
+    expect(css).toMatch(/@media\s*\(max-width:\s*767px\)\s*\{[\s\S]*\.ac-env-row,\s*\.ac-env-add-row\s*\{[\s\S]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
   });
 });
