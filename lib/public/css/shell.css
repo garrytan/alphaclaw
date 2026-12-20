@@ -2251,7 +2251,7 @@ div.home-strip-link:hover { background: none; }
   align-items: center;
   gap: var(--space-1) var(--space-2);
   min-width: 0;
-  font-size: var(--font-size-small, 12px);
+  font-size: var(--font-size-small);
   color: var(--text-muted);
 }
 
@@ -2275,7 +2275,8 @@ div.home-strip-link:hover { background: none; }
 .groups-search-input { flex: 1 1 auto; min-width: 0; width: 100%; }
 .groups-search-input::-webkit-search-cancel-button { display: none; }
 .groups-search-meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-1) var(--space-3); }
-.groups-search-status { font-size: var(--font-size-small, 12px); }
+.groups-search-status,
+.groups-names-count { font-size: var(--font-size-small); }
 .groups-search-empty { padding: var(--space-4) 0; color: var(--text-muted); }
 
 .groups-row-control {

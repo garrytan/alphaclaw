@@ -179,3 +179,19 @@ describe("groups-tab names: what the page sends", () => {
     }
   });
 });
+
+describe("describeNamesCount", () => {
+  it("counts the names Telegram gave out of every group loaded", async () => {
+    const { describeNamesCount } = await import("../../lib/public/js/components/groups-tab/model.js");
+    const groups = [
+      { groupId: "-1001", title: "Saved only", display: { status: "not_in_chat", title: null } },
+      { groupId: "-1002", display: { status: "ok", title: "From Telegram" } },
+      { groupId: "-1003", display: { status: "unchecked", title: null } },
+      { groupId: "-1004", title: "Old name", display: { status: "ok", title: "New name" } },
+      { title: "no id" },
+    ];
+    expect(describeNamesCount(groups)).toEqual({ resolved: 2, total: 4, text: "2 of 4 names from Telegram" });
+    expect(describeNamesCount([{ groupId: "-1002", display: { status: "ok", title: "From Telegram" } }]).text).toBe("1 of 1 name from Telegram");
+    expect(describeNamesCount(null)).toEqual({ resolved: 0, total: 0, text: "0 of 0 names from Telegram" });
+  });
+});

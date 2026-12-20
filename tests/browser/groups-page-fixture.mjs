@@ -7,7 +7,8 @@
 //   node tests/browser/groups-page-fixture.mjs [scenario]   # prints the URL
 //   PORT=4100 node tests/browser/groups-page-fixture.mjs
 //
-// Scenarios: full (default), guard-off, unreadable, empty, unconfigured.
+// Scenarios: full (default), guard-off, unreadable, empty, unconfigured,
+// multi (two bot accounts, default and ops; open /?account=ops for the second).
 // GET /__fixture/<scenario> re-seeds a running fixture. Add ?theme=light to
 // the page URL for the light theme. guard-off leaves the group guard plugin
 // entry out of openclaw.json, so the server reports blocks as not enforced.
@@ -21,7 +22,7 @@ import { build } from "esbuild";
 import express from "express";
 
 const require = createRequire(import.meta.url);
-const kScenarios = ["full", "guard-off", "unreadable", "empty", "unconfigured"];
+const kScenarios = ["full", "guard-off", "unreadable", "empty", "unconfigured", "multi"];
 export const kOwner = "100000001";
 export const kGroups = {
   family: "-1001111111111",
@@ -35,6 +36,11 @@ export const kGroups = {
   weekend: "-1001111111119",
   neighbours: "-1001111111120",
 };
+
+// The second bot account of the multi scenario: one group Telegram names
+// "Family chat", the same name as a group of the default account, and one
+// group Telegram gives no name for and nobody saved a name for.
+export const kOpsGroups = { family: "-1002222222221", unnamed: "-1002222222222" };
 
 const kSeenTitles = { family: "Family chat", falcon: "Project Falcon", core: "Core team", bookClub: "Book club", forum: "Forum with topics", spam: "Spam lobby", market: "Old marketplace" };
 // What the fake Telegram answers getChat with for this bot. The bot is no
@@ -89,6 +95,26 @@ export const createGroupsFixture = async ({ scenario = "full", port = 0 } = {}) 
       writeConfig({ commands: { ownerAllowFrom: ["telegram:" + kOwner] } });
       return;
     }
+    if (name === "multi") {
+      const multi = {
+        commands: { ownerAllowFrom: ["telegram:" + kOwner] },
+        channels: {
+          telegram: {
+            enabled: true,
+            dmPolicy: "allowlist",
+            allowFrom: [kOwner],
+            groupPolicy: "allowlist",
+            accounts: {
+              default: { botToken: "123456:fixture-token", groups: { [kGroups.family]: { requireMention: true } } },
+              ops: { botToken: "654321:fixture-token", groups: { [kOpsGroups.family]: { requireMention: true }, [kOpsGroups.unnamed]: { requireMention: true } } },
+            },
+          },
+        },
+      };
+      applyGroupGuardEntry(multi, { rootDir: kRootDir, log: () => {} });
+      writeConfig(multi);
+      return;
+    }
     const entries = name === "empty" ? { [kGroups.falcon]: { enabled: false } } : Object.fromEntries(Object.values(kGroups).slice(0, 8).map((id) => [id, { requireMention: true }]));
     if (name !== "empty") entries[kGroups.imported] = { requireMention: true, groupPolicy: "open", allowFrom: [kOwner, "100000009"], toolsBySender: { "*": { deny: ["exec"] } } };
     const config = {
@@ -122,7 +148,7 @@ export const createGroupsFixture = async ({ scenario = "full", port = 0 } = {}) 
     import { h, render } from "preact";
     import { GroupsTab } from "./lib/public/js/components/groups-tab/index.js";
     import { ToastContainer } from "./lib/public/js/components/toast.js";
-    render(h("div", null, h(GroupsTab, { accountId: "default" }), h(ToastContainer)), document.getElementById("app"));
+    render(h("div", null, h(GroupsTab, { accountId: new URLSearchParams(location.search).get("account") || "default" }), h(ToastContainer)), document.getElementById("app"));
   `;
   const bundle = await build({ bundle: true, write: false, format: "esm", stdin: { contents: entry, resolveDir: process.cwd() } });
   const css = ["theme.css", "tailwind.generated.css", "shell.css"].map((name) => fs.readFileSync(path.join("lib/public/css", name), "utf8")).join("\n");
@@ -135,20 +161,27 @@ export const createGroupsFixture = async ({ scenario = "full", port = 0 } = {}) 
   });
   const telegramCalls = [];
   const titleByGroupId = Object.fromEntries(Object.entries(kTelegramTitles).map(([key, title]) => [kGroups[key], title]));
-  const fetcher = Object.freeze({
-    getChat: async (groupId) => {
-      telegramCalls.push({ method: "getChat", groupId: String(groupId) });
-      const title = titleByGroupId[String(groupId)];
-      if (!title) throw new TelegramNamesError("chat_not_found");
-      return { id: Number(groupId), title, type: "supergroup", is_forum: String(groupId) === kGroups.forum };
-    },
-    getChatMember: async () => {
-      throw new TelegramNamesError("unreachable");
-    },
-    getMe: async () => ({ id: 123456 }),
-  });
-  const telegramDisplayNames = createTelegramDisplayNames({ resolveFetcher: (accountId) => (accountId === "default" ? { fetcher, botId: "123456" } : null) });
-  registerTelegramGroupRoutes({ app, telegramGroups: groups, telegramDisplayNames, listTelegramAccountIds: () => ["default"], log: () => {} });
+  const fakeFetcher = ({ account, botId, titles }) =>
+    Object.freeze({
+      getChat: async (groupId) => {
+        telegramCalls.push({ method: "getChat", account, groupId: String(groupId) });
+        const title = titles[String(groupId)];
+        if (!title) throw new TelegramNamesError("chat_not_found");
+        return { id: Number(groupId), title, type: "supergroup", is_forum: String(groupId) === kGroups.forum };
+      },
+      getChatMember: async () => {
+        throw new TelegramNamesError("unreachable");
+      },
+      getMe: async () => ({ id: Number(botId) }),
+    });
+  // Each bot account reads names with its own bot and nothing else.
+  const fetchers = {
+    default: { fetcher: fakeFetcher({ account: "default", botId: "123456", titles: titleByGroupId }), botId: "123456" },
+    ops: { fetcher: fakeFetcher({ account: "ops", botId: "654321", titles: { [kOpsGroups.family]: kSeenTitles.family } }), botId: "654321" },
+  };
+  const accountIds = () => (state.scenario === "multi" ? ["default", "ops"] : ["default"]);
+  const telegramDisplayNames = createTelegramDisplayNames({ resolveFetcher: (accountId) => (accountIds().includes(accountId) ? fetchers[accountId] : null) });
+  registerTelegramGroupRoutes({ app, telegramGroups: groups, telegramDisplayNames, listTelegramAccountIds: accountIds, log: () => {} });
   app.get("/__fixture/:scenario", async (req, res) => {
     if (!kScenarios.includes(req.params.scenario)) return res.status(404).json({ ok: false, scenarios: kScenarios });
     await seed(req.params.scenario);
