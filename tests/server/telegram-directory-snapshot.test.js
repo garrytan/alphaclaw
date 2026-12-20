@@ -3,14 +3,17 @@ const crypto = require("crypto");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const { EventEmitter } = require("events");
 const express = require("express");
 const request = require("supertest");
+const { kLogoutEvent } = require("../../lib/server/logout-sockets");
 
 const {
   kForbiddenSnapshotKeys,
   kBotStatusLabels,
   kDualLabels,
   makeRamCacheKey,
+  sanitizeDisplayText,
   validateDirectorySnapshot,
   createTelegramDirectorySnapshotStore,
   buildPolicySaveBodyWithoutSnapshotTitle,
@@ -467,7 +470,7 @@ describe("PR-A1: RAM-only telegram-discovery.v1 snapshot consumer", () => {
         const role = req.get("x-test-role") || "human-admin";
         if (role === "unauth") return res.status(401).json({ error: "Unauthorized" });
         if (role === "agent") req.alphaclawActor = { type: "agent" };
-        else req.alphaclawIdentity = { role: "admin" };
+        else req.alphaclawIdentity = { kind: "legacy", memberId: null, role: "admin" };
         return next();
       });
       app.use(
@@ -556,11 +559,23 @@ describe("PR-A1: RAM-only telegram-discovery.v1 snapshot consumer", () => {
         .set("x-test-role", "human-admin");
       expect(afterRevoke.body.total).toBe(0);
 
-      // 6. Re-import then manual DELETE disconnect
-      await request(app)
+      // 6a. Replaying the revoked grant is rejected fail-closed (409 grant_revoked)
+      const replayRes = await request(app)
         .post("/api/telegram/directory/snapshot")
         .set("x-test-role", "human-admin")
         .send(frozen);
+      expect(replayRes.status).toBe(409);
+      expect(replayRes.headers["cache-control"]).toBe("private, no-store");
+      expect(replayRes.body.code).toBe("grant_revoked");
+
+      // 6b. Fresh grant imports cleanly, then manual DELETE disconnects it
+      const freshGrant = { ...frozen, grantId: "grant_synth_stage1_02" };
+      const freshImport = await request(app)
+        .post("/api/telegram/directory/snapshot")
+        .set("x-test-role", "human-admin")
+        .send(freshGrant);
+      expect(freshImport.status).toBe(200);
+
       const delRes = await request(app)
         .delete("/api/telegram/directory/snapshot")
         .set("x-test-role", "human-admin");
@@ -570,7 +585,7 @@ describe("PR-A1: RAM-only telegram-discovery.v1 snapshot consumer", () => {
         ok: true,
         disconnected: true,
         purgedCount: 1,
-        purgedKeys: ["acct_synth_01::grant_synth_stage1_01"],
+        purgedKeys: ["acct_synth_01::grant_synth_stage1_02"],
       });
 
       const afterDisconnect = await request(app)
@@ -617,6 +632,21 @@ describe("PR-A1: RAM-only telegram-discovery.v1 snapshot consumer", () => {
       purged: 1,
     });
 
+    // Direct route fail-closed defaults when requireAuth/requireAdmin omitted
+    const unauthApp = express();
+    unauthApp.use(express.json());
+    registerTelegramDirectoryRoutes({ app: unauthApp });
+    const unauthRes = await request(unauthApp).get("/api/telegram/directory/snapshot");
+    expect(unauthRes.status).toBe(401);
+    expect(unauthRes.headers["cache-control"]).toBe("private, no-store");
+
+    const noAdminApp = express();
+    noAdminApp.use(express.json());
+    registerTelegramDirectoryRoutes({ app: noAdminApp, requireAuth: (req, res, next) => next() });
+    const noAdminRes = await request(noAdminApp).get("/api/telegram/directory/snapshot");
+    expect(noAdminRes.status).toBe(403);
+    expect(noAdminRes.headers["cache-control"]).toBe("private, no-store");
+
     // Direct route humansOnly defense-in-depth (even without agentAdminEnforcement mounted)
     const bareApp = express();
     bareApp.use(express.json());
@@ -624,7 +654,11 @@ describe("PR-A1: RAM-only telegram-discovery.v1 snapshot consumer", () => {
       req.alphaclawActor = { type: "agent" };
       next();
     });
-    registerTelegramDirectoryRoutes({ app: bareApp });
+    registerTelegramDirectoryRoutes({
+      app: bareApp,
+      requireAuth: (req, res, next) => next(),
+      requireAdmin: (req, res, next) => next(),
+    });
     for (const [method, url] of [
       ["post", "/api/telegram/directory/parse-link"],
       ["post", "/api/telegram/directory/snapshot"],
@@ -636,5 +670,177 @@ describe("PR-A1: RAM-only telegram-discovery.v1 snapshot consumer", () => {
       expect(res.headers["cache-control"], `${method} ${url}`).toBe("private, no-store");
       expect(res.body.code, `${method} ${url}`).toBe("telegram_directory_humans_only");
     }
+  });
+
+  it("isolates Team Mode admins in RAM and purges snapshots on member, legacy_lockdown, and legacy logout", async () => {
+    const app = express();
+    app.use(express.json({ limit: "2mb" }));
+    const authSessionEvents = new EventEmitter();
+    app.use((req, res, next) => {
+      const who = req.get("x-test-principal");
+      if (who === "admin-a") {
+        req.alphaclawIdentity = { kind: "member", memberId: "mem_admin_a", role: "admin" };
+      } else if (who === "admin-b") {
+        req.alphaclawIdentity = { kind: "member", memberId: "mem_admin_b", role: "admin" };
+      } else if (who === "legacy") {
+        req.alphaclawIdentity = { kind: "legacy", memberId: null, role: "admin" };
+      }
+      next();
+    });
+    registerTelegramDirectoryRoutes({
+      app,
+      requireAuth: (req, res, next) => next(),
+      requireAdmin: (req, res, next) => next(),
+      authSessionEvents,
+    });
+
+    const frozen = loadFrozenSnapshot();
+    const snapA = { ...frozen, grantId: "grant_admin_a" };
+    const snapB = { ...frozen, grantId: "grant_admin_b" };
+    const snapLegacy = { ...frozen, grantId: "grant_legacy" };
+
+    expect((await request(app).post("/api/telegram/directory/snapshot").set("x-test-principal", "admin-a").send(snapA)).status).toBe(200);
+    expect((await request(app).post("/api/telegram/directory/snapshot").set("x-test-principal", "admin-b").send(snapB)).status).toBe(200);
+    expect((await request(app).post("/api/telegram/directory/snapshot").set("x-test-principal", "legacy").send(snapLegacy)).status).toBe(200);
+
+    // Admin A sees ONLY Admin A's snapshot; Admin B sees ONLY Admin B's
+    const readA = await request(app).get("/api/telegram/directory/snapshot").set("x-test-principal", "admin-a");
+    expect(readA.body.grants.map((g) => g.grantId)).toEqual(["grant_admin_a"]);
+    const readB = await request(app).get("/api/telegram/directory/snapshot").set("x-test-principal", "admin-b");
+    expect(readB.body.grants.map((g) => g.grantId)).toEqual(["grant_admin_b"]);
+
+    // Admin B DELETE cannot touch Admin A's RAM bucket
+    await request(app).delete("/api/telegram/directory/snapshot").set("x-test-principal", "admin-b");
+    const readAAfterBDelete = await request(app).get("/api/telegram/directory/snapshot").set("x-test-principal", "admin-a");
+    expect(readAAfterBDelete.body.total).toBe(8);
+
+    // Re-import Admin B so we can test targeted logout events
+    await request(app).post("/api/telegram/directory/snapshot").set("x-test-principal", "admin-b").send(snapB);
+
+    // Member logout for admin-a purges ONLY admin-a
+    authSessionEvents.emit(kLogoutEvent, { kind: "member", memberId: "mem_admin_a" });
+    expect((await request(app).get("/api/telegram/directory/snapshot").set("x-test-principal", "admin-a")).body.total).toBe(0);
+    expect((await request(app).get("/api/telegram/directory/snapshot").set("x-test-principal", "admin-b")).body.total).toBe(8);
+    expect((await request(app).get("/api/telegram/directory/snapshot").set("x-test-principal", "legacy")).body.total).toBe(8);
+
+    // legacy_lockdown purges ONLY legacy (member admin-b stays intact)
+    authSessionEvents.emit(kLogoutEvent, { kind: "legacy_lockdown" });
+    expect((await request(app).get("/api/telegram/directory/snapshot").set("x-test-principal", "legacy")).body.total).toBe(0);
+    expect((await request(app).get("/api/telegram/directory/snapshot").set("x-test-principal", "admin-b")).body.total).toBe(8);
+
+    // legacy logout purges remaining sessions
+    authSessionEvents.emit(kLogoutEvent, { kind: "legacy" });
+    expect((await request(app).get("/api/telegram/directory/snapshot").set("x-test-principal", "admin-b")).body.total).toBe(0);
+  });
+
+  it("purges revoked grants across all bot accounts, blocks stale resurrection, evicts expired grants, validates DELETE filters, surfaces unreadable config, and preserves emoji code points", async () => {
+    let clockMs = Date.parse("2026-12-20T21:00:00.000Z");
+    const store = createTelegramDirectorySnapshotStore({ now: () => clockMs });
+    const frozen = loadFrozenSnapshot();
+
+    // 1. Cross-bot-account revocation + anti-resurrection + stale fetchedAt guard
+    store.importSnapshot({ botAccountId: "default", snapshot: frozen });
+    store.importSnapshot({ botAccountId: "ops-bot", snapshot: frozen });
+    const olderSnap = { ...frozen, fetchedAt: "2026-12-20T19:00:00.000Z" };
+    expect(() => store.importSnapshot({ botAccountId: "default", snapshot: olderSnap })).toThrow(
+      /older than the currently cached snapshot/i,
+    );
+
+    const rev = store.importSnapshot({
+      botAccountId: "default",
+      snapshot: {
+        schemaVersion: 1,
+        channel: "telegram",
+        accountScope: frozen.accountScope,
+        grantId: frozen.grantId,
+        revoked: true,
+        revokedAt: "2026-12-20T21:05:00.000Z",
+      },
+    });
+    expect(rev.purged).toBe(true);
+    expect(rev.purgedBotAccounts).toEqual(["default", "ops-bot"]);
+    expect(store.listRamKeys("default")).toEqual([]);
+    expect(store.listRamKeys("ops-bot")).toEqual([]);
+    expect(() => store.importSnapshot({ botAccountId: "ops-bot", snapshot: frozen })).toThrow(
+      /revoked/i,
+    );
+
+    // 2. Expired grant eviction prevents permanent 429 lockout across rotated grants
+    for (let i = 0; i < 16; i += 1) {
+      store.importSnapshot({
+        botAccountId: "default",
+        snapshot: {
+          ...frozen,
+          grantId: `grant_rot_${i}`,
+          recommendedExpiresAt: "2026-12-20T21:10:00.000Z",
+        },
+      });
+    }
+    expect(() =>
+      store.importSnapshot({
+        botAccountId: "default",
+        snapshot: { ...frozen, grantId: "grant_rot_overflow" },
+      }),
+    ).toThrow(/At most 16/);
+    clockMs = Date.parse("2026-12-20T21:15:00.000Z");
+    const afterExpiry = store.importSnapshot({
+      botAccountId: "default",
+      snapshot: {
+        ...frozen,
+        grantId: "grant_rot_fresh",
+        recommendedExpiresAt: "2026-12-20T22:00:00.000Z",
+      },
+    });
+    expect(afterExpiry.imported).toBe(true);
+    expect(store.listRamKeys("default")).toEqual(["acct_synth_01::grant_rot_fresh"]);
+
+    // 3. Unicode code-point truncation preserves astral emoji (never splits surrogate pairs)
+    const emojiTitle = `${"A".repeat(127)}🚀extra`;
+    const cleanEmoji = sanitizeDisplayText(emojiTitle);
+    expect(Array.from(cleanEmoji).length).toBe(128);
+    expect(cleanEmoji.endsWith("🚀")).toBe(true);
+    expect(cleanEmoji.isWellFormed()).toBe(true);
+
+    // 4. liveBotCheckPerformed ignores invalid membership state; getTopics prefers freshest grant
+    const firstChatId = frozen.groups[0].chatId;
+    const listed = store.listGroups({
+      botAccountId: "default",
+      botMembershipByChatId: { [firstChatId]: "bogus_state" },
+    });
+    const item = listed.items.find((g) => g.chatId === firstChatId);
+    expect(item.botStatus.state).toBe("unknown");
+    expect(item.botStatus.liveBotCheckPerformed).toBe(false);
+
+    // 5. Route checks: unreadable config surfaces botConfigured: null, empty DELETE filter -> 400
+    const app = express();
+    app.use(express.json());
+    app.use((req, res, next) => {
+      req.alphaclawIdentity = { kind: "legacy", memberId: null, role: "admin" };
+      next();
+    });
+    registerTelegramDirectoryRoutes({
+      app,
+      requireAuth: (req, res, next) => next(),
+      requireAdmin: (req, res, next) => next(),
+      directoryStore: store,
+      telegramGroups: {
+        list: () => {
+          const err = new Error("corrupt openclaw.json");
+          err.code = "OPENCLAW_CONFIG_UNREADABLE";
+          throw err;
+        },
+      },
+    });
+    const unreadableRes = await request(app).get("/api/telegram/directory/snapshot");
+    expect(unreadableRes.status).toBe(200);
+    expect(unreadableRes.body.botConfigured).toBeNull();
+    expect(unreadableRes.body.botConfigStatus).toBe("unreadable");
+    expect(unreadableRes.body.items[0].botStatus.inConfig).toBeNull();
+
+    const badDelete = await request(app).delete("/api/telegram/directory/snapshot?grantId=");
+    expect(badDelete.status).toBe(400);
+    expect(badDelete.headers["cache-control"]).toBe("private, no-store");
+    expect(badDelete.body.code).toBe("invalid_field");
+    expect(store.listRamKeys("default")).toEqual(["acct_synth_01::grant_rot_fresh"]);
   });
 });

@@ -198,8 +198,8 @@ describe("PR-A0: 3-state Telegram deep-link paste parser", () => {
         const role = req.get("x-test-role") || "human-admin";
         if (role === "unauth") return res.status(401).json({ error: "Unauthorized" });
         if (role === "agent") req.alphaclawActor = { type: "agent" };
-        else if (role === "member") req.alphaclawIdentity = { role: "member" };
-        else req.alphaclawIdentity = { role: "admin" };
+        else if (role === "member") req.alphaclawIdentity = { kind: "member", memberId: "mem_1", role: "member" };
+        else req.alphaclawIdentity = { kind: "legacy", memberId: null, role: "admin" };
         return next();
       });
       app.use(
