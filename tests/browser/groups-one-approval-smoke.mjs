@@ -93,6 +93,15 @@ try {
   await row().locator('[data-downstream="granted"]').waitFor();
   assert.equal(saves().length, 1, "a later load sends no further save");
   mark("the granted line is still shown on a later load");
+  await row().getByRole("button", { name: "Pick people by name" }).click();
+  await dialog().getByRole("checkbox", { name: "Trust Avery Example (" + kPersonA + ")" }).waitFor();
+  assert.equal(await dialog().getByText("Already trusted here", { exact: true }).count(), 2, "both people read as trusted already");
+  await noOverflow("picker on a trusted group");
+  await dialog().getByRole("button", { name: "Cancel" }).click();
+  await dialog().waitFor({ state: "detached" });
+  assert.equal(saves().length, 1, "opening and closing the picker saves nothing");
+  mark("a group that is trusted already can pick more people by name through the same preview and confirm");
+
   assert.deepEqual(fixture.telegramCalls.filter((method) => !["getMe", "getChatAdministrators", "getChatMember", "getChat"].includes(method)), [], "Telegram is only read");
 
   await open("not-connected");

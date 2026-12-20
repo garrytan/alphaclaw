@@ -259,6 +259,17 @@ describe("the row says what the host was told", () => {
     expect(rowText({ ...kGroup, mode: "trusted", trusted: kTrusted })).toContain("Only you and these people are heard here.");
   });
 
+  it("lets a group that is trusted already pick more people by name through the same preview and confirm", () => {
+    const onChangeMode = vi.fn();
+    const group = { ...kGroup, mode: "trusted", trusted: kTrusted };
+    const tree = renderFresh(() => GroupRow({ group, owners: [kOwner], accountId: "default", onChangeMode, onChanged: () => {} }));
+    const button = collectNodes(tree).find((node) => node.type === "button" && squash(collectText(node)) === "Pick people by name");
+    button.props.onclick?.({ preventDefault: () => {} });
+    expect(onChangeMode).toHaveBeenCalledWith(group, "trusted");
+    const waiting = renderFresh(() => GroupRow({ group: kGroup, owners: [kOwner], accountId: "default", onChangeMode, onChanged: () => {} }));
+    expect(squash(collectText(waiting))).not.toContain("Pick people by name");
+  });
+
   it("shows a 502 host_consent_failed problem body and that nothing was changed", () => {
     const problem = {
       status: 502,
