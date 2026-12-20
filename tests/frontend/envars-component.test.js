@@ -464,6 +464,8 @@ describe("frontend/envars component", () => {
       String(vnode.props?.class || "").split(/\s+/).includes("ac-env-add-key"),
     );
     expect(addKeyCol).toBeTruthy();
+    const addKeyColClasses = String(addKeyCol.props?.class || "").split(/\s+/);
+    expect(addKeyColClasses).not.toContain("sm:w-[200px]");
     const keyInput = nodes.find(
       (vnode) => vnode.type === "input" && vnode.props?.placeholder === "KEY",
     );
@@ -534,6 +536,25 @@ describe("frontend/envars component", () => {
     expect(nameBlock[0]).not.toMatch(/white-space:\s*nowrap/);
     expect(css).not.toMatch(/\.ac-env-row-key\s*\{[^}]*width:\s*200px/);
     expect(css).toMatch(/\.ac-env-row,\s*\.ac-env-add-row\s*\{[^}]*display:\s*grid/);
-    expect(css).toMatch(/@media\s*\(max-width:\s*767px\)\s*\{[\s\S]*\.ac-env-row,\s*\.ac-env-add-row\s*\{[\s\S]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+    const mediaBlocks = [];
+    const mediaRe = /@media\s*\(max-width:\s*767px\)\s*\{/g;
+    let match;
+    while ((match = mediaRe.exec(css))) {
+      let depth = 1;
+      let idx = match.index + match[0].length;
+      while (idx < css.length && depth > 0) {
+        if (css[idx] === "{") depth += 1;
+        else if (css[idx] === "}") depth -= 1;
+        idx += 1;
+      }
+      mediaBlocks.push(css.slice(match.index + match[0].length, idx - 1));
+    }
+    expect(
+      mediaBlocks.some((block) =>
+        /\.ac-env-row,\s*\.ac-env-add-row\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/.test(
+          block,
+        ),
+      ),
+    ).toBe(true);
   });
 });
