@@ -662,6 +662,143 @@ describe("atomic rollback across OpenClaw write, state write, and runtime activa
     expect(telegramApi.getChatAdministrators).not.toHaveBeenCalled();
     expect(telegramApi.getChatMember).not.toHaveBeenCalled();
   });
+
+  it("compensates a host grant with a revoke when backup fails on a fresh group, and leaves no files on host refusal", async () => {
+    const backupsDir = path.join(kRootDir, "telegram", "group-rules-backups");
+    const statePath = path.join(kRootDir, "telegram", "group-rules.json");
+
+    // Host refusal leaves zero files modified or created (including no backup file).
+    const refusingHost = makeHost();
+    refusingHost.failOn("grant");
+    const refusingGroups = createTelegramGroups({
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      validatePatch: async () => ({ ok: true, errors: [] }),
+      hostConsent: refusingHost.hook,
+      log: () => {},
+    });
+    const revRefuse = refusingGroups.plan({ groupId: kGroup, body: { mode: "trusted", trusted: [{ id: kPersonA }] } }).revision;
+    const beforeRefuseConfig = fs.readFileSync(kConfigPath, "utf8");
+    await expect(
+      refusingGroups.setPolicy({
+        groupId: kGroup,
+        body: { mode: "trusted", trusted: [{ id: kPersonA }] },
+        ifMatch: revRefuse,
+      }),
+    ).rejects.toMatchObject({ code: "host_consent_failed", sideEffects: "none" });
+    expect(fs.readFileSync(kConfigPath, "utf8")).toBe(beforeRefuseConfig);
+    expect(fs.existsSync(statePath)).toBe(false);
+    expect(fs.existsSync(backupsDir)).toBe(false);
+
+    // Backup throw (ENOSPC from mkdirSync) after grant triggers compensating revoke.
+    const host = makeHost();
+    let failBackupMkdir = true;
+    const wrappedFs = new Proxy(fs, {
+      get(target, prop) {
+        if (prop === "mkdirSync") {
+          return (targetPath, opts) => {
+            if (failBackupMkdir && String(targetPath) === backupsDir) {
+              failBackupMkdir = false;
+              throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+            }
+            return target.mkdirSync(targetPath, opts);
+          };
+        }
+        const val = target[prop];
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    });
+    const groups = createTelegramGroups({
+      fsModule: wrappedFs,
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      validatePatch: async () => ({ ok: true, errors: [] }),
+      hostConsent: host.hook,
+      log: () => {},
+    });
+    const rev = groups.plan({ groupId: kGroup, body: { mode: "trusted", trusted: [{ id: kPersonA }] } }).revision;
+    const beforeConfigBytes = fs.readFileSync(kConfigPath, "utf8");
+    expect(fs.existsSync(statePath)).toBe(false);
+
+    await expect(
+      groups.setPolicy({
+        groupId: kGroup,
+        body: { mode: "trusted", trusted: [{ id: kPersonA }] },
+        ifMatch: rev,
+      }),
+    ).rejects.toMatchObject({
+      code: "internal_error",
+      message: expect.stringContaining("ENOSPC"),
+      sideEffects: "none",
+    });
+
+    expect(fs.readFileSync(kConfigPath, "utf8")).toBe(beforeConfigBytes);
+    expect(fs.existsSync(statePath)).toBe(false);
+    expect(host.calls.map((c) => c.phase)).toEqual(["grant", "revoke"]);
+    expect(host.grantsFor(kGroup)).toEqual([]);
+  });
+
+  it("compensates a non-blocking revoke with a re-grant when backup fails moving a granted group to silent", async () => {
+    const backupsDir = path.join(kRootDir, "telegram", "group-rules-backups");
+    const statePath = path.join(kRootDir, "telegram", "group-rules.json");
+    const host = makeHost();
+    let failBackupReaddir = false;
+    const wrappedFs = new Proxy(fs, {
+      get(target, prop) {
+        if (prop === "readdirSync") {
+          return (targetPath, opts) => {
+            if (failBackupReaddir && String(targetPath) === backupsDir) {
+              failBackupReaddir = false;
+              throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+            }
+            return target.readdirSync(targetPath, opts);
+          };
+        }
+        const val = target[prop];
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    });
+    const groups = createTelegramGroups({
+      fsModule: wrappedFs,
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      validatePatch: async () => ({ ok: true, errors: [] }),
+      hostConsent: host.hook,
+      log: () => {},
+    });
+    const rev1 = groups.plan({
+      groupId: kGroup,
+      body: { mode: "trusted", trusted: [{ id: kPersonA }, { id: kPersonB }] },
+    }).revision;
+    const saved = await groups.setPolicy({
+      groupId: kGroup,
+      body: { mode: "trusted", trusted: [{ id: kPersonA }, { id: kPersonB }] },
+      ifMatch: rev1,
+    });
+    expect(host.grantsFor(kGroup)).toEqual([kPersonA, kPersonB]);
+
+    const beforeConfigBytes = fs.readFileSync(kConfigPath, "utf8");
+    const beforeStateBytes = fs.readFileSync(statePath, "utf8");
+    failBackupReaddir = true;
+
+    await expect(
+      groups.setPolicy({
+        groupId: kGroup,
+        body: { mode: "silent" },
+        ifMatch: saved.revision,
+      }),
+    ).rejects.toMatchObject({
+      code: "internal_error",
+      message: expect.stringContaining("EACCES"),
+      sideEffects: "none",
+    });
+
+    expect(fs.readFileSync(kConfigPath, "utf8")).toBe(beforeConfigBytes);
+    expect(fs.readFileSync(statePath, "utf8")).toBe(beforeStateBytes);
+    expect(host.calls.map((c) => c.phase)).toEqual(["grant", "revoke", "grant"]);
+    expect(host.calls[2].people).toEqual([{ id: kPersonA }, { id: kPersonB }]);
+    expect(host.grantsFor(kGroup)).toEqual([kPersonA, kPersonB]);
+  });
 });
 
 describe("GET /api/telegram/groups/:groupId/people edge cases", () => {
