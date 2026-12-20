@@ -13,6 +13,7 @@ import {
   describeGroupSearch,
   describeNamesState,
   filterGroups,
+  namesLookupContinues,
   parseGroupQuery,
   uncheckedNameIds,
 } from "../../lib/public/js/components/groups-tab/model.js";
@@ -32,7 +33,7 @@ const kGroups = [
   { groupId: kBasic, title: "Old Basic Room", mode: "silent", trusted: [] },
 ];
 const kNoAdvice = /retry|try again|again later|in a moment|shortly/i;
-const kStatuses = ["unchecked", "not_in_chat", "rate_limited", "timeout", "unreachable", "no_token", "not_attributed", "unavailable", "some_future_status"];
+const kStatuses = ["unchecked", "not_in_chat", "rate_limited", "timeout", "unreachable", "no_token", "not_attributed", "over_limit", "unavailable", "some_future_status"];
 
 describe("groups-tab names: what a row shows", () => {
   it("leads with Telegram's name once it is looked up, and keeps the full ID", () => {
@@ -75,6 +76,28 @@ describe("groups-tab names: what a row shows", () => {
   it("asks only for groups that have no answer yet", () => {
     expect(uncheckedNameIds({ groups: kGroups })).toEqual([kNameless]);
     expect(uncheckedNameIds(null)).toEqual([]);
+  });
+
+  it("never asks on its own for a group the server keeps no name for", () => {
+    const groups = [...kGroups, { groupId: "-1009999000005", title: null, mode: "approved", trusted: [], display: { status: "over_limit", title: null } }];
+    expect(uncheckedNameIds({ groups })).toEqual([kNameless]);
+    const shown = describeGroupName(groups.at(-1));
+    expect(shown.lead).toBe("-1009999000005");
+    expect(shown.note).toBe("This server already holds as many group names as it keeps for one bot account, so this name is not looked up.");
+  });
+
+  it("asks for the next batch only while Telegram is answering and names are still owed", () => {
+    const asked = [{ groupId: kForum, status: "ok" }];
+    expect(namesLookupContinues({ outcome: "ok", results: asked, remaining: 4 })).toBe(true);
+    expect(namesLookupContinues({ outcome: "ok", results: [{ groupId: kForum, status: "not_in_chat" }], remaining: 1 })).toBe(true);
+    expect(namesLookupContinues({ outcome: "ok", results: asked, remaining: 0 })).toBe(false);
+    expect(namesLookupContinues({ outcome: "ok", results: asked, remaining: 4, retryAfterSeconds: 30 })).toBe(false);
+    expect(namesLookupContinues({ outcome: "ok", results: [{ groupId: kForum, status: "rate_limited" }], remaining: 4 })).toBe(false);
+    expect(namesLookupContinues({ outcome: "ok", results: [{ groupId: kForum, status: "over_limit" }, { groupId: kSaved, status: "not_attributed" }], remaining: 4 })).toBe(false);
+    expect(namesLookupContinues({ outcome: "ok", results: [], remaining: 4 })).toBe(false);
+    for (const outcome of ["rate_limited", "token_rejected", "unreachable", "no_token"]) expect(namesLookupContinues({ outcome, results: asked, remaining: 4 })).toBe(false);
+    expect(namesLookupContinues(null)).toBe(false);
+    expect(namesLookupContinues(undefined)).toBe(false);
   });
 });
 

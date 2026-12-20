@@ -192,4 +192,86 @@ describe("Groups page: names, IDs and search", () => {
     expect(refreshTelegramGroupNames).toHaveBeenLastCalledWith({ accountId: "default", groupIds: null, manual: true });
     expect(setTelegramGroupPolicy).not.toHaveBeenCalled();
   });
+
+  const mountHook = () => {
+    hooks.index = 0;
+    hooks.refIndex = 0;
+    hooks.effects = [];
+    const result = useGroupsTab({ accountId: "default" });
+    for (const effect of hooks.effects) effect();
+    return result;
+  };
+  const settle = async () => {
+    for (let turn = 0; turn < 200; turn += 1) await Promise.resolve();
+  };
+  const kAsked = [{ groupId: kForum, status: "ok" }];
+  const allNamed = () => {
+    kPoll.data = structuredClone(kData);
+    for (const group of kPoll.data.groups) if (group.display?.status === "unchecked") group.display = { status: "ok", title: "Synthetic room", source: "telegram" };
+  };
+
+  it("works through every batch after Refresh names, with only the first request marked as a person's", async () => {
+    allNamed();
+    const page = mountHook();
+    expect(refreshTelegramGroupNames).not.toHaveBeenCalled();
+    for (const remaining of [61, 31, 1, 0]) refreshTelegramGroupNames.mockResolvedValueOnce({ ok: true, outcome: "ok", results: kAsked, remaining });
+    await page.refreshNames();
+    expect(refreshTelegramGroupNames.mock.calls.map(([sent]) => sent)).toEqual([
+      { accountId: "default", groupIds: null, manual: true },
+      { accountId: "default", groupIds: null, manual: false },
+      { accountId: "default", groupIds: null, manual: false },
+      { accountId: "default", groupIds: null, manual: false },
+    ]);
+    expect(kPoll.refresh).toHaveBeenCalledTimes(4);
+    expect(mountHook().names).toMatchObject({ busy: false, outcome: "ok", problem: null });
+    expect(setTelegramGroupPolicy).not.toHaveBeenCalled();
+  });
+
+  it("stops asking as soon as Telegram asks for a wait, and after a fixed number of batches at most", async () => {
+    allNamed();
+    refreshTelegramGroupNames.mockResolvedValueOnce({ ok: true, outcome: "ok", results: kAsked, remaining: 400 });
+    refreshTelegramGroupNames.mockResolvedValueOnce({ ok: true, outcome: "ok", results: [{ groupId: kForum, status: "rate_limited" }], remaining: 370, retryAfterSeconds: 30 });
+    await mountHook().refreshNames();
+    expect(refreshTelegramGroupNames).toHaveBeenCalledTimes(2);
+    expect(mountHook().names).toMatchObject({ busy: false, outcome: "ok", retryAfterSeconds: 30 });
+
+    refreshTelegramGroupNames.mockClear();
+    refreshTelegramGroupNames.mockResolvedValue({ ok: true, outcome: "ok", results: kAsked, remaining: 5 });
+    await mountHook().refreshNames();
+    expect(refreshTelegramGroupNames).toHaveBeenCalledTimes(40);
+    expect(mountHook().names).toMatchObject({ busy: false });
+    refreshTelegramGroupNames.mockResolvedValue({ ok: true, outcome: "ok", results: {}, remaining: 0 });
+  });
+
+  it("starts no lookup of its own while one is running, however the list of unanswered groups changes", async () => {
+    let release = null;
+    refreshTelegramGroupNames.mockImplementationOnce(() => new Promise((resolve) => (release = resolve)));
+    mountHook();
+    expect(refreshTelegramGroupNames).toHaveBeenCalledTimes(1);
+    expect(mountHook().names.busy).toBe(true);
+    for (const groupId of [kForum, kSaved, kWaiting]) {
+      kPoll.data = structuredClone(kData);
+      kPoll.data.groups.find((group) => group.groupId === groupId).display = { status: "unchecked", title: null };
+      mountHook();
+    }
+    expect(refreshTelegramGroupNames).toHaveBeenCalledTimes(1);
+    allNamed();
+    release({ ok: true, outcome: "ok", results: kAsked, remaining: 0 });
+    await settle();
+    expect(mountHook().names.busy).toBe(false);
+    mountHook();
+    expect(refreshTelegramGroupNames).toHaveBeenCalledTimes(1);
+  });
+
+  it("with a group the server keeps no name for, asks nothing on its own on any later load", async () => {
+    allNamed();
+    kPoll.data.groups.find((group) => group.groupId === kNameless).display = { status: "over_limit", title: null };
+    for (let load = 0; load < 5; load += 1) {
+      mountHook();
+      await settle();
+    }
+    expect(refreshTelegramGroupNames).not.toHaveBeenCalled();
+    const tree = render();
+    expect(collectText(rowFor(tree, kNameless))).toContain("This server already holds as many group names as it keeps for one bot account, so this name is not looked up.");
+  });
 });

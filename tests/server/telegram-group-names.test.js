@@ -55,12 +55,12 @@ const makeFetch = (answers = {}) => {
   return { fetchImpl, calls };
 };
 
-const makeNames = ({ answers = {}, limits = null, clock = null } = {}) => {
+const makeNames = ({ answers = {}, limits = null, clock = null, botAccount = "default" } = {}) => {
   const { fetchImpl, calls } = makeFetch(answers);
   const box = { token: kToken };
   const names = createTelegramDisplayNames({
     resolveFetcher: (accountId) => {
-      if (accountId !== "default" || !box.token) return null;
+      if (accountId !== botAccount || !box.token) return null;
       return { botId: box.token.split(":")[0], fetcher: createReadOnlyTelegramFetcher({ getToken: () => box.token, fetchImpl, timeoutMs: 20 }) };
     },
     ...(limits ? { limits } : {}),
@@ -230,12 +230,98 @@ describe("telegram group names: lookups kept in memory", () => {
 
   it("looks up a bounded number per request and says how many are left", async () => {
     const groupIds = Array.from({ length: 7 }, (unused, index) => "-10099990001" + String(index).padStart(2, "0"));
-    const { names, calls } = makeNames({ answers: { "*": answerOk({ title: "Synthetic room", type: "supergroup" }) }, limits: { maxPerRefresh: 3, maxEntries: 5 } });
+    const { names, calls } = makeNames({ answers: { "*": answerOk({ title: "Synthetic room", type: "supergroup" }) }, limits: { maxPerRefresh: 3, maxEntries: 50 } });
     expect(await names.refresh({ accountId: "default", groupIds })).toMatchObject({ outcome: "ok", remaining: 4 });
     expect(calls).toHaveLength(3);
-    await names.refresh({ accountId: "default", groupIds });
-    await names.refresh({ accountId: "default", groupIds });
-    expect(names.size()).toBeLessThanOrEqual(5);
+    expect(await names.refresh({ accountId: "default", groupIds })).toMatchObject({ outcome: "ok", remaining: 1 });
+    expect(await names.refresh({ accountId: "default", groupIds })).toMatchObject({ outcome: "ok", remaining: 0 });
+    expect(calls).toHaveLength(7);
+    expect(names.size()).toBe(7);
+  });
+
+  // What the page does on its own: read the list, ask for every group that
+  // reads "unchecked", read again, until nothing reads "unchecked".
+  const drainLikeThePage = async ({ names, groupIds, maxRounds }) => {
+    for (let round = 0; round < maxRounds; round += 1) {
+      const view = names.read({ accountId: "default", groupIds }).names;
+      const unchecked = groupIds.filter((groupId) => view[groupId].status === "unchecked");
+      if (!unchecked.length) return round;
+      await names.refresh({ accountId: "default", groupIds: unchecked });
+    }
+    return maxRounds;
+  };
+
+  it("with one group more than it keeps names for, asks each kept group once and then stops", async () => {
+    const groupIds = Array.from({ length: 501 }, (unused, index) => "-100999900" + String(1000 + index));
+    const { names, calls } = makeNames({ answers: { "*": answerOk({ title: "Synthetic room", type: "supergroup" }) } });
+    const rounds = await drainLikeThePage({ names, groupIds, maxRounds: 200 });
+    expect(rounds).toBe(17);
+    expect(calls).toHaveLength(500);
+    expect(new Set(calls.map((call) => call.params.chat_id)).size).toBe(500);
+    const view = names.read({ accountId: "default", groupIds }).names;
+    expect(groupIds.filter((groupId) => view[groupId].status === "ok")).toHaveLength(500);
+    expect(view[groupIds[500]]).toEqual({ status: "over_limit", title: null });
+    expect(names.size()).toBe(500);
+
+    expect(await drainLikeThePage({ names, groupIds, maxRounds: 5 })).toBe(0);
+    expect(await names.refresh({ accountId: "default", groupIds })).toMatchObject({ outcome: "ok", results: [{ groupId: groupIds[500], status: "over_limit" }], remaining: 0 });
+    expect(calls).toHaveLength(500);
+    expect(names.read({ accountId: "default", groupIds }).names[groupIds[0]]).toMatchObject({ status: "ok", title: "Synthetic room" });
+  });
+
+  it("keeps each bot account's names apart, so one account never pushes out another's", async () => {
+    const answers = { "*": answerOk({ title: "Synthetic room", type: "supergroup" }) };
+    const { fetchImpl, calls } = makeFetch(answers);
+    const names = createTelegramDisplayNames({
+      resolveFetcher: (accountId) => ({ botId: accountId === "default" ? "100000" : "200000", fetcher: createReadOnlyTelegramFetcher({ getToken: () => kToken, fetchImpl, timeoutMs: 20 }) }),
+      limits: { maxEntries: 3, maxPerRefresh: 10 },
+    });
+    const first = ["-1009999000201", "-1009999000202", "-1009999000203"];
+    const second = ["-1009999000301", "-1009999000302", "-1009999000303"];
+    await names.refresh({ accountId: "default", groupIds: first });
+    await names.refresh({ accountId: "second", groupIds: second });
+    expect(calls).toHaveLength(6);
+    for (const [accountId, groupIds] of [["default", first], ["second", second], ["default", first]]) {
+      const view = names.read({ accountId, groupIds }).names;
+      expect(groupIds.map((groupId) => view[groupId].status)).toEqual(["ok", "ok", "ok"]);
+    }
+    expect(names.hasBot("default")).toBe(true);
+  });
+
+  it("works through every group after Refresh names, oldest answer first, not only the first batch", async () => {
+    const clock = { ms: 5_000_000 };
+    const groupIds = Array.from({ length: 7 }, (unused, index) => "-10099990004" + String(index).padStart(2, "0"));
+    const title = { now: "Old name" };
+    const { names, calls } = makeNames({ answers: { "*": () => answerOk({ title: title.now, type: "supergroup" }) }, limits: { maxPerRefresh: 3 }, clock });
+    for (let batch = 0; batch < 3; batch += 1) {
+      await names.refresh({ accountId: "default", groupIds });
+      clock.ms += 1000;
+    }
+    expect(calls).toHaveLength(7);
+    const titles = () => groupIds.map((groupId) => names.read({ accountId: "default", groupIds }).names[groupId].title);
+    expect(titles()).toEqual(Array(7).fill("Old name"));
+
+    title.now = "New name";
+    expect(await names.refresh({ accountId: "default", groupIds })).toMatchObject({ outcome: "ok", results: [], remaining: 0 });
+    const tapped = await names.refresh({ accountId: "default", groupIds, manual: true });
+    expect(tapped).toMatchObject({ outcome: "ok", remaining: 4 });
+    expect(tapped.results.map((result) => result.groupId)).toEqual(groupIds.slice(0, 3));
+    const next = await names.refresh({ accountId: "default", groupIds });
+    expect(next).toMatchObject({ outcome: "ok", remaining: 1 });
+    expect(next.results.map((result) => result.groupId)).toEqual(groupIds.slice(3, 6));
+    const last = await names.refresh({ accountId: "default", groupIds });
+    expect(last).toMatchObject({ outcome: "ok", results: [{ groupId: groupIds[6], status: "ok" }], remaining: 0 });
+    expect(titles()).toEqual(Array(7).fill("New name"));
+    expect(calls).toHaveLength(14);
+    expect(await names.refresh({ accountId: "default", groupIds })).toMatchObject({ results: [], remaining: 0 });
+    expect(calls).toHaveLength(14);
+
+    title.now = "Newer name";
+    clock.ms += 60_000;
+    await names.refresh({ accountId: "default", groupIds, manual: true });
+    clock.ms += 60_000;
+    const secondTap = await names.refresh({ accountId: "default", groupIds, manual: true });
+    expect(secondTap.results.map((result) => result.groupId)).toEqual(groupIds.slice(3, 6));
   });
 
   it("never shows a name looked up by a different bot, and never falls back to another account's bot", async () => {
@@ -298,28 +384,21 @@ describe("telegram group names: kept apart from the rules", () => {
 
 describe("telegram group names: the Groups API", () => {
   const kConfigPath = path.join(OPENCLAW_DIR, "openclaw.json");
-  const writeConfig = () => {
-    fs.mkdirSync(OPENCLAW_DIR, { recursive: true });
-    fs.writeFileSync(
-      kConfigPath,
-      JSON.stringify({
-        commands: { ownerAllowFrom: ["telegram:" + kOwner] },
-        channels: {
-          telegram: {
-            enabled: true,
-            botToken: kToken,
-            groupPolicy: "allowlist",
-            groups: { [kForum]: { requireMention: false }, [kGone]: { enabled: false } },
-          },
-        },
-      }),
-    );
+  const kOneBotConfig = {
+    enabled: true,
+    botToken: kToken,
+    groupPolicy: "allowlist",
+    groups: { [kForum]: { requireMention: false }, [kGone]: { enabled: false } },
   };
-  const createApp = ({ actor = null, names = undefined, answers = {}, accounts = ["default"] } = {}) => {
+  const writeConfig = (telegram = kOneBotConfig) => {
+    fs.mkdirSync(OPENCLAW_DIR, { recursive: true });
+    fs.writeFileSync(kConfigPath, JSON.stringify({ commands: { ownerAllowFrom: ["telegram:" + kOwner] }, channels: { telegram } }));
+  };
+  const createApp = ({ actor = null, names = undefined, answers = {}, accounts = ["default"], botAccount = "default" } = {}) => {
     const app = express();
     app.use(express.json());
     if (actor) app.use((req, res, next) => ((req.alphaclawActor = actor), next()));
-    const made = names === undefined ? makeNames({ answers }) : { names, calls: [] };
+    const made = names === undefined ? makeNames({ answers, botAccount }) : { names, calls: [] };
     const logs = [];
     const groups = createTelegramGroups({ openclawDir: OPENCLAW_DIR, rootDir: kRootDir, validatePatch: async () => ({ ok: true, errors: [] }), log: () => {} });
     registerTelegramGroupRoutes({
@@ -327,7 +406,7 @@ describe("telegram group names: the Groups API", () => {
       telegramGroups: groups,
       telegramApi: {},
       telegramDisplayNames: made.names,
-      listTelegramAccountIds: () => accounts,
+      ...(accounts ? { listTelegramAccountIds: () => accounts } : {}),
       log: (line) => logs.push(line),
     });
     return { app, groups, logs, calls: made.calls };
@@ -411,6 +490,36 @@ describe("telegram group names: the Groups API", () => {
     const list = await request(app).get("/api/telegram/groups");
     expect(list.body.display).toMatchObject({ multiAccount: true, accounts: ["default", "second"] });
     expect(rowOf(list, kBusy).display).toEqual({ status: "not_attributed", title: null });
+  });
+
+  it("treats a box whose only bot is a named account as a single-bot box, and names its waiting groups", async () => {
+    const { botToken, ...shared } = kOneBotConfig;
+    writeConfig({ enabled: true, accounts: { ops: { ...shared, botToken } } });
+    const { app, groups, calls } = createApp({ answers: { "*": answerOk(kForumChat) }, accounts: null, botAccount: "ops" });
+    await groups.noteSeen(kBusy, { title: "Synthetic waiting room", at: "2026-12-20T00:00:00.000Z" });
+    const before = await request(app).get("/api/telegram/groups?accountId=ops");
+    expect(before.body.display).toEqual({ status: "ok", accountId: "ops", accounts: ["ops"], multiAccount: false });
+    expect(rowOf(before, kBusy)).toMatchObject({ mode: "waiting", display: { status: "unchecked", title: null } });
+    const res = await request(app).post("/api/telegram/groups/names/refresh?accountId=ops").send({});
+    expect(res.body.results).toContainEqual({ groupId: kBusy, status: "ok" });
+    expect(res.body.results.map((result) => result.status)).not.toContain("not_attributed");
+    expect(calls.map((call) => call.params.chat_id)).toContain(kBusy);
+    const after = await request(app).get("/api/telegram/groups?accountId=ops");
+    expect(rowOf(after, kBusy).display).toMatchObject({ status: "ok", title: "Synthetic Launch Forum" });
+  });
+
+  it("counts the unnamed default account beside a named one only when the default has a token of its own", async () => {
+    const { botToken, ...shared } = kOneBotConfig;
+    const accountsOf = async (telegram, botAccount) => {
+      writeConfig(telegram);
+      const { app } = createApp({ accounts: null, botAccount });
+      return (await request(app).get("/api/telegram/groups?accountId=ops")).body.display;
+    };
+    expect(await accountsOf({ enabled: true, accounts: { ops: { ...shared, botToken } } }, "ops")).toMatchObject({ accounts: ["ops"], multiAccount: false });
+    expect(await accountsOf({ enabled: true, botToken: "300000:synthetic-default-token", accounts: { ops: { ...shared, botToken } } }, "ops")).toMatchObject({ accounts: ["default", "ops"], multiAccount: true });
+    expect(await accountsOf({ enabled: true, tokenFile: "/synthetic/telegram-token", accounts: { ops: { ...shared, botToken } } }, "ops")).toMatchObject({ accounts: ["default", "ops"], multiAccount: true });
+    expect(await accountsOf({ enabled: true, accounts: { ops: { ...shared, botToken } } }, "default")).toMatchObject({ accounts: ["default", "ops"], multiAccount: true });
+    expect(await accountsOf({ enabled: true, accounts: { ops: { ...shared, botToken }, second: { ...shared, botToken } } }, "ops")).toMatchObject({ accounts: ["ops", "second"], multiAccount: true });
   });
 
   it("answers an unexpected failure with a reference that matches exactly one server log line, and nothing else", async () => {
