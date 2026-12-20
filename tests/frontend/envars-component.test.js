@@ -497,23 +497,23 @@ describe("frontend/envars component", () => {
   });
 
   it("wraps long stale-process environment variable names without clipping", () => {
-    const longKey = "VERY_LONG_CUSTOM_INTEGRATION_WEBHOOK_SIGNING_SECRET_KEY_V2";
+    const staleNames = [
+      "VERY_LONG_CUSTOM_INTEGRATION_WEBHOOK_SIGNING_HEADER_NAME_V2",
+    ];
     const tree = expandTree(
       EnvarsStaleProcesses({
         report: {
           available: true,
-          stale: [
-            {
-              key: longKey,
-              processes: [{ pid: 4242, command: "node", gateway: true, state: "differs" }],
-            },
-          ],
+          stale: staleNames.map((key) => ({
+            key,
+            processes: [{ pid: 4242, command: "node", gateway: true, state: "differs" }],
+          })),
         },
         onDismiss: vi.fn(),
       }),
     );
     const keySpan = collectNodes(tree).find(
-      (vnode) => vnode.type === "span" && vnode.props?.children === longKey,
+      (vnode) => vnode.type === "span" && vnode.props?.children === staleNames[0],
     );
     expect(keySpan).toBeTruthy();
     const classes = String(keySpan.props?.class || "").split(/\s+/).filter(Boolean);
