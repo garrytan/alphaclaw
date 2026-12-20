@@ -63,7 +63,6 @@ describe("groups-tab model: requests", () => {
     const trusted = [{ id: "100000002", scope: "actions", label: "Alex" }, { id: 100000003, scope: "other" }];
     expect(buildPolicyBody({ group: group({ trusted, title: "Family chat" }), mode: "approved" })).toEqual({
       mode: "approved",
-      title: "Family chat",
       trusted: [{ id: "100000002", scope: "actions", label: "Alex" }, { id: "100000003", scope: "conversation" }],
     });
     expect(buildPolicyBody({ group: group({ trusted }), mode: "silent" })).toEqual({ mode: "silent" });

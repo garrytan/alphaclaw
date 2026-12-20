@@ -5,6 +5,17 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.420] - 2026-12-20
+
+The Groups page now shows each Telegram group's real name, looked up read-only by that account's own bot, keeps the full group ID on every row with a copy button, and has one search field that finds a group by name or ID.
+
+### Added
+- **Show Telegram's own group names, display only (`lib/server/telegram-display-names.js`, `lib/server/telegram-names-fetcher.js`, `lib/server/routes/telegram-groups.js`):** Names are read with `getChat` through a frozen three-method facade (`getChat`, `getChatMember`, `getMe`) built from the bot the gateway uses for that account, only for groups already listed for that account, kept in memory only, sanitised and clamped to 64 graphemes, and joined onto `GET /api/telegram/groups` as a separate `display` field. The humans-only `POST /api/telegram/groups/names/refresh` looks names up and answers 200 with an outcome for the bot and a status per group; a Telegram 429 pauses lookups for that bot for its `retry_after`.
+- **Full ID, copy button and search on the Groups page (`lib/public/js/components/groups-tab/`):** Every row shows the full group ID with a Copy ID button; a waiting group and the Approve and Trusted confirmations lead with the ID and put the name second, marked as set in Telegram; "Find a group by name or ID" matches a name or an ID typed with or without the minus sign or the `-100` prefix and announces the result count.
+
+### Changed
+- **A save no longer carries a group name (`lib/server/telegram-groups.js`, `lib/public/js/components/groups-tab/model.js`):** `PUT /api/telegram/groups/:groupId/policy` ignores a `title` in the request and the page no longer sends one; a title already stored is left in place.
+
 ## [0.10.417] - 2026-12-16
 
 Users opening the OpenClaw Control UI over HTTPS behind a reverse proxy can now sign in to MCP servers with OAuth and finish the callback flow without hitting a secure-origin error.

@@ -36,12 +36,20 @@ export const kGroups = {
   neighbours: "-1001111111120",
 };
 
+const kSeenTitles = { family: "Family chat", falcon: "Project Falcon", core: "Core team", bookClub: "Book club", forum: "Forum with topics", spam: "Spam lobby", market: "Old marketplace" };
+// What the fake Telegram answers getChat with for this bot. The bot is no
+// longer in the marketplace group, so Telegram gives no name for it.
+export const kTelegramTitles = { ...kSeenTitles, falcon: "Project Falcon (launch)", imported: "Imported group", weekend: "Weekend plans", neighbours: "Neighbours" };
+delete kTelegramTitles.market;
+
 export const createGroupsFixture = async ({ scenario = "full", port = 0 } = {}) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "alphaclaw-groups-fixture-"));
   process.env.ALPHACLAW_ROOT_DIR = root;
   const { OPENCLAW_DIR, kRootDir } = require("../../lib/server/constants");
   const { createTelegramGroups, resolveStatePaths } = require("../../lib/server/telegram-groups");
   const { registerTelegramGroupRoutes } = require("../../lib/server/routes/telegram-groups");
+  const { createTelegramDisplayNames } = require("../../lib/server/telegram-display-names");
+  const { TelegramNamesError } = require("../../lib/server/telegram-names-fetcher");
   const { applyGroupGuardEntry } = require("../../lib/server/telegram-group-guard-entry");
   const configPath = path.join(OPENCLAW_DIR, "openclaw.json");
   const state = { scenario };
@@ -90,13 +98,15 @@ export const createGroupsFixture = async ({ scenario = "full", port = 0 } = {}) 
     if (name !== "guard-off") applyGroupGuardEntry(config, { rootDir: kRootDir, log: () => {} });
     writeConfig(config);
     if (name === "empty") return;
-    await set(kGroups.family, { mode: "approved", convert: true, title: "Family chat", trusted: [{ id: "100000002", scope: "actions", label: "Alex" }, { id: "100000003", scope: "conversation", label: "Sam" }] });
-    await set(kGroups.falcon, { mode: "approved", convert: true, title: "Project Falcon" });
-    await set(kGroups.core, { mode: "trusted", convert: true, title: "Core team", trusted: [{ id: "100000004", scope: "actions", label: "Jordan" }] });
-    await set(kGroups.bookClub, { mode: "silent", convert: true, title: "Book club" });
-    await set(kGroups.forum, { mode: "silent", convert: true, title: "Forum with topics" });
-    await set(kGroups.spam, { mode: "blocked", convert: true, title: "Spam lobby" });
-    await set(kGroups.market, { mode: "blocked", convert: true, title: "Old marketplace" });
+    // A save carries no name. The names here are what the join watcher saw.
+    for (const [key, title] of Object.entries(kSeenTitles)) groups.noteSeen(kGroups[key], { title, firstSeenAt: ago(40 * 86_400_000), lastJoinAt: ago(40 * 86_400_000) });
+    await set(kGroups.family, { mode: "approved", convert: true, trusted: [{ id: "100000002", scope: "actions", label: "Alex" }, { id: "100000003", scope: "conversation", label: "Sam" }] });
+    await set(kGroups.falcon, { mode: "approved", convert: true });
+    await set(kGroups.core, { mode: "trusted", convert: true, trusted: [{ id: "100000004", scope: "actions", label: "Jordan" }] });
+    await set(kGroups.bookClub, { mode: "silent", convert: true });
+    await set(kGroups.forum, { mode: "silent", convert: true });
+    await set(kGroups.spam, { mode: "blocked", convert: true });
+    await set(kGroups.market, { mode: "blocked", convert: true });
     const withTopics = readConfig();
     withTopics.channels.telegram.groups[kGroups.forum].topics = { 7: { allowFrom: ["100000005"], groupPolicy: "allowlist" }, 12: { enabled: true } };
     writeConfig(withTopics);
@@ -123,7 +133,22 @@ export const createGroupsFixture = async ({ scenario = "full", port = 0 } = {}) 
     requests.push({ method: req.method, path: req.path, body: req.body, ifMatch: req.get("if-match") || null });
     next();
   });
-  registerTelegramGroupRoutes({ app, telegramGroups: groups });
+  const telegramCalls = [];
+  const titleByGroupId = Object.fromEntries(Object.entries(kTelegramTitles).map(([key, title]) => [kGroups[key], title]));
+  const fetcher = Object.freeze({
+    getChat: async (groupId) => {
+      telegramCalls.push({ method: "getChat", groupId: String(groupId) });
+      const title = titleByGroupId[String(groupId)];
+      if (!title) throw new TelegramNamesError("chat_not_found");
+      return { id: Number(groupId), title, type: "supergroup", is_forum: String(groupId) === kGroups.forum };
+    },
+    getChatMember: async () => {
+      throw new TelegramNamesError("unreachable");
+    },
+    getMe: async () => ({ id: 123456 }),
+  });
+  const telegramDisplayNames = createTelegramDisplayNames({ resolveFetcher: (accountId) => (accountId === "default" ? { fetcher, botId: "123456" } : null) });
+  registerTelegramGroupRoutes({ app, telegramGroups: groups, telegramDisplayNames, listTelegramAccountIds: () => ["default"], log: () => {} });
   app.get("/__fixture/:scenario", async (req, res) => {
     if (!kScenarios.includes(req.params.scenario)) return res.status(404).json({ ok: false, scenarios: kScenarios });
     await seed(req.params.scenario);
@@ -147,6 +172,7 @@ export const createGroupsFixture = async ({ scenario = "full", port = 0 } = {}) 
   return {
     url: "http://127.0.0.1:" + server.address().port,
     requests,
+    telegramCalls,
     seed,
     readConfig,
     readState: () => groups.readState(),

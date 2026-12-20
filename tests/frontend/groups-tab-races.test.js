@@ -86,7 +86,7 @@ describe("groups page races", () => {
     const dialog = render({ group: refreshed });
     await dialog.props.onConfirm();
     const [, body, options] = setTelegramGroupPolicy.mock.calls[1];
-    expect(body).toEqual({ mode: "approved", trusted: [{ id: "300000001", scope: "conversation" }], title: "Placeholder group" });
+    expect(body).toEqual({ mode: "approved", trusted: [{ id: "300000001", scope: "conversation" }] });
     expect(options).toEqual({ revision: "rev-at-preview", accountId: "default" });
   });
 
@@ -203,7 +203,7 @@ describe("groups page races", () => {
     await finishBtn.props.onClick();
     expect(setTelegramGroupPolicy).toHaveBeenCalledWith(
       "-1009999000001",
-      { mode: "blocked", title: "Synthetic Blocked Forum" },
+      { mode: "blocked" },
       { revision: "rev-pending", accountId: "default" },
     );
     expect(onChanged).toHaveBeenCalledTimes(1);
