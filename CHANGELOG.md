@@ -5,6 +5,18 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.421] - 2026-12-20
+
+Adding a fresh Telegram forum group and the people who may talk to the agent there now takes one approval on the Groups page: tick the people by name, confirm once, and the row says whether the host was told.
+
+### Fixed
+- **One approval covers the group and its people (`lib/server/telegram-groups.js`, `lib/server/telegram-host-consent.js`, `lib/server/routes/telegram-groups.js`):** Saving "Trusted people" through `PUT /api/telegram/groups/:groupId/policy` writes the group rule and tells the host about the chosen people in the same step, for chat only. The host is told through `ALPHACLAW_TELEGRAM_HOST_CONSENT_HOOK`, an optional deployment-env path to a root-owned executable outside the data directory, run without a shell with a version-1 JSON envelope on stdin. When the host refuses, the answer is `502 host_consent_failed` and nothing is saved; when a later write or the gateway activation fails, the rule, the saved state and the host grant are rolled back together. When no hook is set, the answer says a human step remains (`downstream.state: "not_connected"`) instead of calling the approval complete. Moving a granted group to silent or blocked revokes the host grant.
+
+### Added
+- **People a group offers, by name (`lib/server/telegram-group-people.js`):** `GET /api/telegram/groups/:groupId/people` is read-only and for signed-in people only; it lists the people seen in that group with name and numeric ID and never offers a bot, a blocked sender or someone who is not a member.
+- **Pick people by name on the Groups page (`lib/public/js/components/groups-tab/`):** Choosing "Trusted people" lists the offered people with a tick, the full numeric ID and Conversation or Actions per person; one confirmation sends one save for the group and everyone ticked. Each row then shows the downstream state on every load: the people the host was told about, or a labelled warning with the step still to take. A group already on Trusted people has "Pick people by name". Typing an ID by hand still works when the list cannot load.
+- **Display-only import of a `telegram-discovery.v1` file (`lib/server/telegram-discovery-import.js`, `lib/server/routes/telegram-groups.js`):** Humans-only `POST`, `GET` and `DELETE /api/telegram/groups/discovery-import` accept an owner-exported directory snapshot, keep only group and forum-topic names and IDs in memory, page and filter them, and report "Visible to you" separately from "Bot status", which comes only from what this server already lists for that bot account. An import never writes a rule or a config file, never calls Telegram and never makes a group approvable; a revoked snapshot or a `DELETE` clears it at once.
+
 ## [0.10.417] - 2026-12-16
 
 Users opening the OpenClaw Control UI over HTTPS behind a reverse proxy can now sign in to MCP servers with OAuth and finish the callback flow without hitting a secure-origin error.
