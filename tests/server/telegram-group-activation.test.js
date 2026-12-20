@@ -13,6 +13,8 @@ const groupGuard = require("../../lib/plugin/group-guard");
 const {
   createTelegramGroups,
   readState,
+  resolveStatePaths,
+  shortHash,
 } = require("../../lib/server/telegram-groups");
 const {
   evaluateGroupActivation,
@@ -648,11 +650,56 @@ describe("telegram group activation state machine", () => {
     expect(nullPolicyMismatchAct.detail).toContain("(unset)");
   });
 
-  it("detects deferred reload and paused status from top-level channels.status statusIssues while ignoring other channels/accounts", async () => {
+  it("treats omitted disk groupPolicy as OpenClaw's default allowlist while still flagging drift to open or disabled", () => {
+    const cfg = baseConfig({ telegram: { groupPolicy: undefined, groups: { [kMigratedSupergroup]: diskEntry } } });
+    const defaultMatchAct = evaluateGroupActivation({
+      group,
+      diskEntry,
+      accountPolicy: null,
+      probe: {
+        probed: true,
+        gatewayReachable: true,
+        groupGuardLoaded: true,
+        runtimeAccountPolicy: "allowlist",
+        runtimeGroups: { [kMigratedSupergroup]: { hash: groupGuard.hashTelegramGroupRule(diskEntry) } },
+      },
+      cfg,
+      nowMs: Date.parse("2026-12-20T17:01:00.000Z"),
+      stallAfterMs: 20_000,
+    });
+    expect(defaultMatchAct).toMatchObject({
+      state: "verified_active",
+      verified: true,
+      runtimeMatchesDisk: true,
+    });
+
+    const unsetToOpenDriftAct = evaluateGroupActivation({
+      group,
+      diskEntry,
+      accountPolicy: null,
+      probe: {
+        probed: true,
+        gatewayReachable: true,
+        groupGuardLoaded: true,
+        runtimeAccountPolicy: "open",
+        runtimeGroups: { [kMigratedSupergroup]: { hash: groupGuard.hashTelegramGroupRule(diskEntry) } },
+      },
+      cfg,
+      nowMs: Date.parse("2026-12-20T17:01:00.000Z"),
+      stallAfterMs: 20_000,
+    });
+    expect(unsetToOpenDriftAct).toMatchObject({
+      state: "failed",
+      reason: "account_policy_mismatch",
+      verified: false,
+    });
+  });
+
+  it("detects OpenClaw channel-wide deferred-reload statusIssues across non-default Telegram accounts while ignoring other channels", async () => {
     const cfg = baseConfig({ telegram: { groups: { [kMigratedSupergroup]: diskEntry } } });
     const harness = registerPluginHarness({ cfg: baseConfig() });
 
-    const topLevelDeferred = await probeGatewayTelegramActivation({
+    const otherChannelDeferred = await probeGatewayTelegramActivation({
       readGatewayRpc: async (method, params) => {
         if (method === groupGuard.kRuntimeStateMethod) return (await harness.callStateRpc(params)).payload;
         if (method === "channels.status") {
@@ -664,22 +711,18 @@ describe("telegram group activation state machine", () => {
                 kind: "config",
                 message: "Channel configuration reload is deferred while active work finishes.",
               },
-              {
-                channel: "telegram",
-                accountId: "secondary",
-                kind: "config",
-                message: "Channel configuration reload is deferred while active work finishes.",
-              },
             ],
           };
         }
         return {};
       },
-      accountId: "default",
+      accountId: "secondary",
       cfg,
     });
-    expect(topLevelDeferred.reloadDeferred).toBe(false);
+    expect(otherChannelDeferred.reloadDeferred).toBe(false);
 
+    // OpenClaw emits a single channel-wide deferred-reload issue stamped with defaultAccountId;
+    // non-default Telegram accounts must still see reloadDeferred=true.
     const matchingTopLevelDeferred = await probeGatewayTelegramActivation({
       readGatewayRpc: async (method, params) => {
         if (method === groupGuard.kRuntimeStateMethod) return (await harness.callStateRpc(params)).payload;
@@ -697,7 +740,7 @@ describe("telegram group activation state machine", () => {
         }
         return {};
       },
-      accountId: "default",
+      accountId: "secondary",
       cfg,
     });
     expect(matchingTopLevelDeferred.reloadDeferred).toBe(true);
@@ -1515,5 +1558,261 @@ describe("migrated General forum supergroup end-to-end (join-watch + API + atomi
       code: "telegram_not_configured",
       status: 409,
     });
+  });
+
+  it("keeps list() and plan() in agreement for migrated supergroups before syncOwners() runs", async () => {
+    writeConfig(
+      baseConfig({
+        telegram: {
+          groups: {
+            [kOldBasicGroup]: { enabled: true, groupPolicy: "open" },
+            [kUnrelatedBlockedGroup]: { enabled: false },
+          },
+        },
+      }),
+    );
+    const groups = createTelegramGroups({
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      validatePatch: async () => ({ ok: true }),
+      sleep: async () => {},
+      log: () => {},
+    });
+    const oldRev = groups.list().groups.find((g) => g.groupId === kOldBasicGroup).revision;
+    await groups.setPolicy({
+      groupId: kOldBasicGroup,
+      body: { mode: "approved", convert: true, title: "Synthetic Forum" },
+      ifMatch: oldRev,
+    });
+    const approvedEntry = readConfig().channels.telegram.groups[kOldBasicGroup];
+
+    // Record migration while openclaw.json is temporarily unreadable, then recover with OpenClaw's migrated entry
+    fs.writeFileSync(path.join(OPENCLAW_DIR, "openclaw.json"), "{ broken");
+    expect(() => groups.noteMigration({ oldGroupId: kOldBasicGroup, newGroupId: kMigratedSupergroup })).toThrow();
+    writeConfig(
+      baseConfig({
+        telegram: {
+          groups: {
+            [kMigratedSupergroup]: approvedEntry,
+            [kUnrelatedBlockedGroup]: { enabled: false },
+          },
+        },
+      }),
+    );
+
+    // Before syncOwners() runs, list() and plan() must agree on mode, revision, and allow editing without convert:true
+    const listed = groups.list().groups.find((g) => g.groupId === kMigratedSupergroup);
+    expect(listed.mode).toBe("approved");
+    const planned = groups.plan({ groupId: kMigratedSupergroup, body: { mode: "silent" } });
+    expect(planned.currentMode).toBe("approved");
+    expect(planned.revision).toBe(listed.revision);
+
+    const saved = await groups.setPolicy({
+      groupId: kMigratedSupergroup,
+      body: { mode: "silent" },
+      ifMatch: listed.revision,
+    });
+    expect(saved.changed).toBe(true);
+    expect(saved.mode).toBe("silent");
+    const afterState = readState({ rootDir: kRootDir });
+    expect(afterState.groups[kMigratedSupergroup]?.mode).toBe("silent");
+    expect(afterState.groups[kOldBasicGroup]).toBeUndefined();
+  });
+
+  it("preserves queued join-watch migrations across >3 ticks while rules file is unreadable and transfers block once fixed", async () => {
+    const logDir = fs.mkdtempSync(path.join(os.tmpdir(), "alphaclaw-tg-unreadable-mig-"));
+    const logFile = path.join(logDir, "openclaw-2026-12-20.log");
+    const rulesPath = resolveStatePaths(kRootDir).statePath;
+    try {
+      writeConfig({
+        ...baseConfig({
+          telegram: {
+            groups: {
+              [kOldBasicGroup]: { enabled: false },
+              [kUnrelatedBlockedGroup]: { enabled: false },
+            },
+          },
+        }),
+        logging: { file: logFile },
+      });
+      const groups = createTelegramGroups({
+        openclawDir: OPENCLAW_DIR,
+        rootDir: kRootDir,
+        telegramApi: { leaveChat: vi.fn(async () => true) },
+        validatePatch: async () => ({ ok: true }),
+        sleep: async () => {},
+        log: () => {},
+      });
+      const oldRev = groups.list().groups.find((g) => g.groupId === kOldBasicGroup).revision;
+      await groups.setPolicy({
+        groupId: kOldBasicGroup,
+        body: { mode: "blocked", convert: true },
+        ifMatch: oldRev,
+      });
+      const savedRules = fs.readFileSync(rulesPath, "utf8");
+
+      // Corrupt rules file and emit migration log line; run 5 ticks (> kMaxJoinAttempts=3)
+      fs.writeFileSync(rulesPath, "{ corrupt rules");
+      fs.writeFileSync(
+        logFile,
+        tslogTelegramLine('[telegram] Group migrated: "Blocked Forum" -4000000001 -> -1009999000001') + "\n",
+      );
+      const watcher = createTelegramJoinWatch({
+        groups,
+        openclawDir: OPENCLAW_DIR,
+        rootDir: kRootDir,
+        log: () => {},
+      });
+      for (let i = 0; i < 5; i += 1) {
+        const res = await watcher.tick();
+        expect(res.failed).toBe(true);
+      }
+
+      // Restore rules file: queued migration must still be present and transfer the block to the supergroup
+      fs.writeFileSync(rulesPath, savedRules);
+      const recovered = await watcher.tick();
+      expect(recovered.failed).toBeUndefined();
+      expect(recovered.migrations).toBe(1);
+
+      const finalState = readState({ rootDir: kRootDir });
+      expect(finalState.migrations[kOldBasicGroup]?.to).toBe(kMigratedSupergroup);
+      expect(finalState.groups[kMigratedSupergroup]?.mode).toBe("blocked");
+    } finally {
+      fs.rmSync(logDir, { recursive: true, force: true });
+    }
+  });
+
+  it("transfers blocked/pendingBlockAt origin records in syncOwners() and aborts cleanly if migration lands during validatePatch()", async () => {
+    // Part A: syncOwners() must transfer blocked origin even when oldId is already absent from openclaw.json
+    writeConfig(
+      baseConfig({
+        telegram: {
+          groups: {
+            [kUnrelatedBlockedGroup]: { enabled: false },
+          },
+        },
+      }),
+    );
+    const rulesPath = resolveStatePaths(kRootDir).statePath;
+    fs.mkdirSync(path.dirname(rulesPath), { recursive: true });
+    fs.writeFileSync(
+      rulesPath,
+      JSON.stringify({
+        version: 1,
+        owners: [kOwner],
+        groups: {
+          [kOldBasicGroup]: { mode: "blocked", blockedAt: "2026-12-20T17:00:00.000Z" },
+        },
+        blockedSenders: [],
+        seen: {},
+        migrations: {
+          [kOldBasicGroup]: { to: kMigratedSupergroup, title: "Migrated Blocked", at: "2026-12-20T17:05:00.000Z" },
+        },
+      }),
+    );
+    const groupsA = createTelegramGroups({
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      validatePatch: async () => ({ ok: true }),
+      log: () => {},
+    });
+    groupsA.syncOwners();
+    const stateA = readState({ rootDir: kRootDir });
+    expect(stateA.groups[kMigratedSupergroup]?.mode).toBe("blocked");
+    expect(stateA.groups[kMigratedSupergroup]?.migratedFrom).toBe(kOldBasicGroup);
+    expect(stateA.groups[kOldBasicGroup]).toBeUndefined();
+
+    // Part B: migration landing during async validatePatch() must reject with 409 group_migrated without stranding pendingBlockAt
+    resetState();
+    writeConfig(
+      baseConfig({
+        telegram: {
+          groups: {
+            [kOldBasicGroup]: { enabled: true, groupPolicy: "open" },
+            [kUnrelatedBlockedGroup]: { enabled: false },
+          },
+        },
+      }),
+    );
+    let groupsB;
+    groupsB = createTelegramGroups({
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      telegramApi: { leaveChat: vi.fn(async () => true) },
+      validatePatch: async () => {
+        groupsB.noteMigration({ oldGroupId: kOldBasicGroup, newGroupId: kMigratedSupergroup });
+        return { ok: true };
+      },
+      log: () => {},
+    });
+    const revB = groupsB.list().groups.find((g) => g.groupId === kOldBasicGroup).revision;
+    await expect(
+      groupsB.setPolicy({
+        groupId: kOldBasicGroup,
+        body: { mode: "blocked", convert: true },
+        ifMatch: revB,
+      }),
+    ).rejects.toMatchObject({
+      code: "group_migrated",
+      status: 409,
+      extra: { migratedTo: kMigratedSupergroup },
+    });
+    const stateB = readState({ rootDir: kRootDir });
+    expect(stateB.groups[kOldBasicGroup]?.pendingBlockAt).toBeUndefined();
+    expect(stateB.groups[kMigratedSupergroup]?.pendingBlockAt).toBeUndefined();
+  });
+
+  it("allows retrying a blocked save to clear stranded pendingBlockAt even when canonical mode is already blocked", async () => {
+    writeConfig(
+      baseConfig({
+        telegram: {
+          groups: {
+            [kMigratedSupergroup]: { enabled: false },
+            [kUnrelatedBlockedGroup]: { enabled: false },
+          },
+        },
+      }),
+    );
+    const rulesPath = resolveStatePaths(kRootDir).statePath;
+    fs.mkdirSync(path.dirname(rulesPath), { recursive: true });
+    fs.writeFileSync(
+      rulesPath,
+      JSON.stringify({
+        version: 1,
+        owners: [kOwner],
+        groups: {
+          [kMigratedSupergroup]: {
+            mode: "blocked",
+            hash: shortHash({ enabled: false }),
+            blockedAt: "2026-12-20T17:00:00.000Z",
+            pendingBlockAt: "2026-12-20T17:01:00.000Z",
+          },
+        },
+        blockedSenders: [],
+        seen: {},
+        migrations: {},
+      }),
+    );
+    const groups = createTelegramGroups({
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      telegramApi: { leaveChat: vi.fn(async () => true) },
+      validatePatch: async () => ({ ok: true }),
+      log: () => {},
+    });
+    const row = groups.list().groups.find((g) => g.groupId === kMigratedSupergroup);
+    expect(row.mode).toBe("blocked");
+    expect(row.pendingBlockAt).toBe("2026-12-20T17:01:00.000Z");
+
+    const planned = groups.plan({ groupId: kMigratedSupergroup, body: { mode: "blocked" } });
+    expect(planned.unchanged).toBe(false);
+
+    const saved = await groups.setPolicy({
+      groupId: kMigratedSupergroup,
+      body: { mode: "blocked" },
+      ifMatch: row.revision,
+    });
+    expect(saved.changed).toBe(true);
+    expect(readState({ rootDir: kRootDir }).groups[kMigratedSupergroup]?.pendingBlockAt).toBeUndefined();
   });
 });
