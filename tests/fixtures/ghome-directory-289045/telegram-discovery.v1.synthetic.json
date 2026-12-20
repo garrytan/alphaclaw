@@ -1,0 +1,1030 @@
+{
+  "schemaVersion": 1,
+  "channel": "telegram",
+  "source": "ghome_user_discovery",
+  "deliveryMode": "portable_snapshot",
+  "accountScope": {
+    "accountId": "acct_synth_01",
+    "label": "Synthetic Owner Account"
+  },
+  "grantId": "grant_synth_stage1_01",
+  "selectionScope": "owner_selected",
+  "fetchedAt": "2026-12-20T20:00:00.000Z",
+  "recommendedExpiresAt": "2026-12-21T20:00:00.000Z",
+  "complete": true,
+  "partialReason": null,
+  "missedPages": false,
+  "revoked": false,
+  "revokedAt": null,
+  "groups": [
+    {
+      "chatId": "-1000990001001",
+      "kind": "forum",
+      "title": "Operations Sync",
+      "folder": "main",
+      "deactivated": false,
+      "migrated": false,
+      "migratedFromChatId": null,
+      "migratedToChatId": null,
+      "updatedAt": "2026-12-20T19:50:00.000Z"
+    },
+    {
+      "chatId": "-1000990001002",
+      "kind": "supergroup",
+      "title": "Design Reviews",
+      "folder": "main",
+      "deactivated": false,
+      "migrated": false,
+      "migratedFromChatId": null,
+      "migratedToChatId": null,
+      "updatedAt": "2026-12-19T18:30:00.000Z"
+    },
+    {
+      "chatId": "-1000990001004",
+      "kind": "forum",
+      "title": "Field Ops Forum",
+      "folder": "main",
+      "deactivated": false,
+      "migrated": true,
+      "migratedFromChatId": "-990001003",
+      "migratedToChatId": null,
+      "updatedAt": "2026-12-20T19:40:00.000Z"
+    },
+    {
+      "chatId": "-1000990001008",
+      "kind": "supergroup",
+      "title": "Partner Coordination",
+      "folder": "main",
+      "deactivated": false,
+      "migrated": true,
+      "migratedFromChatId": null,
+      "migratedToChatId": null,
+      "updatedAt": "2026-12-18T14:20:00.000Z"
+    },
+    {
+      "chatId": "-1000990001009",
+      "kind": "supergroup",
+      "title": "Operations Sync",
+      "folder": "archive",
+      "deactivated": false,
+      "migrated": false,
+      "migratedFromChatId": null,
+      "migratedToChatId": null,
+      "updatedAt": "2026-10-01T12:00:00.000Z"
+    },
+    {
+      "chatId": "-990001002",
+      "kind": "basic_group",
+      "title": "Operations Sync",
+      "folder": "archive",
+      "deactivated": false,
+      "migrated": false,
+      "migratedFromChatId": null,
+      "migratedToChatId": null,
+      "updatedAt": "2026-11-10T10:00:00.000Z"
+    },
+    {
+      "chatId": "-990001003",
+      "kind": "basic_group",
+      "title": "Field Ops Legacy",
+      "folder": "archive",
+      "deactivated": true,
+      "migrated": true,
+      "migratedFromChatId": null,
+      "migratedToChatId": "-1000990001004",
+      "updatedAt": "2026-09-15T08:00:00.000Z"
+    },
+    {
+      "chatId": "-990001005",
+      "kind": "basic_group",
+      "title": "Vendor Thread Legacy",
+      "folder": "archive",
+      "deactivated": true,
+      "migrated": true,
+      "migratedFromChatId": null,
+      "migratedToChatId": null,
+      "updatedAt": "2026-08-01T08:00:00.000Z"
+    }
+  ],
+  "topicsByChatId": {
+    "-1000990001001": {
+      "fetchedAt": "2026-12-20T20:00:00.000Z",
+      "complete": true,
+      "partialReason": null,
+      "missedPages": false,
+      "topics": [
+        {
+          "topicId": 1,
+          "title": "General",
+          "isGeneral": true,
+          "closed": false,
+          "hidden": true
+        },
+        {
+          "topicId": 2,
+          "title": "Synthetic Workstream 002",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 3,
+          "title": "Synthetic Workstream 003",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 4,
+          "title": "Synthetic Workstream 004",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 5,
+          "title": "Synthetic Workstream 005",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 6,
+          "title": "Synthetic Workstream 006",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 7,
+          "title": "Synthetic Workstream 007",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 8,
+          "title": "Synthetic Workstream 008",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 9,
+          "title": "Synthetic Workstream 009",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 10,
+          "title": "Synthetic Workstream 010",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 11,
+          "title": "Synthetic Workstream 011",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 12,
+          "title": "Synthetic Workstream 012",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 13,
+          "title": "Synthetic Workstream 013",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 14,
+          "title": "Synthetic Workstream 014",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 15,
+          "title": "Synthetic Workstream 015",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 16,
+          "title": "Synthetic Workstream 016",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 17,
+          "title": "Synthetic Workstream 017",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 18,
+          "title": "Synthetic Workstream 018",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 19,
+          "title": "Synthetic Workstream 019",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 20,
+          "title": "Synthetic Workstream 020",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 21,
+          "title": "Synthetic Workstream 021",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 22,
+          "title": "Synthetic Workstream 022",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 23,
+          "title": "Synthetic Workstream 023",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 24,
+          "title": "Synthetic Workstream 024",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 25,
+          "title": "Synthetic Workstream 025",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 26,
+          "title": "Synthetic Workstream 026",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 27,
+          "title": "Synthetic Workstream 027",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 28,
+          "title": "Synthetic Workstream 028",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 29,
+          "title": "Synthetic Workstream 029",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 30,
+          "title": "Synthetic Workstream 030",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 31,
+          "title": "Synthetic Workstream 031",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 32,
+          "title": "Synthetic Workstream 032",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 33,
+          "title": "Synthetic Workstream 033",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 34,
+          "title": "Synthetic Workstream 034",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 35,
+          "title": "Synthetic Workstream 035",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 36,
+          "title": "Synthetic Workstream 036",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 37,
+          "title": "Synthetic Workstream 037",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 38,
+          "title": "Synthetic Workstream 038",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 39,
+          "title": "Synthetic Workstream 039",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 40,
+          "title": "Synthetic Workstream 040",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 41,
+          "title": "Synthetic Workstream 041",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 42,
+          "title": "Release Triage",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 43,
+          "title": "Synthetic Workstream 043",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 44,
+          "title": "Synthetic Workstream 044",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 45,
+          "title": "Synthetic Workstream 045",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 46,
+          "title": "Synthetic Workstream 046",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 47,
+          "title": "Synthetic Workstream 047",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 48,
+          "title": "Synthetic Workstream 048",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 49,
+          "title": "Synthetic Workstream 049",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 50,
+          "title": "Synthetic Workstream 050",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 51,
+          "title": "Synthetic Workstream 051",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 52,
+          "title": "Synthetic Workstream 052",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 53,
+          "title": "Synthetic Workstream 053",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 54,
+          "title": "Synthetic Workstream 054",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 55,
+          "title": "Synthetic Workstream 055",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 56,
+          "title": "Synthetic Workstream 056",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 57,
+          "title": "Synthetic Workstream 057",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 58,
+          "title": "Synthetic Workstream 058",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 59,
+          "title": "Synthetic Workstream 059",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 60,
+          "title": "Synthetic Workstream 060",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 61,
+          "title": "Synthetic Workstream 061",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 62,
+          "title": "Synthetic Workstream 062",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 63,
+          "title": "Synthetic Workstream 063",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 64,
+          "title": "Synthetic Workstream 064",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 65,
+          "title": "Synthetic Workstream 065",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 66,
+          "title": "Synthetic Workstream 066",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 67,
+          "title": "Synthetic Workstream 067",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 68,
+          "title": "Synthetic Workstream 068",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 69,
+          "title": "Synthetic Workstream 069",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 70,
+          "title": "Synthetic Workstream 070",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 71,
+          "title": "Synthetic Workstream 071",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 72,
+          "title": "Synthetic Workstream 072",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 73,
+          "title": "Synthetic Workstream 073",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 74,
+          "title": "Synthetic Workstream 074",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 75,
+          "title": "Synthetic Workstream 075",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 76,
+          "title": "Synthetic Workstream 076",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 77,
+          "title": "Archived Sprint Q3",
+          "isGeneral": false,
+          "closed": true,
+          "hidden": false
+        },
+        {
+          "topicId": 78,
+          "title": "Synthetic Workstream 078",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 79,
+          "title": "Synthetic Workstream 079",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 80,
+          "title": "Synthetic Workstream 080",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 81,
+          "title": "Synthetic Workstream 081",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 82,
+          "title": "Synthetic Workstream 082",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 83,
+          "title": "Synthetic Workstream 083",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 84,
+          "title": "Synthetic Workstream 084",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 85,
+          "title": "Synthetic Workstream 085",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 86,
+          "title": "Synthetic Workstream 086",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 87,
+          "title": "Synthetic Workstream 087",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 88,
+          "title": "Synthetic Workstream 088",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 89,
+          "title": "Synthetic Workstream 089",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 90,
+          "title": "Synthetic Workstream 090",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 91,
+          "title": "Synthetic Workstream 091",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 92,
+          "title": "Synthetic Workstream 092",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 93,
+          "title": "Synthetic Workstream 093",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 94,
+          "title": "Synthetic Workstream 094",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 95,
+          "title": "Synthetic Workstream 095",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 96,
+          "title": "Synthetic Workstream 096",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 97,
+          "title": "Synthetic Workstream 097",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 98,
+          "title": "Synthetic Workstream 098",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 99,
+          "title": "Synthetic Workstream 099",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 100,
+          "title": "Synthetic Workstream 100",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 101,
+          "title": "Synthetic Workstream 101",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 102,
+          "title": "Synthetic Workstream 102",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 103,
+          "title": "Synthetic Workstream 103",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 104,
+          "title": "Synthetic Workstream 104",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 105,
+          "title": "Synthetic Workstream 105",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 106,
+          "title": "Synthetic Workstream 106",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 107,
+          "title": "Synthetic Workstream 107",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 108,
+          "title": "Synthetic Workstream 108",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 109,
+          "title": "Synthetic Workstream 109",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 110,
+          "title": "Synthetic Workstream 110",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 111,
+          "title": "Synthetic Workstream 111",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 112,
+          "title": "Synthetic Workstream 112",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 113,
+          "title": "Synthetic Workstream 113",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 114,
+          "title": "Synthetic Workstream 114",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 115,
+          "title": "Synthetic Workstream 115",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 116,
+          "title": "Synthetic Workstream 116",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 117,
+          "title": "Synthetic Workstream 117",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 118,
+          "title": "Synthetic Workstream 118",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 119,
+          "title": "Synthetic Workstream 119",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 120,
+          "title": "Synthetic Workstream 120",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 121,
+          "title": "Synthetic Workstream 121",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 122,
+          "title": "Synthetic Workstream 122",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 123,
+          "title": "Synthetic Workstream 123",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 124,
+          "title": "Synthetic Workstream 124",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 125,
+          "title": "Synthetic Workstream 125",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        }
+      ]
+    },
+    "-1000990001004": {
+      "fetchedAt": "2026-12-20T20:00:00.000Z",
+      "complete": false,
+      "partialReason": "page_cap_reached",
+      "missedPages": true,
+      "topics": [
+        {
+          "topicId": 1,
+          "title": "General",
+          "isGeneral": true,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 11,
+          "title": "Dispatch North",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 12,
+          "title": "Dispatch South",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 13,
+          "title": "Escalations",
+          "isGeneral": false,
+          "closed": true,
+          "hidden": false
+        }
+      ]
+    }
+  }
+}

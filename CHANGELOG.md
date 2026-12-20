@@ -5,6 +5,15 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.422] - 2026-12-20
+
+Added the Stage 1 synthetic 3-state Telegram deep-link paste parser and RAM-only `telegram-discovery.v1` snapshot consumer with an automated 8-task side-by-side comparison harness (GHOME-DIRECTORY-289045 `PR-A0` + `PR-A1`).
+
+### Added
+- **3-state Telegram deep-link paste parser (`lib/server/telegram-deep-link.js`):** Converts bare private channel IDs with Telegram's numeric BigInt formula `-(1_000_000_000_000n + BigInt(channelId))` (exact for 9- and 10-digit IDs), distinguishes reliable private groups, explicit forum threads (`/<topic>/<msg>`, `?thread=`, `tg://privatepost`), and ambiguous 2-segment `t.me/c/<channel>/<id>` references requiring human confirmation, and rejects invite, public-username, and out-of-range links without overclaiming deterministic topic extraction, zero API transfer, or zero licensing risk.
+- **RAM-only `telegram-discovery.v1` snapshot consumer and humans-only API routes (`lib/server/telegram-directory-snapshot.js`, `lib/server/routes/telegram-directory.js`, `lib/server/admin-manifest/domains/telegram-directory.js`):** Validates snapshots against a strict allowlist rejecting forbidden metadata/policy/session/message/member fields and smuggled unselected migration counterpart IDs, caches entries solely in RAM per bot account keyed by `<accountId>::<grantId>` with `Cache-Control: private, no-store` and `tier: "denied"` for AI agents, preserves display-only separation and bot-title precedence without mutating `openclaw.json` or `group-rules.json`, and purges immediately on `{ revoked: true }` tombstones or manual disconnect.
+- **8-task Stage 1 comparison harness and frozen fixtures (`tests/server/telegram-deep-link.test.js`, `tests/server/telegram-directory-snapshot.test.js`, `tests/server/telegram-directory-stage1-comparison.test.js`, `tests/fixtures/ghome-directory-289045/`):** Runs all 8 canonical tasks and all frozen `PR-A0` / `PR-A1` vectors with OpenClaw absent and zero network calls.
+
 ## [0.10.417] - 2026-12-16
 
 Users opening the OpenClaw Control UI over HTTPS behind a reverse proxy can now sign in to MCP servers with OAuth and finish the callback flow without hitting a secure-origin error.

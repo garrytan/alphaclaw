@@ -1,0 +1,154 @@
+{
+  "contractVersion": "telegram-discovery.v1",
+  "generatedAt": "2026-12-20T20:54:00Z",
+  "ghomeBranch": "feat/ghome-289045-synthetic-directory-experiment",
+  "ghomeCommitSha": "6d4b8d7e6466a9989d87cde584a888b4f228a65a",
+  "frozenFixtureFile": "telegram-discovery.v1.synthetic.json",
+  "frozenFixtureSha256": "f92f0c62b14873ea21581531c8daf3bada2b2865a110912b2840789089eb9657",
+  "syntheticOnly": true,
+  "idFormula": {
+    "basicGroup": "-rawChatId (rawChatId in 1..999999999999)",
+    "channelOrSupergroupOrForum": "-(1000000000000n + rawChannelId) (rawChannelId in 1..997852516352)",
+    "nineDigitNumericProof": {
+      "rawChannelId": "990001001",
+      "expectedChatId": "-1000990001001",
+      "wrongStringConcat": "-1009900001001"
+    },
+    "tenDigitProof": {
+      "rawChannelId": "1990001001",
+      "expectedChatId": "-1001990001001"
+    },
+    "rejectedRanges": [
+      {
+        "chatId": "555001",
+        "reason": "positive DM user id"
+      },
+      {
+        "chatId": "-2000000000000",
+        "reason": "secret chat range"
+      },
+      {
+        "chatId": "-3000000000001",
+        "reason": "monoforum range"
+      }
+    ]
+  },
+  "deepLinkVectors": [
+    {
+      "input": "https://t.me/c/990001001",
+      "expectedState": "reliable_group",
+      "expectedChatId": "-1000990001001",
+      "expectedThreadId": null,
+      "needsConfirmation": false
+    },
+    {
+      "input": "https://t.me/c/1990001001",
+      "expectedState": "reliable_group",
+      "expectedChatId": "-1001990001001",
+      "expectedThreadId": null,
+      "needsConfirmation": false
+    },
+    {
+      "input": "https://t.me/c/990001001/42/109",
+      "expectedState": "explicit_thread",
+      "expectedChatId": "-1000990001001",
+      "expectedThreadId": 42,
+      "expectedMessageId": 109,
+      "needsConfirmation": false
+    },
+    {
+      "input": "https://t.me/c/990001001/109?thread=42",
+      "expectedState": "explicit_thread",
+      "expectedChatId": "-1000990001001",
+      "expectedThreadId": 42,
+      "expectedMessageId": 109,
+      "needsConfirmation": false
+    },
+    {
+      "input": "tg://privatepost?channel=990001001&post=109&thread=42",
+      "expectedState": "explicit_thread",
+      "expectedChatId": "-1000990001001",
+      "expectedThreadId": 42,
+      "expectedMessageId": 109,
+      "needsConfirmation": false
+    },
+    {
+      "input": "https://t.me/c/990001001/42",
+      "expectedState": "ambiguous_message_or_topic",
+      "expectedChatId": "-1000990001001",
+      "expectedThreadId": null,
+      "expectedCandidateId": 42,
+      "needsConfirmation": true
+    },
+    {
+      "input": "tg://privatepost?channel=990001001&post=42",
+      "expectedState": "ambiguous_message_or_topic",
+      "expectedChatId": "-1000990001001",
+      "expectedThreadId": null,
+      "expectedCandidateId": 42,
+      "needsConfirmation": true
+    },
+    {
+      "input": "https://t.me/c/997852516353/1",
+      "expectedState": "unsupported",
+      "expectedChatId": null,
+      "reason": "channel ID exceeds Telegram numeric max 997852516352"
+    },
+    {
+      "input": "https://t.me/+AbCdEfGhIjKlMn",
+      "expectedState": "unsupported",
+      "expectedChatId": null,
+      "reason": "invite link"
+    },
+    {
+      "input": "https://t.me/public_example_group",
+      "expectedState": "unsupported",
+      "expectedChatId": null,
+      "reason": "public username link"
+    }
+  ],
+  "migrationDisclosureVectors": {
+    "selectedPair": {
+      "sourceChatId": "-990001003",
+      "targetChatId": "-1000990001004",
+      "expectedSourceBadge": "Looks moved -> -1000990001004",
+      "expectedTargetMigratedFromChatId": "-990001003"
+    },
+    "unselectedTarget": {
+      "sourceChatId": "-990001005",
+      "expectedMigrated": true,
+      "expectedMigratedToChatId": null,
+      "expectedBadge": "Group migrated (target not shared)",
+      "forbiddenSubstrings": [
+        "-1000990001006",
+        "990001006"
+      ]
+    },
+    "unselectedSource": {
+      "targetChatId": "-1000990001008",
+      "expectedMigrated": true,
+      "expectedMigratedFromChatId": null,
+      "forbiddenSubstrings": [
+        "-990001007",
+        "990001007"
+      ]
+    }
+  },
+  "alphaClawConsumerContract": {
+    "ramCacheKey": "<accountId>::<grantId>",
+    "cacheControlHeader": "private, no-store",
+    "titlePrecedence": "fresh Bot API getChat title wins over directory title",
+    "unjoinedRoomBadge": "Visible to you (GHome)",
+    "botStatusLabels": [
+      "Bot in group",
+      "Bot status: Not in group",
+      "Bot status: Unknown"
+    ],
+    "dualLabels": [
+      "Directory source",
+      "Bot account"
+    ],
+    "autoMutateBotConfigOrPolicy": false,
+    "disconnectBehavior": "Clear RAM cache only; bot config/policy stays byte-for-byte identical"
+  }
+}
