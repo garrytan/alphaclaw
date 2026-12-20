@@ -12,6 +12,7 @@ const { OPENCLAW_DIR, kRootDir } = require("../../lib/server/constants");
 const { kDeploymentOnlyEnvKeys } = require("../../lib/server/deployment-only-env");
 const { createTelegramGroups } = require("../../lib/server/telegram-groups");
 const { registerTelegramGroupRoutes } = require("../../lib/server/routes/telegram-groups");
+const { resolveStrictAccountTelegramApi } = require("../../lib/server/routes/telegram");
 const {
   kTelegramHostConsentHookEnvKey,
   HostConsentHookError,
@@ -1103,11 +1104,12 @@ describe("atomic rollback across OpenClaw write, state write, and runtime activa
 });
 
 describe("GET /api/telegram/groups/:groupId/people edge cases", () => {
-  const buildApp = ({ telegramApi, actor = null } = {}) => {
+  const buildApp = ({ telegramApi, resolveTelegramApi = null, actor = null } = {}) => {
     const groups = createTelegramGroups({
       openclawDir: OPENCLAW_DIR,
       rootDir: kRootDir,
       telegramApi,
+      ...(typeof resolveTelegramApi === "function" ? { resolveTelegramApi } : {}),
       validatePatch: async () => ({ ok: true, errors: [] }),
       log: () => {},
     });
@@ -1181,5 +1183,146 @@ describe("GET /api/telegram/groups/:groupId/people edge cases", () => {
     expect(denied.status).toBe(403);
     expect(denied.body.code).toBe("humans_only");
     expect(telegramApi.getMe).not.toHaveBeenCalled();
+  });
+
+  it("uses each account's own Telegram client, excludes that account's bot id, and refuses unresolvable named accounts without calling default", async () => {
+    const kNamedOwner = "10001";
+    const kAvery = "20001";
+    const kBlake = "30002";
+    const kDefaultBotId = "100000";
+    const kBotBId = "200000";
+    const kBotBToken = kBotBId + ":syntheticTokenValueForBotB000000";
+
+    writeConfig({
+      commands: { ownerAllowFrom: ["telegram:" + kNamedOwner] },
+      gateway: { reload: { mode: "hybrid" } },
+      channels: {
+        telegram: {
+          enabled: true,
+          groupPolicy: "allowlist",
+          accounts: {
+            default: {
+              dmPolicy: "allowlist",
+              allowFrom: [kNamedOwner],
+              groupPolicy: "allowlist",
+              groups: { [kOtherGroup]: { enabled: true, groupPolicy: "allowlist", allowFrom: [kNamedOwner, kBlake] } },
+            },
+            "bot-b": {
+              botToken: kBotBToken,
+              dmPolicy: "allowlist",
+              allowFrom: [kNamedOwner],
+              groupPolicy: "allowlist",
+              groups: { [kOtherGroup]: { enabled: true, groupPolicy: "allowlist", allowFrom: [kNamedOwner, kBlake] } },
+            },
+            "bot-missing": {
+              dmPolicy: "allowlist",
+              allowFrom: [kNamedOwner],
+              groupPolicy: "allowlist",
+              groups: { [kOtherGroup]: { enabled: false } },
+            },
+            "bot-bad": {
+              botToken: "${NOT_A_TELEGRAM_TOKEN}",
+              dmPolicy: "allowlist",
+              allowFrom: [kNamedOwner],
+              groupPolicy: "allowlist",
+              groups: { [kOtherGroup]: { enabled: false } },
+            },
+          },
+        },
+      },
+    });
+
+    const defaultClient = {
+      getMe: vi.fn(async () => ({ id: Number(kDefaultBotId), is_bot: true, first_name: "Synthetic Bot" })),
+      getChatAdministrators: vi.fn(async () => [
+        { status: "creator", user: { id: Number(kNamedOwner), is_bot: false, first_name: "Owner" } },
+        { status: "administrator", user: { id: Number(kDefaultBotId), is_bot: false, first_name: "Default Self" } },
+      ]),
+      getChatMember: vi.fn(async (_chatId, userId) => {
+        if (String(userId) === kBlake) {
+          return { status: "member", user: { id: Number(kBlake), is_bot: false, first_name: "Blake", last_name: "Example" } };
+        }
+        return { status: "left", user: { id: Number(userId), is_bot: false } };
+      }),
+    };
+    const botBClient = {
+      getMe: vi.fn(async () => ({ id: Number(kBotBId), is_bot: true, first_name: "Synthetic Bot B" })),
+      getChatAdministrators: vi.fn(async () => [
+        { status: "administrator", user: { id: Number(kAvery), is_bot: false, first_name: "Avery", last_name: "Example" } },
+        // Deliberately omit is_bot:true to verify bot-b's own botId exclusion comes from bot-b's getMe().
+        { status: "administrator", user: { id: Number(kBotBId), is_bot: false, first_name: "Bot B Self" } },
+      ]),
+      getChatMember: vi.fn(async (_chatId, userId) => {
+        if (String(userId) === kBlake) {
+          return { status: "member", user: { id: Number(kBlake), is_bot: false, first_name: "Blake", last_name: "Example" } };
+        }
+        return { status: "left", user: { id: Number(userId), is_bot: false } };
+      }),
+    };
+
+    const resolveTelegramApi = (acctId, { cfg } = {}) =>
+      resolveStrictAccountTelegramApi(acctId, defaultClient, {
+        readConfig: () => cfg,
+        env: {},
+        createApi: (getToken) => {
+          if (getToken() === kBotBToken) return botBClient;
+          throw new Error("unexpected token passed to createApi");
+        },
+      });
+
+    const { app } = buildApp({ telegramApi: defaultClient, resolveTelegramApi });
+
+    // Named account bot-b calls only bot-b's client and excludes bot-b's own bot id.
+    const resB = await request(app).get("/api/telegram/groups/" + kGroup + "/people?accountId=bot-b");
+    expect(resB.status).toBe(200);
+    expect(resB.headers["cache-control"]).toBe("private, no-store");
+    expect(resB.body.accountId).toBe("bot-b");
+    expect(resB.body.people.map((p) => p.id)).toEqual([kAvery, kBlake]);
+    expect(resB.body.people.some((p) => p.id === kBotBId)).toBe(false);
+    expect(botBClient.getMe).toHaveBeenCalledTimes(1);
+    expect(botBClient.getChatAdministrators).toHaveBeenCalledWith(kGroup);
+    expect(defaultClient.getMe).not.toHaveBeenCalled();
+    expect(defaultClient.getChatAdministrators).not.toHaveBeenCalled();
+    expect(defaultClient.getChatMember).not.toHaveBeenCalled();
+
+    // Default account still uses the default client and excludes the default bot id.
+    botBClient.getMe.mockClear();
+    botBClient.getChatAdministrators.mockClear();
+    botBClient.getChatMember.mockClear();
+    const resDefault = await request(app).get("/api/telegram/groups/" + kGroup + "/people");
+    expect(resDefault.status).toBe(200);
+    expect(resDefault.body.accountId).toBe("default");
+    expect(resDefault.body.people.map((p) => p.id).sort()).toEqual([kNamedOwner, kBlake].sort());
+    expect(resDefault.body.people.some((p) => p.id === kDefaultBotId)).toBe(false);
+    expect(defaultClient.getMe).toHaveBeenCalledTimes(1);
+    expect(botBClient.getMe).not.toHaveBeenCalled();
+
+    // Named accounts whose bot cannot be resolved fail closed with 409 telegram_not_configured
+    // and never call the default client or another account's client.
+    defaultClient.getMe.mockClear();
+    defaultClient.getChatAdministrators.mockClear();
+    defaultClient.getChatMember.mockClear();
+    for (const unresolvable of ["bot-missing", "bot-bad", "bot-unknown"]) {
+      const resUnresolved = await request(app).get(
+        "/api/telegram/groups/" + kGroup + "/people?accountId=" + unresolvable,
+      );
+      expect(resUnresolved.status).toBe(409);
+      expect(resUnresolved.headers["cache-control"]).toBe("private, no-store");
+      expect(resUnresolved.body).toMatchObject({
+        code: "telegram_not_configured",
+        sideEffects: "none",
+      });
+    }
+    expect(defaultClient.getMe).not.toHaveBeenCalled();
+    expect(defaultClient.getChatAdministrators).not.toHaveBeenCalled();
+    expect(defaultClient.getChatMember).not.toHaveBeenCalled();
+    expect(botBClient.getMe).not.toHaveBeenCalled();
+
+    // Even without an explicit resolveTelegramApi injected, a named account never falls back to defaultClient.
+    const { app: noResolverApp } = buildApp({ telegramApi: defaultClient });
+    const resNoResolver = await request(noResolverApp).get("/api/telegram/groups/" + kGroup + "/people?accountId=bot-b");
+    expect(resNoResolver.status).toBe(409);
+    expect(resNoResolver.body).toMatchObject({ code: "telegram_not_configured", sideEffects: "none" });
+    expect(defaultClient.getMe).not.toHaveBeenCalled();
   });
 });
