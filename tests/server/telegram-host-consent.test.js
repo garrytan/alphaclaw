@@ -1103,6 +1103,142 @@ describe("atomic rollback across OpenClaw write, state write, and runtime activa
   });
 });
 
+describe("a host grant belongs to the chat it was made for", () => {
+  const kTrustA = { mode: "trusted", trusted: [{ id: kPersonA }] };
+
+  const makeHost = () => {
+    const consents = new Map();
+    const calls = [];
+    const hook = vi.fn(async (envelope) => {
+      calls.push(structuredClone(envelope));
+      assertValidConsentEnvelope(envelope);
+      const key = envelope.accountId + ":" + envelope.groupId;
+      if (envelope.phase === "revoke") {
+        consents.delete(key);
+        return { ok: true };
+      }
+      consents.set(key, envelope.people.map((p) => p.id));
+      return { ok: true };
+    });
+    return { hook, calls, grantsFor: (accountId, groupId) => consents.get(accountId + ":" + groupId) || [] };
+  };
+
+  const makeGroups = (host) =>
+    createTelegramGroups({
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      telegramApi: { leaveChat: async () => true },
+      validatePatch: async () => ({ ok: true, errors: [] }),
+      hostConsent: host.hook,
+      log: () => {},
+    });
+
+  const moveConfigEntry = (pickGroups) => {
+    const cfg = readConfig();
+    const map = pickGroups(cfg);
+    map[kGroup] = map[kOldGroup];
+    delete map[kOldGroup];
+    writeConfig(cfg);
+  };
+
+  const rowFor = (groups, accountId = "default") =>
+    groups.list({ accountId }).groups.find((g) => g.groupId === kGroup);
+
+  const expectNotGrantedThenGrantOnSave = async ({ groups, host, accountId = "default" }) => {
+    const migrated = rowFor(groups, accountId);
+    expect(migrated).toMatchObject({
+      mode: "trusted",
+      trusted: [{ id: kPersonA }],
+      downstream: { state: "not_connected", authorized: false },
+    });
+    expect(migrated.downstream.humanStep).toMatch(/approve it again/);
+    expect(host.grantsFor(accountId, kGroup)).toEqual([]);
+
+    const callsBefore = host.calls.length;
+    const saved = await groups.setPolicy({ accountId, groupId: kGroup, body: kTrustA, ifMatch: migrated.revision });
+    expect(host.calls).toHaveLength(callsBefore + 1);
+    expect(host.calls.at(-1)).toMatchObject({ phase: "grant", accountId, groupId: kGroup, people: [{ id: kPersonA }] });
+    expect(host.grantsFor(accountId, kGroup)).toEqual([kPersonA]);
+    expect(saved.downstream).toMatchObject({ state: "granted", scope: "chat-only", people: [kPersonA] });
+    expect(rowFor(groups, accountId).downstream).toMatchObject({ state: "granted", people: [kPersonA] });
+  };
+
+  it("reads not connected for the new chat when the saved rule is carried over by a supergroup migration, and grants on the next save", async () => {
+    const host = makeHost();
+    const groups = makeGroups(host);
+    const rev = groups.plan({ groupId: kOldGroup, body: kTrustA }).revision;
+    const first = await groups.setPolicy({ groupId: kOldGroup, body: kTrustA, ifMatch: rev });
+    expect(first.downstream).toMatchObject({ state: "granted", people: [kPersonA] });
+    expect(host.grantsFor("default", kOldGroup)).toEqual([kPersonA]);
+
+    moveConfigEntry((cfg) => cfg.channels.telegram.groups);
+    groups.noteMigration({ oldGroupId: kOldGroup, newGroupId: kGroup });
+    expect(groups.readState().groups[kGroup]).toMatchObject({ mode: "trusted", migratedFrom: kOldGroup });
+
+    await expectNotGrantedThenGrantOnSave({ groups, host });
+  });
+
+  it("reads not connected for the new chat while the saved rule still sits under the old chat ID", async () => {
+    const host = makeHost();
+    const groups = makeGroups(host);
+    const rev = groups.plan({ groupId: kOldGroup, body: kTrustA }).revision;
+    await groups.setPolicy({ groupId: kOldGroup, body: kTrustA, ifMatch: rev });
+
+    groups.noteMigration({ oldGroupId: kOldGroup, newGroupId: kGroup });
+    moveConfigEntry((cfg) => cfg.channels.telegram.groups);
+    expect(groups.readState().groups[kOldGroup]).toMatchObject({ mode: "trusted" });
+    expect(groups.readState().groups[kGroup]).toBeUndefined();
+
+    await expectNotGrantedThenGrantOnSave({ groups, host });
+  });
+
+  it("keeps another bot account's own grant on the new chat when a migrated rule is merged into it", async () => {
+    const account = (token) => ({
+      botToken: token,
+      dmPolicy: "allowlist",
+      allowFrom: [kOwner],
+      groupPolicy: "allowlist",
+      groups: { [kOtherGroup]: { enabled: false } },
+    });
+    writeConfig({
+      commands: { ownerAllowFrom: ["telegram:" + kOwner] },
+      gateway: { reload: { mode: "hybrid" } },
+      channels: {
+        telegram: {
+          enabled: true,
+          groupPolicy: "allowlist",
+          accounts: {
+            "bot-a": account(kBotId + ":synthetic-token-fixture-a"),
+            "bot-b": account("100002:synthetic-token-fixture-b"),
+          },
+        },
+      },
+    });
+    const host = makeHost();
+    const groups = makeGroups(host);
+    const trustB = { mode: "trusted", trusted: [{ id: kPersonB }] };
+
+    const revA = groups.plan({ accountId: "bot-a", groupId: kOldGroup, body: kTrustA }).revision;
+    await groups.setPolicy({ accountId: "bot-a", groupId: kOldGroup, body: kTrustA, ifMatch: revA });
+    const revB = groups.plan({ accountId: "bot-b", groupId: kGroup, body: trustB }).revision;
+    await groups.setPolicy({ accountId: "bot-b", groupId: kGroup, body: trustB, ifMatch: revB });
+    expect(host.grantsFor("bot-a", kOldGroup)).toEqual([kPersonA]);
+    expect(host.grantsFor("bot-b", kGroup)).toEqual([kPersonB]);
+
+    moveConfigEntry((cfg) => cfg.channels.telegram.accounts["bot-a"].groups);
+    groups.noteMigration({ oldGroupId: kOldGroup, newGroupId: kGroup });
+    expect(Object.keys(groups.readState().groups[kGroup].accounts).sort()).toEqual(["bot-a", "bot-b"]);
+
+    expect(rowFor(groups, "bot-b")).toMatchObject({
+      mode: "trusted",
+      downstream: { state: "granted", scope: "chat-only", people: [kPersonB] },
+    });
+    await expectNotGrantedThenGrantOnSave({ groups, host, accountId: "bot-a" });
+    expect(host.grantsFor("bot-b", kGroup)).toEqual([kPersonB]);
+    expect(rowFor(groups, "bot-b").downstream).toMatchObject({ state: "granted", people: [kPersonB] });
+  });
+});
+
 describe("GET /api/telegram/groups/:groupId/people edge cases", () => {
   const buildApp = ({ telegramApi, resolveTelegramApi = null, actor = null } = {}) => {
     const groups = createTelegramGroups({
