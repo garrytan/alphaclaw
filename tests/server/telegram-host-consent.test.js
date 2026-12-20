@@ -799,6 +799,162 @@ describe("atomic rollback across OpenClaw write, state write, and runtime activa
     expect(host.calls[2].people).toEqual([{ id: kPersonA }, { id: kPersonB }]);
     expect(host.grantsFor(kGroup)).toEqual([kPersonA, kPersonB]);
   });
+
+  it("tracks host consent per bot account and group without reusing or clobbering another account's grant, and reads legacy plain record.downstream safely", async () => {
+    const multiCfg = {
+      commands: { ownerAllowFrom: ["telegram:" + kOwner] },
+      gateway: { reload: { mode: "hybrid" } },
+      channels: {
+        telegram: {
+          enabled: true,
+          groupPolicy: "allowlist",
+          accounts: {
+            "bot-a": {
+              botToken: kBotId + ":synthetic-token-fixture-a",
+              dmPolicy: "allowlist",
+              allowFrom: [kOwner],
+              groupPolicy: "allowlist",
+              groups: { [kOtherGroup]: { enabled: false } },
+            },
+            "bot-b": {
+              botToken: "100002:synthetic-token-fixture-b",
+              dmPolicy: "allowlist",
+              allowFrom: [kOwner],
+              groupPolicy: "allowlist",
+              groups: { [kOtherGroup]: { enabled: false } },
+            },
+          },
+        },
+      },
+    };
+    writeConfig(multiCfg);
+
+    const consents = new Map();
+    const calls = [];
+    const hostHook = vi.fn(async (envelope) => {
+      calls.push(structuredClone(envelope));
+      assertValidConsentEnvelope(envelope);
+      const key = envelope.accountId + ":" + envelope.groupId;
+      if (envelope.phase === "revoke") {
+        consents.delete(key);
+        return { ok: true };
+      }
+      consents.set(key, envelope.people.map((p) => p.id));
+      return { ok: true };
+    });
+    const grantsFor = (accountId, groupId) => consents.get(accountId + ":" + groupId) || [];
+
+    const groups = createTelegramGroups({
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      telegramApi: { leaveChat: async () => true },
+      validatePatch: async () => ({ ok: true, errors: [] }),
+      hostConsent: hostHook,
+      log: () => {},
+    });
+
+    // Grant group G with Person A for bot-a.
+    const revA1 = groups.plan({
+      accountId: "bot-a",
+      groupId: kGroup,
+      body: { mode: "trusted", trusted: [{ id: kPersonA }] },
+    }).revision;
+    const savedA = await groups.setPolicy({
+      accountId: "bot-a",
+      groupId: kGroup,
+      body: { mode: "trusted", trusted: [{ id: kPersonA }] },
+      ifMatch: revA1,
+    });
+    expect(savedA.downstream).toMatchObject({ state: "granted", scope: "chat-only", people: [kPersonA] });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ phase: "grant", accountId: "bot-a", groupId: kGroup, people: [{ id: kPersonA }] });
+    expect(groups.list({ accountId: "bot-b" }).groups.find((g) => g.groupId === kGroup).downstream).toBeNull();
+
+    // Grant the same group and people for bot-b: must call the hook for bot-b.
+    const revB1 = groups.plan({
+      accountId: "bot-b",
+      groupId: kGroup,
+      body: { mode: "trusted", trusted: [{ id: kPersonA }] },
+    }).revision;
+    const savedB = await groups.setPolicy({
+      accountId: "bot-b",
+      groupId: kGroup,
+      body: { mode: "trusted", trusted: [{ id: kPersonA }] },
+      ifMatch: revB1,
+    });
+    expect(savedB.downstream).toMatchObject({ state: "granted", scope: "chat-only", people: [kPersonA] });
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toMatchObject({ phase: "grant", accountId: "bot-b", groupId: kGroup, people: [{ id: kPersonA }] });
+
+    // Both accounts' rows read granted independently.
+    expect(groups.list({ accountId: "bot-a" }).groups.find((g) => g.groupId === kGroup)).toMatchObject({
+      mode: "trusted",
+      downstream: { state: "granted", scope: "chat-only", people: [kPersonA] },
+    });
+    expect(groups.list({ accountId: "bot-b" }).groups.find((g) => g.groupId === kGroup)).toMatchObject({
+      mode: "trusted",
+      downstream: { state: "granted", scope: "chat-only", people: [kPersonA] },
+    });
+
+    // Move bot-b to silent: sends one revoke with bot-b's accountId; bot-a stays granted.
+    const silencedB = await groups.setPolicy({
+      accountId: "bot-b",
+      groupId: kGroup,
+      body: { mode: "silent" },
+      ifMatch: savedB.revision,
+    });
+    expect(silencedB.downstream).toBeNull();
+    expect(calls).toHaveLength(3);
+    expect(calls[2]).toMatchObject({ phase: "revoke", accountId: "bot-b", groupId: kGroup });
+    expect(grantsFor("bot-b", kGroup)).toEqual([]);
+    expect(grantsFor("bot-a", kGroup)).toEqual([kPersonA]);
+
+    const rowAAfterB = groups.list({ accountId: "bot-a" }).groups.find((g) => g.groupId === kGroup);
+    expect(rowAAfterB).toMatchObject({
+      mode: "trusted",
+      downstream: { state: "granted", scope: "chat-only", people: [kPersonA] },
+    });
+
+    // Repeat identical save for bot-a: sends no hook call.
+    const repeatA = await groups.setPolicy({
+      accountId: "bot-a",
+      groupId: kGroup,
+      body: { mode: "trusted", trusted: [{ id: kPersonA }] },
+      ifMatch: rowAAfterB.revision,
+    });
+    expect(repeatA.changed).toBe(false);
+    expect(repeatA.downstream).toMatchObject({ state: "granted", scope: "chat-only", people: [kPersonA] });
+    expect(calls).toHaveLength(3);
+
+    // Blocking bot-b (which is silent and has no host grant) must not revoke bot-a.
+    const blockedB = await groups.setPolicy({
+      accountId: "bot-b",
+      groupId: kGroup,
+      body: { mode: "blocked" },
+      ifMatch: silencedB.revision,
+    });
+    expect(blockedB.mode).toBe("blocked");
+    expect(calls).toHaveLength(3);
+    expect(grantsFor("bot-a", kGroup)).toEqual([kPersonA]);
+
+    // A legacy PR-head plain record.downstream on disk must not crash list() or grant another account.
+    const statePath = path.join(kRootDir, "telegram", "group-rules.json");
+    const rawState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    const legacyRec = { ...rawState.groups[kGroup] };
+    delete legacyRec.accounts;
+    legacyRec.mode = "trusted";
+    legacyRec.trusted = [{ id: kPersonA, scope: "conversation" }];
+    legacyRec.downstream = { state: "granted", authorized: true, scope: "chat-only", people: [kPersonA] };
+    rawState.groups[kGroup] = legacyRec;
+    fs.writeFileSync(statePath, JSON.stringify(rawState, null, 2) + "\n");
+
+    const listedLegacyA = groups.list({ accountId: "bot-a" }).groups.find((g) => g.groupId === kGroup);
+    const listedLegacyB = groups.list({ accountId: "bot-b" }).groups.find((g) => g.groupId === kGroup);
+    expect(listedLegacyA).toBeDefined();
+    expect(listedLegacyA.downstream?.state).not.toBe("granted");
+    expect(listedLegacyB).toBeDefined();
+    expect(listedLegacyB.downstream?.state).not.toBe("granted");
+  });
 });
 
 describe("GET /api/telegram/groups/:groupId/people edge cases", () => {
