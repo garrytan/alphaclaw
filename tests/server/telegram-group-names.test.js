@@ -328,7 +328,7 @@ describe("telegram group names: lookups kept in memory", () => {
     const { names, calls, box } = makeNames({ answers: { [kForum]: answerOk(kForumChat) } });
     await names.refresh({ accountId: "default", groupIds: [kForum] });
     expect(names.read({ accountId: "default", groupIds: [kForum] }).names[kForum].title).toBe("Synthetic Launch Forum");
-    box.token = "200000:synthetic-second-bot-token";
+    box.token = kToken.replace(kBotId, "200000");
     expect(names.read({ accountId: "default", groupIds: [kForum] }).names[kForum]).toEqual({ status: "unchecked", title: null });
     expect(names.size()).toBe(0);
 
