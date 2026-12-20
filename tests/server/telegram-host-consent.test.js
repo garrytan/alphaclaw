@@ -955,6 +955,151 @@ describe("atomic rollback across OpenClaw write, state write, and runtime activa
     expect(listedLegacyB).toBeDefined();
     expect(listedLegacyB.downstream?.state).not.toBe("granted");
   });
+
+  it("fences and serializes a block's best-effort host revoke so it never erases a newer Trusted grant", async () => {
+    const consents = new Map();
+    const calls = [];
+    let releaseRevoke = null;
+    let pauseNextRevoke = false;
+    let revokeStarted = null;
+
+    const hostHook = vi.fn(async (envelope) => {
+      calls.push(structuredClone(envelope));
+      assertValidConsentEnvelope(envelope);
+      const key = envelope.accountId + ":" + envelope.groupId;
+      if (envelope.phase === "revoke") {
+        if (pauseNextRevoke) {
+          pauseNextRevoke = false;
+          if (revokeStarted) revokeStarted();
+          await new Promise((resolve) => {
+            releaseRevoke = resolve;
+          });
+        }
+        consents.delete(key);
+        return { ok: true };
+      }
+      consents.set(key, envelope.people.map((p) => p.id));
+      return { ok: true };
+    });
+    const grantsFor = (accountId, groupId) => consents.get(accountId + ":" + groupId) || [];
+
+    let releaseLeave = null;
+    let pauseNextLeave = false;
+    let leaveStarted = null;
+    const telegramApi = {
+      leaveChat: vi.fn(async () => {
+        if (pauseNextLeave) {
+          pauseNextLeave = false;
+          if (leaveStarted) leaveStarted();
+          await new Promise((resolve) => {
+            releaseLeave = resolve;
+          });
+        }
+        return true;
+      }),
+    };
+
+    const groups = createTelegramGroups({
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      telegramApi,
+      validatePatch: async () => ({ ok: true, errors: [] }),
+      hostConsent: hostHook,
+      log: () => {},
+    });
+
+    // Seed an initial Trusted grant for Person A.
+    const rev0 = groups.plan({ groupId: kGroup, body: { mode: "trusted", trusted: [{ id: kPersonA }] } }).revision;
+    const seeded = await groups.setPolicy({
+      groupId: kGroup,
+      body: { mode: "trusted", trusted: [{ id: kPersonA }] },
+      ifMatch: rev0,
+    });
+    expect(grantsFor("default", kGroup)).toEqual([kPersonA]);
+    calls.length = 0;
+
+    // Interleaving 1: block is in flight with leaveChat pending; a Trusted save lands and grants before leave finishes.
+    pauseNextLeave = true;
+    const leaveEntered = new Promise((resolve) => {
+      leaveStarted = resolve;
+    });
+    const blockPromise = groups.setPolicy({
+      groupId: kGroup,
+      body: { mode: "blocked" },
+      ifMatch: seeded.revision,
+    });
+    await leaveEntered;
+
+    const blockedRow = groups.list().groups.find((g) => g.groupId === kGroup);
+    expect(blockedRow.mode).toBe("blocked");
+    const trustedDuringLeave = await groups.setPolicy({
+      groupId: kGroup,
+      body: { mode: "trusted", trusted: [{ id: kPersonA }, { id: kPersonB }] },
+      ifMatch: blockedRow.revision,
+    });
+    expect(trustedDuringLeave.downstream).toMatchObject({
+      state: "granted",
+      scope: "chat-only",
+      people: [kPersonA, kPersonB],
+    });
+
+    releaseLeave();
+    await blockPromise;
+
+    // No revoke was sent after the newer grant; host and saved row both hold the new grant.
+    expect(calls.map((c) => c.phase)).toEqual(["grant"]);
+    expect(calls[0].people).toEqual([{ id: kPersonA }, { id: kPersonB }]);
+    expect(grantsFor("default", kGroup)).toEqual([kPersonA, kPersonB]);
+    expect(groups.list().groups.find((g) => g.groupId === kGroup)).toMatchObject({
+      mode: "trusted",
+      downstream: { state: "granted", scope: "chat-only", people: [kPersonA, kPersonB] },
+    });
+
+    // Interleaving 2: block's revoke is in flight under mutationLock; a concurrent Trusted save waits until revoke finishes.
+    calls.length = 0;
+    pauseNextRevoke = true;
+    const revokeEntered = new Promise((resolve) => {
+      revokeStarted = resolve;
+    });
+    const blockPromise2 = groups.setPolicy({
+      groupId: kGroup,
+      body: { mode: "blocked" },
+      ifMatch: trustedDuringLeave.revision,
+    });
+    await revokeEntered;
+    const blockedRev2 = groups.list().groups.find((g) => g.groupId === kGroup).revision;
+    const trustedDuringRevokePromise = groups.setPolicy({
+      groupId: kGroup,
+      body: { mode: "trusted", trusted: [{ id: kPersonA }] },
+      ifMatch: blockedRev2,
+    });
+    releaseRevoke();
+    await blockPromise2;
+    const trustedDuringRevoke = await trustedDuringRevokePromise;
+    expect(calls.map((c) => c.phase)).toEqual(["revoke", "grant"]);
+    expect(grantsFor("default", kGroup)).toEqual([kPersonA]);
+    expect(trustedDuringRevoke.downstream).toMatchObject({ state: "granted", people: [kPersonA] });
+
+    // Plain order: block completes first, then Trusted save -> one revoke then one grant.
+    calls.length = 0;
+    const plainBlocked = await groups.setPolicy({
+      groupId: kGroup,
+      body: { mode: "blocked" },
+      ifMatch: trustedDuringRevoke.revision,
+    });
+    expect(plainBlocked.mode).toBe("blocked");
+    expect(plainBlocked.downstream).toBeNull();
+    expect(grantsFor("default", kGroup)).toEqual([]);
+
+    const plainGranted = await groups.setPolicy({
+      groupId: kGroup,
+      body: { mode: "trusted", trusted: [{ id: kPersonB }] },
+      ifMatch: plainBlocked.revision,
+    });
+    expect(plainGranted.downstream).toMatchObject({ state: "granted", people: [kPersonB] });
+    expect(calls.map((c) => c.phase)).toEqual(["revoke", "grant"]);
+    expect(grantsFor("default", kGroup)).toEqual([kPersonB]);
+  });
 });
 
 describe("GET /api/telegram/groups/:groupId/people edge cases", () => {
