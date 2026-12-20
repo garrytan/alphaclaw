@@ -30,6 +30,7 @@ import { setTelegramBlockedSenders, setTelegramGroupPolicy } from "../../lib/pub
 import { showToast } from "../../lib/public/js/components/toast.js";
 import { GroupsTab } from "../../lib/public/js/components/groups-tab/index.js";
 import { BlockedPeople } from "../../lib/public/js/components/groups-tab/blocked-people.js";
+import { GroupRow } from "../../lib/public/js/components/groups-tab/group-row.js";
 import { ModeChangeDialog } from "../../lib/public/js/components/groups-tab/mode-change-dialog.js";
 
 // GST-1975 PR 2b review notes: two races on the Groups page. Every id is fake.
@@ -179,5 +180,32 @@ describe("groups page races", () => {
     } finally {
       kData.groups = prevGroups;
     }
+  });
+
+  it("renders a Finish blocking retry button whenever pendingBlockAt is set, even when mode is already blocked and leaveError is null", async () => {
+    const group = {
+      groupId: "-1009999000001",
+      title: "Synthetic Blocked Forum",
+      mode: "blocked",
+      revision: "rev-pending",
+      pendingBlockAt: "2026-12-20T17:01:00.000Z",
+      leaveError: null,
+      trusted: [],
+      warnings: [],
+      topicOverrides: [],
+    };
+    const onChanged = vi.fn();
+    hooks.index = 0;
+    const tree = GroupRow({ group, owners: kData.owners, accountId: "default", onChangeMode: vi.fn(), onChanged });
+    const nodes = collectNodes(tree);
+    const finishBtn = nodes.find((node) => node.props?.idleLabel === "Finish blocking");
+    expect(finishBtn).toBeDefined();
+    await finishBtn.props.onClick();
+    expect(setTelegramGroupPolicy).toHaveBeenCalledWith(
+      "-1009999000001",
+      { mode: "blocked", title: "Synthetic Blocked Forum" },
+      { revision: "rev-pending", accountId: "default" },
+    );
+    expect(onChanged).toHaveBeenCalledTimes(1);
   });
 });
