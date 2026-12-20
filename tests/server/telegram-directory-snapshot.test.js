@@ -271,6 +271,20 @@ describe("PR-A1: RAM-only telegram-discovery.v1 snapshot consumer", () => {
     expect(revokeRes.purged).toBe(true);
     expect(store.listRamKeys("ops-bot")).toEqual(["acct_synth_02::grant_synth_stage1_01"]);
     expect(store.listGroups({ botAccountId: "ops-bot" }).items).toHaveLength(1);
+
+    // Reject separator-smuggling identifiers that could otherwise collide on "<accountId>::<grantId>"
+    const colonAcct = structuredClone(snapA);
+    colonAcct.accountScope.accountId = "a::b";
+    colonAcct.grantId = "c";
+    expect(() => store.importSnapshot({ botAccountId: "ops-bot", snapshot: colonAcct })).toThrow(
+      /opaque identifier/,
+    );
+    const colonGrant = structuredClone(snapA);
+    colonGrant.accountScope.accountId = "a";
+    colonGrant.grantId = "b::c";
+    expect(() => store.importSnapshot({ botAccountId: "ops-bot", snapshot: colonGrant })).toThrow(
+      /opaque identifier/,
+    );
   });
 
   it("enforces display-only separation, fresh Bot API getChat title precedence, archive/partial/topic preservation, and zero stale-title echo on policy save", async () => {
@@ -315,6 +329,22 @@ describe("PR-A1: RAM-only telegram-discovery.v1 snapshot consumer", () => {
     const unknownRow = listed.items.find((g) => g.chatId === "-1000990001009");
     expect(unknownRow.folder).toBe("archive");
     expect(unknownRow.botStatus.label).toBe(kBotStatusLabels.unknown);
+
+    // Configured group WITHOUT independent live membership evidence MUST stay "Bot status: Unknown"
+    // (a bot may have been removed from the group while its openclaw.json rule remains configured)
+    const configOnlyView = store.listGroups({
+      botAccountId: "default",
+      botConfigured: true,
+      botListedGroups: [{ groupId: "-1000990001001", inConfig: true, mode: "trusted" }],
+    });
+    const configOnlyRow = configOnlyView.items.find((g) => g.chatId === "-1000990001001");
+    expect(configOnlyRow.botStatus).toMatchObject({
+      state: "unknown",
+      label: kBotStatusLabels.unknown,
+      inConfig: true,
+      mode: "trusted",
+      liveBotCheckPerformed: false,
+    });
 
     // Forum topics: 125 topics preserved with General #1 hidden and #77 closed
     expect(joined.topicSummary).toMatchObject({
