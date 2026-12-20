@@ -1,0 +1,747 @@
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { EventEmitter } = require("events");
+const express = require("express");
+const request = require("supertest");
+
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "alphaclaw-tg-host-consent-"));
+process.env.ALPHACLAW_ROOT_DIR = tmpRoot;
+
+const { OPENCLAW_DIR, kRootDir } = require("../../lib/server/constants");
+const { kDeploymentOnlyEnvKeys } = require("../../lib/server/deployment-only-env");
+const { createTelegramGroups } = require("../../lib/server/telegram-groups");
+const { registerTelegramGroupRoutes } = require("../../lib/server/routes/telegram-groups");
+const {
+  kTelegramHostConsentHookEnvKey,
+  HostConsentHookError,
+  buildHostConsentEnvelope,
+  assertValidConsentEnvelope,
+  validateAndOpenHostConsentHook,
+  runTelegramHostConsentHook,
+  createEnvHostConsentHook,
+} = require("../../lib/server/telegram-host-consent");
+
+const kOwner = "11001";
+const kPersonA = "22001";
+const kPersonB = "33002";
+const kBotId = "100001";
+const kGroup = "-1008888000001";
+const kOtherGroup = "-1008888000002";
+const kOldGroup = "-4888000001";
+const kConfigPath = path.join(OPENCLAW_DIR, "openclaw.json");
+
+const baseConfig = (overrides = {}) => ({
+  commands: { ownerAllowFrom: ["telegram:" + kOwner] },
+  gateway: { reload: { mode: "hybrid" } },
+  channels: {
+    telegram: {
+      enabled: true,
+      botToken: kBotId + ":synthetic-token-fixture",
+      dmPolicy: "allowlist",
+      allowFrom: [kOwner],
+      groupPolicy: "allowlist",
+      groups: {
+        [kOtherGroup]: { enabled: false },
+      },
+      ...overrides.telegram,
+    },
+  },
+  ...(overrides.gateway ? { gateway: overrides.gateway } : {}),
+});
+
+const writeConfig = (cfg) => {
+  fs.mkdirSync(OPENCLAW_DIR, { recursive: true });
+  fs.writeFileSync(kConfigPath, JSON.stringify(cfg, null, 2) + "\n");
+};
+
+const readConfig = () => JSON.parse(fs.readFileSync(kConfigPath, "utf8"));
+
+const sampleGrantEnvelope = (overrides = {}) => ({
+  ...buildHostConsentEnvelope({
+    phase: "grant",
+    accountId: "default",
+    groupId: kGroup,
+    people: [kPersonA, kPersonB],
+  }),
+  ...overrides,
+});
+
+beforeEach(() => {
+  fs.rmSync(path.join(kRootDir, "telegram"), { recursive: true, force: true });
+  fs.rmSync(OPENCLAW_DIR, { recursive: true, force: true });
+  writeConfig(baseConfig());
+});
+
+afterAll(() => {
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+describe("ALPHACLAW_TELEGRAM_HOST_CONSENT_HOOK validation and execution", () => {
+  const kHookPath = "/opt/alphaclaw/hooks/telegram-host-consent";
+  const rootStat = (overrides = {}) => ({
+    isFile: () => true,
+    uid: 0,
+    mode: 0o100755,
+    ino: 101,
+    dev: 202,
+    ...overrides,
+  });
+  const baseDeps = (overrides = {}) => ({
+    hookPath: kHookPath,
+    rootDir: kRootDir,
+    openclawDir: OPENCLAW_DIR,
+    realpathSync: vi.fn((p) => p),
+    lstatSync: vi.fn(() => ({ isSymbolicLink: () => false })),
+    openSync: vi.fn(() => 55),
+    fstatSync: vi.fn(() => rootStat()),
+    statSync: vi.fn(() => rootStat()),
+    closeSync: vi.fn(),
+    platform: "linux",
+    pid: 9876,
+    log: vi.fn(),
+    ...overrides,
+  });
+
+  it("is registered as a deployment-only env key and returns null when unset or blank", () => {
+    expect(kDeploymentOnlyEnvKeys).toContain(kTelegramHostConsentHookEnvKey);
+    expect(createEnvHostConsentHook({ env: {} })).toBeNull();
+    expect(createEnvHostConsentHook({ env: { [kTelegramHostConsentHookEnvKey]: "   " } })).toBeNull();
+    expect(typeof createEnvHostConsentHook({ env: { [kTelegramHostConsentHookEnvKey]: kHookPath } })).toBe("function");
+  });
+
+  it.each([
+    ["relative path", { hookPath: "hooks/consent.sh" }, "not_absolute"],
+    ["control characters", { hookPath: "/opt/hooks/consent\n--evil" }, "invalid_path"],
+    ["null byte", { hookPath: "/opt/hooks/consent\0" }, "invalid_path"],
+    ["missing file", { lstatSync: vi.fn(() => { throw Object.assign(new Error("ENOENT"), { code: "ENOENT" }); }) }, "not_found"],
+    ["leaf symlink", { lstatSync: vi.fn(() => ({ isSymbolicLink: () => true })) }, "symlink"],
+    ["symlinked parent component", { realpathSync: vi.fn((p) => (p === kHookPath ? "/real/other/consent" : p)) }, "symlink"],
+    ["inside rootDir", { hookPath: path.join(kRootDir, "hooks", "consent"), realpathSync: vi.fn((p) => p) }, "in_tree"],
+    ["inside openclawDir", { hookPath: path.join(OPENCLAW_DIR, "consent"), realpathSync: vi.fn((p) => p) }, "in_tree"],
+    ["symlinked rootDir containment", {
+      hookPath: "/mnt/data/alphaclaw/hook",
+      realpathSync: vi.fn((p) => (p === kRootDir ? "/mnt/data/alphaclaw" : p)),
+    }, "in_tree"],
+    ["open ELOOP race", { openSync: vi.fn(() => { throw Object.assign(new Error("ELOOP"), { code: "ELOOP" }); }) }, "symlink"],
+    ["directory (not regular file)", { fstatSync: vi.fn(() => rootStat({ isFile: () => false })) }, "not_regular_file"],
+    ["non-root uid", { fstatSync: vi.fn(() => rootStat({ uid: 1000 })) }, "not_root_owned"],
+    ["not executable", { fstatSync: vi.fn(() => rootStat({ mode: 0o100644 })) }, "not_executable"],
+    ["group-writable", { fstatSync: vi.fn(() => rootStat({ mode: 0o100775 })) }, "writable_by_others"],
+    ["world-writable", { fstatSync: vi.fn(() => rootStat({ mode: 0o100757 })) }, "writable_by_others"],
+    ["off-Linux inode swap", {
+      platform: "darwin",
+      statSync: vi.fn(() => rootStat({ ino: 999 })),
+    }, "changed_during_check"],
+  ])("refuses %s and closes fd when opened", (_label, overrides, expectedCode) => {
+    const deps = baseDeps(overrides);
+    let caught = null;
+    try {
+      validateAndOpenHostConsentHook(deps);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(HostConsentHookError);
+    expect(caught.code).toBe(expectedCode);
+    if (deps.openSync.mock.results[0]?.type === "return") {
+      expect(deps.closeSync).toHaveBeenCalledWith(55);
+    }
+  });
+
+  it("refuses non-human or non-chat-only envelopes before touching the filesystem or spawning", async () => {
+    const deps = baseDeps({ execFileImpl: vi.fn() });
+    const badEnvelopes = [
+      sampleGrantEnvelope({ actor: { type: "agent" } }),
+      sampleGrantEnvelope({ scope: "actions" }),
+      sampleGrantEnvelope({ grants: { chat: true, tools: true, privateData: false, directMessages: false, inherited: false } }),
+      sampleGrantEnvelope({ grants: { chat: true, tools: false, privateData: true, directMessages: false, inherited: false } }),
+      sampleGrantEnvelope({ grants: { chat: true, tools: false, privateData: false, directMessages: true, inherited: false } }),
+      sampleGrantEnvelope({ grants: { chat: true, tools: false, privateData: false, directMessages: false, inherited: true } }),
+    ];
+    for (const envelope of badEnvelopes) {
+      await expect(runTelegramHostConsentHook({ ...deps, envelope })).rejects.toMatchObject({ code: "invalid_envelope" });
+    }
+    expect(deps.lstatSync).not.toHaveBeenCalled();
+    expect(deps.openSync).not.toHaveBeenCalled();
+    expect(deps.execFileImpl).not.toHaveBeenCalled();
+  });
+
+  it("executes a real out-of-tree script via execFile with JSON on stdin, minimal env, and never logs people or env values", async () => {
+    const hookDir = fs.mkdtempSync(path.join(os.tmpdir(), "alphaclaw-hook-real-"));
+    const scriptPath = path.join(hookDir, "consent-hook.sh");
+    const capturePath = path.join(hookDir, "captured.json");
+    fs.writeFileSync(
+      scriptPath,
+      [
+        "#!/usr/bin/env node",
+        "const fs = require(\"fs\");",
+        "let raw = \"\";",
+        "process.stdin.setEncoding(\"utf8\");",
+        "process.stdin.on(\"data\", (c) => (raw += c));",
+        "process.stdin.on(\"end\", () => {",
+        "  fs.writeFileSync(" + JSON.stringify(capturePath) + ", JSON.stringify({ envelope: JSON.parse(raw), env: process.env }));",
+        "  process.stdout.write(JSON.stringify({ ok: true }) + \"\\n\");",
+        "});",
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    const prevSecret = process.env.SYNTHETIC_PARENT_SECRET;
+    process.env.SYNTHETIC_PARENT_SECRET = "do-not-pass-to-hook";
+    const logs = [];
+    try {
+      const realFstat = fs.fstatSync.bind(fs);
+      const result = await runTelegramHostConsentHook({
+        hookPath: scriptPath,
+        envelope: sampleGrantEnvelope(),
+        rootDir: kRootDir,
+        openclawDir: OPENCLAW_DIR,
+        // Override only uid to 0 so the real kernel execFile + /proc/<pid>/fd/<fd>
+        // path runs in unprivileged test containers while keeping every other fstat check real.
+        fstatSync: (fd) => {
+          const st = realFstat(fd);
+          return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { uid: 0 });
+        },
+        log: (line) => logs.push(String(line)),
+      });
+
+      expect(result).toEqual({ ok: true });
+      const captured = JSON.parse(fs.readFileSync(capturePath, "utf8"));
+      expect(captured.envelope).toEqual({
+        version: 1,
+        kind: "telegram.group.consent",
+        phase: "grant",
+        actor: { type: "human" },
+        accountId: "default",
+        groupId: kGroup,
+        scope: "chat-only",
+        people: [{ id: kPersonA }, { id: kPersonB }],
+        grants: { chat: true, tools: false, privateData: false, directMessages: false, inherited: false },
+      });
+      expect(captured.env.SYNTHETIC_PARENT_SECRET).toBeUndefined();
+      expect(captured.env.ALPHACLAW_ROOT_DIR).toBe(kRootDir);
+      expect(captured.env.OPENCLAW_STATE_DIR).toBe(OPENCLAW_DIR);
+
+      const allLogs = logs.join("\n");
+      expect(allLogs).toContain(kTelegramHostConsentHookEnvKey);
+      expect(allLogs).not.toContain(kPersonA);
+      expect(allLogs).not.toContain(kPersonB);
+      expect(allLogs).not.toContain(scriptPath);
+      expect(allLogs).not.toContain("do-not-pass-to-hook");
+    } finally {
+      if (prevSecret === undefined) delete process.env.SYNTHETIC_PARENT_SECRET;
+      else process.env.SYNTHETIC_PARENT_SECRET = prevSecret;
+      fs.rmSync(hookDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles non-zero exit, stdout ok:false refusal, timeout kill, and max_buffer cleanly", async () => {
+    const failDeps = baseDeps({
+      execFileImpl: vi.fn((file, args, opts, cb) => {
+        expect(file).toBe("/proc/9876/fd/55");
+        expect(args).toEqual([]);
+        expect(opts.shell).toBeUndefined();
+        const child = new EventEmitter();
+        child.stdin = { on: vi.fn(), end: vi.fn() };
+        queueMicrotask(() => cb(Object.assign(new Error("exit 1"), { code: 1 }), "", "denied"));
+        return child;
+      }),
+    });
+    await expect(runTelegramHostConsentHook({ ...failDeps, envelope: sampleGrantEnvelope() })).rejects.toMatchObject({
+      code: "nonzero_exit",
+      exitCode: 1,
+    });
+    expect(failDeps.closeSync).toHaveBeenCalledWith(55);
+
+    const refuseDeps = baseDeps({
+      execFileImpl: vi.fn((_file, _args, _opts, cb) => {
+        const child = new EventEmitter();
+        child.stdin = { on: vi.fn(), end: vi.fn() };
+        queueMicrotask(() => cb(null, JSON.stringify({ ok: false, error: "group quota exceeded" }), ""));
+        return child;
+      }),
+    });
+    await expect(runTelegramHostConsentHook({ ...refuseDeps, envelope: sampleGrantEnvelope() })).rejects.toMatchObject({
+      code: "refused_by_hook",
+    });
+
+    const killProcess = vi.fn();
+    const timeoutDeps = baseDeps({
+      timeoutMs: 15,
+      graceMs: 15,
+      killProcess,
+      execFileImpl: vi.fn(() => {
+        const child = new EventEmitter();
+        child.pid = 4242;
+        child.stdin = { on: vi.fn(), end: vi.fn(), destroy: vi.fn() };
+        child.stdout = { destroy: vi.fn() };
+        child.stderr = { destroy: vi.fn() };
+        return child;
+      }),
+    });
+    await expect(runTelegramHostConsentHook({ ...timeoutDeps, envelope: sampleGrantEnvelope() })).rejects.toMatchObject({
+      code: "timeout",
+    });
+    expect(killProcess).toHaveBeenCalledWith(4242, "SIGKILL");
+    expect(timeoutDeps.closeSync).toHaveBeenCalledWith(55);
+
+    const maxBufDeps = baseDeps({
+      execFileImpl: vi.fn((_file, _args, _opts, cb) => {
+        const child = new EventEmitter();
+        child.stdin = { on: vi.fn(), end: vi.fn() };
+        queueMicrotask(() =>
+          cb(
+            Object.assign(new Error("stdout maxBuffer exceeded"), {
+              code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+              killed: true,
+              signal: "SIGKILL",
+            }),
+            "",
+            "",
+          ),
+        );
+        return child;
+      }),
+    });
+    await expect(runTelegramHostConsentHook({ ...maxBufDeps, envelope: sampleGrantEnvelope() })).rejects.toMatchObject({
+      code: "max_buffer",
+    });
+  });
+});
+
+describe("atomic rollback across OpenClaw write, state write, and runtime activation", () => {
+  const makeHost = () => {
+    const consents = new Map();
+    const calls = [];
+    let failOnPhase = null;
+    const hook = vi.fn(async (envelope) => {
+      calls.push(structuredClone(envelope));
+      assertValidConsentEnvelope(envelope);
+      if (failOnPhase && envelope.phase === failOnPhase) throw new Error("synthetic " + failOnPhase + " failure");
+      if (envelope.phase === "revoke") {
+        consents.delete(envelope.groupId);
+        return { ok: true };
+      }
+      consents.set(envelope.groupId, envelope.people.map((p) => p.id));
+      return { ok: true };
+    });
+    return {
+      hook,
+      calls,
+      grantsFor: (id) => consents.get(id) || [],
+      failOn: (phase) => { failOnPhase = phase; },
+    };
+  };
+
+  it("revokes host consent when openclaw.json write fails after grant (sideEffects: none, or partial if revoke fails)", async () => {
+    const host = makeHost();
+    let failNextConfigWrite = true;
+    const wrappedFs = new Proxy(fs, {
+      get(target, prop) {
+        if (prop === "renameSync") {
+          return (src, dest) => {
+            if (failNextConfigWrite && String(dest) === kConfigPath) {
+              failNextConfigWrite = false;
+              throw Object.assign(new Error("EIO synthetic config write failure"), { code: "EIO" });
+            }
+            return target.renameSync(src, dest);
+          };
+        }
+        const val = target[prop];
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    });
+    const groups = createTelegramGroups({
+      fsModule: wrappedFs,
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      validatePatch: async () => ({ ok: true, errors: [] }),
+      hostConsent: host.hook,
+      log: () => {},
+    });
+    const rev = groups.plan({ groupId: kGroup, body: { mode: "trusted", trusted: [{ id: kPersonA }] } }).revision;
+    const beforeBytes = fs.readFileSync(kConfigPath, "utf8");
+
+    await expect(
+      groups.setPolicy({ groupId: kGroup, body: { mode: "trusted", trusted: [{ id: kPersonA }] }, ifMatch: rev }),
+    ).rejects.toMatchObject({ sideEffects: "none" });
+
+    expect(fs.readFileSync(kConfigPath, "utf8")).toBe(beforeBytes);
+    expect(groups.readState().groups[kGroup]).toBeUndefined();
+    expect(host.calls.map((c) => c.phase)).toEqual(["grant", "revoke"]);
+    expect(host.grantsFor(kGroup)).toEqual([]);
+
+    failNextConfigWrite = true;
+    host.failOn("revoke");
+    await expect(
+      groups.setPolicy({ groupId: kGroup, body: { mode: "trusted", trusted: [{ id: kPersonA }] }, ifMatch: rev }),
+    ).rejects.toMatchObject({ sideEffects: "partial" });
+  });
+
+  it("rolls back both openclaw.json and host consent when group-rules.json write fails", async () => {
+    const host = makeHost();
+    const statePath = path.join(kRootDir, "telegram", "group-rules.json");
+    let failStateWrite = true;
+    const wrappedFs = new Proxy(fs, {
+      get(target, prop) {
+        if (prop === "renameSync") {
+          return (src, dest) => {
+            if (failStateWrite && String(dest) === statePath) {
+              failStateWrite = false;
+              throw Object.assign(new Error("EIO synthetic state failure"), { code: "EIO" });
+            }
+            return target.renameSync(src, dest);
+          };
+        }
+        const val = target[prop];
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    });
+    const groups = createTelegramGroups({
+      fsModule: wrappedFs,
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      validatePatch: async () => ({ ok: true, errors: [] }),
+      hostConsent: host.hook,
+      log: () => {},
+    });
+    const rev = groups.plan({ groupId: kGroup, body: { mode: "trusted", trusted: [{ id: kPersonA }] } }).revision;
+
+    await expect(
+      groups.setPolicy({ groupId: kGroup, body: { mode: "trusted", trusted: [{ id: kPersonA }] }, ifMatch: rev }),
+    ).rejects.toMatchObject({ sideEffects: "none" });
+
+    expect(readConfig().channels.telegram.groups[kGroup]).toBeUndefined();
+    expect(groups.readState().groups[kGroup]).toBeUndefined();
+    expect(host.calls.map((c) => c.phase)).toEqual(["grant", "revoke"]);
+    expect(host.grantsFor(kGroup)).toEqual([]);
+  });
+
+  it("rolls back openclaw.json, group-rules.json, and host consent when runtime activation fails (gateway_unreachable or hot_reload_disabled)", async () => {
+    const host = makeHost();
+    const groups = createTelegramGroups({
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      validatePatch: async () => ({ ok: true, errors: [] }),
+      hostConsent: host.hook,
+      readGatewayRpc: async () => {
+        throw new Error("gateway socket closed");
+      },
+      activationWaitMs: 20,
+      activationPollMs: 5,
+      sleep: async () => {},
+      log: () => {},
+    });
+    const rev = groups.plan({ groupId: kGroup, body: { mode: "trusted", trusted: [{ id: kPersonA, scope: "conversation" }] } }).revision;
+
+    await expect(
+      groups.setPolicy({
+        groupId: kGroup,
+        body: { mode: "trusted", trusted: [{ id: kPersonA, scope: "conversation" }] },
+        ifMatch: rev,
+      }),
+    ).rejects.toMatchObject({ code: "activation_failed", status: 502, sideEffects: "none" });
+
+    expect(readConfig().channels.telegram.groups[kGroup]).toBeUndefined();
+    expect(groups.readState().groups[kGroup]).toBeUndefined();
+    expect(host.calls.map((c) => c.phase)).toEqual(["grant", "revoke"]);
+    expect(host.grantsFor(kGroup)).toEqual([]);
+
+    writeConfig(baseConfig({ gateway: { reload: { mode: "off" } } }));
+    const host2 = makeHost();
+    const groups2 = createTelegramGroups({
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      validatePatch: async () => ({ ok: true, errors: [] }),
+      hostConsent: host2.hook,
+      activationWaitMs: 20,
+      activationPollMs: 5,
+      sleep: async () => {},
+      log: () => {},
+    });
+    const rev2 = groups2.plan({ groupId: kGroup, body: { mode: "trusted", trusted: [{ id: kPersonA }] } }).revision;
+    await expect(
+      groups2.setPolicy({ groupId: kGroup, body: { mode: "trusted", trusted: [{ id: kPersonA }] }, ifMatch: rev2 }),
+    ).rejects.toMatchObject({ code: "activation_failed", status: 502, sideEffects: "none" });
+
+    expect(readConfig().channels.telegram.groups[kGroup]).toBeUndefined();
+    expect(groups2.readState().groups[kGroup]).toBeUndefined();
+    expect(host2.calls.map((c) => c.phase)).toEqual(["grant", "revoke"]);
+    expect(host2.grantsFor(kGroup)).toEqual([]);
+  });
+
+  it("restores prior granted people (instead of wiping) when updating an already-granted group fails mid-save", async () => {
+    const host = makeHost();
+    let failConfigWrite = false;
+    const wrappedFs = new Proxy(fs, {
+      get(target, prop) {
+        if (prop === "renameSync") {
+          return (src, dest) => {
+            if (failConfigWrite && String(dest) === kConfigPath) {
+              failConfigWrite = false;
+              throw Object.assign(new Error("EIO synthetic update failure"), { code: "EIO" });
+            }
+            return target.renameSync(src, dest);
+          };
+        }
+        const val = target[prop];
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    });
+    const groups = createTelegramGroups({
+      fsModule: wrappedFs,
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      validatePatch: async () => ({ ok: true, errors: [] }),
+      hostConsent: host.hook,
+      log: () => {},
+    });
+    const rev1 = groups.plan({ groupId: kGroup, body: { mode: "trusted", trusted: [{ id: kPersonA }] } }).revision;
+    const saved = await groups.setPolicy({
+      groupId: kGroup,
+      body: { mode: "trusted", trusted: [{ id: kPersonA }] },
+      ifMatch: rev1,
+    });
+    expect(saved.downstream).toMatchObject({ state: "granted", scope: "chat-only", people: [kPersonA] });
+    expect(host.grantsFor(kGroup)).toEqual([kPersonA]);
+
+    failConfigWrite = true;
+    await expect(
+      groups.setPolicy({
+        groupId: kGroup,
+        body: { mode: "trusted", trusted: [{ id: kPersonA }, { id: kPersonB }] },
+        ifMatch: saved.revision,
+      }),
+    ).rejects.toMatchObject({ sideEffects: "none" });
+
+    expect(host.grantsFor(kGroup)).toEqual([kPersonA]);
+    expect(groups.list().groups.find((g) => g.groupId === kGroup).downstream).toMatchObject({
+      state: "granted",
+      people: [kPersonA],
+    });
+  });
+
+  it("revokes host consent when moving a granted group to silent or blocked, and grants on re-approval after connecting a hook", async () => {
+    const groupsNoHook = createTelegramGroups({
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      validatePatch: async () => ({ ok: true, errors: [] }),
+      log: () => {},
+    });
+    const rev0 = groupsNoHook.plan({ groupId: kGroup, body: { mode: "trusted", trusted: [{ id: kPersonA }] } }).revision;
+    const savedNoHook = await groupsNoHook.setPolicy({
+      groupId: kGroup,
+      body: { mode: "trusted", trusted: [{ id: kPersonA }] },
+      ifMatch: rev0,
+    });
+    expect(savedNoHook.downstream).toMatchObject({ state: "not_connected", authorized: false });
+
+    const host = makeHost();
+    const groupsWithHook = createTelegramGroups({
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      telegramApi: { leaveChat: async () => true },
+      validatePatch: async () => ({ ok: true, errors: [] }),
+      hostConsent: host.hook,
+      log: () => {},
+    });
+    const granted = await groupsWithHook.setPolicy({
+      groupId: kGroup,
+      body: { mode: "trusted", trusted: [{ id: kPersonA }] },
+      ifMatch: savedNoHook.revision,
+    });
+    expect(granted.downstream).toMatchObject({ state: "granted", scope: "chat-only", people: [kPersonA] });
+    expect(host.grantsFor(kGroup)).toEqual([kPersonA]);
+
+    const silenced = await groupsWithHook.setPolicy({
+      groupId: kGroup,
+      body: { mode: "silent" },
+      ifMatch: granted.revision,
+    });
+    expect(silenced.downstream).toBeNull();
+    expect(host.grantsFor(kGroup)).toEqual([]);
+
+    const grantedAgain = await groupsWithHook.setPolicy({
+      groupId: kGroup,
+      body: { mode: "trusted", trusted: [{ id: kPersonA }] },
+      ifMatch: silenced.revision,
+    });
+    host.failOn("revoke");
+    const blocked = await groupsWithHook.setPolicy({
+      groupId: kGroup,
+      body: { mode: "blocked" },
+      ifMatch: grantedAgain.revision,
+    });
+    expect(blocked.mode).toBe("blocked");
+    expect(blocked.downstream).toBeNull();
+  });
+
+  it("rolls back all three layers when activation wait throws unexpectedly, and fails closed when env hook path is invalid", async () => {
+    const host = makeHost();
+    let sleepCalls = 0;
+    const groups = createTelegramGroups({
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      validatePatch: async () => ({ ok: true, errors: [] }),
+      hostConsent: host.hook,
+      readGatewayRpc: async (method) => {
+        if (method === "group-guard.telegramGroupsState") {
+          return { ok: true, reloadMode: "hybrid", groupPolicy: "allowlist", groups: {} };
+        }
+        return {};
+      },
+      activationWaitMs: 50,
+      activationPollMs: 10,
+      sleep: async () => {
+        sleepCalls += 1;
+        throw new Error("synthetic activation wait error");
+      },
+      log: () => {},
+    });
+    const rev = groups.plan({ groupId: kGroup, body: { mode: "trusted", trusted: [{ id: kPersonA }] } }).revision;
+    await expect(
+      groups.setPolicy({ groupId: kGroup, body: { mode: "trusted", trusted: [{ id: kPersonA }] }, ifMatch: rev }),
+    ).rejects.toMatchObject({ code: "activation_failed", status: 502, sideEffects: "none" });
+    expect(sleepCalls).toBeGreaterThan(0);
+    expect(readConfig().channels.telegram.groups[kGroup]).toBeUndefined();
+    expect(groups.readState().groups[kGroup]).toBeUndefined();
+    expect(host.calls.map((c) => c.phase)).toEqual(["grant", "revoke"]);
+    expect(host.grantsFor(kGroup)).toEqual([]);
+
+    const envHook = createEnvHostConsentHook({
+      env: { [kTelegramHostConsentHookEnvKey]: "relative/not-allowed-hook" },
+      rootDir: kRootDir,
+      openclawDir: OPENCLAW_DIR,
+      log: () => {},
+    });
+    expect(typeof envHook).toBe("function");
+    const groupsBadEnv = createTelegramGroups({
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      validatePatch: async () => ({ ok: true, errors: [] }),
+      hostConsent: envHook,
+      log: () => {},
+    });
+    const app = express();
+    app.use(express.json());
+    registerTelegramGroupRoutes({ app, telegramGroups: groupsBadEnv });
+    const revBad = groupsBadEnv.plan({ groupId: kGroup, body: { mode: "trusted", trusted: [{ id: kPersonA }] } }).revision;
+    const res = await request(app)
+      .put("/api/telegram/groups/" + kGroup + "/policy")
+      .set("If-Match", '"' + revBad + '"')
+      .send({ mode: "trusted", trusted: [{ id: kPersonA }] });
+    expect(res.status).toBe(502);
+    expect(res.body).toMatchObject({ code: "host_consent_failed", sideEffects: "none" });
+    expect(readConfig().channels.telegram.groups[kGroup]).toBeUndefined();
+  });
+
+  it("refuses agent actor directly on setPolicy and listPeople before reading config or calling hooks", async () => {
+    const host = makeHost();
+    const telegramApi = { getMe: vi.fn(), getChatAdministrators: vi.fn(), getChatMember: vi.fn() };
+    const groups = createTelegramGroups({
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      telegramApi,
+      validatePatch: vi.fn(async () => ({ ok: true, errors: [] })),
+      hostConsent: host.hook,
+      log: () => {},
+    });
+
+    await expect(
+      groups.setPolicy({
+        groupId: kGroup,
+        body: { mode: "trusted", trusted: [{ id: kPersonA }] },
+        actor: { type: "agent" },
+      }),
+    ).rejects.toMatchObject({ code: "humans_only", status: 403 });
+    await expect(
+      groups.listPeople({ groupId: kGroup, actor: { type: "agent" } }),
+    ).rejects.toMatchObject({ code: "humans_only", status: 403 });
+    expect(host.hook).not.toHaveBeenCalled();
+    expect(telegramApi.getMe).not.toHaveBeenCalled();
+    expect(telegramApi.getChatAdministrators).not.toHaveBeenCalled();
+    expect(telegramApi.getChatMember).not.toHaveBeenCalled();
+  });
+});
+
+describe("GET /api/telegram/groups/:groupId/people edge cases", () => {
+  const buildApp = ({ telegramApi, actor = null } = {}) => {
+    const groups = createTelegramGroups({
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      telegramApi,
+      validatePatch: async () => ({ ok: true, errors: [] }),
+      log: () => {},
+    });
+    const app = express();
+    app.use(express.json());
+    if (actor) app.use((req, _res, next) => ((req.alphaclawActor = actor), next()));
+    registerTelegramGroupRoutes({ app, telegramApi, telegramGroups: groups });
+    return { app, groups };
+  };
+
+  it("excludes bots, anonymous admin bot, non-members, and blocked senders, and sets Cache-Control: private, no-store", async () => {
+    const cfg = baseConfig({
+      telegram: {
+        groups: {
+          [kOtherGroup]: {
+            enabled: true,
+            groupPolicy: "allowlist",
+            allowFrom: [kOwner, kPersonB, "44004", "55005", "66006"],
+          },
+        },
+      },
+    });
+    writeConfig(cfg);
+    const telegramApi = {
+      getMe: vi.fn(async () => ({ id: Number(kBotId), is_bot: true, first_name: "Bot" })),
+      getChatAdministrators: vi.fn(async () => [
+        { status: "creator", user: { id: Number(kOwner), is_bot: false, first_name: "Owner", last_name: "One" } },
+        { status: "administrator", user: { id: Number(kPersonA), is_bot: false, first_name: "Alex", last_name: "Admin" } },
+        { status: "administrator", user: { id: Number(kBotId), is_bot: true, first_name: "Bot" } },
+        { status: "administrator", user: { id: 999999, is_bot: true, first_name: "OtherBot" } },
+        { status: "administrator", user: { id: 1087968824, is_bot: false, first_name: "GroupAnonymousBot" } },
+      ]),
+      getChatMember: vi.fn(async (_chatId, userId) => {
+        const id = String(userId);
+        if (id === kPersonB) return { status: "member", user: { id: Number(kPersonB), is_bot: false, username: "morgan_member" } };
+        if (id === "44004") return { status: "left", user: { id: 44004, is_bot: false, first_name: "Left" } };
+        if (id === "55005") return { status: "restricted", is_member: false, user: { id: 55005, is_bot: false, first_name: "RestrictedOut" } };
+        if (id === "66006") return { status: "restricted", is_member: true, user: { id: 66006, is_bot: false, first_name: "RestrictedIn" } };
+        return { status: "kicked", user: { id: Number(id), is_bot: false, first_name: "" } };
+      }),
+    };
+    const { app, groups } = buildApp({ telegramApi });
+    groups.setBlockedSenders({ senders: [{ id: "66006" }] });
+
+    const res = await request(app).get("/api/telegram/groups/" + kGroup + "/people");
+    expect(res.status).toBe(200);
+    expect(res.headers["cache-control"]).toBe("private, no-store");
+    expect(res.body.people).toHaveLength(3);
+    expect(res.body.people).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: kPersonA, name: "Alex Admin", verified: true, isOwner: false }),
+        expect.objectContaining({ id: kPersonB, name: "@morgan_member", verified: true, isOwner: false }),
+        expect.objectContaining({ id: kOwner, name: "Owner One", verified: true, isOwner: true }),
+      ]),
+    );
+  });
+
+  it("refuses invalid groupId, invalid accountId, migrated groupId, and agent actor", async () => {
+    const telegramApi = { getMe: vi.fn(), getChatAdministrators: vi.fn(), getChatMember: vi.fn() };
+    const { app, groups } = buildApp({ telegramApi });
+    groups.noteMigration({ oldGroupId: kOldGroup, newGroupId: kGroup });
+
+    expect((await request(app).get("/api/telegram/groups/not-an-id/people")).status).toBe(400);
+    expect((await request(app).get("/api/telegram/groups/" + kGroup + "/people?accountId=__proto__")).status).toBe(400);
+    const mig = await request(app).get("/api/telegram/groups/" + kOldGroup + "/people");
+    expect(mig.status).toBe(409);
+    expect(mig.body).toMatchObject({ code: "group_migrated", migratedTo: kGroup });
+
+    const { app: agentApp } = buildApp({ telegramApi, actor: { type: "agent" } });
+    const denied = await request(agentApp).get("/api/telegram/groups/" + kGroup + "/people");
+    expect(denied.status).toBe(403);
+    expect(denied.body.code).toBe("humans_only");
+    expect(telegramApi.getMe).not.toHaveBeenCalled();
+  });
+});
