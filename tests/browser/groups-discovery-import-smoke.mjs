@@ -61,6 +61,20 @@ try {
   await shot("01-closed-390");
   mark("the import section is closed by default behind one button, with one sentence saying it is for reference only");
 
+  await page.route("**" + kImportPath + "*", (route) =>
+    route.fulfill({ status: 503, contentType: "application/problem+json", body: JSON.stringify({ ok: false, status: 503, code: "config_unreadable", title: "Synthetic: the config file cannot be read" }) }),
+  );
+  await page.reload();
+  await section().getByText("Couldn't load the imported names.", { exact: true }).waitFor();
+  await section().getByText("Synthetic: the config file cannot be read", { exact: true }).waitFor();
+  assert.doesNotMatch(await squash(section()), /not imported|nothing imported|no import/i, "a failed read never reads as nothing imported");
+  await noOverflow("failed first read");
+  await shot("01b-first-read-failed-390");
+  await page.unroute("**" + kImportPath + "*");
+  await section().getByRole("button", { name: "Retry" }).click();
+  await section().getByText("Couldn't load the imported names.", { exact: true }).waitFor({ state: "detached" });
+  mark("a failed first read says Couldn't load with the server's title and a Retry, never that nothing is imported");
+
   await openForm();
   await section().locator('input[type="file"]').setInputFiles(jsonFile("too-big.json", "{" + " ".repeat(1024 * 1024) + "}"));
   await section().locator("[data-file-refusal]").waitFor();
@@ -184,6 +198,17 @@ try {
   await noOverflow("400");
   await shot("08-server-400-390");
   mark("a 400 from the server shows the server's title and detail (" + problemBody.detail + ")");
+
+  await section().locator('input[type="file"]').setInputFiles(jsonFile("partial.json", { ...snapshot, complete: false, partialReason: "page_cap_reached", missedPages: true }));
+  await section().getByText("Ready to import:", { exact: false }).waitFor();
+  await section().getByRole("button", { name: "Import", exact: true }).click();
+  await section().locator("[data-grant-warning]").waitFor();
+  assert.match(await squash(section().locator("[data-grant-warning]")), /^File incomplete: this export does not hold every group you can see \(page cap reached\); some pages were missed\. Groups missing here may still exist\. Export the directory file again for the full list\.$/);
+  assert.equal(await section().locator("[data-grant-warning]").getByText("Partial", { exact: true }).count(), 0);
+  assert.equal(posts().length, 4);
+  await noOverflow("partial file");
+  await shot("08b-partial-file-390");
+  mark("a partial file imports with its own warning in words, never a bare Partial");
 
   await section().getByRole("button", { name: "Clear imported names" }).click();
   await section().locator("[data-import-notice]").getByText(kNotice, { exact: true }).waitFor();
