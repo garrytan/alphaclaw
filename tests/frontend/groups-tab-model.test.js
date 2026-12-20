@@ -3,7 +3,12 @@ import {
   buildGroupsHeadline,
   buildPolicyBody,
   confirmCopyForMode,
+  describeGroupActivation,
   describeGroupGuard,
+  describeGroupMigration,
+  describeRuntimeActivation,
+  describeSaveToast,
+  hasPendingActivation,
   describeProblem,
   describeRules,
   describeRulesUnreadable,
@@ -223,5 +228,199 @@ describe("groups-tab model: rules", () => {
       { key: "allowFrom", value: "nobody" },
     ]);
     expect(describeRules(null)).toEqual([]);
+  });
+});
+
+describe("groups-tab model: activation lifecycle and migrations", () => {
+  it("maps all 4 activation states with truthful labels, tones, action text, and downstream policy note", () => {
+    expect(describeGroupActivation(null)).toBeNull();
+    expect(describeGroupActivation({ state: "saved", detail: "Saved to openclaw.json." })).toMatchObject({
+      state: "saved",
+      label: "Saved",
+      tone: "neutral",
+      needsAttention: false,
+    });
+    expect(
+      describeGroupActivation({
+        state: "pending_activation",
+        reason: "group_guard_not_allowed",
+        detail: 'Saved to openclaw.json, but "group-guard" is not listed in plugins.allow.',
+        action: 'Add "group-guard" to plugins.allow.',
+      }),
+    ).toMatchObject({
+      state: "pending_activation",
+      label: "Pending activation",
+      tone: "warn",
+      needsAttention: true,
+      detail: expect.stringContaining("plugins.allow"),
+      action: expect.stringContaining("plugins.allow"),
+    });
+    expect(
+      describeGroupActivation({
+        state: "verified_active",
+        verified: true,
+        detail: "Live OpenClaw runtime matches saved config.",
+        downstreamNote: "Separate host access-control policy remains independent.",
+      }),
+    ).toMatchObject({
+      state: "verified_active",
+      label: "Verified active",
+      tone: "ok",
+      verified: true,
+      needsAttention: false,
+      downstreamNote: expect.stringContaining("host access-control policy"),
+    });
+    expect(
+      describeGroupActivation({
+        state: "failed",
+        reason: "gateway_unreachable",
+        detail: "Gateway could not be reached.",
+        action: "Check gateway status.",
+      }),
+    ).toMatchObject({
+      state: "failed",
+      label: "Activation failed",
+      tone: "bad",
+      needsAttention: true,
+    });
+  });
+
+  it("summarizes runtime activation banners and detects pending activation", () => {
+    expect(
+      describeRuntimeActivation({
+        probed: true,
+        gatewayReachable: true,
+        groupGuardLoaded: true,
+        noopHotActivation: true,
+        issue: null,
+      }),
+    ).toBeNull();
+
+    expect(
+      describeRuntimeActivation({
+        probed: true,
+        gatewayReachable: true,
+        groupGuardLoaded: false,
+        issue: {
+          state: "pending_activation",
+          reason: "group_guard_not_loaded",
+          title: "Live activation verification unavailable until group-guard loads",
+          detail: 'Saved to openclaw.json, but "group-guard" is not listed in plugins.allow.',
+          action: 'Add "group-guard" to plugins.allow.',
+        },
+      }),
+    ).toMatchObject({
+      tone: "warn",
+      title: expect.stringMatching(/group-guard loads/i),
+      detail: expect.stringMatching(/plugins\.allow/),
+    });
+
+    expect(
+      describeRuntimeActivation({
+        probed: true,
+        gatewayReachable: false,
+        issue: {
+          state: "failed",
+          reason: "gateway_unreachable",
+          title: "Cannot verify live group activation",
+          detail: "AlphaClaw could not reach the OpenClaw gateway: connect ECONNREFUSED.",
+          action: "Check that the OpenClaw gateway is running, then refresh.",
+        },
+      }),
+    ).toMatchObject({
+      tone: "bad",
+      detail: expect.stringMatching(/ECONNREFUSED/),
+    });
+
+    expect(hasPendingActivation({ groups: [group({ activation: { state: "verified_active" } })] })).toBe(false);
+    expect(hasPendingActivation({ groups: [group({ activation: { state: "pending_activation" } })] })).toBe(true);
+    expect(hasPendingActivation({ runtimeActivation: { reloadDeferred: true }, groups: [] })).toBe(true);
+  });
+
+  it("describes migrated basic groups and canonical supergroups cleanly", () => {
+    expect(describeGroupMigration(group({}))).toBeNull();
+    expect(
+      describeGroupMigration(group({ groupId: "-4000000001", migratedTo: "-1009999000001" })),
+    ).toMatchObject({
+      kind: "migrated_to",
+      toGroupId: "-1009999000001",
+      text: expect.stringContaining("-1009999000001"),
+    });
+    expect(
+      describeGroupMigration(
+        group({ groupId: "-1009999000001", migratedFrom: ["-4000000001"], staleMigratedIds: ["-4000000001"] }),
+      ),
+    ).toMatchObject({
+      kind: "stale_origins",
+      staleIds: ["-4000000001"],
+      text: expect.stringContaining("-4000000001"),
+    });
+    expect(
+      describeGroupMigration(group({ groupId: "-1009999000001", migratedFrom: ["-4000000001"] })),
+    ).toMatchObject({
+      kind: "migrated_from",
+      oldIds: ["-4000000001"],
+      text: expect.stringContaining("-4000000001"),
+    });
+  });
+
+  it("produces truthful save toasts and headlines without overclaiming active on disk-only saves", () => {
+    const sampleGroup = group({ groupId: "-1009999000001", title: "Synthetic Forum" });
+    expect(describeSaveToast({ group: sampleGroup, mode: "approved", result: { activation: { state: "saved" } } })).toEqual({
+      text: expect.stringMatching(/Synthetic Forum saved as Approved on disk \(live OpenClaw verification unavailable\)\./),
+      level: "info",
+    });
+    expect(
+      describeSaveToast({
+        group: sampleGroup,
+        mode: "approved",
+        result: { activation: { state: "pending_activation", summary: "waiting for OpenClaw reload" } },
+      }),
+    ).toEqual({
+      text: expect.stringMatching(/Synthetic Forum saved as Approved — pending OpenClaw activation/),
+      level: "warning",
+    });
+    expect(
+      describeSaveToast({
+        group: sampleGroup,
+        mode: "approved",
+        result: { activation: { state: "verified_active" } },
+      }),
+    ).toEqual({
+      text: expect.stringMatching(/Synthetic Forum is now Approved \(verified active in OpenClaw\)\./),
+      level: "success",
+    });
+    expect(
+      describeSaveToast({
+        group: sampleGroup,
+        mode: "approved",
+        result: { activation: { state: "failed", summary: "gateway unreachable" } },
+      }),
+    ).toEqual({
+      text: expect.stringMatching(/Synthetic Forum saved as Approved, but activation failed/),
+      level: "error",
+    });
+    expect(
+      describeSaveToast({
+        group: sampleGroup,
+        mode: "approved",
+        message: "Trusted people saved",
+        result: { activation: { state: "verified_active" } },
+      }),
+    ).toEqual({
+      text: "Trusted people saved (verified active in OpenClaw).",
+      level: "success",
+    });
+    expect(
+      buildGroupsHeadline({
+        data: {
+          configured: true,
+          groups: [group({ mode: "approved", activation: { state: "pending_activation" } })],
+        },
+      }),
+    ).toMatch(/1 group rule is saved and pending activation/i);
+    expect(
+      describeProblem({ code: "group_migrated", title: "Migrated", fix: "Use API with new id" }).fix,
+    ).toMatch(/migrated group row instead/i);
   });
 });
