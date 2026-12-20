@@ -224,7 +224,7 @@ describe("telegram group names: lookups kept in memory", () => {
     expect(calls.map((call) => call.params.chat_id)).toEqual([kForum, kGone, kGone]);
     await names.refresh({ accountId: "default", groupIds, manual: true });
     expect(calls).toHaveLength(5);
-    expect(await names.refresh({ accountId: "default", groupIds, manual: true })).toMatchObject({ outcome: "rate_limited", results: [], retryAfterSeconds: 10 });
+    expect(await names.refresh({ accountId: "default", groupIds, manual: true })).toEqual({ outcome: "ok", results: [], remaining: 0, retryAfterSeconds: null });
     expect(calls).toHaveLength(5);
   });
 
@@ -322,6 +322,30 @@ describe("telegram group names: lookups kept in memory", () => {
     clock.ms += 60_000;
     const secondTap = await names.refresh({ accountId: "default", groupIds, manual: true });
     expect(secondTap.results.map((result) => result.groupId)).toEqual(groupIds.slice(3, 6));
+  });
+
+  it("a second tap within ten seconds carries on with what the first left, and is never answered as a wait asked by Telegram", async () => {
+    const clock = { ms: 5_000_000 };
+    const groupIds = Array.from({ length: 7 }, (unused, index) => "-10099990005" + String(index).padStart(2, "0"));
+    const { names, calls } = makeNames({ answers: { "*": answerOk({ title: "Synthetic room", type: "supergroup" }) }, limits: { maxPerRefresh: 3 }, clock });
+    for (let batch = 0; batch < 3; batch += 1) {
+      await names.refresh({ accountId: "default", groupIds });
+      clock.ms += 1000;
+    }
+    expect(calls).toHaveLength(7);
+    expect(await names.refresh({ accountId: "default", groupIds, manual: true })).toMatchObject({ outcome: "ok", remaining: 4, retryAfterSeconds: null });
+    clock.ms += 1000;
+    const secondTap = await names.refresh({ accountId: "default", groupIds, manual: true });
+    expect(secondTap).toMatchObject({ outcome: "ok", remaining: 1, retryAfterSeconds: null });
+    expect(secondTap.results.map((result) => result.groupId)).toEqual(groupIds.slice(3, 6));
+    expect(names.read({ accountId: "default", groupIds }).retryAfterSeconds).toBeNull();
+    clock.ms += 1000;
+    expect(await names.refresh({ accountId: "default", groupIds, manual: true })).toMatchObject({ outcome: "ok", results: [{ groupId: groupIds[6], status: "ok" }], remaining: 0 });
+    expect(await names.refresh({ accountId: "default", groupIds, manual: true })).toEqual({ outcome: "ok", results: [], remaining: 0, retryAfterSeconds: null });
+    expect(calls).toHaveLength(14);
+    clock.ms += 10_000;
+    expect(await names.refresh({ accountId: "default", groupIds, manual: true })).toMatchObject({ outcome: "ok", remaining: 4 });
+    expect(calls).toHaveLength(17);
   });
 
   it("never shows a name looked up by a different bot, and never falls back to another account's bot", async () => {

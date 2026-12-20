@@ -65,12 +65,25 @@ describe("groups-tab names: what a row shows", () => {
       expect(shown.note.length).toBeGreaterThan(0);
       expect(shown.note).not.toMatch(kNoAdvice);
     }
-    for (const names of [{ outcome: "rate_limited", retryAfterSeconds: 30 }, { outcome: "token_rejected" }, { outcome: "unreachable" }, { outcome: "no_token" }, { problem: { title: "The name lookup failed." } }]) {
-      const line = describeNamesState({ display: { status: "ok" }, names });
+    const kPaused = { status: "ok", retryAfterSeconds: 30 };
+    for (const { display = { status: "ok" }, names } of [{ display: kPaused, names: { outcome: "ok" } }, { names: { outcome: "token_rejected" } }, { names: { outcome: "unreachable" } }, { names: { outcome: "no_token" } }, { names: { problem: { title: "The name lookup failed." } } }]) {
+      const line = describeNamesState({ display, names });
       expect(line.text).toContain("Group rules are not affected.");
       expect(line.text).not.toMatch(kNoAdvice);
     }
     expect(describeNamesState({ display: { status: "ok" }, names: { outcome: "ok" } })).toBeNull();
+  });
+
+  it("reads Telegram's wait from the list, so the pause line counts down and goes away by itself", () => {
+    const lastLookup = { busy: false, outcome: "rate_limited", problem: null, retryAfterSeconds: 30 };
+    expect(describeNamesState({ display: { status: "ok", retryAfterSeconds: 12 }, names: lastLookup })).toEqual({
+      tone: "warn",
+      word: "Names paused",
+      text: "Telegram asked this bot to wait 12 seconds before more names are looked up. Group rules are not affected.",
+    });
+    expect(describeNamesState({ display: { status: "ok", retryAfterSeconds: 1 }, names: lastLookup }).text).toContain("to wait 1 second before");
+    expect(describeNamesState({ display: { status: "ok" }, names: lastLookup })).toBeNull();
+    expect(describeNamesState({ display: { status: "ok" }, names: { busy: false, outcome: "ok", problem: null, retryAfterSeconds: 30 } })).toBeNull();
   });
 
   it("asks only for groups that have no answer yet", () => {

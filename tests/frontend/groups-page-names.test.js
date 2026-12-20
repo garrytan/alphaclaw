@@ -40,6 +40,7 @@ vi.mock("../../lib/public/js/lib/clipboard.js", () => ({ copyWithToast: vi.fn(as
 import { refreshTelegramGroupNames, setTelegramGroupPolicy } from "../../lib/public/js/lib/api.js";
 import { copyWithToast } from "../../lib/public/js/lib/clipboard.js";
 import { GroupsTab } from "../../lib/public/js/components/groups-tab/index.js";
+import { GroupsRoute } from "../../lib/public/js/components/routes/groups-route.js";
 import { useGroupsTab } from "../../lib/public/js/components/groups-tab/use-groups-tab.js";
 
 // ALPH-GROUPS-288760 part 1a on the page: names from Telegram, the full ID on
@@ -273,5 +274,108 @@ describe("Groups page: names, IDs and search", () => {
     expect(refreshTelegramGroupNames).not.toHaveBeenCalled();
     const tree = render();
     expect(collectText(rowFor(tree, kNameless))).toContain("This server already holds as many group names as it keeps for one bot account, so this name is not looked up.");
+  });
+
+  // More groups than the server looks up in one request (30).
+  const kManyIds = Array.from({ length: 40 }, (unused, index) => "-10099990010" + String(index).padStart(2, "0"));
+  const manyGroups = (statusOf) => {
+    kPoll.data = structuredClone(kData);
+    kPoll.data.groups = kManyIds.map((groupId, index) => {
+      const status = statusOf(index);
+      return { groupId, title: null, mode: "approved", trusted: [], topicOverrides: [], revision: "r" + index, warnings: [], display: { status, title: status === "ok" ? "Synthetic room" : null } };
+    });
+  };
+  const firstBatch = (status) => kManyIds.slice(0, 30).map((groupId) => ({ groupId, status }));
+  const laterLoads = async (count = 5) => {
+    for (let load = 0; load < count; load += 1) {
+      mountHook();
+      await settle();
+    }
+  };
+
+  it("stops on its own when Telegram cannot be reached, with groups still unanswered", async () => {
+    manyGroups(() => "unchecked");
+    refreshTelegramGroupNames.mockResolvedValueOnce({ ok: true, outcome: "unreachable", results: firstBatch("unreachable"), remaining: 10 });
+    mountHook();
+    await settle();
+    expect(refreshTelegramGroupNames).toHaveBeenCalledTimes(1);
+    manyGroups((index) => (index < 30 ? "unreachable" : "unchecked"));
+    await laterLoads();
+    expect(refreshTelegramGroupNames).toHaveBeenCalledTimes(1);
+    expect(mountHook().names).toMatchObject({ busy: false, outcome: "unreachable", problem: null });
+    expect(collectText(render())).toContain("Telegram could not be reached from this server.");
+  });
+
+  it("keeps a failed batch's problem on the page and asks nothing more on its own", async () => {
+    manyGroups(() => "unchecked");
+    refreshTelegramGroupNames.mockResolvedValueOnce({ ok: true, outcome: "ok", results: firstBatch("ok"), remaining: 10 });
+    refreshTelegramGroupNames.mockRejectedValueOnce(Object.assign(new Error("lookup failed"), { problem: { title: "The name lookup failed unexpectedly." } }));
+    mountHook();
+    await settle();
+    expect(refreshTelegramGroupNames).toHaveBeenCalledTimes(2);
+    manyGroups((index) => (index < 30 ? "ok" : "unchecked"));
+    await laterLoads();
+    expect(refreshTelegramGroupNames).toHaveBeenCalledTimes(2);
+    expect(mountHook().names).toMatchObject({ busy: false, problem: { title: "The name lookup failed unexpectedly." } });
+    expect(collectText(render())).toContain("The name lookup failed unexpectedly.");
+  });
+
+  it("sends nothing more once a first load of more than thirty groups has been worked through", async () => {
+    manyGroups(() => "unchecked");
+    refreshTelegramGroupNames.mockResolvedValueOnce({ ok: true, outcome: "ok", results: firstBatch("ok"), remaining: 10 });
+    refreshTelegramGroupNames.mockResolvedValueOnce({ ok: true, outcome: "ok", results: kManyIds.slice(30).map((groupId) => ({ groupId, status: "ok" })), remaining: 0 });
+    mountHook();
+    await settle();
+    // The list read between the two batches is still on the page for a moment.
+    manyGroups((index) => (index < 30 ? "ok" : "unchecked"));
+    await laterLoads(2);
+    manyGroups(() => "ok");
+    await laterLoads(2);
+    expect(refreshTelegramGroupNames.mock.calls.map(([sent]) => sent)).toEqual([
+      { accountId: "default", groupIds: kManyIds, manual: false },
+      { accountId: "default", groupIds: kManyIds, manual: false },
+    ]);
+  });
+
+  it("asks once for a group that shows up later, and again for one whose answer the server no longer holds", async () => {
+    allNamed();
+    await laterLoads(2);
+    expect(refreshTelegramGroupNames).not.toHaveBeenCalled();
+    const added = "-1009999000777";
+    kPoll.data.groups.push({ groupId: added, title: null, mode: "waiting", trusted: [], topicOverrides: [], revision: "n", display: { status: "unchecked", title: null } });
+    await laterLoads(3);
+    expect(refreshTelegramGroupNames).toHaveBeenCalledTimes(1);
+    expect(refreshTelegramGroupNames).toHaveBeenLastCalledWith({ accountId: "default", groupIds: [added], manual: false });
+    allNamed();
+    await laterLoads(2);
+    kPoll.data.groups[0].display = { status: "unchecked", title: null };
+    await laterLoads(3);
+    expect(refreshTelegramGroupNames).toHaveBeenCalledTimes(2);
+    expect(refreshTelegramGroupNames).toHaveBeenLastCalledWith({ accountId: "default", groupIds: [kForum], manual: false });
+  });
+
+  it("drops a lookup that is still running when the page is left", async () => {
+    allNamed();
+    let release = null;
+    refreshTelegramGroupNames.mockImplementationOnce(() => new Promise((resolve) => (release = resolve)));
+    hooks.index = 0;
+    hooks.refIndex = 0;
+    hooks.effects = [];
+    const page = useGroupsTab({ accountId: "default" });
+    const onLeave = hooks.effects.map((effect) => effect()).filter((cleanup) => typeof cleanup === "function");
+    const lookup = page.refreshNames();
+    expect(refreshTelegramGroupNames).toHaveBeenCalledTimes(1);
+    for (const cleanup of onLeave) cleanup();
+    release({ ok: true, outcome: "ok", results: kAsked, remaining: 400 });
+    await lookup;
+    expect(refreshTelegramGroupNames).toHaveBeenCalledTimes(1);
+    expect(kPoll.refresh).not.toHaveBeenCalled();
+  });
+
+  it("starts the page afresh for each bot account, so one account's lookup never shows on another", () => {
+    const pageFor = (accountId) => collectNodes(GroupsRoute({ accountId })).find((node) => node.type === GroupsTab);
+    expect(pageFor("default").key).toBe("default");
+    expect(pageFor("ops").key).toBe("ops");
+    expect(pageFor("ops").props.accountId).toBe("ops");
   });
 });
