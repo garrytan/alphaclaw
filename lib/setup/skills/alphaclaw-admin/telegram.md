@@ -28,6 +28,10 @@ Not a numeric Telegram group id (e.g. -1001234567890). Retry: none.
 
 Missing or invalid field (named in detail). Modes: approved, trusted, silent, blocked; people: numeric user ids. Retry: none.
 
+### payload_too_large
+
+Imported discovery snapshot exceeds the byte, group, or topic limit; export fewer entries and retry. Retry: none.
+
 ### humans_only
 
 Only a signed-in person can view or change Telegram group rules. Retry: none.
