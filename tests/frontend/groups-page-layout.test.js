@@ -135,4 +135,96 @@ describe("Groups page layout", () => {
     expect(text).toContain("No owner Telegram id is known");
     expect(text).toContain("Groups are not on an allowlist");
   });
+
+  it("renders activation lifecycle badges, runtime activation banner, migration notices, and disables retired migrated rows", () => {
+    kPoll.data = {
+      ...structuredClone(kData),
+      runtimeActivation: {
+        probed: true,
+        gatewayReachable: true,
+        groupGuardLoaded: false,
+        noopHotActivation: false,
+        reloadDeferred: false,
+        channelPaused: false,
+        issue: {
+          state: "pending_activation",
+          reason: "group_guard_not_loaded",
+          title: "Live activation verification unavailable until group-guard loads",
+          detail: 'Saved to openclaw.json, but "group-guard" is not listed in plugins.allow.',
+          action: 'Add "group-guard" to plugins.allow.',
+        },
+      },
+      groups: [
+        {
+          groupId: "-1009999000001",
+          title: "Synthetic Forum",
+          mode: "approved",
+          trusted: [],
+          topicOverrides: [],
+          revision: "rev-1",
+          warnings: [],
+          migratedFrom: ["-4000000001"],
+          activation: {
+            state: "pending_activation",
+            reason: "group_guard_not_allowed",
+            detail: 'Saved to openclaw.json, but "group-guard" is not listed in plugins.allow.',
+            action: 'Add "group-guard" to plugins.allow.',
+          },
+        },
+        {
+          groupId: "-1009999000002",
+          title: "Verified Room",
+          mode: "approved",
+          trusted: [],
+          topicOverrides: [],
+          revision: "rev-2",
+          warnings: [],
+          activation: {
+            state: "verified_active",
+            verified: true,
+            detail: "Live OpenClaw runtime matches saved config.",
+            downstreamNote: "Separate host access-control policy remains independent.",
+          },
+        },
+        {
+          groupId: "-4000000001",
+          title: "Retired Basic Room",
+          mode: "silent",
+          trusted: [],
+          topicOverrides: [],
+          revision: "rev-3",
+          warnings: [],
+          migratedTo: "-1009999000001",
+          activation: {
+            state: "saved",
+            detail: "Saved to openclaw.json.",
+          },
+        },
+      ],
+    };
+
+    const tree = render();
+    const lastPollCall = usePolling.mock.calls.at(-1);
+    expect(lastPollCall[2]).toEqual({ cacheKey: "/api/telegram/groups?accountId=default" });
+
+    const actBanner = collectNodes(tree).find((node) => hasClass(node, "groups-activation-banner"));
+    expect(actBanner).toBeTruthy();
+    expect(collectText(actBanner)).toContain("plugins.allow");
+    expect(collectNodes(tree).find((node) => hasClass(node, "groups-banner"))).toBeUndefined();
+
+    const text = collectText(tree);
+    expect(text).toContain("Pending activation");
+    expect(text).toContain("Verified active");
+    expect(text).toContain("Separate host access-control policy remains independent.");
+    expect(text).toContain("Migrated");
+    expect(text).toContain("-1009999000001");
+    expect(text).toContain("-4000000001");
+
+    const retiredRow = rows(tree).find((row) => collectText(row).includes("Retired Basic Room"));
+    expect(retiredRow).toBeTruthy();
+    const controlBlock = collectNodes(retiredRow).find((node) => hasClass(node, "groups-row-control"));
+    const modeButtons = collectNodes(controlBlock).filter((node) => node.type === "button");
+    expect(modeButtons.length).toBeGreaterThan(0);
+    expect(modeButtons.every((btn) => btn.props?.disabled === true)).toBe(true);
+  });
 });

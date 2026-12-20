@@ -25,10 +25,12 @@ vi.mock("../../lib/public/js/lib/api.js", () => ({
 }));
 vi.mock("../../lib/public/js/components/toast.js", () => ({ showToast: vi.fn() }));
 
+import { usePolling } from "../../lib/public/js/hooks/usePolling.js";
 import { setTelegramBlockedSenders, setTelegramGroupPolicy } from "../../lib/public/js/lib/api.js";
 import { showToast } from "../../lib/public/js/components/toast.js";
 import { GroupsTab } from "../../lib/public/js/components/groups-tab/index.js";
 import { BlockedPeople } from "../../lib/public/js/components/groups-tab/blocked-people.js";
+import { GroupRow } from "../../lib/public/js/components/groups-tab/group-row.js";
 import { ModeChangeDialog } from "../../lib/public/js/components/groups-tab/mode-change-dialog.js";
 
 // GST-1975 PR 2b review notes: two races on the Groups page. Every id is fake.
@@ -120,5 +122,90 @@ describe("groups page races", () => {
     expect(onSaved).toHaveBeenCalledWith(null);
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(showToast).toHaveBeenCalledWith(expect.stringContaining("Someone changed this group"), "error");
+  });
+
+  it("shows stale migrated ID cleanup in preview and emits truthful pending-activation toast instead of claiming active", async () => {
+    const group = { groupId: "-1009999000001", title: "Synthetic Forum", mode: "waiting", revision: "rev-1", trusted: [] };
+    setTelegramGroupPolicy
+      .mockResolvedValueOnce({
+        revision: "rev-1",
+        preview: { before: null, after: { enabled: true }, cleanedMigratedIds: ["-4000000001"] },
+        warnings: [],
+      })
+      .mockResolvedValueOnce({
+        changed: true,
+        mode: "approved",
+        activation: {
+          state: "pending_activation",
+          summary: "waiting for OpenClaw reload",
+          detail: "Saved to openclaw.json; waiting for OpenClaw runtime.",
+        },
+      });
+
+    const onClose = vi.fn();
+    const onSaved = vi.fn();
+    const render = () => {
+      hooks.index = 0;
+      return ModeChangeDialog({ group, mode: "approved", accountId: "default", onClose, onSaved });
+    };
+    render();
+    for (const effect of hooks.effects.splice(0)) effect();
+    await vi.waitFor(() => expect(setTelegramGroupPolicy).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const dialog = render();
+    const dialogJson = JSON.stringify(dialog);
+    expect(dialogJson).toContain("-4000000001");
+
+    await dialog.props.onConfirm();
+    expect(showToast).toHaveBeenCalledWith(
+      expect.stringMatching(/pending OpenClaw activation/i),
+      "warning",
+    );
+    expect(onSaved).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("switches polling interval from 10s to 2.5s while any group is pending activation", () => {
+    const prevGroups = kData.groups;
+    kData.groups = [{ groupId: "-1009999000001", mode: "approved", activation: { state: "pending_activation" } }];
+    try {
+      hooks.index = 0;
+      GroupsTab({ accountId: "default" });
+      for (const effect of hooks.effects.splice(0)) effect();
+      hooks.index = 0;
+      GroupsTab({ accountId: "default" });
+      expect(usePolling.mock.calls.at(-1)[1]).toBe(2500);
+      expect(usePolling.mock.calls.at(-1)[2]).toEqual({ cacheKey: "/api/telegram/groups?accountId=default" });
+    } finally {
+      kData.groups = prevGroups;
+    }
+  });
+
+  it("renders a Finish blocking retry button whenever pendingBlockAt is set, even when mode is already blocked and leaveError is null", async () => {
+    const group = {
+      groupId: "-1009999000001",
+      title: "Synthetic Blocked Forum",
+      mode: "blocked",
+      revision: "rev-pending",
+      pendingBlockAt: "2026-12-20T17:01:00.000Z",
+      leaveError: null,
+      trusted: [],
+      warnings: [],
+      topicOverrides: [],
+    };
+    const onChanged = vi.fn();
+    hooks.index = 0;
+    const tree = GroupRow({ group, owners: kData.owners, accountId: "default", onChangeMode: vi.fn(), onChanged });
+    const nodes = collectNodes(tree);
+    const finishBtn = nodes.find((node) => node.props?.idleLabel === "Finish blocking");
+    expect(finishBtn).toBeDefined();
+    await finishBtn.props.onClick();
+    expect(setTelegramGroupPolicy).toHaveBeenCalledWith(
+      "-1009999000001",
+      { mode: "blocked", title: "Synthetic Blocked Forum" },
+      { revision: "rev-pending", accountId: "default" },
+    );
+    expect(onChanged).toHaveBeenCalledTimes(1);
   });
 });
