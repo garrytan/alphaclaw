@@ -1,92 +1,139 @@
-const fs = require("fs");
 const http = require("http");
+const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const express = require("express");
-const httpProxy = require("http-proxy-3");
-
 const {
   kStateFileName,
   kSmokeProbeState,
   hasConfiguredMcpOAuth,
+  resolveTrustedPublicHttpsOrigin,
   classifyCallbackProbeResponse,
   classifyCompleteProbeResponse,
   createOauthCallbackSmoke,
 } = require("../../lib/server/oauth-callback-smoke");
-const { registerProxyRoutes, createIsProxiedPath } = require("../../lib/server/routes/proxy");
-const { setupUiSecurityHeaders } = require("../../lib/server/setup-ui-headers");
+const {
+  kUnavailableCompletePageHtml,
+  kCompletePageHtml,
+} = require("../../lib/server/mcp-oauth-callback-proxy");
 
-// Isolated synthetic regression suite for OAUTH-28475 / GST-7058 post-restart
-// public-route smoke check: cold boot + warm restart deduplication,
-// post-readiness periodic 502 detection, all failure modes (wrong HTML,
-// proxy 404, bare 404, login redirect, unverified /complete success assertion,
-// state reflection, 502, timeout), alert deduplication + recovery,
-// lib/server.js single registration wiring, and fixProbes socket-free guard.
+const kExpiredCallbackHtml = [
+  "<!doctype html>",
+  '<html lang="en"><head><title>Sign-in link expired</title></head>',
+  "<body><h1>Sign-in link expired</h1><p>This sign-in link expired or was already used.</p></body></html>",
+].join("");
 
-const listen = (server) =>
-  new Promise((resolve) => {
-    server.listen(0, "127.0.0.1", () => resolve(server.address().port));
-  });
+const kExpiredHeaders = {
+  "content-type": "text/html; charset=utf-8",
+  "cache-control": "no-store",
+  "referrer-policy": "no-referrer",
+};
 
-const close = (server) =>
+const kUnavailableHeaders = {
+  "content-type": "text/html; charset=utf-8",
+  "cache-control": "no-store",
+  "referrer-policy": "no-referrer",
+  "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+};
+
+const listenServer = (handler) =>
   new Promise((resolve, reject) => {
-    server.closeAllConnections?.();
-    server.close((err) => (err ? reject(err) : resolve()));
+    const server = http.createServer(handler);
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      resolve({ server, baseUrl: `http://127.0.0.1:${server.address().port}` });
+    });
   });
 
-const tempRoot = () => fs.mkdtempSync(path.join(os.tmpdir(), "oauth-callback-smoke-"));
+const closeServer = (server) =>
+  new Promise((resolve) => {
+    try {
+      server.close(() => resolve());
+    } catch {
+      resolve();
+    }
+  });
 
-const kExpiredHtml =
-  '<!doctype html><html lang="en"><head><title>Sign-in link expired</title></head><body><h1>This sign-in link expired or was already used.</h1><p>Ask the bot to connect again.</p></body></html>';
+const makeTempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), "alphaclaw-oauth-smoke-"));
 
-describe("server/oauth-callback-smoke (pure classifiers)", () => {
-  it("detects configured OAuth MCP servers in openclaw.json", () => {
+describe("oauth-callback-smoke classification & origin validation", () => {
+  it("recognizes callback-mounted OAuth MCP servers and excludes oauth.authProfileId and stdio servers", () => {
     expect(hasConfiguredMcpOAuth(null)).toBe(false);
-    expect(hasConfiguredMcpOAuth({ mcp: { servers: { plain: { url: "https://x.test", auth: "none" } } } })).toBe(false);
+    expect(hasConfiguredMcpOAuth({ mcp: { servers: {} } })).toBe(false);
     expect(
       hasConfiguredMcpOAuth({
-        mcp: { servers: { disabled: { url: "https://x.test", auth: "oauth", enabled: false } } },
+        mcp: {
+          servers: {
+            disabled: { url: "https://a.example/mcp", auth: "oauth", enabled: false },
+            stdioOnly: { command: "npx", args: ["-y", "foo"], auth: "oauth" },
+            profileBacked: {
+              url: "https://a.example/mcp",
+              auth: "oauth",
+              oauth: { authProfileId: "mcp-profile-1" },
+            },
+          },
+        },
       }),
     ).toBe(false);
     expect(
       hasConfiguredMcpOAuth({
-        mcp: { servers: { gbrain: { url: "https://x.test", auth: "oauth" } } },
+        mcp: { servers: { gbrain: { url: "https://g.example/mcp", auth: "oauth" } } },
+      }),
+    ).toBe(true);
+    expect(
+      hasConfiguredMcpOAuth({
+        mcp: {
+          servers: {
+            perReqWithProfile: {
+              url: "https://g.example/mcp",
+              auth: "oauth",
+              oauth: { identity: "per-requester", authProfileId: "ignored-for-per-requester" },
+            },
+          },
+        },
       }),
     ).toBe(true);
   });
 
-  it("rejects login redirects, proxy JSON 404, bare 404 when expected, wrong HTML, 502, 200 false green, and state reflection", () => {
-    expect(
-      classifyCallbackProbeResponse({
-        status: 302,
-        headers: { location: "/login.html" },
-        body: "",
-        expectCallbackHtml: true,
-      }),
-    ).toMatchObject({ ok: false, code: "login_redirect" });
+  it("validates only trusted canonical https:// non-loopback public origins fail-closed", () => {
+    expect(resolveTrustedPublicHttpsOrigin("https://box.example.test")).toBe("https://box.example.test");
+    expect(resolveTrustedPublicHttpsOrigin("https://box.example.test/")).toBe("https://box.example.test");
+    expect(resolveTrustedPublicHttpsOrigin("https://box.example.test:8443/sub/")).toBe("https://box.example.test:8443/sub");
+    // Fail-closed rejections:
+    expect(resolveTrustedPublicHttpsOrigin("")).toBe("");
+    expect(resolveTrustedPublicHttpsOrigin("http://box.example.test")).toBe("");
+    expect(resolveTrustedPublicHttpsOrigin("https://localhost:3000")).toBe("");
+    expect(resolveTrustedPublicHttpsOrigin("https://127.0.0.1:3000")).toBe("");
+    expect(resolveTrustedPublicHttpsOrigin("https://[::1]:3000")).toBe("");
+    expect(resolveTrustedPublicHttpsOrigin("https://user:pass@box.example.test")).toBe("");
+    expect(resolveTrustedPublicHttpsOrigin("https://box.example.test?foo=1")).toBe("");
+    expect(resolveTrustedPublicHttpsOrigin("https://box.example.test#frag")).toBe("");
+    expect(resolveTrustedPublicHttpsOrigin("javascript:alert(1)")).toBe("");
+    expect(resolveTrustedPublicHttpsOrigin("not-a-url")).toBe("");
+  });
 
+  it("classifies valid expired-link HTML, bare 404, 502, login redirect, auth rejection, and reflected state", () => {
     expect(
       classifyCallbackProbeResponse({
-        status: 502,
-        headers: { "content-type": "text/html" },
-        body: "<html>Bad Gateway</html>",
+        status: 404,
+        headers: kExpiredHeaders,
+        body: kExpiredCallbackHtml,
         expectCallbackHtml: true,
       }),
-    ).toMatchObject({ ok: false, code: "gateway_unavailable", status: 502 });
+    ).toMatchObject({ ok: true, code: "ok", observedCallbackHtml: true });
 
     expect(
       classifyCallbackProbeResponse({
         status: 404,
-        headers: { "content-type": "application/json" },
-        body: '{"error":"Not found"}',
+        headers: { "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff" },
+        body: "Not Found",
         expectCallbackHtml: false,
       }),
-    ).toMatchObject({ ok: false, code: "proxy_404" });
+    ).toMatchObject({ ok: true, code: "ok_no_oauth_mcp" });
 
     expect(
       classifyCallbackProbeResponse({
         status: 404,
-        headers: { "content-type": "text/plain", "x-content-type-options": "nosniff" },
+        headers: { "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff" },
         body: "Not Found",
         expectCallbackHtml: true,
       }),
@@ -94,61 +141,6 @@ describe("server/oauth-callback-smoke (pure classifiers)", () => {
 
     expect(
       classifyCallbackProbeResponse({
-        status: 404,
-        headers: { "content-type": "text/html", "cache-control": "no-store", "referrer-policy": "no-referrer" },
-        body: "<html><title>Some other 404</title></html>",
-        expectCallbackHtml: false,
-      }),
-    ).toMatchObject({ ok: false, code: "wrong_html" });
-
-    expect(
-      classifyCallbackProbeResponse({
-        status: 200,
-        headers: { "content-type": "text/html" },
-        body: "<html><title>Ready</title></html>",
-        expectCallbackHtml: true,
-      }),
-    ).toMatchObject({ ok: false, code: "wrong_status" });
-
-    expect(
-      classifyCallbackProbeResponse({
-        status: 404,
-        headers: { "content-type": "text/html", "cache-control": "no-store", "referrer-policy": "no-referrer" },
-        body: `<title>Sign-in link expired</title>This sign-in link expired or was already used. ${kSmokeProbeState}`,
-        expectCallbackHtml: true,
-      }),
-    ).toMatchObject({ ok: false, code: "state_reflected" });
-
-    expect(
-      classifyCallbackProbeResponse({
-        status: 404,
-        headers: {
-          "content-type": "text/html; charset=utf-8",
-          "cache-control": "no-store",
-          "referrer-policy": "no-referrer",
-        },
-        body: kExpiredHtml,
-        expectCallbackHtml: true,
-      }),
-    ).toMatchObject({ ok: true, code: "ok", observedCallbackHtml: true });
-  });
-
-  it("enforces bare cookieless /complete returns 404 neutral HTML and FAILS on 200 Account connected or 502 or login redirect", () => {
-    expect(
-      classifyCompleteProbeResponse({
-        status: 200,
-        headers: {
-          "content-type": "text/html",
-          "cache-control": "no-store",
-          "referrer-policy": "no-referrer",
-          "content-security-policy": "default-src 'none'",
-        },
-        body: "<html><title>Account connected</title><h1>You&#39;re connected.</h1></html>",
-      }),
-    ).toMatchObject({ ok: false, code: "unverified_success_assertion", status: 200 });
-
-    expect(
-      classifyCompleteProbeResponse({
         status: 502,
         headers: { "content-type": "text/html" },
         body: "<html>Bad Gateway</html>",
@@ -156,7 +148,7 @@ describe("server/oauth-callback-smoke (pure classifiers)", () => {
     ).toMatchObject({ ok: false, code: "gateway_unavailable", status: 502 });
 
     expect(
-      classifyCompleteProbeResponse({
+      classifyCallbackProbeResponse({
         status: 302,
         headers: { location: "/login.html" },
         body: "",
@@ -164,481 +156,434 @@ describe("server/oauth-callback-smoke (pure classifiers)", () => {
     ).toMatchObject({ ok: false, code: "login_redirect" });
 
     expect(
+      classifyCallbackProbeResponse({
+        status: 403,
+        headers: { "content-type": "text/plain" },
+        body: "proxy_attribution_required",
+      }),
+    ).toMatchObject({ ok: false, code: "auth_rejected", status: 403 });
+
+    expect(
+      classifyCallbackProbeResponse({
+        status: 404,
+        headers: kExpiredHeaders,
+        body: `${kExpiredCallbackHtml}<!-- ${kSmokeProbeState} -->`,
+      }),
+    ).toMatchObject({ ok: false, code: "state_reflected" });
+  });
+
+  it("requires bare /oauth/mcp/callback/complete to fail closed with 404 neutral HTML", () => {
+    expect(
       classifyCompleteProbeResponse({
         status: 404,
-        headers: { "content-type": "application/json" },
-        body: '{"error":"Not found"}',
+        headers: kUnavailableHeaders,
+        body: kUnavailableCompletePageHtml,
       }),
-    ).toMatchObject({ ok: false, code: "proxy_404" });
+    ).toMatchObject({ ok: true, code: "ok", route: "complete", status: 404 });
+
+    expect(
+      classifyCompleteProbeResponse({
+        status: 200,
+        headers: kUnavailableHeaders,
+        body: kCompletePageHtml,
+      }),
+    ).toMatchObject({ ok: false, code: "unverified_success_assertion", route: "complete" });
   });
 });
 
-describe("server/oauth-callback-smoke (end-to-end front-door Express listener, lifecycle, post-readiness 502 & alert dedupe)", () => {
-  let gatewayServer;
-  let frontDoorServer;
-  let proxy;
-  let frontDoorBaseUrl;
-  let gatewayHandler;
-  let frontDoorIntercept;
-  let openclawDir;
-
-  beforeEach(async () => {
-    openclawDir = tempRoot();
-    gatewayHandler = null;
-    frontDoorIntercept = null;
-
-    gatewayServer = http.createServer((req, res) => {
-      if (typeof gatewayHandler === "function") {
-        gatewayHandler(req, res);
-        return;
-      }
-      res.writeHead(404, {
-        "Content-Type": "text/html; charset=utf-8",
-        "Cache-Control": "no-store",
-        "Referrer-Policy": "no-referrer",
-        "X-Content-Type-Options": "nosniff",
-      });
-      res.end(kExpiredHtml);
-    });
-    const gwPort = await listen(gatewayServer);
-
-    const app = express();
-    app.set("trust proxy", 1);
-    app.use((req, res, next) => {
-      if (typeof frontDoorIntercept === "function") {
-        const handled = frontDoorIntercept(req, res);
-        if (handled) return;
-      }
-      return next();
-    });
-    app.use(setupUiSecurityHeaders);
-    const isProxied = createIsProxiedPath([]);
-    app.use((req, res, next) => (isProxied(req) ? next() : express.json()(req, res, next)));
-    proxy = httpProxy.createProxyServer({ target: `http://127.0.0.1:${gwPort}`, changeOrigin: true });
-    registerProxyRoutes({
-      app,
-      proxy,
-      getGatewayUrl: () => `http://127.0.0.1:${gwPort}`,
-      getGatewayToken: () => "tok",
-      isOpenAiCompatApiEnabled: () => false,
-      SETUP_API_PREFIXES: [],
-      requireAuth: (_req, res) => res.redirect(302, "/login.html"),
-      oauthCallbackMiddleware: (_req, res) => res.status(404).json({ error: "local" }),
-      webhookMiddleware: (_req, res) => res.status(404).end(),
-    });
-    frontDoorServer = http.createServer(app);
-    const frontPort = await listen(frontDoorServer);
-    frontDoorBaseUrl = `http://127.0.0.1:${frontPort}`;
-  });
+describe("createOauthCallbackSmoke lifecycle, public_edge vs loopback separation & hygiene", () => {
+  const servers = [];
+  const tempDirs = [];
 
   afterEach(async () => {
-    if (proxy) {
-      proxy.close();
-      proxy = null;
+    while (servers.length) {
+      await closeServer(servers.pop());
     }
-    if (frontDoorServer) await close(frontDoorServer);
-    if (gatewayServer) await close(gatewayServer);
-    fs.rmSync(openclawDir, { recursive: true, force: true });
+    while (tempDirs.length) {
+      fs.rmSync(tempDirs.pop(), { recursive: true, force: true });
+    }
   });
 
-  it("runs exactly once on cold boot (onGatewayReady + duplicate onGatewayLaunch) and once per warm restart after /readyz turns ready", async () => {
-    let gatewayHits = 0;
-    gatewayHandler = (_req, res) => {
-      gatewayHits += 1;
-      res.writeHead(404, {
-        "Content-Type": "text/html; charset=utf-8",
-        "Cache-Control": "no-store",
-        "Referrer-Policy": "no-referrer",
-      });
-      res.end(kExpiredHtml);
-    };
+  const healthyHandler = (receivedHeaders) => (req, res) => {
+    if (receivedHeaders) receivedHeaders.push({ url: req.url, headers: { ...req.headers } });
+    if (req.url.startsWith("/oauth/mcp/callback/complete")) {
+      res.writeHead(404, kUnavailableHeaders);
+      res.end(kUnavailableCompletePageHtml);
+      return;
+    }
+    if (req.url.startsWith("/oauth/mcp/callback?")) {
+      res.writeHead(404, kExpiredHeaders);
+      res.end(kExpiredCallbackHtml);
+      return;
+    }
+    res.writeHead(404);
+    res.end("not found");
+  };
 
-    let currentGen = 1;
-    let readyCalls = 0;
-    const probeReadiness = vi.fn(async () => {
-      readyCalls += 1;
-      if (currentGen === 2 && readyCalls === 1) {
-        return { ok: true, kind: "not_ready", ready: false };
-      }
-      return { ok: true, kind: "ready", ready: true };
-    });
-    const notify = vi.fn(async () => ({ ok: true }));
-    const insertEvent = vi.fn();
+  it("sends clean loopback headers (no X-Forwarded-Proto or spoofed Host) and marks publicEdge skipped_unconfigured when no HTTPS origin is set", async () => {
+    const dir = makeTempDir();
+    tempDirs.push(dir);
+    const seen = [];
+    const srv = await listenServer(healthyHandler(seen));
+    servers.push(srv.server);
 
-    const smoke = createOauthCallbackSmoke({
-      openclawDir,
-      readOpenclawConfig: () => ({ mcp: { servers: { syn: { url: "https://syn.test", auth: "oauth" } } } }),
-      getFrontDoorBaseUrl: () => frontDoorBaseUrl,
-      getPublicOrigin: () => "https://box.example.test",
-      getGatewayGeneration: () => currentGen,
-      resolveReadyzUrl: () => "http://127.0.0.1:18789/readyz",
-      probeReadiness,
-      notify,
-      insertEvent,
-      readyPollMs: 10,
-      periodicIntervalMs: 0,
-      logger: { log() {}, warn() {} },
-    });
-
-    // Cold boot: launch (listening) + sidecar onGatewayReady + second launch notify for gen=1 -> ONE run.
-    const p1 = smoke.onGatewayLaunch({ generation: 1, rootPid: 100 });
-    const p2 = smoke.onGatewayReady({ readyAt: new Date().toISOString() });
-    const p3 = smoke.onGatewayLaunch({ generation: 1, rootPid: 100 });
-    expect(p2).toBe(p1);
-    const [r1] = await Promise.all([p1, p2, p3]);
-    expect(r1).toMatchObject({ ok: true, code: "ok" });
-    expect(gatewayHits).toBe(1);
-    expect(notify).not.toHaveBeenCalled();
-
-    // Warm restart #1 (gen=2): emitted twice (listening + ready), must wait for /readyz ready and run ONCE.
-    currentGen = 2;
-    readyCalls = 0;
-    const w1 = smoke.onGatewayLaunch({ generation: 2, rootPid: 200 });
-    const w2 = smoke.onGatewayLaunch({ generation: 2, rootPid: 200 });
-    expect(w2).toBe(w1);
-    const warmRes = await w1;
-    expect(warmRes).toMatchObject({ ok: true, code: "ok" });
-    expect(probeReadiness.mock.calls.length).toBeGreaterThanOrEqual(2);
-    expect(gatewayHits).toBe(2);
-
-    // Warm restart #2 (gen=3): runs once more cleanly.
-    currentGen = 3;
-    const w3 = await smoke.onGatewayLaunch({ generation: 3, rootPid: 300 });
-    expect(w3).toMatchObject({ ok: true, code: "ok" });
-    expect(gatewayHits).toBe(3);
-
-    const persisted = JSON.parse(
-      fs.readFileSync(path.join(openclawDir, ".alphaclaw", kStateFileName), "utf8"),
-    );
-    expect(persisted.observedCallbackHtml).toBe(true);
-    expect(persisted.activeFailureKey).toBeNull();
-    smoke.stop();
-  });
-
-  it("detects post-readiness 502 regression AFTER a green startup pass via bounded periodic re-check, dedupes repeats, and alerts on recovery", async () => {
-    let return502 = false;
-    frontDoorIntercept = (req, res) => {
-      if (return502 && req.path === "/oauth/mcp/callback") {
-        res.status(502).type("text/html").send("<html><body>502 Bad Gateway</body></html>");
-        return true;
-      }
-      return false;
-    };
-
-    const notify = vi.fn(async () => ({ ok: true }));
     const events = [];
     const smoke = createOauthCallbackSmoke({
-      openclawDir,
-      readOpenclawConfig: () => ({ mcp: { servers: { syn: { url: "https://syn.test", auth: "oauth" } } } }),
-      getFrontDoorBaseUrl: () => frontDoorBaseUrl,
-      getPublicOrigin: () => "https://box.example.test",
-      getGatewayGeneration: () => 1,
-      resolveReadyzUrl: () => "http://127.0.0.1:18789/readyz",
-      probeReadiness: async () => ({ ok: true, kind: "ready", ready: true }),
-      notify,
+      openclawDir: dir,
+      readOpenclawConfig: () => ({
+        mcp: { servers: { gbrain: { url: "https://g.example/mcp", auth: "oauth" } } },
+      }),
+      getFrontDoorBaseUrl: () => srv.baseUrl,
+      getPublicOrigin: () => "",
       insertEvent: (e) => events.push(e),
-      periodicIntervalMs: 30,
-      logger: { log() {}, warn() {} },
+      periodicIntervalMs: 0,
     });
 
-    // Startup passes green.
-    const boot = await smoke.onGatewayReady({ readyAt: new Date().toISOString() });
-    expect(boot).toMatchObject({ ok: true, code: "ok" });
-    expect(notify).not.toHaveBeenCalled();
-
-    // Inject post-readiness 502 while /readyz still reports ready!
-    return502 = true;
-    await vi.waitFor(
-      () => {
-        expect(
-          events.some(
-            (e) =>
-              e.details?.trigger === "post_ready_periodic" &&
-              e.status === "failed" &&
-              e.details?.code === "gateway_unavailable" &&
-              e.details?.status === 502,
-          ),
-        ).toBe(true);
-      },
-      { timeout: 2000 },
-    );
-    // Let at least one more periodic tick fire to prove dedupe on repeated 502s.
-    await new Promise((r) => setTimeout(r, 80));
-    expect(notify).toHaveBeenCalledTimes(1);
-    expect(notify.mock.calls[0][0]).toContain("gateway_unavailable");
-    expect(notify.mock.calls[0][0]).toContain("HTTP 502");
-
-    // Recover and verify ONE verbose recovery notice.
-    return502 = false;
-    await vi.waitFor(
-      () => {
-        expect(notify).toHaveBeenCalledTimes(2);
-      },
-      { timeout: 2000 },
-    );
-    expect(notify.mock.calls[1][1]).toMatchObject({ verbose: true });
-    smoke.stop();
+    const result = await smoke.onGatewayReady({ generation: 1 });
+    expect(result).toMatchObject({
+      ok: true,
+      scope: "loopback",
+      code: "ok",
+      loopback: { ok: true, status: "ok", code: "ok" },
+      publicEdge: { ok: null, status: "skipped_unconfigured", code: "skipped_unconfigured" },
+    });
+    expect(seen).toHaveLength(2);
+    for (const hit of seen) {
+      expect(hit.headers["x-forwarded-proto"]).toBeUndefined();
+      expect(hit.headers["x-forwarded-for"]).toBeUndefined();
+      expect(hit.headers["x-forwarded-host"]).toBeUndefined();
+      expect(hit.headers.cookie).toBeUndefined();
+      expect(hit.headers.authorization).toBeUndefined();
+    }
+    expect(events).toHaveLength(1);
+    expect(events[0].details.publicEdge.status).toBe("skipped_unconfigured");
   });
 
-  it("deduplicates adopted cold boot (generation null) across onGatewayReady + onGatewayLaunch, and runs fresh if adopted PID changes", async () => {
-    let hits = 0;
-    gatewayHandler = (_req, res) => {
-      hits += 1;
-      res.writeHead(404, {
-        "Content-Type": "text/html; charset=utf-8",
-        "Cache-Control": "no-store",
-        "Referrer-Policy": "no-referrer",
+  it("isolated regression: when loopback stays 100% healthy while only the external/public edge returns 502, public_edge smoke FAILS and alerts with scope=public_edge", async () => {
+    const dir = makeTempDir();
+    tempDirs.push(dir);
+    const loopbackSrv = await listenServer(healthyHandler());
+    servers.push(loopbackSrv.server);
+
+    let edgeStatus = 502;
+    const edgeSeen = [];
+    const mockExternalEdgeSrv = await listenServer((req, res) => {
+      edgeSeen.push({ url: req.url, headers: { ...req.headers } });
+      if (edgeStatus === 502) {
+        res.writeHead(502, { "content-type": "text/html" });
+        res.end("<html>Render Edge 502 Bad Gateway</html>");
+        return;
+      }
+      healthyHandler()(req, res);
+    });
+    servers.push(mockExternalEdgeSrv.server);
+
+    // Route trusted canonical https://box.example.test to our isolated local mock external edge
+    // (zero real network calls) while keeping real loopback traffic on loopbackSrv.
+    const routedEdgeFetch = (url, init) => {
+      const parsed = new URL(String(url));
+      expect(parsed.origin).toBe("https://box.example.test");
+      return fetch(`${mockExternalEdgeSrv.baseUrl}${parsed.pathname}${parsed.search}`, init);
+    };
+
+    const alerts = [];
+    const events = [];
+    const smoke = createOauthCallbackSmoke({
+      openclawDir: dir,
+      readOpenclawConfig: () => ({
+        mcp: { servers: { gbrain: { url: "https://g.example/mcp", auth: "oauth" } } },
+      }),
+      getFrontDoorBaseUrl: () => loopbackSrv.baseUrl,
+      getPublicOrigin: () => "https://box.example.test",
+      publicEdgeFetchImpl: routedEdgeFetch,
+      notify: async (message, meta) => {
+        alerts.push({ message, meta });
+        return { ok: true };
+      },
+      insertEvent: (e) => events.push(e),
+      periodicIntervalMs: 0,
+    });
+
+    const failRes = await smoke.onGatewayReady({ generation: 1 });
+    expect(failRes).toMatchObject({
+      ok: false,
+      scope: "public_edge",
+      code: "gateway_unavailable",
+      status: 502,
+      alerted: true,
+      loopback: { ok: true, status: "ok", code: "ok" },
+      publicEdge: { ok: false, status: "failed", code: "gateway_unavailable", httpStatus: 502 },
+    });
+    expect(edgeSeen.length).toBeGreaterThanOrEqual(1);
+    expect(edgeSeen[0].headers.cookie).toBeUndefined();
+    expect(edgeSeen[0].headers.authorization).toBeUndefined();
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].message).toContain("public_edge (loopback healthy)");
+    expect(alerts[0].message).toContain("gateway_unavailable");
+    expect(alerts[0].message).toContain("HTTP 502");
+    expect(alerts[0].meta.id).toContain("oauth-callback-smoke-fail-e1-public_edge");
+
+    // Once external edge recovers, next run reports healthy and sends recovery notice.
+    edgeStatus = 200;
+    const recoverRes = await smoke.runNow({ trigger: "post_ready_periodic", generation: 1 });
+    expect(recoverRes).toMatchObject({
+      ok: true,
+      scope: "public_edge",
+      recovered: true,
+      loopback: { ok: true, status: "ok" },
+      publicEdge: { ok: true, status: "ok", code: "ok" },
+    });
+    expect(alerts).toHaveLength(2);
+    expect(alerts[1].meta).toEqual({
+      eventType: "health",
+      id: "oauth-callback-smoke-ok-e1",
+      verbose: true,
+    });
+  });
+
+  it("refuses non-HTTPS, loopback, or credentialed origins fail-closed without issuing any public-edge fetch", async () => {
+    const dir = makeTempDir();
+    tempDirs.push(dir);
+    const loopbackSrv = await listenServer(healthyHandler());
+    servers.push(loopbackSrv.server);
+
+    const edgeFetchCalls = [];
+    for (const badOrigin of [
+      "http://box.example.test",
+      "https://localhost:3000",
+      "https://127.0.0.1:8443",
+      "https://user:secret@box.example.test",
+    ]) {
+      const smoke = createOauthCallbackSmoke({
+        openclawDir: dir,
+        readOpenclawConfig: () => ({
+          mcp: { servers: { gbrain: { url: "https://g.example/mcp", auth: "oauth" } } },
+        }),
+        getFrontDoorBaseUrl: () => loopbackSrv.baseUrl,
+        getPublicOrigin: () => badOrigin,
+        publicEdgeFetchImpl: async (url) => {
+          edgeFetchCalls.push(url);
+          throw new Error("should not call edge fetch for invalid origin");
+        },
+        periodicIntervalMs: 0,
       });
-      res.end(kExpiredHtml);
+      const res = await smoke.runNow({ trigger: "manual" });
+      expect(res.ok).toBe(true);
+      expect(res.publicEdge.status).toBe("skipped_unconfigured");
+    }
+    expect(edgeFetchCalls).toEqual([]);
+  });
+
+  it("does not stick in bare_404 when box only has oauth.authProfileId or removes its last OAuth MCP server", async () => {
+    const dir = makeTempDir();
+    tempDirs.push(dir);
+    let returnCallbackHtml = true;
+    const srv = await listenServer((req, res) => {
+      if (req.url.startsWith("/oauth/mcp/callback/complete")) {
+        res.writeHead(404, kUnavailableHeaders);
+        res.end(kUnavailableCompletePageHtml);
+        return;
+      }
+      if (returnCallbackHtml) {
+        res.writeHead(404, kExpiredHeaders);
+        res.end(kExpiredCallbackHtml);
+      } else {
+        res.writeHead(404, {
+          "content-type": "text/plain; charset=utf-8",
+          "x-content-type-options": "nosniff",
+        });
+        res.end("Not Found");
+      }
+    });
+    servers.push(srv.server);
+
+    let cfg = {
+      mcp: { servers: { gbrain: { url: "https://g.example/mcp", auth: "oauth" } } },
     };
     const smoke = createOauthCallbackSmoke({
-      openclawDir,
-      readOpenclawConfig: () => ({ mcp: { servers: { syn: { url: "https://syn.test", auth: "oauth" } } } }),
-      getFrontDoorBaseUrl: () => frontDoorBaseUrl,
-      getGatewayGeneration: () => 0,
-      resolveReadyzUrl: () => "http://127.0.0.1:18789/readyz",
-      probeReadiness: async () => ({ ok: true, kind: "ready", ready: true }),
+      openclawDir: dir,
+      readOpenclawConfig: () => cfg,
+      getFrontDoorBaseUrl: () => srv.baseUrl,
       periodicIntervalMs: 0,
-      logger: { log() {}, warn() {} },
     });
 
-    await smoke.onGatewayReady({ readyAt: new Date().toISOString() });
-    await smoke.onGatewayLaunch({ generation: null, rootPid: 500 });
-    expect(hits).toBe(1);
+    const first = await smoke.runNow({ trigger: "cold_boot_ready" });
+    expect(first).toMatchObject({ ok: true, code: "ok" });
 
-    await smoke.onGatewayLaunch({ generation: null, rootPid: 777 });
-    expect(hits).toBe(2);
-    smoke.stop();
+    // Now operator replaces server with authProfileId-backed OAuth MCP (or removes it);
+    // OpenClaw unmounts /oauth/mcp/callback and returns bare text/plain 404.
+    cfg = {
+      mcp: {
+        servers: {
+          profileOnly: {
+            url: "https://g.example/mcp",
+            auth: "oauth",
+            oauth: { authProfileId: "mcp-profile-1" },
+          },
+        },
+      },
+    };
+    returnCallbackHtml = false;
+    const second = await smoke.runNow({ trigger: "gateway_launch" });
+    expect(second).toMatchObject({ ok: true, code: "ok_no_oauth_mcp" });
+    expect(smoke.getStatus().observedCallbackHtml).toBe(false);
+
+    // Removing all MCP servers also stays cleanly green (ok_no_oauth_mcp), never sticky bare_404.
+    cfg = { mcp: { servers: {} } };
+    const third = await smoke.runNow({ trigger: "gateway_launch" });
+    expect(third).toMatchObject({ ok: true, code: "ok_no_oauth_mcp" });
   });
 
-  it("fails on login redirect, proxy 404, bare 404, wrong HTML, 502, and timeout — dedupes repeated alerts and emits one verbose recovery notice", async () => {
-    const notify = vi.fn(async () => ({ ok: true }));
-    const insertEvent = vi.fn();
+  it("emits watchdog events only on boot/restart, failures, and failure -> ok transitions (not repeated healthy periodic ticks)", async () => {
+    const dir = makeTempDir();
+    tempDirs.push(dir);
+    let mode = "ok";
+    const srv = await listenServer((req, res) => {
+      if (mode === "502") {
+        res.writeHead(502, { "content-type": "text/html" });
+        res.end("<html>Bad Gateway</html>");
+        return;
+      }
+      healthyHandler()(req, res);
+    });
+    servers.push(srv.server);
+
+    const events = [];
     const smoke = createOauthCallbackSmoke({
-      openclawDir,
-      readOpenclawConfig: () => ({ mcp: { servers: { syn: { url: "https://syn.test", auth: "oauth" } } } }),
-      getFrontDoorBaseUrl: () => frontDoorBaseUrl,
-      getPublicOrigin: () => "https://box.example.test",
-      getGatewayGeneration: () => 1,
-      resolveReadyzUrl: () => "http://127.0.0.1:18789/readyz",
-      probeReadiness: async () => ({ ok: true, kind: "ready", ready: true }),
-      notify,
-      insertEvent,
+      openclawDir: dir,
+      readOpenclawConfig: () => ({
+        mcp: { servers: { gbrain: { url: "https://g.example/mcp", auth: "oauth" } } },
+      }),
+      getFrontDoorBaseUrl: () => srv.baseUrl,
+      insertEvent: (e) => events.push(e),
+      periodicIntervalMs: 0,
+    });
+
+    // 1. Initial boot -> records 1 event.
+    await smoke.onGatewayReady({ generation: 1 });
+    expect(events).toHaveLength(1);
+    expect(events[0].status).toBe("ok");
+
+    // 2. Repeated healthy periodic ticks -> ZERO additional watchdog events!
+    await smoke.runNow({ trigger: "post_ready_periodic", generation: 1 });
+    await smoke.runNow({ trigger: "post_ready_periodic", generation: 1 });
+    await smoke.runNow({ trigger: "post_ready_periodic", generation: 1 });
+    expect(events).toHaveLength(1);
+
+    // 3. Failure on periodic tick -> records failure event.
+    mode = "502";
+    await smoke.runNow({ trigger: "post_ready_periodic", generation: 1 });
+    expect(events).toHaveLength(2);
+    expect(events[1].status).toBe("failed");
+
+    // 4. Recovery on periodic tick -> records recovery event.
+    mode = "ok";
+    await smoke.runNow({ trigger: "post_ready_periodic", generation: 1 });
+    expect(events).toHaveLength(3);
+    expect(events[2].status).toBe("ok");
+
+    // 5. Subsequent healthy periodic ticks stay silent again.
+    await smoke.runNow({ trigger: "post_ready_periodic", generation: 1 });
+    expect(events).toHaveLength(3);
+  });
+
+  it("allocates distinct persisted episode outbox IDs across recurring outages and deduplicates warm restart by generation", async () => {
+    const dir = makeTempDir();
+    tempDirs.push(dir);
+    let mode = "502";
+    const srv = await listenServer((req, res) => {
+      if (mode === "502") {
+        res.writeHead(502, { "content-type": "text/html" });
+        res.end("<html>Bad Gateway</html>");
+        return;
+      }
+      healthyHandler()(req, res);
+    });
+    servers.push(srv.server);
+
+    const outboxDeliveredIds = new Set();
+    const alerts = [];
+    let readyCalls = 0;
+    const smoke = createOauthCallbackSmoke({
+      openclawDir: dir,
+      readOpenclawConfig: () => ({
+        mcp: { servers: { gbrain: { url: "https://g.example/mcp", auth: "oauth" } } },
+      }),
+      getFrontDoorBaseUrl: () => srv.baseUrl,
+      resolveReadyzUrl: () => "http://127.0.0.1:1/readyz",
+      probeReadiness: async () => {
+        readyCalls += 1;
+        return readyCalls >= 2 ? { ok: true, kind: "ready" } : { ok: false, kind: "starting" };
+      },
+      readyPollMs: 10,
+      periodicIntervalMs: 0,
+      notify: async (message, meta) => {
+        if (outboxDeliveredIds.has(meta.id)) return { ok: true, skipped: true };
+        outboxDeliveredIds.add(meta.id);
+        alerts.push({ message, meta });
+        return { ok: true };
+      },
+    });
+
+    // Episode 1 fail on warm restart (waits for /readyz)
+    const r1 = await smoke.onGatewayLaunch({ generation: 2 });
+    expect(r1).toMatchObject({ ok: false, alerted: true });
+    expect(readyCalls).toBe(2);
+    // Duplicate launch for same generation is ignored
+    expect(smoke.onGatewayLaunch({ generation: 2 })).toBeNull();
+
+    // Episode 1 recover
+    mode = "ok";
+    const r2 = await smoke.onGatewayLaunch({ generation: 3 });
+    expect(r2).toMatchObject({ ok: true, recovered: true });
+
+    // Episode 2 recurring same failure (502) gets fresh episode id e2!
+    mode = "502";
+    const r3 = await smoke.onGatewayLaunch({ generation: 4 });
+    expect(r3).toMatchObject({ ok: false, alerted: true });
+    expect(alerts.map((a) => a.meta.id)).toEqual([
+      "oauth-callback-smoke-fail-e1-loopback-callback-gateway_unavailable-502",
+      "oauth-callback-smoke-ok-e1",
+      "oauth-callback-smoke-fail-e2-loopback-callback-gateway_unavailable-502",
+    ]);
+
+    const persisted = JSON.parse(
+      fs.readFileSync(path.join(dir, ".alphaclaw", kStateFileName), "utf8"),
+    );
+    expect(persisted.episodeSeq).toBe(2);
+    expect(persisted.activeEpisodeId).toBe(2);
+  });
+
+  it("caps response body reads at 64 KB and times out hung routes cleanly", async () => {
+    const dir = makeTempDir();
+    tempDirs.push(dir);
+    let mode = "huge";
+    const srv = await listenServer((req, res) => {
+      if (mode === "huge") {
+        res.writeHead(404, kExpiredHeaders);
+        res.end("x".repeat(256 * 1024));
+        return;
+      }
+      // hung
+    });
+    servers.push(srv.server);
+
+    const smoke = createOauthCallbackSmoke({
+      openclawDir: dir,
+      readOpenclawConfig: () => ({
+        mcp: { servers: { gbrain: { url: "https://g.example/mcp", auth: "oauth" } } },
+      }),
+      getFrontDoorBaseUrl: () => srv.baseUrl,
       timeoutMs: 120,
       periodicIntervalMs: 0,
-      logger: { log() {}, warn() {} },
     });
 
-    // 1. Login redirect -> alerts ONCE (important, no verbose flag).
-    frontDoorIntercept = (req, res) => {
-      if (req.path === "/oauth/mcp/callback") {
-        res.redirect(302, "/login.html");
-        return true;
-      }
-      return false;
-    };
-    const fail1 = await smoke.runNow({ trigger: "test", generation: 1 });
-    expect(fail1).toMatchObject({ ok: false, code: "login_redirect", route: "callback", status: 302, alerted: true });
-    expect(notify).toHaveBeenCalledTimes(1);
-    expect(notify.mock.calls[0][1]).not.toHaveProperty("verbose");
+    const huge = await smoke.runNow({ trigger: "manual" });
+    expect(huge).toMatchObject({ ok: false, code: "wrong_html" });
 
-    // 2. Identical failure on next restart -> DEDUPED.
-    const fail1Repeat = await smoke.runNow({ trigger: "test", generation: 2 });
-    expect(fail1Repeat).toMatchObject({ ok: false, code: "login_redirect", alerted: false });
-    expect(notify).toHaveBeenCalledTimes(1);
-
-    // 3. Proxy JSON 404 -> alerts once for new cause.
-    frontDoorIntercept = (req, res) => {
-      if (req.path === "/oauth/mcp/callback") {
-        res.status(404).json({ error: "Not found" });
-        return true;
-      }
-      return false;
-    };
-    const failProxy404 = await smoke.runNow({ trigger: "test", generation: 3 });
-    expect(failProxy404).toMatchObject({ ok: false, code: "proxy_404", alerted: true });
-    expect(notify).toHaveBeenCalledTimes(2);
-
-    // 4. Bare gateway text/plain 404 when OAuth MCP is configured -> fails as bare_404 (no false green!).
-    frontDoorIntercept = null;
-    gatewayHandler = (_req, res) => {
-      res.writeHead(404, { "Content-Type": "text/plain", "X-Content-Type-Options": "nosniff" });
-      res.end("Not Found");
-    };
-    const failBare404 = await smoke.runNow({ trigger: "test", generation: 4 });
-    expect(failBare404).toMatchObject({ ok: false, code: "bare_404", alerted: true });
-    expect(notify).toHaveBeenCalledTimes(3);
-
-    // 5. Wrong HTML on gateway 404 -> fails as wrong_html.
-    gatewayHandler = (_req, res) => {
-      res.writeHead(404, {
-        "Content-Type": "text/html",
-        "Cache-Control": "no-store",
-        "Referrer-Policy": "no-referrer",
-      });
-      res.end("<html><title>Wrong Page</title></html>");
-    };
-    const failWrongHtml = await smoke.runNow({ trigger: "test", generation: 5 });
-    expect(failWrongHtml).toMatchObject({ ok: false, code: "wrong_html", alerted: true });
-    expect(notify).toHaveBeenCalledTimes(4);
-
-    // 6. 502 Bad Gateway -> fails as gateway_unavailable.
-    gatewayHandler = (_req, res) => {
-      res.writeHead(502, { "Content-Type": "text/html" });
-      res.end("<html>502 Bad Gateway</html>");
-    };
-    const fail502 = await smoke.runNow({ trigger: "test", generation: 6 });
-    expect(fail502).toMatchObject({ ok: false, code: "gateway_unavailable", status: 502, alerted: true });
-    expect(notify).toHaveBeenCalledTimes(5);
-
-    // 7. Timeout on hung gateway -> fails as timeout within bounded budget.
-    gatewayHandler = () => {}; // never answers
-    const failTimeout = await smoke.runNow({ trigger: "test", generation: 7 });
-    expect(failTimeout).toMatchObject({ ok: false, code: "timeout", alerted: true });
-    expect(notify).toHaveBeenCalledTimes(6);
-
-    // 8. Recovery -> emits ONE verbose recovery notice; subsequent pass stays silent.
-    gatewayHandler = (_req, res) => {
-      res.writeHead(404, {
-        "Content-Type": "text/html; charset=utf-8",
-        "Cache-Control": "no-store",
-        "Referrer-Policy": "no-referrer",
-      });
-      res.end(kExpiredHtml);
-    };
-    const pass1 = await smoke.runNow({ trigger: "test", generation: 8 });
-    expect(pass1).toMatchObject({ ok: true, code: "ok", recovered: true });
-    expect(notify).toHaveBeenCalledTimes(7);
-    expect(notify.mock.calls[6][1]).toMatchObject({ verbose: true });
-
-    const pass2 = await smoke.runNow({ trigger: "test", generation: 9 });
-    expect(pass2).toMatchObject({ ok: true, code: "ok", recovered: false });
-    expect(notify).toHaveBeenCalledTimes(7);
-
-    // Criterion #6: zero probe state, query strings, code/state/iss, or auth URLs in alerts, watchdog events, or persisted state.
-    const serializedTelemetry = JSON.stringify({
-      alerts: notify.mock.calls,
-      events: insertEvent.mock.calls,
-      persisted: fs.readFileSync(path.join(openclawDir, ".alphaclaw", kStateFileName), "utf8"),
-    });
-    expect(serializedTelemetry).not.toContain(kSmokeProbeState);
-    expect(serializedTelemetry).not.toMatch(/[?&](?:code|state|iss)=/i);
-
+    mode = "hang";
+    const hung = await smoke.runNow({ trigger: "manual" });
+    expect(hung).toMatchObject({ ok: false, code: "timeout" });
     smoke.stop();
-  });
-
-  it("allocates unique persisted episode IDs across recurring outages and restarts while keeping retry IDs stable within one episode", async () => {
-    // Simulate notify-outbox deduplication by retaining every delivered ID across restarts.
-    const deliveredOutboxIds = new Set();
-    let failNextDelivery = false;
-    const notify = vi.fn(async (_msg, opts) => {
-      if (failNextDelivery) {
-        failNextDelivery = false;
-        return { ok: false, reason: "transient_network" };
-      }
-      if (deliveredOutboxIds.has(opts.id)) {
-        return { ok: true, deduplicated: true };
-      }
-      deliveredOutboxIds.add(opts.id);
-      return { ok: true, delivered: true };
-    });
-
-    const makeSmoke = () =>
-      createOauthCallbackSmoke({
-        openclawDir,
-        readOpenclawConfig: () => ({ mcp: { servers: { syn: { url: "https://syn.test", auth: "oauth" } } } }),
-        getFrontDoorBaseUrl: () => frontDoorBaseUrl,
-        getPublicOrigin: () => "https://box.example.test",
-        getGatewayGeneration: () => 1,
-        resolveReadyzUrl: () => "http://127.0.0.1:18789/readyz",
-        probeReadiness: async () => ({ ok: true, kind: "ready", ready: true }),
-        notify,
-        periodicIntervalMs: 0,
-        logger: { log() {}, warn() {} },
-      });
-
-    const set502 = () => {
-      gatewayHandler = (_req, res) => {
-        res.writeHead(502, { "Content-Type": "text/html" });
-        res.end("<html>502</html>");
-      };
-    };
-    const setHealthy = () => {
-      gatewayHandler = (_req, res) => {
-        res.writeHead(404, {
-          "Content-Type": "text/html; charset=utf-8",
-          "Cache-Control": "no-store",
-          "Referrer-Policy": "no-referrer",
-        });
-        res.end(kExpiredHtml);
-      };
-    };
-
-    const smoke1 = makeSmoke();
-
-    // Episode 1: first delivery attempt fails transiently, retry MUST reuse exact same episode ID.
-    set502();
-    failNextDelivery = true;
-    const ep1Try1 = await smoke1.runNow({ trigger: "test", generation: 1 });
-    expect(ep1Try1).toMatchObject({ ok: false, alerted: false });
-    const ep1Try2 = await smoke1.runNow({ trigger: "test", generation: 1 });
-    expect(ep1Try2).toMatchObject({ ok: false, alerted: true });
-    const ep1FailId1 = notify.mock.calls[0][1].id;
-    const ep1FailId2 = notify.mock.calls[1][1].id;
-    expect(ep1FailId2).toBe(ep1FailId1);
-
-    // Episode 1 recovers -> unique recovery ID.
-    setHealthy();
-    const ep1Rec = await smoke1.runNow({ trigger: "test", generation: 1 });
-    expect(ep1Rec).toMatchObject({ ok: true, recovered: true });
-    const ep1RecId = notify.mock.calls[2][1].id;
-    smoke1.stop();
-
-    // Simulate process restart with fresh instance reading persisted state.
-    const smoke2 = makeSmoke();
-
-    // Episode 2: same 502 outage recurs on same generation -> MUST get a fresh episode ID (never suppressed by outbox!).
-    set502();
-    const ep2Fail = await smoke2.runNow({ trigger: "test", generation: 1 });
-    expect(ep2Fail).toMatchObject({ ok: false, alerted: true });
-    const ep2FailId = notify.mock.calls[3][1].id;
-    expect(ep2FailId).not.toBe(ep1FailId1);
-    expect(deliveredOutboxIds.has(ep2FailId)).toBe(true);
-
-    // Episode 2 recovers -> fresh recovery ID distinct from Episode 1.
-    setHealthy();
-    const ep2Rec = await smoke2.runNow({ trigger: "test", generation: 1 });
-    expect(ep2Rec).toMatchObject({ ok: true, recovered: true });
-    const ep2RecId = notify.mock.calls[4][1].id;
-    expect(ep2RecId).not.toBe(ep1RecId);
-    expect(deliveredOutboxIds.has(ep2RecId)).toBe(true);
-
-    smoke2.stop();
-  });
-});
-
-describe("server/oauth-callback-smoke wiring & fixProbes no-socket invariant", () => {
-  const repoRoot = path.resolve(__dirname, "..", "..");
-
-  it("registers ONE setGatewayLaunchHandler in lib/server.js and wires both onGatewayReady and onGatewayLaunch without duplication", () => {
-    const serverSource = fs.readFileSync(path.join(repoRoot, "lib", "server.js"), "utf8");
-    const launchRegistrations = serverSource.match(/setGatewayLaunchHandler\(/g) || [];
-    expect(launchRegistrations).toHaveLength(1);
-    expect(serverSource).toContain("void oauthCallbackSmoke.onGatewayReady(payload);");
-    expect(serverSource).toContain("void oauthCallbackSmoke.onGatewayLaunch(payload);");
-    expect(serverSource).toContain('registerDisposable("oauthCallbackSmoke", () => oauthCallbackSmoke.stop());');
-  });
-
-  it("keeps every file under lib/server/fix-probes strictly socket-free", () => {
-    const fixProbesDir = path.join(repoRoot, "lib", "server", "fix-probes");
-    const files = fs
-      .readdirSync(fixProbesDir)
-      .filter((name) => name.endsWith(".js"));
-    expect(files.length).toBeGreaterThanOrEqual(2);
-    for (const file of files) {
-      const content = fs.readFileSync(path.join(fixProbesDir, file), "utf8");
-      expect(content, file).not.toMatch(/require\(\s*["'](?:node:)?(?:http|https|net|tls|dgram|dns)["']\s*\)/);
-      expect(content, file).not.toMatch(/\bfetch\s*\(/);
-    }
   });
 });

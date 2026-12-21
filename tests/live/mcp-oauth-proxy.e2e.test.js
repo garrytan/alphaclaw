@@ -828,6 +828,50 @@ describeLive("live: HTTPS proxy MCP OAuth sign-in, callbacks, and origin securit
   );
 
   itLive(
+    "Smoke check: real booted https:// server records loopback verdict ok (not 403 proxy_attribution_required) while keeping publicEdge separate",
+    async () => {
+      const smokeStatePath = path.join(
+        install.rootDir,
+        ".openclaw",
+        ".alphaclaw",
+        "oauth-callback-smoke.json",
+      );
+      let smokeState = null;
+      await waitFor(
+        async () => {
+          try {
+            const parsed = JSON.parse(fs.readFileSync(smokeStatePath, "utf8"));
+            if (parsed?.lastVerdict?.loopback) {
+              smokeState = parsed;
+              return true;
+            }
+          } catch {}
+          return false;
+        },
+        30_000,
+        "oauth-callback-smoke.json loopback verdict",
+      );
+      expect(smokeState.lastVerdict.loopback).toMatchObject({
+        ok: true,
+        status: "ok",
+        code: "ok",
+        callbackCode: "ok",
+        completeCode: "ok",
+      });
+      expect(smokeState.observedCallbackHtml).toBe(true);
+      // Since ALPHACLAW_SETUP_URL is non-routable https://app.example.test,
+      // publicEdge must honestly fail separately and never inherit loopback ok.
+      expect(smokeState.lastVerdict.publicEdge).toMatchObject({
+        ok: false,
+        status: "failed",
+      });
+      expect(["network_error", "timeout"]).toContain(smokeState.lastVerdict.publicEdge.code);
+      expect(install.getServerLog()).not.toContain("scope=loopback, route=callback, code=auth_rejected");
+    },
+    60_000,
+  );
+
+  itLive(
     "Negative Control 4: unauthenticated sessionless non-/openclaw WS upgrade never receives canonical HTTPS Origin/Host rewriting",
     async () => {
       for (const origin of ["http://rebind.example.test", "https://rebind.example.test"]) {
