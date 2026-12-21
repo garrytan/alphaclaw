@@ -1367,9 +1367,15 @@ describe("migrated General forum supergroup end-to-end (join-watch + API + atomi
       const initialRow = groups.list().groups.find((g) => g.groupId === kOldBasicGroup);
       await groups.setPolicy({
         groupId: kOldBasicGroup,
-        body: { mode: "approved", convert: true, title: "Ops Room" },
+        body: { mode: "approved", convert: true },
         ifMatch: initialRow.revision,
       });
+      // A title stored by an earlier version stays in the rules file. A
+      // request no longer writes one, so the fixture stores it directly.
+      const seededRulesPath = resolveStatePaths(kRootDir).statePath;
+      const seededRules = JSON.parse(fs.readFileSync(seededRulesPath, "utf8"));
+      seededRules.groups[kOldBasicGroup].title = "Ops Room";
+      fs.writeFileSync(seededRulesPath, JSON.stringify(seededRules, null, 2) + "\n");
 
       // OpenClaw emits Group migrated ("title") immediately followed by Migrating group config (no title)
       fs.writeFileSync(
