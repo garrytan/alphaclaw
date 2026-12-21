@@ -710,7 +710,7 @@ describe("telegram-discovery.v1 routes and edge-case matrix", () => {
             lastPreview: "secret group message preview",
             lastSenderName: "Alice Secret",
             messages: [{ text: "never keep this message body" }],
-            openclawSessionKey: "agent:main:telegram:group:-1009900001001",
+            openclawSessionKey: "session-key-must-drop",
             hasWintermuteBot: true,
             isSoloWithWintermute: false,
             enabled: true,
@@ -759,7 +759,7 @@ describe("telegram-discovery.v1 routes and edge-case matrix", () => {
                 lastPreview: "topic preview must drop",
                 lastSenderName: "Sender Must Drop",
                 messages: [{ text: "topic text must drop" }],
-                openclawSessionKey: "agent:main:topic:1",
+                openclawSessionKey: "topic-session-key-must-drop",
               },
               { topicId: 10, title: "First Copy", closed: false, hidden: false },
               { topicId: 10, title: "Second Copy", closed: true, hidden: false },
@@ -808,6 +808,7 @@ describe("telegram-discovery.v1 routes and edge-case matrix", () => {
       expect(serialized).not.toContain("topic preview must drop");
       expect(serialized).not.toContain("topic text must drop");
       expect(serialized).not.toContain("openclawSessionKey");
+      expect(serialized).not.toContain("session-key-must-drop");
       expect(serialized).not.toContain("DM Topic Must Drop");
       const responseKeys = collectAllKeys(listed.body);
       for (const field of kForbiddenFields) {

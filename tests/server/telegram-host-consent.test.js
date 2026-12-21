@@ -188,7 +188,7 @@ describe("ALPHACLAW_TELEGRAM_HOST_CONSENT_HOOK validation and execution", () => 
     );
 
     const prevSecret = process.env.SYNTHETIC_PARENT_SECRET;
-    process.env.SYNTHETIC_PARENT_SECRET = "do-not-pass-to-hook";
+    process.env.SYNTHETIC_PARENT_SECRET = "parent-secret-must-not-pass";
     const logs = [];
     try {
       const realFstat = fs.fstatSync.bind(fs);
@@ -228,7 +228,7 @@ describe("ALPHACLAW_TELEGRAM_HOST_CONSENT_HOOK validation and execution", () => 
       expect(allLogs).not.toContain(kPersonA);
       expect(allLogs).not.toContain(kPersonB);
       expect(allLogs).not.toContain(scriptPath);
-      expect(allLogs).not.toContain("do-not-pass-to-hook");
+      expect(allLogs).not.toContain("parent-secret-must-not-pass");
     } finally {
       if (prevSecret === undefined) delete process.env.SYNTHETIC_PARENT_SECRET;
       else process.env.SYNTHETIC_PARENT_SECRET = prevSecret;
