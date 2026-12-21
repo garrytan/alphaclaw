@@ -1704,6 +1704,105 @@ describe("a block keeps track of the host grant and leaves another bot account's
     expect(after).toMatchObject({ mode: "blocked", downstream: null });
     expect(warningCodes(after)).not.toContain("blocked_by_other_account");
   });
+
+  it("records the host grant as still to be revoked before a block starts leaving the group", async () => {
+    const host = makeHost();
+    const gate = makeLeaveGate();
+    const groups = makeGroups(host, { leaveChat: gate.leaveChat });
+    const trusted = await save(groups, { body: kTrustA });
+
+    const entered = gate.pause();
+    const blockPromise = groups.setPolicy({ groupId: kGroup, body: kBlock, ifMatch: trusted.revision });
+    await entered;
+
+    expect(savedDownstream(groups)).toEqual({ state: "revoke_pending", groupId: kGroup, groupIds: [kGroup] });
+    expect(host.grantsFor("default", kGroup)).toEqual([kPersonA]);
+
+    gate.release();
+    const blocked = await blockPromise;
+    expect(host.sent()).toEqual([
+      ["grant", "default", kGroup],
+      ["revoke", "default", kGroup],
+    ]);
+    expect(host.grantsFor("default", kGroup)).toEqual([]);
+    expect(savedDownstream(groups)).toBeNull();
+    expect(blocked.downstream).toBeNull();
+    expect(rowFor(groups)).toMatchObject({ mode: "blocked", downstream: null });
+  });
+
+  it("does not lose a failed host revoke when the group is saved Silent while the block is still leaving", async () => {
+    const host = makeHost();
+    const gate = makeLeaveGate();
+    const groups = makeGroups(host, { leaveChat: gate.leaveChat });
+    const trusted = await save(groups, { body: kTrustA });
+    host.failOn("revoke");
+
+    const entered = gate.pause();
+    const blockPromise = groups.setPolicy({ groupId: kGroup, body: kBlock, ifMatch: trusted.revision });
+    await entered;
+    const leaving = rowFor(groups);
+    expect(leaving.mode).toBe("blocked");
+    await expect(
+      groups.setPolicy({ groupId: kGroup, body: kSilent, ifMatch: leaving.revision }),
+    ).rejects.toMatchObject({ code: "host_consent_failed", status: 502 });
+
+    gate.release();
+    await blockPromise;
+    const warned = rowFor(groups);
+    expect(warned).toMatchObject({ mode: "blocked", downstream: { state: "not_connected", authorized: false } });
+    expect(savedDownstream(groups)).toEqual({ state: "revoke_pending", groupId: kGroup, groupIds: [kGroup] });
+    expect(host.grantsFor("default", kGroup)).toEqual([kPersonA]);
+
+    host.failOn(null);
+    const retried = await groups.setPolicy({ groupId: kGroup, body: kBlock, ifMatch: warned.revision });
+    expect(host.calls.map((c) => c.phase)).toEqual(["grant", "revoke", "revoke", "revoke"]);
+    expect(host.grantsFor("default", kGroup)).toEqual([]);
+    expect(savedDownstream(groups)).toBeNull();
+    expect(retried.downstream).toBeNull();
+  });
+
+  it("revokes the supergroup's host grant when a block of the old basic group finds it has migrated", async () => {
+    const host = makeHost();
+    const groups = makeGroups(host, { leaveChat: migratingLeave });
+    await save(groups, { body: kTrustA });
+
+    const blocked = await save(groups, { groupId: kOldGroup, body: kBlock });
+
+    expect(blocked.mode).toBe("blocked");
+    expect(host.sent()).toEqual([
+      ["grant", "default", kGroup],
+      ["revoke", "default", kGroup],
+    ]);
+    expect(host.grantsFor("default", kGroup)).toEqual([]);
+    expect(savedDownstream(groups)).toBeNull();
+    expect(rowFor(groups)).toMatchObject({ mode: "blocked", downstream: null });
+  });
+
+  it("keeps the supergroup's host grant on record when that revoke fails, and sends it again on the next block", async () => {
+    const host = makeHost();
+    const groups = makeGroups(host, { leaveChat: migratingLeave });
+    await save(groups, { body: kTrustA });
+    host.failOn("revoke");
+
+    await save(groups, { groupId: kOldGroup, body: kBlock });
+
+    expect(host.grantsFor("default", kGroup)).toEqual([kPersonA]);
+    expect(savedDownstream(groups)).toEqual({ state: "revoke_pending", groupId: kGroup, groupIds: [kGroup] });
+    const warned = rowFor(groups);
+    expect(warned).toMatchObject({ mode: "blocked", downstream: { state: "not_connected", authorized: false } });
+    expect(warned.downstream.humanStep).toMatch(/Block the group again/);
+
+    host.failOn(null);
+    const retried = await groups.setPolicy({ groupId: kGroup, body: kBlock, ifMatch: warned.revision });
+    expect(host.sent()).toEqual([
+      ["grant", "default", kGroup],
+      ["revoke", "default", kGroup],
+      ["revoke", "default", kGroup],
+    ]);
+    expect(host.grantsFor("default", kGroup)).toEqual([]);
+    expect(savedDownstream(groups)).toBeNull();
+    expect(retried.downstream).toBeNull();
+  });
 });
 
 describe("GET /api/telegram/groups/:groupId/people edge cases", () => {
