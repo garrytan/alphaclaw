@@ -526,6 +526,95 @@ describe("server/oauth-callback-smoke (end-to-end front-door Express listener, l
 
     smoke.stop();
   });
+
+  it("allocates unique persisted episode IDs across recurring outages and restarts while keeping retry IDs stable within one episode", async () => {
+    // Simulate notify-outbox deduplication by retaining every delivered ID across restarts.
+    const deliveredOutboxIds = new Set();
+    let failNextDelivery = false;
+    const notify = vi.fn(async (_msg, opts) => {
+      if (failNextDelivery) {
+        failNextDelivery = false;
+        return { ok: false, reason: "transient_network" };
+      }
+      if (deliveredOutboxIds.has(opts.id)) {
+        return { ok: true, deduplicated: true };
+      }
+      deliveredOutboxIds.add(opts.id);
+      return { ok: true, delivered: true };
+    });
+
+    const makeSmoke = () =>
+      createOauthCallbackSmoke({
+        openclawDir,
+        readOpenclawConfig: () => ({ mcp: { servers: { syn: { url: "https://syn.test", auth: "oauth" } } } }),
+        getFrontDoorBaseUrl: () => frontDoorBaseUrl,
+        getPublicOrigin: () => "https://box.example.test",
+        getGatewayGeneration: () => 1,
+        resolveReadyzUrl: () => "http://127.0.0.1:18789/readyz",
+        probeReadiness: async () => ({ ok: true, kind: "ready", ready: true }),
+        notify,
+        periodicIntervalMs: 0,
+        logger: { log() {}, warn() {} },
+      });
+
+    const set502 = () => {
+      gatewayHandler = (_req, res) => {
+        res.writeHead(502, { "Content-Type": "text/html" });
+        res.end("<html>502</html>");
+      };
+    };
+    const setHealthy = () => {
+      gatewayHandler = (_req, res) => {
+        res.writeHead(404, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+        });
+        res.end(kExpiredHtml);
+      };
+    };
+
+    const smoke1 = makeSmoke();
+
+    // Episode 1: first delivery attempt fails transiently, retry MUST reuse exact same episode ID.
+    set502();
+    failNextDelivery = true;
+    const ep1Try1 = await smoke1.runNow({ trigger: "test", generation: 1 });
+    expect(ep1Try1).toMatchObject({ ok: false, alerted: false });
+    const ep1Try2 = await smoke1.runNow({ trigger: "test", generation: 1 });
+    expect(ep1Try2).toMatchObject({ ok: false, alerted: true });
+    const ep1FailId1 = notify.mock.calls[0][1].id;
+    const ep1FailId2 = notify.mock.calls[1][1].id;
+    expect(ep1FailId2).toBe(ep1FailId1);
+
+    // Episode 1 recovers -> unique recovery ID.
+    setHealthy();
+    const ep1Rec = await smoke1.runNow({ trigger: "test", generation: 1 });
+    expect(ep1Rec).toMatchObject({ ok: true, recovered: true });
+    const ep1RecId = notify.mock.calls[2][1].id;
+    smoke1.stop();
+
+    // Simulate process restart with fresh instance reading persisted state.
+    const smoke2 = makeSmoke();
+
+    // Episode 2: same 502 outage recurs on same generation -> MUST get a fresh episode ID (never suppressed by outbox!).
+    set502();
+    const ep2Fail = await smoke2.runNow({ trigger: "test", generation: 1 });
+    expect(ep2Fail).toMatchObject({ ok: false, alerted: true });
+    const ep2FailId = notify.mock.calls[3][1].id;
+    expect(ep2FailId).not.toBe(ep1FailId1);
+    expect(deliveredOutboxIds.has(ep2FailId)).toBe(true);
+
+    // Episode 2 recovers -> fresh recovery ID distinct from Episode 1.
+    setHealthy();
+    const ep2Rec = await smoke2.runNow({ trigger: "test", generation: 1 });
+    expect(ep2Rec).toMatchObject({ ok: true, recovered: true });
+    const ep2RecId = notify.mock.calls[4][1].id;
+    expect(ep2RecId).not.toBe(ep1RecId);
+    expect(deliveredOutboxIds.has(ep2RecId)).toBe(true);
+
+    smoke2.stop();
+  });
 });
 
 describe("server/oauth-callback-smoke wiring & fixProbes no-socket invariant", () => {
