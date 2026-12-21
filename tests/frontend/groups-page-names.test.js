@@ -354,6 +354,37 @@ describe("Groups page: names, IDs and search", () => {
     expect(refreshTelegramGroupNames).toHaveBeenLastCalledWith({ accountId: "default", groupIds: [kForum], manual: false });
   });
 
+  // A spell in which the server holds no answer for a group the page already
+  // asked about: Telegram asked the bot to wait, the names are not available,
+  // the token is missing, or the server holds as many names as it keeps.
+  it.each(["rate_limited", "unavailable", "no_token", "over_limit"])("asks nothing more on its own after a group it asked about reads %s for a while, however often that repeats", async (spell) => {
+    const show = (status) => {
+      kPoll.data = structuredClone(kData);
+      kPoll.data.groups.find((group) => group.groupId === kNameless).display = { status, title: null };
+    };
+    refreshTelegramGroupNames.mockResolvedValueOnce({ ok: true, outcome: "ok", results: [{ groupId: kNameless, status: "rate_limited" }], remaining: 0, retryAfterSeconds: 5 });
+    mountHook();
+    await settle();
+    expect(refreshTelegramGroupNames).toHaveBeenCalledTimes(1);
+    for (let round = 0; round < 3; round += 1) {
+      show(spell);
+      await laterLoads(2);
+      show("unchecked");
+      await laterLoads(2);
+    }
+    expect(refreshTelegramGroupNames).toHaveBeenCalledTimes(1);
+
+    const added = "-1009999000778";
+    kPoll.data.groups.push({ groupId: added, title: null, mode: "waiting", trusted: [], topicOverrides: [], revision: "n", display: { status: "unchecked", title: null } });
+    await laterLoads(2);
+    expect(refreshTelegramGroupNames).toHaveBeenCalledTimes(2);
+    expect(refreshTelegramGroupNames).toHaveBeenLastCalledWith({ accountId: "default", groupIds: [added], manual: false });
+
+    await mountHook().refreshNames();
+    expect(refreshTelegramGroupNames).toHaveBeenCalledTimes(3);
+    expect(refreshTelegramGroupNames).toHaveBeenLastCalledWith({ accountId: "default", groupIds: null, manual: true });
+  });
+
   it("drops a lookup that is still running when the page is left", async () => {
     allNamed();
     let release = null;
