@@ -1512,6 +1512,200 @@ describe("a host grant belongs to the chat it was made for", () => {
   });
 });
 
+describe("a block keeps track of the host grant and leaves another bot account's row readable", () => {
+  const kTrustA = { mode: "trusted", trusted: [{ id: kPersonA }] };
+  const kBlock = { mode: "blocked" };
+  const kSilent = { mode: "silent" };
+
+  const makeHost = () => {
+    const consents = new Map();
+    const calls = [];
+    let failOnPhase = null;
+    const hook = vi.fn(async (envelope) => {
+      calls.push(structuredClone(envelope));
+      assertValidConsentEnvelope(envelope);
+      if (failOnPhase && envelope.phase === failOnPhase) {
+        throw new Error("synthetic " + failOnPhase + " failure");
+      }
+      const key = envelope.accountId + ":" + envelope.groupId;
+      if (envelope.phase === "revoke") {
+        consents.delete(key);
+        return { ok: true };
+      }
+      consents.set(key, envelope.people.map((p) => p.id));
+      return { ok: true };
+    });
+    return {
+      hook,
+      calls,
+      grantsFor: (accountId, groupId) => consents.get(accountId + ":" + groupId) || [],
+      failOn: (phase) => {
+        failOnPhase = phase;
+      },
+      sent: () => calls.map((c) => [c.phase, c.accountId, c.groupId]),
+    };
+  };
+
+  const makeLeaveGate = () => {
+    let pauseNext = false;
+    let onEntered = null;
+    let release = null;
+    const leaveChat = vi.fn(async () => {
+      if (pauseNext) {
+        pauseNext = false;
+        onEntered();
+        await new Promise((resolve) => {
+          release = resolve;
+        });
+      }
+      return true;
+    });
+    return {
+      leaveChat,
+      pause: () => {
+        pauseNext = true;
+        return new Promise((resolve) => {
+          onEntered = resolve;
+        });
+      },
+      release: () => release(),
+    };
+  };
+
+  const migratingLeave = async (id) => {
+    if (String(id) === kOldGroup) {
+      const error = new Error("Bad Request: group chat was upgraded to a supergroup chat");
+      error.parameters = { migrate_to_chat_id: Number(kGroup) };
+      throw error;
+    }
+    return true;
+  };
+
+  const makeGroups = (host, telegramApi = { leaveChat: async () => true }) =>
+    createTelegramGroups({
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      telegramApi,
+      validatePatch: async () => ({ ok: true, errors: [] }),
+      hostConsent: host.hook,
+      log: () => {},
+    });
+
+  const writeTwoBotConfig = () => {
+    const account = (token) => ({
+      botToken: token,
+      dmPolicy: "allowlist",
+      allowFrom: [kOwner],
+      groupPolicy: "allowlist",
+      groups: { [kOtherGroup]: { enabled: false } },
+    });
+    writeConfig({
+      commands: { ownerAllowFrom: ["telegram:" + kOwner] },
+      gateway: { reload: { mode: "hybrid" } },
+      channels: {
+        telegram: {
+          enabled: true,
+          groupPolicy: "allowlist",
+          accounts: {
+            "bot-a": account(kBotId + ":synthetic-token-fixture-a"),
+            "bot-b": account("100002:synthetic-token-fixture-b"),
+          },
+        },
+      },
+    });
+  };
+
+  const rowFor = (groups, accountId = "default", groupId = kGroup) =>
+    groups.list({ accountId }).groups.find((g) => g.groupId === groupId);
+
+  const warningCodes = (row) => row.warnings.map((warning) => warning.code);
+
+  const save = (groups, { accountId = "default", groupId = kGroup, body }) =>
+    groups.setPolicy({
+      accountId,
+      groupId,
+      body,
+      ifMatch: groups.plan({ accountId, groupId, body }).revision,
+    });
+
+  const savedDownstream = (groups, accountId = "default", groupId = kGroup) =>
+    groups.readState().groups[groupId]?.accounts?.[accountId]?.downstream ?? null;
+
+  const botGroups = (accountId) => readConfig().channels.telegram.accounts[accountId].groups;
+
+  it("lets a bot account with no saved rule block a group on the first try while another bot account trusts it", async () => {
+    writeTwoBotConfig();
+    const host = makeHost();
+    const groups = makeGroups(host);
+    await save(groups, { accountId: "bot-a", body: kTrustA });
+
+    const blocked = await save(groups, { accountId: "bot-b", body: kBlock });
+
+    expect(blocked).toMatchObject({ mode: "blocked", changed: true });
+    expect(groups.readState().groups[kGroup].pendingBlockAt).toBeUndefined();
+    expect(botGroups("bot-b")[kGroup]).toEqual({ enabled: false });
+    expect(botGroups("bot-a")[kGroup]).toMatchObject({ enabled: true });
+    expect(host.sent()).toEqual([["grant", "bot-a", kGroup]]);
+    expect(host.grantsFor("bot-a", kGroup)).toEqual([kPersonA]);
+  });
+
+  it("keeps a bot account's own rule, people and host note on its row when another bot account blocks the group, and says so", async () => {
+    writeTwoBotConfig();
+    const host = makeHost();
+    const groups = makeGroups(host);
+    await save(groups, { accountId: "bot-a", body: kTrustA });
+    const before = rowFor(groups, "bot-a");
+    expect(warningCodes(before)).not.toContain("blocked_by_other_account");
+    await save(groups, { accountId: "bot-b", body: kSilent });
+
+    await save(groups, { accountId: "bot-b", body: kBlock });
+
+    const during = rowFor(groups, "bot-a");
+    expect(during).toMatchObject({
+      mode: "trusted",
+      trusted: [{ id: kPersonA }],
+      downstream: { state: "granted", people: [kPersonA] },
+    });
+    expect(warningCodes(during)).toContain("blocked_by_other_account");
+    expect(during.revision).not.toBe(before.revision);
+    expect(botGroups("bot-a")[kGroup].allowFrom).toContain(kPersonA);
+    expect(host.grantsFor("bot-a", kGroup)).toEqual([kPersonA]);
+    expect(host.sent()).toEqual([["grant", "bot-a", kGroup]]);
+
+    await expect(
+      groups.setPolicy({
+        accountId: "bot-a",
+        groupId: kGroup,
+        body: { mode: "trusted", trusted: [{ id: kPersonA }, { id: kPersonB }] },
+        ifMatch: before.revision,
+      }),
+    ).rejects.toMatchObject({ code: "revision_mismatch", status: 412 });
+    expect(host.sent()).toEqual([["grant", "bot-a", kGroup]]);
+
+    await save(groups, { accountId: "bot-b", body: kSilent });
+    const lifted = rowFor(groups, "bot-a");
+    expect(lifted).toMatchObject({ mode: "trusted", downstream: { state: "granted", people: [kPersonA] } });
+    expect(warningCodes(lifted)).not.toContain("blocked_by_other_account");
+    expect(lifted.revision).toBe(before.revision);
+
+    await save(groups, { accountId: "bot-b", body: kBlock });
+    const again = rowFor(groups, "bot-a");
+    expect(warningCodes(again)).toContain("blocked_by_other_account");
+    const blockedA = await groups.setPolicy({
+      accountId: "bot-a",
+      groupId: kGroup,
+      body: kBlock,
+      ifMatch: again.revision,
+    });
+    expect(blockedA.mode).toBe("blocked");
+    expect(host.calls.at(-1)).toMatchObject({ phase: "revoke", accountId: "bot-a", groupId: kGroup });
+    expect(host.grantsFor("bot-a", kGroup)).toEqual([]);
+    const after = rowFor(groups, "bot-a");
+    expect(after).toMatchObject({ mode: "blocked", downstream: null });
+    expect(warningCodes(after)).not.toContain("blocked_by_other_account");
+  });
+});
+
 describe("GET /api/telegram/groups/:groupId/people edge cases", () => {
   const buildApp = ({ telegramApi, resolveTelegramApi = null, actor = null } = {}) => {
     const groups = createTelegramGroups({
