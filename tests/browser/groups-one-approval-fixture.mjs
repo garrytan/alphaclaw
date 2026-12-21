@@ -1,7 +1,9 @@
 // A Setup UI fixture for TG-28393 v3: the shipped GroupsTab against the
 // real Telegram group rules routes on a scratch AlphaClaw root, with one
 // fresh forum group waiting and a read-only synthetic Telegram client that
-// offers its people. Nothing reaches Telegram and every id and name is fake.
+// offers its people. Group names are wired the way lib/server.js wires them:
+// their own read-only fetcher, answered here by a fake Telegram that names
+// the fresh forum. Nothing reaches Telegram and every id and name is fake.
 //
 //   node tests/browser/groups-one-approval-fixture.mjs [scenario]   # prints the URL
 //
@@ -26,6 +28,8 @@ export const kBystander = "40003";
 export const kBotId = "100000";
 export const kFreshForum = "-1009999000001";
 export const kOtherRoom = "-1009999000003";
+export const kForumName = "Synthetic Launch Forum";
+const kBotToken = kBotId + ":synthetic-bot-token-do-not-leak";
 const kNames = {
   [kOwner]: ["Olive", "Owner"],
   [kPersonA]: ["Avery", "Example"],
@@ -42,10 +46,20 @@ export const createOneApprovalFixture = async ({ scenario = "granted", port = 0 
   const { createTelegramGroups } = require("../../lib/server/telegram-groups");
   const { registerTelegramGroupRoutes } = require("../../lib/server/routes/telegram-groups");
   const { applyGroupGuardEntry } = require("../../lib/server/telegram-group-guard-entry");
+  const { createTelegramDisplayNames } = require("../../lib/server/telegram-display-names");
+  const { createNamesFetcherResolver } = require("../../lib/server/telegram-names-fetcher");
   const configPath = path.join(OPENCLAW_DIR, "openclaw.json");
   const state = { scenario, groups: null, router: null };
   const telegramCalls = [];
   const hostCalls = [];
+  const nameCalls = [];
+  const namesFetch = async (url, init) => {
+    const chatId = String(JSON.parse(init.body).chat_id);
+    nameCalls.push({ method: String(url).split("/").pop(), chatId });
+    return chatId === kFreshForum
+      ? { status: 200, json: async () => ({ ok: true, result: { id: Number(chatId), type: "supergroup", is_forum: true, title: kForumName } }) }
+      : { status: 403, json: async () => ({ ok: false, error_code: 403 }) };
+  };
   const members = new Set([kOwner, kPersonA, kPersonB, kBystander]);
   const reads = {
     getMe: async () => bot,
@@ -83,6 +97,7 @@ export const createOneApprovalFixture = async ({ scenario = "granted", port = 0 
     state.scenario = name;
     hostCalls.length = 0;
     telegramCalls.length = 0;
+    nameCalls.length = 0;
     fs.rmSync(OPENCLAW_DIR, { recursive: true, force: true });
     fs.rmSync(path.join(kRootDir, "telegram"), { recursive: true, force: true });
     const config = {
@@ -90,7 +105,7 @@ export const createOneApprovalFixture = async ({ scenario = "granted", port = 0 
       channels: {
         telegram: {
           enabled: true,
-          botToken: kBotId + ":synthetic-bot-token-do-not-leak",
+          botToken: kBotToken,
           dmPolicy: "allowlist",
           allowFrom: [kOwner],
           groupPolicy: "allowlist",
@@ -124,9 +139,12 @@ export const createOneApprovalFixture = async ({ scenario = "granted", port = 0 
       ...(name === "not-connected" ? {} : { hostConsent }),
     });
     const joinedAt = new Date(Date.now() - 5 * 60_000).toISOString();
-    state.groups.noteSeen(kFreshForum, { title: "Synthetic Launch Forum", firstSeenAt: joinedAt, lastJoinAt: joinedAt, lastJoinReason: "room-not-allowed" });
+    state.groups.noteSeen(kFreshForum, { title: kForumName, firstSeenAt: joinedAt, lastJoinAt: joinedAt, lastJoinReason: "room-not-allowed" });
     state.router = express.Router();
-    registerTelegramGroupRoutes({ app: state.router, telegramApi, telegramGroups: state.groups });
+    const telegramDisplayNames = createTelegramDisplayNames({
+      resolveFetcher: createNamesFetcherResolver({ getDefaultToken: () => kBotToken, readConfig: () => JSON.parse(fs.readFileSync(configPath, "utf8")), env: {}, fetchImpl: namesFetch }),
+    });
+    registerTelegramGroupRoutes({ app: state.router, telegramApi, telegramGroups: state.groups, telegramDisplayNames, log: () => {} });
   };
 
   await seed(scenario);
@@ -175,6 +193,7 @@ export const createOneApprovalFixture = async ({ scenario = "granted", port = 0 
     requests,
     hostCalls,
     telegramCalls,
+    nameCalls,
     seed,
     readConfig: () => JSON.parse(fs.readFileSync(configPath, "utf8")),
     readState: () => state.groups.readState(),
