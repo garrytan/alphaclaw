@@ -5,7 +5,7 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.421] - 2026-12-20
+## [0.10.424] - 2026-12-21
 
 Adding a fresh Telegram forum group and the people who may talk to the agent there now takes one approval on the Groups page: tick the people by name, confirm once, and the row says whether the host was told.
 
@@ -17,6 +17,16 @@ Adding a fresh Telegram forum group and the people who may talk to the agent the
 - **Pick people by name on the Groups page (`lib/public/js/components/groups-tab/`):** Choosing "Trusted people" lists the offered people with a tick, the full numeric ID and Conversation or Actions per person; one confirmation sends one save for the group and everyone ticked. Each row then shows the downstream state on every load: the people the host was told about, or a labelled warning with the step still to take. A group already on Trusted people has "Pick people by name". Typing an ID by hand still works when the list cannot load.
 - **Display-only import of a `telegram-discovery.v1` file (`lib/server/telegram-discovery-import.js`, `lib/server/routes/telegram-groups.js`):** Humans-only `POST`, `GET` and `DELETE /api/telegram/groups/discovery-import` accept an owner-exported directory snapshot, keep only group and forum-topic names and IDs in memory, page and filter them, and report "Visible to you" separately from "Bot status", which comes only from what this server already lists for that bot account. An import never writes a rule or a config file, never calls Telegram and never makes a group approvable; a revoked snapshot or a `DELETE` clears it at once.
 - **Import control on the Groups page (`lib/public/js/components/groups-tab/discovery-import.js`, `use-discovery-import.js`, `discovery-import-model.js`):** A section named "Names from a directory file" stays closed until its one button is pressed, takes a `.json` file, and refuses one over 1 MiB in words before anything is sent. The imported groups are listed five to a page with name, full chat ID, kind and an "Archived" mark, and with "Visible to you" and "Bot status" as two separate labelled facts; the page says in plain text that bot status comes from what this server already lists, not from a live check with Telegram. An imported row has no approve, trust or rule control, and a forum's topics load only when asked, 50 to a page.
+
+## [0.10.423] - 2026-12-21
+
+Shared MCP OAuth browser callbacks now redirect successful sign-ins to a clean, refresh-safe completion page, and AlphaClaw now runs a bounded public-route smoke check on cold boot, warm restarts, and post-readiness ticks to catch callback-route regressions early.
+
+### Fixed
+- **Make shared MCP OAuth browser returns refresh-safe without false success (`lib/server/mcp-oauth-callback-proxy.js`, `lib/server/routes/proxy.js`, `lib/server/proxy-identity.js`):** Forward `GET /oauth/mcp/callback` to OpenClaw unchanged (stripping cookies and forwarded-evidence headers) and rewrite ONLY a positively verified upstream `200 text/html` connected page (bounded `<= 64 KB`, carrying both `code` and `state`) into `303 See Other` → `/oauth/mcp/callback/complete` with a short-lived HMAC-signed `HttpOnly` `SameSite=Lax` proof cookie scoped strictly to `Path=/oauth/mcp/callback/complete` (expiry timestamp only — zero `code`, `state`, or `iss` propagation). Refreshes on `/oauth/mcp/callback/complete` with the valid proof cookie stay `200 Account connected` without repeating token exchange; bare direct visits, tampered/expired cookies, or any query string fail closed with `404` neutral non-assertive HTML, and invalid, expired, or replayed `/oauth/mcp/callback` states stay rejected fail-closed.
+
+### Added
+- **Bounded post-restart & post-readiness MCP OAuth callback public-route smoke check (`lib/server/oauth-callback-smoke.js`, `lib/server.js`, `lib/server/notification-policy.js`):** Runs once per gateway launch generation across cold boot (`onGatewayReady`) and warm restarts (`setGatewayLaunchHandler`) after `/readyz` is ready, plus a bounded 5-minute periodic post-readiness re-check while `/readyz` reports ready, keeping `lib/server/fix-probes/` strictly socket-free. Strictly separates a trusted canonical HTTPS `public_edge` probe (configured server origin only — catching pre-Express edge `502`s even when loopback stays healthy, or marked `skipped_unconfigured` when unset) from a clean-header `loopback` diagnostic (avoiding `403 proxy_attribution_required`), handles `oauth.authProfileId` and zero-OAuth boxes cleanly without sticky `bare_404`, emits transition-only watchdog events on periodic ticks, and alerts with episode-scoped outbox IDs plus a single `verbose: true` recovery notice.
 
 ## [0.10.420] - 2026-12-20
 
