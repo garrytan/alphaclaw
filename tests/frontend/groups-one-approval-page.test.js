@@ -213,7 +213,7 @@ describe("ModeChangeDialog with picked people", () => {
     await confirm.props.onConfirm();
     const saves = vi.mocked(setTelegramGroupPolicy).mock.calls.filter((call) => !call[1].dryRun);
     expect(saves).toHaveLength(1);
-    expect(saves[0][1]).toEqual({ mode: "trusted", title: "Synthetic Launch Forum", trusted: expected });
+    expect(saves[0][1]).toEqual({ mode: "trusted", trusted: expected });
     expect(saves[0][2]).toEqual({ revision: "rev-at-preview", accountId: "default" });
     expect(onSaved).toHaveBeenCalledTimes(1);
     expect(onClose).toHaveBeenCalledTimes(1);

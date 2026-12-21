@@ -74,7 +74,6 @@ describe("picking", () => {
     const body = buildPolicyBody({ group: kGroup, mode: "trusted", trusted: mergePickedIntoTrusted(kGroup.trusted, picked) });
     expect(body).toEqual({
       mode: "trusted",
-      title: "Synthetic Launch Forum",
       trusted: [
         { id: "20001", scope: "conversation", label: "Avery Example" },
         { id: "30002", scope: "conversation", label: "Blake Example" },

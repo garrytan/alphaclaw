@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { chromium } from "playwright";
-import { createGroupsFixture, kGroups } from "./groups-page-fixture.mjs";
+import { createGroupsFixture, kGroups, kOpsGroups, kTelegramTitles } from "./groups-page-fixture.mjs";
 
 const fixture = await createGroupsFixture();
 const shots = process.argv[2] || null;
@@ -30,13 +30,48 @@ try {
   await page.goto(fixture.url);
   await page.getByText("2 groups wait for you to pick a rule.", { exact: true }).waitFor();
   const titles = await page.locator(".briefing-section-title").allInnerTexts();
-  assert.deepEqual(titles, ["Waiting for you (2)", "Custom (1)", "Approved (2)", "Trusted people (1)", "Silent (2)", "Blocked (2)", "Blocked people"]);
+  assert.deepEqual(titles, ["Waiting for you (2)", "Custom (1)", "Approved (2)", "Trusted people (1)", "Silent (2)", "Blocked (2)", "Guest notes", "Blocked people"]);
   await row("Core team").getByText("Anonymous admins are not heard").waitFor();
   await row("Old marketplace").getByText("Bad Gateway", { exact: false }).waitFor();
   await shot("groups-full");
   mark("sections in order, warnings and a failed leave shown");
 
+  // Names (ALPH-GROUPS-288760 part 1a): Telegram's own name once looked up,
+  // the full ID with a copy button on every row, and one search field.
+  await row(kTelegramTitles.falcon).locator(".groups-row-title", { hasText: kTelegramTitles.falcon }).waitFor();
+  const rowCount = await page.locator("li.groups-row").count();
+  assert.equal(rowCount, Object.keys(kGroups).length);
+  for (const groupId of Object.values(kGroups)) {
+    await page.locator("li.groups-row", { hasText: groupId }).getByRole("button", { name: "Copy group ID " + groupId }).waitFor();
+  }
+  assert.equal(await row("Weekend plans").locator(".groups-row-title").innerText(), kGroups.weekend, "a waiting group leads with its ID");
+  await row("Weekend plans").getByText("Name set in Telegram: Weekend plans").waitFor();
+  await row("Old marketplace").getByText("Telegram gives this bot no name for this ID", { exact: false }).waitFor();
+  await row("Old marketplace").getByText("Saved name, not confirmed by Telegram.", { exact: false }).waitFor();
+  const search = page.getByRole("searchbox", { name: "Find a group by name or ID" });
+  const status = page.locator(".groups-search-status");
+  assert.equal(await status.innerText(), rowCount + " groups loaded");
+  await search.fill(kGroups.falcon.replace(/^-100/, ""));
+  await page.getByText("1 of " + rowCount + " groups", { exact: true }).waitFor();
+  assert.deepEqual(await page.locator("li.groups-row .groups-row-title").allInnerTexts(), [kTelegramTitles.falcon]);
+  await search.fill("PLANS");
+  await page.getByText("1 of " + rowCount + " groups", { exact: true }).waitFor();
+  assert.equal(await page.locator("li.groups-row").count(), 1);
+  await row("Weekend plans").waitFor();
+  await search.fill("-1009999000099");
+  await page.getByText("Not in the loaded list for this bot.", { exact: false }).waitFor();
+  assert.equal(await page.locator("li.groups-row").count(), 0);
+  await shot("groups-search-not-loaded");
+  await page.getByRole("button", { name: "Clear the search" }).click();
+  await page.getByText(rowCount + " groups loaded", { exact: true }).waitFor();
+  assert.equal(await page.locator("li.groups-row").count(), rowCount);
+  assert.ok(fixture.telegramCalls.length > 0 && fixture.telegramCalls.every((call) => call.method === "getChat"), "names are read with getChat only");
+  await shot("groups-names");
+  mark("Telegram names, full IDs with a copy button, and search by name or ID");
+
   await row("Weekend plans").getByRole("button", { name: "Approved", exact: true }).click();
+  await dialog().getByText("Approve group " + kGroups.weekend + "?", { exact: false }).waitFor();
+  await dialog().getByText("Name set in Telegram: Weekend plans", { exact: true }).waitFor();
   await dialog().getByText("No entry in openclaw.json", { exact: false }).waitFor();
   await dialog().getByRole("button", { name: "Approve group" }).click();
   await page.locator(".briefing-section", { hasText: "Approved (3)" }).waitFor();
@@ -119,6 +154,61 @@ try {
   mark("an unconfigured box points at Channels");
 
   await fetch(fixture.url + "/__fixture/full");
+  // 390 px, names: how many names Telegram gave out of the groups loaded, a
+  // row with an ID and no name, the same name under two bot accounts, and
+  // proof that a search and a refresh only read.
+  await page.setViewportSize({ width: 390, height: 1400 });
+  await page.goto(fixture.url + "/");
+  await page.getByText("2 groups wait for you to pick a rule.").waitFor();
+  const loaded = Object.keys(kGroups).length;
+  const named = Object.keys(kTelegramTitles).length;
+  await page.getByText(named + " of " + loaded + " names from Telegram", { exact: true }).waitFor();
+  const rulesOf = async (account = "default") => {
+    const body = await (await fetch(fixture.url + "/api/telegram/groups?accountId=" + account)).json();
+    return body.groups.map(({ display, activation, ...rule }) => rule);
+  };
+  const before = { rules: await rulesOf(), config: JSON.stringify(fixture.readConfig()), state: JSON.stringify(fixture.readState()), calls: fixture.telegramCalls.length, requests: fixture.requests.length };
+  await page.getByRole("searchbox", { name: "Find a group by name or ID" }).fill("family");
+  await page.getByText("1 of " + loaded + " groups", { exact: true }).waitFor();
+  const refreshed = page.waitForResponse((res) => res.url().endsWith("/api/telegram/groups/names/refresh") && res.request().postDataJSON()?.manual === true);
+  await page.getByRole("button", { name: "Refresh names" }).click();
+  assert.equal((await refreshed).status(), 200);
+  await page.getByRole("button", { name: "Refresh names" }).waitFor();
+  const reads = fixture.telegramCalls.slice(before.calls);
+  assert.ok(reads.length > 0, "the refresh asked Telegram for names");
+  assert.ok(reads.every((call) => call.method === "getChat"), "a refresh reads names with getChat and sends nothing");
+  const written = fixture.requests.slice(before.requests).filter((req) => req.method !== "GET");
+  assert.deepEqual([...new Set(written.map((req) => req.method + " " + req.path))], ["POST /api/telegram/groups/names/refresh"]);
+  assert.deepEqual(await rulesOf(), before.rules, "a search and a refresh change no rule");
+  assert.equal(JSON.stringify(fixture.readConfig()), before.config, "openclaw.json is unchanged");
+  assert.equal(JSON.stringify(fixture.readState()), before.state, "the group rules file is unchanged");
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "horizontal overflow at 390px after a search");
+  await shot("groups-390-names-refresh");
+  mark("390 px: " + named + " of " + loaded + " names from Telegram; a search and a refresh made " + reads.length + " getChat reads, sent nothing and changed no rule");
+
+  await fetch(fixture.url + "/__fixture/multi");
+  await page.goto(fixture.url + "/?account=ops");
+  const opsFamily = page.locator("li.groups-row", { hasText: kOpsGroups.family });
+  const idOnly = page.locator("li.groups-row", { hasText: kOpsGroups.unnamed });
+  await page.getByText("1 of 2 names from Telegram", { exact: true }).waitFor();
+  assert.equal(await opsFamily.locator(".groups-row-title").innerText(), "Family chat");
+  assert.match(await opsFamily.locator(".groups-row-id").innerText(), new RegExp(kOpsGroups.family + "[\\s\\S]*bot account ops"));
+  assert.equal(await idOnly.locator(".groups-row-title").innerText(), kOpsGroups.unnamed, "a group with no name shows its ID alone");
+  await idOnly.getByText("Telegram gives this bot no name for this ID", { exact: false }).waitFor();
+  await idOnly.getByRole("button", { name: "Copy group ID " + kOpsGroups.unnamed }).waitFor();
+  assert.match(await idOnly.locator(".groups-row-id").innerText(), /bot account ops/);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "horizontal overflow at 390px with two bot accounts");
+  await shot("groups-390-names-ops-account");
+  await page.goto(fixture.url + "/");
+  const defaultFamily = page.locator("li.groups-row", { hasText: kGroups.family });
+  await page.getByText("1 of 1 name from Telegram", { exact: true }).waitFor();
+  assert.equal(await defaultFamily.locator(".groups-row-title").innerText(), "Family chat");
+  assert.match(await defaultFamily.locator(".groups-row-id").innerText(), new RegExp(kGroups.family + "[\\s\\S]*bot account default"));
+  assert.ok(fixture.telegramCalls.every((call) => call.method === "getChat"), "every Telegram call of the run is a getChat read");
+  await shot("groups-390-names-default-account");
+  mark("390 px: a row with an ID and no name, and one name under two bot accounts kept apart by full ID and bot account");
+  await fetch(fixture.url + "/__fixture/full");
+
   for (const [width, theme] of [[390, "dark"], [1100, "light"]]) {
     await page.setViewportSize({ width, height: 1400 });
     await page.goto(fixture.url + (theme === "light" ? "/?theme=light" : "/"));
@@ -127,6 +217,13 @@ try {
     await shot("groups-" + width + "-" + theme);
   }
   mark("no horizontal overflow at 390 px; light theme renders");
+  const sent = fixture.requests.filter((req) => req.method !== "GET");
+  assert.ok(sent.length > 5);
+  for (const req of sent) {
+    assert.ok(req.path.startsWith("/api/telegram/"), "the page called " + req.path);
+    assert.ok(!("title" in (req.body || {})) && !("name" in (req.body || {})), "a request to " + req.path + " carried a name");
+  }
+  mark("no request carries a group name, and every request goes to this server's own API");
   assert.deepEqual(errors, []);
   console.log("PASS: " + checks.length + " checks");
 } finally {
