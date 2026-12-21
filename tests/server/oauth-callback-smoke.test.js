@@ -70,6 +70,10 @@ describe("oauth-callback-smoke classification & origin validation", () => {
               auth: "oauth",
               oauth: { authProfileId: "mcp-profile-1" },
             },
+            oauthObjectWithoutAuthMode: {
+              url: "https://a.example/mcp",
+              oauth: { clientId: "stale-config-only" },
+            },
           },
         },
       }),
@@ -334,6 +338,7 @@ describe("createOauthCallbackSmoke lifecycle, public_edge vs loopback separation
       publicEdge: { ok: true, status: "ok", code: "ok" },
     });
     expect(alerts).toHaveLength(2);
+    expect(alerts[1].message).toContain("Scope: `public_edge`");
     expect(alerts[1].meta).toEqual({
       eventType: "health",
       id: "oauth-callback-smoke-ok-e1",
@@ -374,7 +379,7 @@ describe("createOauthCallbackSmoke lifecycle, public_edge vs loopback separation
     expect(edgeFetchCalls).toEqual([]);
   });
 
-  it("does not stick in bare_404 when box only has oauth.authProfileId or removes its last OAuth MCP server", async () => {
+  it("does not stick in bare_404 on boxes with default plugins enabled when last OAuth MCP server is removed, replaced by oauth.authProfileId, or has oauth object without auth=oauth", async () => {
     const dir = makeTempDir();
     tempDirs.push(dir);
     let returnCallbackHtml = true;
@@ -397,7 +402,16 @@ describe("createOauthCallbackSmoke lifecycle, public_edge vs loopback separation
     });
     servers.push(srv.server);
 
+    const defaultPlugins = {
+      entries: {
+        anthropic: { enabled: true },
+        codex: { enabled: true },
+        "usage-tracker": { enabled: true },
+        "secret-drop": { enabled: true },
+      },
+    };
     let cfg = {
+      plugins: defaultPlugins,
       mcp: { servers: { gbrain: { url: "https://g.example/mcp", auth: "oauth" } } },
     };
     const smoke = createOauthCallbackSmoke({
@@ -413,6 +427,7 @@ describe("createOauthCallbackSmoke lifecycle, public_edge vs loopback separation
     // Now operator replaces server with authProfileId-backed OAuth MCP (or removes it);
     // OpenClaw unmounts /oauth/mcp/callback and returns bare text/plain 404.
     cfg = {
+      plugins: defaultPlugins,
       mcp: {
         servers: {
           profileOnly: {
@@ -428,10 +443,22 @@ describe("createOauthCallbackSmoke lifecycle, public_edge vs loopback separation
     expect(second).toMatchObject({ ok: true, code: "ok_no_oauth_mcp" });
     expect(smoke.getStatus().observedCallbackHtml).toBe(false);
 
-    // Removing all MCP servers also stays cleanly green (ok_no_oauth_mcp), never sticky bare_404.
-    cfg = { mcp: { servers: {} } };
+    // Removing all MCP servers on a box with default plugins enabled stays green (never sticky bare_404).
+    cfg = { plugins: defaultPlugins, mcp: { servers: {} } };
     const third = await smoke.runNow({ trigger: "gateway_launch" });
     expect(third).toMatchObject({ ok: true, code: "ok_no_oauth_mcp" });
+
+    // Server with oauth object but missing auth: "oauth" stays green on first boot too.
+    cfg = {
+      plugins: defaultPlugins,
+      mcp: {
+        servers: {
+          oauthNoAuthMode: { url: "https://g.example/mcp", oauth: { clientId: "c1" } },
+        },
+      },
+    };
+    const fourth = await smoke.runNow({ trigger: "cold_boot_ready" });
+    expect(fourth).toMatchObject({ ok: true, code: "ok_no_oauth_mcp" });
   });
 
   it("emits watchdog events only on boot/restart, failures, and failure -> ok transitions (not repeated healthy periodic ticks)", async () => {
@@ -470,11 +497,16 @@ describe("createOauthCallbackSmoke lifecycle, public_edge vs loopback separation
     await smoke.runNow({ trigger: "post_ready_periodic", generation: 1 });
     expect(events).toHaveLength(1);
 
-    // 3. Failure on periodic tick -> records failure event.
+    // 3. Failure start on periodic tick -> records failure event once.
     mode = "502";
     await smoke.runNow({ trigger: "post_ready_periodic", generation: 1 });
     expect(events).toHaveLength(2);
     expect(events[1].status).toBe("failed");
+
+    // 3b. Continuing unchanged failure on periodic ticks -> ZERO extra watchdog events!
+    await smoke.runNow({ trigger: "post_ready_periodic", generation: 1 });
+    await smoke.runNow({ trigger: "post_ready_periodic", generation: 1 });
+    expect(events).toHaveLength(2);
 
     // 4. Recovery on periodic tick -> records recovery event.
     mode = "ok";
@@ -532,10 +564,11 @@ describe("createOauthCallbackSmoke lifecycle, public_edge vs loopback separation
     // Duplicate launch for same generation is ignored
     expect(smoke.onGatewayLaunch({ generation: 2 })).toBeNull();
 
-    // Episode 1 recover
+    // Episode 1 recover (no public origin configured -> honestly names Scope: loopback)
     mode = "ok";
     const r2 = await smoke.onGatewayLaunch({ generation: 3 });
     expect(r2).toMatchObject({ ok: true, recovered: true });
+    expect(alerts[1].message).toContain("Scope: `loopback`");
 
     // Episode 2 recurring same failure (502) gets fresh episode id e2!
     mode = "502";
@@ -585,5 +618,22 @@ describe("createOauthCallbackSmoke lifecycle, public_edge vs loopback separation
     const hung = await smoke.runNow({ trigger: "manual" });
     expect(hung).toMatchObject({ ok: false, code: "timeout" });
     smoke.stop();
+  });
+
+  it("wires a single setGatewayLaunchHandler in lib/server.js and keeps lib/server/fix-probes/ socket-free", () => {
+    const serverSrc = fs.readFileSync(
+      path.join(__dirname, "../../lib/server.js"),
+      "utf8",
+    );
+    const launchRegistrations = serverSrc.match(/setGatewayLaunchHandler\(/g) || [];
+    expect(launchRegistrations).toHaveLength(1);
+    expect(serverSrc).toContain("oauthCallbackSmoke.onGatewayLaunch");
+
+    const fixProbesDir = path.join(__dirname, "../../lib/server/fix-probes");
+    for (const file of fs.readdirSync(fixProbesDir).filter((f) => f.endsWith(".js"))) {
+      const src = fs.readFileSync(path.join(fixProbesDir, file), "utf8");
+      expect(src).not.toContain("oauth-callback-smoke");
+      expect(src).not.toMatch(/\b(?:fetch\(|http\.request|https\.request|net\.connect)\b/);
+    }
   });
 });
