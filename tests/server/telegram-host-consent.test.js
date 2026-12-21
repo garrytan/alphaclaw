@@ -574,7 +574,8 @@ describe("atomic rollback across OpenClaw write, state write, and runtime activa
       ifMatch: grantedAgain.revision,
     });
     expect(blocked.mode).toBe("blocked");
-    expect(blocked.downstream).toBeNull();
+    expect(blocked.downstream).toMatchObject({ state: "not_connected", authorized: false });
+    expect(host.grantsFor(kGroup)).toEqual([kPersonA]);
   });
 
   it("revokes the host grant and warns when a granted group moves to approved", async () => {
@@ -609,6 +610,137 @@ describe("atomic rollback across OpenClaw write, state write, and runtime activa
       mode: "approved",
       downstream: { state: "not_connected", authorized: false, humanStep: approved.downstream.humanStep },
     });
+  });
+
+  it("still revokes the host grant when a block cannot leave the group", async () => {
+    const host = makeHost();
+    const groups = createTelegramGroups({
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      telegramApi: {
+        leaveChat: async () => {
+          throw new Error("synthetic leave failure");
+        },
+      },
+      validatePatch: async () => ({ ok: true, errors: [] }),
+      hostConsent: host.hook,
+      sleep: async () => {},
+      log: () => {},
+    });
+    const body = { mode: "trusted", trusted: [{ id: kPersonA }] };
+    const granted = await groups.setPolicy({
+      groupId: kGroup,
+      body,
+      ifMatch: groups.plan({ groupId: kGroup, body }).revision,
+    });
+    expect(host.grantsFor(kGroup)).toEqual([kPersonA]);
+
+    await expect(
+      groups.setPolicy({ groupId: kGroup, body: { mode: "blocked" }, ifMatch: granted.revision }),
+    ).rejects.toMatchObject({ code: "leave_failed", status: 502, sideEffects: "partial" });
+
+    expect(host.calls.map((c) => c.phase)).toEqual(["grant", "revoke"]);
+    expect(host.grantsFor(kGroup)).toEqual([]);
+    expect(groups.list().groups.find((g) => g.groupId === kGroup)).toMatchObject({
+      mode: "blocked",
+      downstream: null,
+    });
+  });
+
+  it("warns on a blocked group whose host revoke failed and sends the revoke again on a repeated block", async () => {
+    const host = makeHost();
+    const groups = createTelegramGroups({
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      telegramApi: { leaveChat: async () => true },
+      validatePatch: async () => ({ ok: true, errors: [] }),
+      hostConsent: host.hook,
+      log: () => {},
+    });
+    const body = { mode: "trusted", trusted: [{ id: kPersonA }] };
+    const granted = await groups.setPolicy({
+      groupId: kGroup,
+      body,
+      ifMatch: groups.plan({ groupId: kGroup, body }).revision,
+    });
+
+    host.failOn("revoke");
+    const blocked = await groups.setPolicy({
+      groupId: kGroup,
+      body: { mode: "blocked" },
+      ifMatch: granted.revision,
+    });
+    expect(blocked.mode).toBe("blocked");
+    expect(readConfig().channels.telegram.groups[kGroup]).toEqual({ enabled: false });
+    expect(host.grantsFor(kGroup)).toEqual([kPersonA]);
+    expect(blocked.downstream).toMatchObject({ state: "not_connected", authorized: false });
+    expect(blocked.downstream.humanStep).toMatch(/Block the group again/);
+    const warnedRow = groups.list().groups.find((g) => g.groupId === kGroup);
+    expect(warnedRow).toMatchObject({
+      mode: "blocked",
+      downstream: { state: "not_connected", authorized: false },
+    });
+    expect(warnedRow.revision).toBe(blocked.revision);
+
+    const stillFailing = await groups.setPolicy({
+      groupId: kGroup,
+      body: { mode: "blocked" },
+      ifMatch: blocked.revision,
+    });
+    expect(stillFailing.downstream).toMatchObject({ state: "not_connected", authorized: false });
+    expect(host.calls.map((c) => c.phase)).toEqual(["grant", "revoke", "revoke"]);
+    expect(host.grantsFor(kGroup)).toEqual([kPersonA]);
+
+    host.failOn(null);
+    const retried = await groups.setPolicy({
+      groupId: kGroup,
+      body: { mode: "blocked" },
+      ifMatch: blocked.revision,
+    });
+    expect(retried.mode).toBe("blocked");
+    expect(host.calls.map((c) => c.phase)).toEqual(["grant", "revoke", "revoke", "revoke"]);
+    expect(host.grantsFor(kGroup)).toEqual([]);
+    expect(retried.downstream).toBeNull();
+    expect(groups.list().groups.find((g) => g.groupId === kGroup).downstream).toBeNull();
+
+    await groups.setPolicy({ groupId: kGroup, body: { mode: "blocked" }, ifMatch: retried.revision });
+    expect(host.calls).toHaveLength(4);
+  });
+
+  it("revokes a pending host grant before a blocked group whose revoke failed is made silent", async () => {
+    const host = makeHost();
+    const groups = createTelegramGroups({
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      telegramApi: { leaveChat: async () => true },
+      validatePatch: async () => ({ ok: true, errors: [] }),
+      hostConsent: host.hook,
+      log: () => {},
+    });
+    const body = { mode: "trusted", trusted: [{ id: kPersonA }] };
+    const granted = await groups.setPolicy({
+      groupId: kGroup,
+      body,
+      ifMatch: groups.plan({ groupId: kGroup, body }).revision,
+    });
+    host.failOn("revoke");
+    const blocked = await groups.setPolicy({
+      groupId: kGroup,
+      body: { mode: "blocked" },
+      ifMatch: granted.revision,
+    });
+    expect(host.grantsFor(kGroup)).toEqual([kPersonA]);
+
+    host.failOn(null);
+    const silenced = await groups.setPolicy({
+      groupId: kGroup,
+      body: { mode: "silent" },
+      ifMatch: blocked.revision,
+    });
+    expect(silenced.mode).toBe("silent");
+    expect(silenced.downstream).toBeNull();
+    expect(host.calls.map((c) => c.phase)).toEqual(["grant", "revoke", "revoke"]);
+    expect(host.grantsFor(kGroup)).toEqual([]);
   });
 
   it("leaves an account that had no groups key without one when a first approval is rolled back", async () => {
