@@ -527,22 +527,65 @@ describeLive("live: HTTPS proxy MCP OAuth sign-in, callbacks, and origin securit
         expect(authUrl.searchParams.get("redirect_uri")).toBe(`${kCanonicalOrigin}/oauth/mcp/callback`);
         expect(state).toBeTruthy();
 
-        const callbackRes = await httpRequest(
-          install.port,
-          "GET",
-          `/oauth/mcp/callback?code=synthetic-link-code&state=${encodeURIComponent(state)}`,
-          {
-            host: kCanonicalHost,
-            "x-forwarded-proto": "https",
-            "x-forwarded-for": "203.0.113.10",
-          },
-        );
-        expect(callbackRes.status).toBe(200);
+        const callbackPath = `/oauth/mcp/callback?code=synthetic-link-code&state=${encodeURIComponent(state)}`;
+        const callbackHeaders = {
+          host: kCanonicalHost,
+          "x-forwarded-proto": "https",
+          "x-forwarded-for": "203.0.113.10",
+        };
+        const callbackRes = await httpRequest(install.port, "GET", callbackPath, callbackHeaders);
+        expect(callbackRes.status).toBe(303);
+        expect(callbackRes.headers.location).toBe("/oauth/mcp/callback/complete");
+        expect(callbackRes.headers["cache-control"]).toBe("no-store");
+        expect(callbackRes.headers["referrer-policy"]).toBe("no-referrer");
         expect(provider.tokenRequests.length).toBe(tokenCountBefore + 1);
         expect(provider.tokenRequests.at(-1)).toMatchObject({
           code: "synthetic-link-code",
           redirect_uri: `${kCanonicalOrigin}/oauth/mcp/callback`,
         });
+
+        const rawSetCookie = Array.isArray(callbackRes.headers["set-cookie"])
+          ? callbackRes.headers["set-cookie"][0]
+          : callbackRes.headers["set-cookie"];
+        expect(rawSetCookie).toContain("alphaclaw_mcp_oauth_complete=");
+        expect(rawSetCookie).toContain("Path=/oauth/mcp/callback/complete");
+        expect(rawSetCookie).toContain("HttpOnly");
+        expect(rawSetCookie).toContain("SameSite=Lax");
+        const proofCookie = String(rawSetCookie || "").split(";")[0].trim();
+
+        // Bare direct visit without proof cookie must fail closed (404, non-assertive).
+        const bareCompleteRes = await httpRequest(
+          install.port,
+          "GET",
+          "/oauth/mcp/callback/complete",
+          callbackHeaders,
+        );
+        expect(bareCompleteRes.status).toBe(404);
+        expect(bareCompleteRes.body).not.toContain("Account connected");
+
+        const completeRes = await httpRequest(
+          install.port,
+          "GET",
+          callbackRes.headers.location,
+          { ...callbackHeaders, cookie: proofCookie },
+        );
+        expect(completeRes.status).toBe(200);
+        expect(completeRes.body).toContain("Account connected");
+        // Refreshing the credential-free completion page with the proof cookie never repeats token exchange.
+        const refreshRes = await httpRequest(
+          install.port,
+          "GET",
+          "/oauth/mcp/callback/complete",
+          { ...callbackHeaders, cookie: proofCookie },
+        );
+        expect(refreshRes.status).toBe(200);
+        expect(provider.tokenRequests.length).toBe(tokenCountBefore + 1);
+
+        // Replaying the consumed callback URL remains fail-closed (404 expired) with no extra exchange.
+        const replayRes = await httpRequest(install.port, "GET", callbackPath, callbackHeaders);
+        expect(replayRes.status).toBe(404);
+        expect(replayRes.body).toContain("Sign-in link expired");
+        expect(provider.tokenRequests.length).toBe(tokenCountBefore + 1);
 
         // Follow-up wizard login must observe persisted access token and finish without redirect.
         const verifySessionId = crypto.randomUUID();
