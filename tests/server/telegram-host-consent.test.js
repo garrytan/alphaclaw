@@ -577,6 +577,147 @@ describe("atomic rollback across OpenClaw write, state write, and runtime activa
     expect(blocked.downstream).toBeNull();
   });
 
+  it("revokes the host grant and warns when a granted group moves to approved", async () => {
+    const host = makeHost();
+    const groups = createTelegramGroups({
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      validatePatch: async () => ({ ok: true, errors: [] }),
+      hostConsent: host.hook,
+      log: () => {},
+    });
+    const body = { mode: "trusted", trusted: [{ id: kPersonA }] };
+    const granted = await groups.setPolicy({
+      groupId: kGroup,
+      body,
+      ifMatch: groups.plan({ groupId: kGroup, body }).revision,
+    });
+    expect(granted.downstream).toMatchObject({ state: "granted", scope: "chat-only", people: [kPersonA] });
+
+    const approved = await groups.setPolicy({
+      groupId: kGroup,
+      body: { mode: "approved" },
+      ifMatch: granted.revision,
+    });
+
+    expect(approved.mode).toBe("approved");
+    expect(host.calls.map((c) => c.phase)).toEqual(["grant", "revoke"]);
+    expect(host.grantsFor(kGroup)).toEqual([]);
+    expect(approved.downstream).toMatchObject({ state: "not_connected", authorized: false });
+    expect(approved.downstream.humanStep).toMatch(/only told about Trusted people/);
+    expect(groups.list().groups.find((g) => g.groupId === kGroup)).toMatchObject({
+      mode: "approved",
+      downstream: { state: "not_connected", authorized: false, humanStep: approved.downstream.humanStep },
+    });
+  });
+
+  it("leaves an account that had no groups key without one when a first approval is rolled back", async () => {
+    writeConfig({
+      commands: { ownerAllowFrom: ["telegram:" + kOwner] },
+      gateway: { reload: { mode: "off" } },
+      channels: {
+        telegram: {
+          enabled: true,
+          groupPolicy: "allowlist",
+          groups: { [kOtherGroup]: { enabled: false } },
+          accounts: {
+            "bot-a": {
+              botToken: kBotId + ":synthetic-token-fixture-a",
+              dmPolicy: "allowlist",
+              allowFrom: [kOwner],
+              groupPolicy: "allowlist",
+            },
+            "bot-b": {
+              botToken: "100002:synthetic-token-fixture-b",
+              dmPolicy: "allowlist",
+              allowFrom: [kOwner],
+              groupPolicy: "allowlist",
+              groups: { [kOtherGroup]: { enabled: false } },
+            },
+          },
+        },
+      },
+    });
+    const host = makeHost();
+    const groups = createTelegramGroups({
+      openclawDir: OPENCLAW_DIR,
+      rootDir: kRootDir,
+      validatePatch: async () => ({ ok: true, errors: [] }),
+      hostConsent: host.hook,
+      activationWaitMs: 20,
+      activationPollMs: 5,
+      sleep: async () => {},
+      log: () => {},
+    });
+    const body = { mode: "trusted", trusted: [{ id: kPersonA }] };
+
+    await expect(
+      groups.setPolicy({
+        accountId: "bot-a",
+        groupId: kGroup,
+        body,
+        ifMatch: groups.plan({ accountId: "bot-a", groupId: kGroup, body }).revision,
+      }),
+    ).rejects.toMatchObject({ code: "activation_failed", status: 502, sideEffects: "none" });
+
+    const telegram = readConfig().channels.telegram;
+    expect(Object.prototype.hasOwnProperty.call(telegram.accounts["bot-a"], "groups")).toBe(false);
+    expect(telegram.accounts["bot-b"].groups).toEqual({ [kOtherGroup]: { enabled: false } });
+    expect(telegram.groups).toEqual({ [kOtherGroup]: { enabled: false } });
+    expect(host.calls.map((c) => c.phase)).toEqual(["grant", "revoke"]);
+  });
+
+  it("does not say the change was saved when a failed activation was rolled back", async () => {
+    const body = { mode: "trusted", trusted: [{ id: kPersonA }] };
+    const attempt = async (groups) =>
+      groups
+        .setPolicy({ groupId: kGroup, body, ifMatch: groups.plan({ groupId: kGroup, body }).revision })
+        .then(
+          () => null,
+          (error) => error,
+        );
+
+    const unreachable = await attempt(
+      createTelegramGroups({
+        openclawDir: OPENCLAW_DIR,
+        rootDir: kRootDir,
+        validatePatch: async () => ({ ok: true, errors: [] }),
+        hostConsent: makeHost().hook,
+        readGatewayRpc: async () => {
+          throw new Error("gateway socket closed");
+        },
+        activationWaitMs: 20,
+        activationPollMs: 5,
+        sleep: async () => {},
+        log: () => {},
+      }),
+    );
+    expect(unreachable).toMatchObject({ code: "activation_failed", sideEffects: "none" });
+    expect(unreachable.message).toMatch(/^Rolled back because AlphaClaw could not reach the OpenClaw gateway/);
+    expect(unreachable.message).not.toMatch(/Saved to openclaw\.json/);
+    expect(unreachable.extra.activation).toMatchObject({ state: "failed", reason: "gateway_unreachable" });
+    expect(unreachable.extra.activation.detail).not.toMatch(/Saved to openclaw\.json/);
+
+    writeConfig(baseConfig({ gateway: { reload: { mode: "off" } } }));
+    const hotReloadOff = await attempt(
+      createTelegramGroups({
+        openclawDir: OPENCLAW_DIR,
+        rootDir: kRootDir,
+        validatePatch: async () => ({ ok: true, errors: [] }),
+        hostConsent: makeHost().hook,
+        activationWaitMs: 20,
+        activationPollMs: 5,
+        sleep: async () => {},
+        log: () => {},
+      }),
+    );
+    expect(hotReloadOff).toMatchObject({ code: "activation_failed", sideEffects: "none" });
+    expect(hotReloadOff.message).toMatch(/^Rolled back because gateway\.reload\.mode is "off"/);
+    expect(hotReloadOff.message).not.toMatch(/Saved to openclaw\.json/);
+    expect(hotReloadOff.extra.activation.detail).not.toMatch(/Saved to openclaw\.json/);
+    expect(readConfig().channels.telegram.groups[kGroup]).toBeUndefined();
+  });
+
   it("rolls back all three layers when activation wait throws unexpectedly, and fails closed when env hook path is invalid", async () => {
     const host = makeHost();
     let sleepCalls = 0;
