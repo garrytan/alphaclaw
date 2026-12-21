@@ -5,6 +5,16 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.423] - 2026-12-21
+
+Shared MCP OAuth browser callbacks now redirect successful sign-ins to a clean, refresh-safe completion page, and AlphaClaw now runs a bounded public-route smoke check on cold boot, warm restarts, and post-readiness ticks to catch callback-route regressions early.
+
+### Fixed
+- **Make shared MCP OAuth browser returns refresh-safe without false success (`lib/server/mcp-oauth-callback-proxy.js`, `lib/server/routes/proxy.js`, `lib/server/proxy-identity.js`):** Forward `GET /oauth/mcp/callback` to OpenClaw unchanged (stripping cookies and forwarded-evidence headers) and rewrite ONLY a positively verified upstream `200 text/html` connected page (bounded `<= 64 KB`, carrying both `code` and `state`) into `303 See Other` → `/oauth/mcp/callback/complete` with a short-lived HMAC-signed `HttpOnly` `SameSite=Lax` proof cookie scoped strictly to `Path=/oauth/mcp/callback/complete` (expiry timestamp only — zero `code`, `state`, or `iss` propagation). Refreshes on `/oauth/mcp/callback/complete` with the valid proof cookie stay `200 Account connected` without repeating token exchange; bare direct visits, tampered/expired cookies, or any query string fail closed with `404` neutral non-assertive HTML, and invalid, expired, or replayed `/oauth/mcp/callback` states stay rejected fail-closed.
+
+### Added
+- **Bounded post-restart & post-readiness MCP OAuth callback public-route smoke check (`lib/server/oauth-callback-smoke.js`, `lib/server.js`, `lib/server/notification-policy.js`):** Runs once per gateway launch generation across cold boot (`onGatewayReady`) and warm restarts (`setGatewayLaunchHandler`) after `/readyz` is ready, plus a bounded 5-minute periodic post-readiness re-check while `/readyz` reports ready, keeping `lib/server/fix-probes/` strictly socket-free. Strictly separates a trusted canonical HTTPS `public_edge` probe (configured server origin only — catching pre-Express edge `502`s even when loopback stays healthy, or marked `skipped_unconfigured` when unset) from a clean-header `loopback` diagnostic (avoiding `403 proxy_attribution_required`), handles `oauth.authProfileId` and zero-OAuth boxes cleanly without sticky `bare_404`, emits transition-only watchdog events on periodic ticks, and alerts with episode-scoped outbox IDs plus a single `verbose: true` recovery notice.
+
 ## [0.10.420] - 2026-12-20
 
 The Groups page now shows each Telegram group's real name, looked up read-only by that account's own bot, keeps the full group ID on every row with a copy button, and has one search field that finds a group by name or ID.
