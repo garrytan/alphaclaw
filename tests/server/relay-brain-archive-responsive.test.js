@@ -144,7 +144,10 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
   const fsModule = {
     ...fs,
     readFileSync: (file, ...args) => {
-      if (file === path.join(rootDir, ".env")) secretReads += 1;
+      if (file === path.join(rootDir, ".env")) {
+        secretReads += 1;
+        ctx.onSecretRead?.(secretReads);
+      }
       return fs.readFileSync(file, ...args);
     },
   };
@@ -214,7 +217,7 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
     sleep: async () => {},
     logger: { log: () => {}, warn: (line) => warnings.push(line) },
   });
-  let archive = createArchive();
+  let archive = null;
   const ctx = {
     rootDir,
     messages,
@@ -250,6 +253,7 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
       fs.rmSync(rootDir, { recursive: true, force: true });
     },
   };
+  archive = createArchive();
   return ctx;
 };
 
@@ -288,7 +292,7 @@ describe("relay brain archive: /health stays responsive during a pass", () => {
     const warm = await measure(async () => (next = await ctx.pass()));
     report("one more message puts=" + next.puts.length, warm);
     expect(next.puts).toEqual([partSlugOf(ctx.pages.size)]);
-    expect(next.secretReads).toBe(2);
+    expect(next.secretReads).toBe(3);
     expectResponsive(warm);
 
     fs.appendFileSync(path.join(ctx.rootDir, ".env"), "ROTATED_SETTING=" + fakeValue("rotated", 1) + "\n");
@@ -309,14 +313,14 @@ describe("relay brain archive: closed parts are left alone while nothing they we
   const kLong = { count: 14, chars: 60 * 1024 };
   const closedParts = () => ctx.parts().filter((row) => row.closed);
 
-  it("reads the secrets once to mask a pass, and once more before each page it writes", async () => {
+  it("reads the secrets once to mask a pass, and again only before each page it writes", async () => {
     ctx = setup(kLong);
     const first = await ctx.pass();
     expect(first.puts).toEqual([1, 2, 3, 4].map(partSlugOf));
-    expect(first.secretReads).toBe(1 + 4);
+    expect(first.secretReads).toBe(1 + 4 * 2);
     expect(closedParts().map((row) => [row.part, Boolean(row.sourceDigest)])).toEqual([[1, true], [2, true], [3, true]]);
     ctx.say();
-    expect(await ctx.pass()).toEqual({ puts: [partSlugOf(4)], secretReads: 2 });
+    expect(await ctx.pass()).toEqual({ puts: [partSlugOf(4)], secretReads: 3 });
   });
 
   it("masks only the open part's messages again, after a restart too", async () => {
@@ -368,6 +372,18 @@ describe("relay brain archive: closed parts are left alone while nothing they we
     expect(ctx.archive()._internal.store().getConversation("conv1")).toMatchObject({ state: "parked", code: "masked_refused" });
   });
 
+
+  it("an encoded copy of a secret that appears after the pass began refuses the page too", async () => {
+    ctx = setup(kLong);
+    const value = "late-setting-value-7722";
+    const encoded = Buffer.from(value).toString("base64");
+    ctx.messages[13].text = "It is " + encoded + ".";
+    ctx.onMask = () => ctx.maskedTexts.length === 1 && fs.appendFileSync(path.join(ctx.rootDir, ".env"), "LATE_SETTING=" + value + "\n");
+    const { puts } = await ctx.pass();
+    expect(puts).toEqual([1, 2, 3].map(partSlugOf));
+    expect(ctx.archive()._internal.store().getConversation("conv1")).toMatchObject({ state: "parked", code: "masked_refused" });
+    expect([...ctx.pages.values()].join("")).not.toContain(encoded);
+  });
 });
 
 describe("relay brain archive: a pass cut short by a restart", () => {
@@ -444,10 +460,14 @@ describe("relay brain archive: a pass cut short by a restart", () => {
     expect(new Set(ids).size).toBe(ids.length);
   });
 
-  it("messages added to an open part it did not write again are not lost either", async () => {
+  it.each([
+    ["saved by this version", false],
+    ["saved before the entry counts were kept", true],
+  ])("messages added to an open part %s and not written again are not lost either", async (_label, fromOlderVersion) => {
     ctx = setup({ count: 5, chars: 60 * 1024 });
     await ctx.pass();
-    fs.appendFileSync(path.join(ctx.rootDir, ".env"), "ROTATED_SETTING=finished and the worker\n");
+    if (fromOlderVersion) for (const part of [1, 2]) ctx.archive()._internal.store().updatePart("conv1", part, { savedEntries: null, pendingEntries: null, sourceDigest: null });
+    ctx.messages[0].bridge = { state: "answered", code: null };
     ctx.say();
     ctx.say();
     const resume = stopAtPut(1);
@@ -458,6 +478,59 @@ describe("relay brain archive: a pass cut short by a restart", () => {
     ctx.messages.splice(0, 5);
     await ctx.pass();
     expect(ctx.savedMessages()).toEqual(range(1, 7));
+  });
+
+  it("a message on a page that was refused is saved after Retry, retention of an older one included", async () => {
+    ctx = setup({ count: 1, chars: 1024 });
+    await ctx.pass();
+    const value = "a-plain-word-until-now-7722";
+    ctx.say();
+    ctx.messages[1].text = "Message 2: the code is " + value + ".";
+    const put = ctx.runner.putPage;
+    ctx.runner.putPage = async () => ({ exitCode: 75, json: { code: "gbrain_busy" } });
+    await ctx.pass();
+    ctx.runner.putPage = put;
+    fs.appendFileSync(path.join(ctx.rootDir, ".env"), "LATE_SETTING=" + value + "\n");
+    ctx.messages.splice(0, 1);
+    ctx.advance(60 * 60 * 1000);
+    await ctx.tick();
+    expect(ctx.archive()._internal.store().getConversation("conv1")).toMatchObject({ state: "parked", code: "masked_refused" });
+    ctx.archive().retry();
+    await ctx.pass();
+    expect(ctx.savedMessages()).toEqual([1, 2]);
+    expect(ctx.pages.get(partSlugOf(2))).toContain("the code is ***.");
+  });
+
+  it("stopped before its first put, with retention taking a message meanwhile, it still starts at the first page", async () => {
+    ctx = setup(kLong);
+    ctx.onSecretRead = (reads) => reads === 2 && ctx.archive().stop();
+    await ctx.pass();
+    expect(ctx.events).toEqual([]);
+    ctx.onSecretRead = null;
+    ctx.restart();
+    expect(ctx.parts().map((row) => row.entryIds.length)).toEqual([4, 4, 4, 2]);
+    ctx.messages.splice(0, 1);
+    await ctx.pass();
+    expect([...ctx.pages.keys()]).toEqual([1, 2, 3, 4].map(partSlugOf));
+    expect(ctx.savedMessages()).toEqual(range(2, 14));
+  });
+
+  it("stopped while a put answers revision_required, it does not read the page until the next start", async () => {
+    ctx = setup(kLong);
+    let reads = 0;
+    ctx.runner.getPage = async () => ((reads += 1), { exitCode: 1, json: null });
+    const put = ctx.runner.putPage;
+    ctx.runner.putPage = async () => {
+      ctx.archive().stop();
+      return { exitCode: 1, json: { code: "revision_required" } };
+    };
+    await ctx.pass();
+    expect(reads).toBe(0);
+    ctx.runner.putPage = put;
+    ctx.restart();
+    await ctx.tick();
+    expect(ctx.savedMessages()).toEqual(range(1, 14));
+    expect(ctx.warnings).toEqual([]);
   });
 
   it("a first put that was busy, then a lost archive.db's page and retention: what the page holds is booked to it and only the rest is saved", async () => {
