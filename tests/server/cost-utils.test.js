@@ -508,4 +508,55 @@ describe("server/cost-utils openclaw dist pricing scraper", () => {
       expect(skipped.totalCost, provider + ":" + model).toBe(0);
     }
   });
+
+  it("prices claude-opus-5-6 via static fallback when absent from manifests", () => {
+    patchOpenclawResolution(null);
+    const costUtils = loadFreshCostUtils();
+
+    const opus56 = costUtils.deriveCostBreakdown({
+      provider: "anthropic",
+      model: "anthropic/claude-opus-5-6",
+      inputTokens: 1_000_000,
+      outputTokens: 500_000,
+      cacheReadTokens: 2_000_000,
+      cacheWriteTokens: 1_000_000,
+    });
+    expect(opus56.pricingFound).toBe(true);
+    expect(opus56.inputCost).toBeCloseTo(4, 8);
+    expect(opus56.outputCost).toBeCloseTo(10, 8);
+    expect(opus56.cacheReadCost).toBeCloseTo(0.4, 8);
+    expect(opus56.cacheWriteCost).toBeCloseTo(5, 8);
+    expect(opus56.totalCost).toBeCloseTo(19.4, 8);
+
+    const opus56Dot = costUtils.deriveCostBreakdown({
+      provider: "claude-cli",
+      model: "claude-opus-5.6",
+      inputTokens: 1_000_000,
+    });
+    expect(opus56Dot.pricingFound).toBe(true);
+    expect(opus56Dot.totalCost).toBeCloseTo(4, 8);
+
+    const opus56Unqualified = costUtils.deriveCostBreakdown({
+      provider: "",
+      model: "claude-opus-5-6",
+      inputTokens: 1_000_000,
+    });
+    expect(opus56Unqualified.pricingFound).toBe(true);
+    expect(opus56Unqualified.totalCost).toBeCloseTo(4, 8);
+
+    for (const [provider, model] of [
+      ["openrouter", "anthropic/claude-opus-5-6"],
+      ["", "openrouter/anthropic/claude-opus-5-6"],
+      ["ollama", "claude-opus-5-6"],
+      ["", "ollama/claude-opus-5-6"],
+    ]) {
+      const skipped = costUtils.deriveCostBreakdown({
+        provider,
+        model,
+        inputTokens: 1_000_000,
+      });
+      expect(skipped.pricingFound, provider + ":" + model).toBe(false);
+      expect(skipped.totalCost, provider + ":" + model).toBe(0);
+    }
+  });
 });

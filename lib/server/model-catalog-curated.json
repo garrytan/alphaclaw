@@ -12,6 +12,11 @@
       "label": "Claude Opus 5.5"
     },
     {
+      "key": "anthropic/claude-opus-5-6",
+      "provider": "anthropic",
+      "label": "Claude Opus 5.6"
+    },
+    {
       "key": "anthropic/claude-sonnet-5-5",
       "provider": "anthropic",
       "label": "Claude Sonnet 5.5"

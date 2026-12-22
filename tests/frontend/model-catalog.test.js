@@ -25,7 +25,7 @@ describe("frontend/model-catalog", () => {
     ).toBe("anthropic/claude-opus-4-6");
   });
 
-  it("defaults to Claude Opus 5.5 when it is in the catalog", async () => {
+  it("defaults to Claude Opus 5.5 when it is in the catalog (even when Opus 5.6 is also present)", async () => {
     const { getInitialOnboardingModelKey } = await import(
       "../../lib/public/js/lib/model-catalog.js"
     );
@@ -35,6 +35,7 @@ describe("frontend/model-catalog", () => {
         catalog: [
           { key: "openai-codex/gpt-5.4", label: "GPT-5.4" },
           { key: "openai/gpt-6.1-sol", label: "GPT-6.1 Sol" },
+          { key: "anthropic/claude-opus-5-6", label: "Claude Opus 5.6" },
           { key: "anthropic/claude-opus-5-5", label: "Opus 5.5" },
         ],
       }),

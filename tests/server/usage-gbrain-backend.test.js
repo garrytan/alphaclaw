@@ -620,7 +620,7 @@ describe("Wave 1B: canonical pricing contract & golden fixture conformance (B1 /
       cacheReadTokens: 2_000_000,
       cacheWriteTokens: 0,
     });
-    expect(priced63.pricing_version).toBe("2026-12-11.v1");
+    expect(priced63.pricing_version).toBe("2026-12-21.v1");
     expect(priced63.pricing_status).toBe("priced");
     expect(priced63.rates_per_mtok).toEqual({
       input: 8,
@@ -656,6 +656,45 @@ describe("Wave 1B: canonical pricing contract & golden fixture conformance (B1 /
     expect(priced60.rates_per_mtok.cache_read).toBe(1);
     expect(priced60.cache_read_cost_usd).toBeCloseTo(2, 9);
     expect(priced60.cost_usd).toBeCloseTo(37, 9);
+  });
+
+  it("prices anthropic:claude-opus-5-6 with $4/$20/$0.20/$5 per MTok rates", () => {
+    for (const [provider, model] of [
+      ["anthropic", "claude-opus-5-6"],
+      ["anthropic", "anthropic/claude-opus-5-6"],
+      ["", "anthropic:claude-opus-5-6"],
+      ["", "claude-opus-5-6"],
+    ]) {
+      expect(lookupCanonicalPricing(provider, model)).toEqual({
+        input: 4,
+        output: 20,
+        cache_read: 0.2,
+        cache_write: 5,
+      });
+    }
+
+    const priced = priceUsageEvent({
+      provider: "anthropic",
+      model: "claude-opus-5-6",
+      inputTokens: 1_000_000,
+      outputTokens: 500_000,
+      cacheReadTokens: 2_000_000,
+      cacheWriteTokens: 1_000_000,
+    });
+    expect(priced.pricing_version).toBe("2026-12-21.v1");
+    expect(priced.pricing_status).toBe("priced");
+    expect(priced.rates_per_mtok).toEqual({
+      input: 4,
+      output: 20,
+      cache_read: 0.2,
+      cache_write: 5,
+    });
+    expect(priced.input_cost_usd).toBeCloseTo(4, 9);
+    expect(priced.output_cost_usd).toBeCloseTo(10, 9);
+    expect(priced.cache_read_cost_usd).toBeCloseTo(0.4, 9);
+    expect(priced.cache_write_cost_usd).toBeCloseTo(5, 9);
+    expect(priced.cost_usd).toBeCloseTo(19.4, 9);
+    expect(lookupCanonicalPricing("openrouter", "anthropic/claude-opus-5-6")).toBeUndefined();
   });
 
   it("never reprices router/proxy prefixes onto native vendor rows and rejects prototype keys", () => {

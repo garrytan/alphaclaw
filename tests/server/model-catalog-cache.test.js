@@ -85,6 +85,7 @@ describe("server/model-catalog-cache", () => {
     // gateway lists no provider models — onboarding renders from these rows.
     for (const key of [
       "anthropic/claude-opus-5-5",
+      "anthropic/claude-opus-5-6",
       "anthropic/claude-sonnet-5-5",
       "anthropic/claude-haiku-5-5",
       "openai/gpt-6.1-sol",
