@@ -359,10 +359,12 @@ describe("the brain archive waits for a store it cannot read", () => {
   let archive;
   let slept;
   let onSleep;
+  let onRead;
   let pages;
   const makeArchive = () => {
     slept = 0;
     onSleep = () => {};
+    onRead = () => {};
     pages = [];
     fs.mkdirSync(path.join(rootDir, "relay"), { recursive: true });
     const message = { id: "1", from: "peer", text: "The key is " + kValues["stored secret"] + ".", createdAt: new Date(clock - 600_000).toISOString() };
@@ -371,7 +373,12 @@ describe("the brain archive waits for a store it cannot read", () => {
       paths: { dir: path.join(rootDir, "relay"), archiveDb: path.join(rootDir, "relay", "archive.db") },
       engine: { conversations: async () => [{ id: "conv1", participants: ["box", "peer"], message_count: 1, last_message: { id: "1", created_at: message.createdAt } }] },
       getAuth: () => ({ workspaceKey: "wk", agentName: "box" }),
-      conversations: { transcript: async () => ({ messages: [message], nextBefore: null }) },
+      conversations: {
+        transcript: async () => {
+          onRead();
+          return { messages: [message], nextBefore: null };
+        },
+      },
       maskText: masker(),
       runner: {
         listSources: async () => ({ exitCode: 0, json: { sources: [{ id: "relay", local_path: path.join(rootDir, "src"), federated: false }] } }),
@@ -434,6 +441,63 @@ describe("the brain archive waits for a store it cannot read", () => {
     expect(pages).toHaveLength(1);
     expect(pages[0]).toContain("The key is ***.");
     expect(archive.getStatus().lastError).toBe(null);
+  });
+
+  it("a store that fails after the pass began: its page is not sent, and is once the store can be read", async () => {
+    makeArchive();
+    let release = null;
+    let reads = 0;
+    onRead = () => {
+      reads += 1;
+      if (reads > 1) return;
+      write(files.state, (db) => db.prepare("DELETE FROM secret_store_entries").run());
+      release = lock(files.state);
+    };
+    onSleep = () => {
+      expect(pages).toEqual([]);
+      expect(archive._internal.store().listParts("conv1")).toEqual([]);
+      release?.();
+      release = null;
+    };
+    await settle();
+    expect(reads).toBe(2);
+    expect(pages).toHaveLength(1);
+    expect(pages[0]).toContain("The key is ***.");
+    expect(archive.getStatus().lastError).toBe(null);
+  });
+
+  it("a store that fails after the pass began and stays that way: nothing is sent or planned, and the next tick tries again", async () => {
+    makeArchive();
+    const releases = [];
+    onRead = () => {
+      if (!releases.length) releases.push(lock(files.state));
+    };
+    try {
+      await settle();
+      expect(pages).toEqual([]);
+      expect(archive._internal.store().listParts("conv1")).toEqual([]);
+      expect(archive.getStatus()).toMatchObject({ lastError: { code: "secrets_unreadable" }, counts: { due: 1 } });
+    } finally {
+      for (const release of releases) release();
+    }
+    clock += 30_000;
+    await archive._internal.tick();
+    expect(pages).toHaveLength(1);
+    expect(archive.getStatus().lastError).toBe(null);
+  });
+
+  it("stopped while it waits, it saves nothing", async () => {
+    makeArchive();
+    const release = lock(files.state);
+    try {
+      onSleep = () => void archive.stop();
+      await settle();
+      expect(pages).toEqual([]);
+      expect(slept).toBe(2000);
+      expect(archive._internal.state.store).toBe(null);
+    } finally {
+      release();
+    }
   });
 
   it("stores that do not exist do not hold it up", async () => {

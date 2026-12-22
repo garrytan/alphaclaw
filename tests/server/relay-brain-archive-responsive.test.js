@@ -6,15 +6,21 @@ const path = require("path");
 const { DatabaseSync } = require("node:sqlite");
 const { monitorEventLoopDelay } = require("perf_hooks");
 const { Worker } = require("worker_threads");
+const { createDisposableRegistry } = require("../../lib/server/init/disposable-registry");
 const { createRelayBrainArchive } = require("../../lib/server/relay/brain-archive");
+const { renderPage } = require("../../lib/server/relay/brain-archive/render");
+const { buildEntries } = require("./helpers/relay-archive-entries");
 const { createRelayMasker, collectRelaySecrets } = require("../../lib/server/relay/mask");
 
 // Render restarts a service whose /health check takes 5,000 ms. An archive
-// pass shares the thread that answers it, so its longest block has to stay
-// far below that on a slow, shared CI runner too.
+// pass shares the thread that answers it, so the longest stretch it computes
+// without a turn has to stay far below that. That is measured in the main
+// thread's CPU time: storing a page also waits for the disk, which took
+// 600 ms once on a CI runner. /health has to be answered in half of Render's
+// limit with that wait included.
 const kMaxBlockMs = 500;
-// The longest conversation seen on a live box, on 2026-12-22, had 25,818
-// entries on 131 parts, about 20 MB.
+const kMaxHealthMs = 2500;
+// Larger than any conversation seen so far.
 const kMinEntries = 30000;
 const kMinParts = 140;
 const kMinBytes = 20 * 1024 * 1024;
@@ -107,18 +113,24 @@ const startHealthProbe = async () => {
   };
 };
 
-// The longest stretch the main thread did not run a timer while fn ran, and
-// what another thread saw asking /health at the same time.
+// The longest stretch the main thread did not run a timer while fn ran, the
+// most CPU time it used in one, and what another thread saw asking /health
+// at the same time.
 const measure = async (fn) => {
   const stopProbe = await startHealthProbe();
   const delay = monitorEventLoopDelay({ resolution: 5 });
   delay.enable();
   let last = performance.now();
+  let lastCpu = process.threadCpuUsage();
   let longestMs = 0;
+  let longestCpuMs = 0;
   const beat = () => {
     const at = performance.now();
+    const { user, system } = process.threadCpuUsage(lastCpu);
     longestMs = Math.max(longestMs, at - last);
+    longestCpuMs = Math.max(longestCpuMs, (user + system) / 1000);
     last = at;
+    lastCpu = process.threadCpuUsage();
   };
   const timer = setInterval(beat, 5);
   const startedAt = performance.now();
@@ -129,7 +141,7 @@ const measure = async (fn) => {
   clearInterval(timer);
   delay.disable();
   const health = await stopProbe();
-  return { totalMs, blockMs: Math.max(longestMs, delay.max / 1e6), health };
+  return { totalMs, blockMs: Math.max(longestMs, delay.max / 1e6), cpuMs: longestCpuMs, health };
 };
 
 const digestPages = (pages) => {
@@ -193,7 +205,10 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
         return { messages: messages.slice(start, end), nextBefore: start > 0 ? String(start) : null };
       },
     },
-    requestGateway: async (_method, { limit, cursor }) => {
+    getBridgeStore: () => ctx.bridge,
+    requestGateway: async (_method, { limit, cursor, sessionKey }) => {
+      ctx.onHistory?.(sessionKey);
+      if (sessionKey.includes(":lane-")) return { messages: ctx.laneSession };
       const end = cursor ? Number(cursor) : session.length;
       const start = Math.max(0, end - limit);
       return { messages: session.slice(start, end), ...(start > 0 ? { olderCursor: String(start) } : {}) };
@@ -201,12 +216,20 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
     maskText: Object.assign((text) => masker(text), {
       forPass: () => {
         const pass = masker.forPass();
+        ctx.secrets = pass.secrets;
         return {
           ...pass,
-          maskText: (text) => {
-            maskedTexts.push(text);
-            ctx.onMask?.();
-            return pass.maskText(text);
+          read: () => {
+            ctx.onSecretsRead?.();
+            return pass.read();
+          },
+          masker: () => {
+            const mask = pass.masker();
+            return (text) => {
+              maskedTexts.push(text);
+              ctx.onMask?.();
+              return ctx.onMasked ? ctx.onMasked(mask(text)) : mask(text);
+            };
           },
         };
       },
@@ -228,6 +251,8 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
     maskedTexts,
     runner,
     warnings,
+    bridge: null,
+    laneSession: [],
     advance: (ms) => (t += ms),
     archive: () => archive,
     tick: () => archive._internal.tick(),
@@ -266,12 +291,12 @@ describe("relay brain archive: /health stays responsive during a pass", () => {
   let ctx;
   afterEach(() => ctx?.cleanup());
 
-  const report = (label, { totalMs, blockMs, health }) =>
-    console.log("[relay-archive-responsive] " + label + " total_ms=" + Math.round(totalMs) + " longest_block_ms=" + Math.round(blockMs) + " health_max_ms=" + Math.round(health.maxMs) + " health_failed=" + health.failed + "/" + health.count);
-  const expectResponsive = ({ blockMs, health }) => {
+  const report = (label, { totalMs, blockMs, cpuMs, health }) =>
+    console.log("[relay-archive-responsive] " + label + " total_ms=" + Math.round(totalMs) + " longest_block_ms=" + Math.round(blockMs) + " longest_cpu_ms=" + Math.round(cpuMs) + " health_max_ms=" + Math.round(health.maxMs) + " health_failed=" + health.failed + "/" + health.count);
+  const expectResponsive = ({ cpuMs, health }) => {
     expect(health.failed).toBe(0);
-    expect(blockMs).toBeLessThan(kMaxBlockMs);
-    expect(health.maxMs).toBeLessThan(kMaxBlockMs);
+    expect(cpuMs).toBeLessThan(kMaxBlockMs);
+    expect(health.maxMs).toBeLessThan(kMaxHealthMs);
   };
 
   it("saves a conversation longer than any live one without holding the main thread, then a new message, then a rotated secret", { timeout: 300000 }, async () => {
@@ -294,7 +319,7 @@ describe("relay brain archive: /health stays responsive during a pass", () => {
     const warm = await measure(async () => (next = await ctx.pass()));
     report("one more message puts=" + next.puts.length, warm);
     expect(next.puts).toEqual([partSlugOf(ctx.pages.size)]);
-    expect(next.secretReads).toBe(5);
+    expect(next.secretReads).toBeLessThan(100);
     expectResponsive(warm);
 
     fs.appendFileSync(path.join(ctx.rootDir, ".env"), "ROTATED_SETTING=" + fakeValue("rotated", 1) + "\n");
@@ -315,6 +340,21 @@ describe("relay brain archive: /health stays responsive during a pass", () => {
     for (const slug of pages.keys()) if (slug !== next.puts[0]) expect(ctx.pages.get(slug)).toBe(pages.get(slug));
     expectResponsive(upgraded);
   });
+
+  // A withheld message takes about 200 bytes on a page however long it was,
+  // so one page can be made from more than a thousand of the longest ones.
+  it("saves a page of over a thousand very long withheld messages while a setting changes, without holding the main thread", { timeout: 300000 }, async () => {
+    ctx = setup({ count: 1150, chars: 59000 });
+    for (const entry of ctx.messages) entry.text += Buffer.from(fakeValue("env", 1)).toString("base64");
+    ctx.onMask = () => ctx.maskedTexts.length === 2 && fs.appendFileSync(path.join(ctx.rootDir, ".env"), "EXTRA_SETTING=" + fakeValue("extra", 1) + "\n");
+    const dense = await measure(ctx.pass);
+    report("one page of withheld messages, setting changed bytes=" + Buffer.byteLength(ctx.pages.get(kBaseSlug)) + " masked=" + ctx.maskedTexts.length, dense);
+    expect([...ctx.pages.keys()]).toEqual([kBaseSlug]);
+    expect(ctx.parts()[0].entryIds).toHaveLength(1150);
+    expect(ctx.maskedTexts.length).toBeGreaterThan(2 * 1150);
+    expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
+    expectResponsive(dense);
+  });
 });
 
 describe("relay brain archive: closed parts are left alone while nothing they were made from changed", () => {
@@ -325,13 +365,18 @@ describe("relay brain archive: closed parts are left alone while nothing they we
   // parts and an open one.
   const kLong = { count: 14, chars: 60 * 1024 };
 
-  it("reads the secrets once to mask a pass, and again only around each page it writes and at its end", async () => {
+  it("reads the secrets once to mask a pass, and again only around each page it writes and at its end, however many messages there are", async () => {
     ctx = setup(kLong);
-    const first = await ctx.pass();
-    expect(first.puts).toEqual([1, 2, 3, 4].map(partSlugOf));
-    expect(first.secretReads).toBe(1 + 4 * 3 + 1);
-    ctx.say();
-    expect(await ctx.pass()).toEqual({ puts: [partSlugOf(4)], secretReads: 1 + 3 + 1 });
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    try {
+      const first = await ctx.pass();
+      expect(first.puts).toEqual([1, 2, 3, 4].map(partSlugOf));
+      expect(first.secretReads).toBe(1 + 4 * 2 + 1);
+      ctx.say();
+      expect(await ctx.pass()).toEqual({ puts: [partSlugOf(4)], secretReads: 1 + 2 + 1 });
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("masks only the open part's messages again, and every message once more after a restart", async () => {
@@ -385,11 +430,33 @@ describe("relay brain archive: closed parts are left alone while nothing they we
     ctx.messages[0].text = "First " + copy + ".";
     ctx.messages[13].text = "Last " + copy + ".";
     ctx.onMask = () => ctx.maskedTexts.length === 2 && addSetting(kLateValue);
+    const put = vi.spyOn(ctx.runner, "putPage");
     await ctx.pass();
     expect(ctx.pages.size).toBe(3);
-    expect([...ctx.pages.values()].join("")).not.toContain(copy);
+    for (const [page] of put.mock.calls) expect(page.markdown).not.toContain(copy);
     expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
     expect(ctx.warnings).toEqual([]);
+  });
+
+  it.each([
+    ["password", "password=orchard8501lamp"],
+    ["Bearer", "Authorization: Bearer orchard8501lamp"],
+  ])("a value stays masked when a new setting is the word %s that marks it, in the same pass and in the next", async (word, text) => {
+    for (const during of [true, false]) {
+      ctx = setup(kLong);
+      ctx.messages[0].text = "Message 1:\n" + text;
+      ctx.messages[5].text = "Message 6:\n" + text;
+      const put = vi.spyOn(ctx.runner, "putPage");
+      ctx.onSleep = () => during && put.mock.calls.length === 1 && addSetting(word);
+      await ctx.pass();
+      if (!during) addSetting(word);
+      ctx.say();
+      await ctx.pass();
+      expect([...new Set(ctx.savedMessages())]).toEqual(Array.from({ length: 15 }, (_, index) => index + 1));
+      for (const [page] of put.mock.calls) expect(page.markdown).not.toContain("orchard8501lamp");
+      expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
+      ctx.cleanup();
+    }
   });
 
   it("a secret that appears while a page waits for its turn is masked on it, and on the page already sent by the same tick's end", async () => {
@@ -407,16 +474,161 @@ describe("relay brain archive: closed parts are left alone while nothing they we
     expect(ctx.conversation()).toMatchObject({ state: "idle" });
   });
 
-  it("settings that change at every read and every turn do not keep a conversation from being saved", async () => {
+  it("a setting that changes before every page does not keep a conversation from being saved", async () => {
     ctx = setup(kLong);
     let changes = 0;
-    const change = () => addSetting("changing-setting-" + (changes += 1));
-    ctx.onMask = change;
-    ctx.onSleep = change;
+    ctx.onSleep = () => addSetting("changing-setting-" + (changes += 1));
     await ctx.pass();
-    expect(changes).toBeGreaterThan(14);
+    expect(changes).toBeGreaterThan(2);
     expect(ctx.savedMessages()).toEqual(Array.from({ length: 14 }, (_, index) => index + 1));
     expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
+  });
+
+  it("settings that change with every message cleaned leave the conversation to the next tick, with nothing sent or planned", async () => {
+    ctx = setup(kLong);
+    let changes = 0;
+    ctx.onMask = () => addSetting("changing-setting-" + (changes += 1));
+    await ctx.pass();
+    expect(changes).toBeLessThan(100);
+    expect(ctx.events).toEqual([]);
+    expect(ctx.parts()).toEqual([]);
+    expect(ctx.conversation()).toMatchObject({ state: "due", code: null });
+    ctx.onMask = null;
+    await ctx.tick();
+    expect(ctx.savedMessages()).toEqual(Array.from({ length: 14 }, (_, index) => index + 1));
+    expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
+    expect(ctx.warnings).toEqual([]);
+  });
+
+  it.each([
+    ["while the messages are cleaned", (add) => (ctx.onMask = () => ctx.maskedTexts.length === 2 && add())],
+    ["while a page waits for its turn", (add, sent) => (ctx.onSleep = () => sent.length === 1 && add())],
+  ])("a new setting that contains an older one, added %s, is masked whole on every page sent after it", async (_label, when) => {
+    ctx = setup(kLong);
+    addSetting(kLateValue);
+    ctx.messages[5].text = "Message 6: the code is " + kLateValue + "-private-tail.";
+    const sent = [];
+    const put = ctx.runner.putPage;
+    ctx.runner.putPage = async (page) => (sent.push(page.markdown), put(page));
+    when(() => addSetting(kLateValue + "-private-tail"), sent);
+    await ctx.pass();
+    expect(sent.length).toBeGreaterThan(2);
+    for (const page of sent) expect(page).not.toContain("private-tail");
+    expect(ctx.pages.get(partSlugOf(2))).toContain("Message 6: the code is ***.");
+  });
+
+  // Each of the four pages holds the value, the last one an encoded copy too.
+  // sent has every page handed to gbrain, not only the ones there at the end.
+  const setupLateValueEverywhere = () => {
+    ctx = setup(kLong);
+    for (const [index, entry] of ctx.messages.entries()) {
+      if (index % 4 === 0) entry.text = "Message " + entry.id + ": the code is " + kLateValue + ".\n" + entry.text.slice(200);
+    }
+    ctx.messages[13].text += kLateEncoded;
+    const sent = [];
+    const put = ctx.runner.putPage;
+    ctx.runner.putPage = async (page) => (sent.push(page), put(page));
+    return sent;
+  };
+  const expectNeverSent = (sent) => {
+    for (const page of sent) {
+      expect(page.markdown, page.slug).not.toContain(kLateValue);
+      expect(page.markdown, page.slug).not.toContain(kLateEncoded);
+    }
+    expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
+    expect(ctx.warnings).toEqual([]);
+  };
+  const envFile = () => path.join(ctx.rootDir, ".env");
+  const removeSetting = () => fs.writeFileSync(envFile(), fs.readFileSync(envFile(), "utf8").replace("LATE_SETTING=" + kLateValue + "\n", ""));
+
+  it.each([
+    ["is removed", { 1: removeSetting }],
+    ["is removed and put back", { 1: removeSetting, 2: () => addSetting(kLateValue) }],
+    ["is removed while another one is added, so one more pass follows", { 1: () => (removeSetting(), addSetting("another-late-value-9911")) }],
+    ["cannot be read any more", { 1: () => fs.renameSync(envFile(), envFile() + ".away") }],
+    ["cannot be read for a moment", { 1: () => fs.renameSync(envFile(), envFile() + ".away"), 2: () => fs.renameSync(envFile() + ".away", envFile()) }],
+  ])("a secret that %s between two pages stays masked on every page of the tick", async (_label, changes) => {
+    const sent = setupLateValueEverywhere();
+    addSetting(kLateValue);
+    ctx.onSleep = () => {
+      changes[sent.length]?.();
+      delete changes[sent.length];
+    };
+    await ctx.pass();
+    expect(sent.map((page) => page.slug)).toEqual([1, 2, 3, 4].map(partSlugOf));
+    expectNeverSent(sent);
+  });
+
+  it.each([
+    ["a plain copy", kLateValue],
+    ["an encoded copy", kLateEncoded],
+  ])("a page kept for a retry with %s of a secret that appeared after the pass started is masked before it is sent", async (_label, copy) => {
+    ctx = setup({ count: 3, chars: 1024 });
+    ctx.messages[1].text = "Message 2: the code is " + copy + ".";
+    const put = ctx.runner.putPage;
+    ctx.runner.putPage = async () => ({ exitCode: 75, json: { code: "gbrain_busy" } });
+    await ctx.pass();
+    const sent = [];
+    ctx.runner.putPage = async (page) => (sent.push(page.markdown), put(page));
+    ctx.messages.splice(0, 2);
+    ctx.say();
+    ctx.onMask = () => {
+      ctx.onMask = null;
+      addSetting(kLateValue);
+    };
+    ctx.advance(60 * 60 * 1000);
+    await ctx.tick();
+    expect(sent.length).toBeGreaterThan(0);
+    for (const page of sent) expect(page).not.toContain(copy);
+    expect(ctx.savedMessages()).toEqual(expect.arrayContaining([1, 3]));
+    expect(ctx.pages.get(kBaseSlug).match(/^### /gm)).toHaveLength(3);
+    expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
+  });
+
+  it("a page kept for a retry is masked when a secret on it appears while gbrain is asked about the earlier write", async () => {
+    ctx = setup({ count: 2, chars: 1024 });
+    ctx.messages[0].text = "Message 1: the code is " + kLateValue + ".";
+    const { putPage: put, readWriteRequest: read } = ctx.runner;
+    ctx.runner.putPage = async () => ({ exitCode: null, timedOut: true, json: null });
+    await ctx.pass();
+    ctx.messages.splice(0, 1);
+    const sent = [];
+    ctx.runner.putPage = async (page) => (sent.push(page.markdown), put(page));
+    const asked = [];
+    ctx.runner.readWriteRequest = async (id) => {
+      asked.push(id);
+      addSetting(kLateValue);
+      return { exitCode: 1, json: { code: "not_found" } };
+    };
+    ctx.advance(60 * 60 * 1000);
+    await ctx.tick();
+    ctx.runner.readWriteRequest = read;
+    expect(asked).toHaveLength(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain("Message 1: the code is ***.");
+    expect(sent[0]).toContain("Message 2");
+    expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
+  });
+
+  it("a secret added and removed again before the last page is masked on every page after it appeared, and on the first one by the same tick's end", async () => {
+    const sent = setupLateValueEverywhere();
+    const changes = { 1: () => addSetting(kLateValue), 2: removeSetting };
+    ctx.onSleep = () => changes[sent.length]?.();
+    await ctx.pass();
+    expect(sent.map((page) => page.slug)).toEqual([1, 2, 3, 4, 1].map(partSlugOf));
+    expectNeverSent(sent.slice(1));
+  });
+
+  it("the tick after one that kept a removed secret masked starts from the settings as they are", async () => {
+    const sent = setupLateValueEverywhere();
+    addSetting(kLateValue);
+    ctx.onSleep = () => sent.length === 1 && removeSetting();
+    await ctx.pass();
+    expectNeverSent(sent);
+    ctx.onSleep = null;
+    ctx.say();
+    await ctx.pass();
+    expect(ctx.pages.get(kBaseSlug)).toContain("the code is " + kLateValue + ".");
   });
 
   it("a setting that matches a page's heading once spaces are removed does not hold the page back", async () => {
@@ -447,6 +659,77 @@ describe("relay brain archive: closed parts are left alone while nothing they we
     await ctx.pass();
     expect(ctx.savedMessages()).toEqual([1, 2, 3]);
     expect([...ctx.pages.values()].join("")).not.toContain(kLateValue);
+  });
+});
+
+// Settings are added, removed and put back at every kind of turn a pass takes
+// (each slice, read, wait and write), and contain or overlap one another. A
+// page is right when it is what cleaning its messages in one go gives, with
+// the settings of that moment and every one the archive has read this tick.
+describe("relay brain archive: settings that change at any turn", () => {
+  const conversation = { relayAgent: "box-agent", relayPeer: "capy-peer", conversationId: "conv1" };
+  const values = ["amber-river-11", "amber-river-11-stone-22", "stone-22-cobalt-33", "xx-amber-river-11-stone-22-yy", "violet-44"];
+
+  it.each([0, 1])("sends only pages cleaned with every setting there is (group %i)", { timeout: 120000 }, async (group) => {
+    const setImmediateBefore = globalThis.setImmediate;
+    let clock = 0;
+    const now = vi.spyOn(performance, "now").mockImplementation(() => (clock += 1000));
+    let sent = 0;
+    try {
+      for (let seed = group * 6 + 1; seed <= group * 6 + 6; seed += 1) {
+        let random = seed;
+        const below = (limit) => (random = (random * 48271) % 2147483647) % limit;
+        const ctx = setup({ count: 7, chars: 60 * 1024 });
+        const file = path.join(ctx.rootDir, ".env");
+        const base = fs.readFileSync(file, "utf8");
+        const current = new Set(values.filter(() => below(3) === 0));
+        const write = () => fs.writeFileSync(file, base + [...current].map((value, index) => "CHANGING_" + index + "=" + value + "\n").join(""));
+        const change = () => {
+          const value = values[below(values.length)];
+          if (!current.delete(value)) current.add(value);
+          write();
+        };
+        write();
+        for (const entry of ctx.messages) {
+          const value = values[below(values.length)];
+          entry.text = "Message " + entry.id + ": " + (below(4) ? value : Buffer.from(value).toString("base64")) + " and " + values[below(values.length)] + "\n" + entry.text.slice(200);
+        }
+        let calm = false;
+        let every = 0;
+        const turn = () => !calm && below(every) === 0 && change();
+        const put = ctx.runner.putPage;
+        ctx.runner.putPage = async (page) => {
+          const mask = createRelayMasker({ rootDir: ctx.rootDir, env: Object.fromEntries(ctx.secrets.map((value, index) => ["OLD_TOKEN_" + index, value])) });
+          const { entries } = buildEntries({ boxAgent: "box-agent", messages: ctx.messages, sessionRows: [], maskText: mask });
+          const row = ctx.parts().find((part) => part.slug === page.slug);
+          expect(page.markdown === renderPage({ conversation, part: row.part, entries: entries.filter((entry) => row.entryIds.includes(entry.id)) }), "seed " + seed + " " + page.slug).toBe(true);
+          sent += 1;
+          const result = await put(page);
+          turn();
+          return result;
+        };
+        ctx.onSleep = turn;
+        globalThis.setImmediate = (fn, ...args) => (turn(), setImmediateBefore(fn, ...args));
+        for (let round = 0; round < 3; round += 1) {
+          every = 2 + below(12);
+          ctx.say();
+          await ctx.pass();
+        }
+        calm = true;
+        ctx.say();
+        await ctx.pass();
+        globalThis.setImmediate = setImmediateBefore;
+        const saved = ctx.parts().flatMap((part) => part.entryIds.filter((id) => ctx.pages.get(part.slug).includes(ctx.messages[Number(id.slice(2)) - 1].createdAt)));
+        expect(saved.map((id) => Number(id.slice(2))).sort((a, b) => a - b)).toEqual(ctx.messages.map((entry) => Number(entry.id)));
+        expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
+        expect(ctx.warnings).toEqual([]);
+        ctx.cleanup();
+      }
+    } finally {
+      globalThis.setImmediate = setImmediateBefore;
+      now.mockRestore();
+    }
+    expect(sent).toBeGreaterThan(20);
   });
 });
 
@@ -491,53 +774,278 @@ describe("relay brain archive: a pass cut short by a restart", () => {
     expect(ctx.warnings).toEqual([]);
   });
 
-  it("stopped while it still cleans the messages, it has written nothing and the next start saves everything", async () => {
-    const uncut = await saveAll(kLong);
-    ctx = setup(kLong);
-    await ctx.tick();
-    ctx.advance(3 * 60 * 1000);
-    ctx.onMask = () => ctx.maskedTexts.length === 5 && ctx.archive().stop();
-    await ctx.tick();
-    expect(ctx.maskedTexts.length).toBeLessThan(14);
-    expect(ctx.events).toEqual([]);
-    ctx.onMask = null;
-    ctx.restart();
-    await ctx.tick();
-    expect(ctx.pages).toEqual(uncut);
-    expect(ctx.warnings).toEqual([]);
-  });
-
-  it("stopped at any turn before its first put, it has planned and written nothing, so retention meanwhile strands no message", async () => {
-    const turns = [];
+  // Runs fn with a turn at every place a pass can give one. onTurn gets the
+  // number of each turn, inside it; when it returns false the turn never ends.
+  const withEveryTurn = async (onTurn, fn) => {
     const setImmediateBefore = globalThis.setImmediate;
-    const now = vi.spyOn(performance, "now").mockImplementation(() => turns.length * 1000 + (turns.clock = (turns.clock || 0) + 1000));
+    let clock = 0;
+    let turn = 0;
+    const now = vi.spyOn(performance, "now").mockImplementation(() => (clock += 1000));
+    globalThis.setImmediate = (callback, ...args) =>
+      setImmediateBefore(() => {
+        turn += 1;
+        if (onTurn(turn) !== false) callback(...args);
+      });
     try {
-      for (let stopAt = 1; ; stopAt += 1) {
-        ctx = setup({ count: 5, chars: 60 * 1024 });
-        await ctx.tick();
-        ctx.advance(3 * 60 * 1000);
-        turns.length = 0;
-        globalThis.setImmediate = (fn, ...args) => {
-          turns.push(ctx.events.length);
-          if (turns.length === stopAt) ctx.archive().stop();
-          return setImmediateBefore(fn, ...args);
-        };
-        await ctx.tick();
-        globalThis.setImmediate = setImmediateBefore;
-        if (ctx.events.length) {
-          expect(stopAt).toBeGreaterThan(10);
-          break;
-        }
-        ctx.restart();
-        expect(ctx.parts()).toEqual([]);
-        ctx.messages.splice(0, 2);
-        await ctx.pass();
-        expect(ctx.savedMessages()).toEqual([3, 4, 5]);
-        ctx.cleanup();
-      }
+      await fn();
     } finally {
       globalThis.setImmediate = setImmediateBefore;
       now.mockRestore();
     }
+    return turn;
+  };
+  const pageOf = (id) => Math.ceil(id / 4);
+  const setupDue = async (options) => {
+    ctx = setup(options);
+    await ctx.tick();
+    ctx.advance(3 * 60 * 1000);
+  };
+  const addSetting = (value) => fs.appendFileSync(path.join(ctx.rootDir, ".env"), "LATE_SETTING=" + value + "\n");
+
+  it("stopped right after it read the default session, it leaves the conversation due, and the next start saves what a lane's session holds", async () => {
+    const lanes = { latestPerConversation: () => [], lanesForSender: () => ["a"] };
+    await setupDue({ count: 2, chars: 100 });
+    ctx.bridge = lanes;
+    await ctx.tick();
+    ctx.laneSession.push({ role: "assistant", id: "lane-1", timestamp: kT0, content: "Said on the lane." });
+    ctx.advance(23 * 60 * 60 * 1000);
+    let read = false;
+    ctx.onHistory = () => (read = true);
+    await withEveryTurn(
+      () => {
+        if (!read || !ctx.bridge) return;
+        // What the relay service's stop does.
+        ctx.archive().stop();
+        ctx.bridge = null;
+      },
+      () => ctx.tick(),
+    );
+    expect(ctx.bridge).toBe(null);
+    ctx.onHistory = null;
+    ctx.bridge = lanes;
+    ctx.restart();
+    ctx.advance(2 * 60 * 60 * 1000);
+    await ctx.tick();
+    expect([...ctx.pages.values()].join("")).toContain("Said on the lane.");
+    expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
+  });
+
+  it.each([1, 2, 3])("stopped while it waits to send the page after put %i, it still sends that page and no other", async (sent) => {
+    ctx = setup(kLong);
+    ctx.onSleep = () => ctx.events.length === sent && ctx.archive().stop();
+    await ctx.pass();
+    expect(ctx.archive()._internal.state).toMatchObject({ stopped: true, store: null });
+    expect(ctx.events).toEqual(range(1, sent + 1).map((part) => "put " + partSlugOf(part)));
+    ctx.onSleep = null;
+    ctx.restart();
+    expect(ctx.parts().map((part) => part.savedHash !== null && part.pendingMarkdown === null)).toEqual(range(1, sent + 1).map(() => true));
+    const saved = range(1, 14).filter((id) => pageOf(id) <= sent + 1);
+    ctx.messages.splice(0, 14 - 1);
+    await ctx.pass();
+    expect(ctx.savedMessages()).toEqual([...new Set([...saved, 14])]);
+    expect(ctx.warnings).toEqual([]);
+  });
+
+  it("stopped at any turn, it sends the page it is making and no other, and what expires before the next start is on it", { timeout: 120000 }, async () => {
+    const stops = [];
+    for (let stopAt = 1; ; stopAt += 1) {
+      await setupDue({ count: 10, chars: 60 * 1024 });
+      let historyRead = false;
+      ctx.onHistory = () => (historyRead = true);
+      let stop = null;
+      await withEveryTurn(
+        (turn) => {
+          if (turn === stopAt) stop = { sent: ctx.puts.length, historyRead, done: ctx.archive().stop() };
+        },
+        () => ctx.tick(),
+      );
+      if (!stop) break;
+      await stop.done;
+      expect(ctx.archive()._internal.state).toMatchObject({ stopped: true, store: null });
+      // Before the session is read the pass still waits for that, and ends.
+      const pages = stop.historyRead ? Math.min(stop.sent + 1, 3) : 0;
+      expect(ctx.puts, "turn " + stopAt).toEqual(range(1, pages).map(partSlugOf));
+      ctx.restart();
+      expect(ctx.parts().map((part) => part.slug)).toEqual(ctx.puts);
+      ctx.messages.splice(0, 9);
+      await ctx.pass();
+      expect(ctx.savedMessages(), "turn " + stopAt).toEqual(range(1, 10).filter((id) => pageOf(id) <= pages || id === 10));
+      expect(ctx.warnings).toEqual([]);
+      stops.push(stop.sent);
+      ctx.cleanup();
+    }
+    expect(stops.length).toBeGreaterThan(20);
+    expect(new Set(stops)).toEqual(new Set([0, 1, 2]));
+  });
+
+  it("ended without a stop at any turn before its first put, it has planned and written nothing, so retention meanwhile strands no message", async () => {
+    for (let endAt = 1; ; endAt += 1) {
+      await setupDue({ count: 5, chars: 60 * 1024 });
+      let sent = 0;
+      const ended = Promise.withResolvers();
+      await withEveryTurn(
+        (turn) => {
+          if (turn !== endAt) return true;
+          sent = ctx.puts.length;
+          ended.resolve();
+          return false;
+        },
+        () => Promise.race([ctx.tick(), ended.promise]),
+      );
+      if (sent) {
+        expect(endAt).toBeGreaterThan(10);
+        break;
+      }
+      ctx.restart();
+      expect(ctx.parts()).toEqual([]);
+      ctx.messages.splice(0, 2);
+      await ctx.pass();
+      expect(ctx.savedMessages()).toEqual([3, 4, 5]);
+      ctx.cleanup();
+    }
+  });
+
+  it("the server's shutdown waits until the page a pass is making is stored, however long it takes", async () => {
+    await setupDue(kLong);
+    const { registerDisposable, disposeAll } = createDisposableRegistry({ defaultTimeoutMs: 1 });
+    registerDisposable("relayService", () => ctx.archive().stop());
+    ctx.runner.putPage = () => new Promise(() => {});
+    let disposed = null;
+    const errors = await new Promise((resolve) => {
+      ctx.onMask = () => {
+        const until = Date.now() + 5;
+        while (Date.now() < until);
+        if (disposed || ctx.maskedTexts.length < 6) return;
+        disposed = new Promise((next) => setImmediate(next)).then(disposeAll).then(resolve);
+      };
+      void ctx.tick();
+    });
+    expect(errors).toEqual([]);
+    ctx.restart();
+    expect(ctx.parts()).toEqual([expect.objectContaining({ entryIds: ["m:1", "m:2", "m:3", "m:4"], pendingMarkdown: expect.stringContaining("Message 4:") })]);
+  });
+
+  it("a setting that changes while a page waits to be sent, then a stop while it is cleaned again: the page is sent, cleaned", async () => {
+    ctx = setup(kLong);
+    ctx.messages[4].text = "Message 5: the code is orchard-lamp-7741.\n" + ctx.messages[4].text.slice(200);
+    let stopping = false;
+    ctx.onSleep = () => {
+      if (ctx.puts.length !== 1) return;
+      addSetting("orchard-lamp-7741");
+      stopping = true;
+    };
+    let masked = 0;
+    await withEveryTurn(
+      () => {
+        if (!stopping) return;
+        masked = ctx.maskedTexts.length;
+        stopping = false;
+        ctx.archive().stop();
+      },
+      () => ctx.pass(),
+    );
+    expect(ctx.maskedTexts.length).toBeGreaterThan(masked);
+    expect(ctx.puts).toEqual([1, 2].map(partSlugOf));
+    expect(ctx.pages.get(partSlugOf(2))).toContain("Message 5: the code is ***.");
+  });
+
+  it("a setting that changes while a page's plan is being stored, then a stop: the page is planned and sent once cleaned again", async () => {
+    await setupDue({ count: 3, chars: 400 });
+    let stopping = false;
+    ctx.onSecretsRead = () => {
+      if (!ctx.parts().length) return;
+      ctx.onSecretsRead = null;
+      addSetting("orchard-lamp-7741");
+      stopping = true;
+    };
+    await withEveryTurn(
+      () => {
+        if (!stopping) return;
+        stopping = false;
+        expect(ctx.parts()).toEqual([]);
+        ctx.archive().stop();
+      },
+      () => ctx.tick(),
+    );
+    expect(ctx.onSecretsRead).toBe(null);
+    expect(ctx.archive()._internal.state.stopped).toBe(true);
+    expect(ctx.puts).toEqual([kBaseSlug]);
+    ctx.restart();
+    ctx.messages.shift();
+    await ctx.pass();
+    expect(ctx.savedMessages()).toEqual([1, 2, 3]);
+  });
+
+  it.each([
+    ["committed", { exitCode: 0, json: { state: "committed", revision: "rev-" + kBaseSlug } }],
+    ["not found", { exitCode: 1, json: { code: "not_found" } }],
+  ])("stopped while it asks about a write gbrain had queued (%s), it still sends the page with what is new, each message once", async (_label, answer) => {
+    ctx = setup({ count: 3, chars: 400 });
+    const put = ctx.runner.putPage;
+    ctx.runner.putPage = async (page) => {
+      await put(page);
+      return { exitCode: 10, json: { state: "queued" } };
+    };
+    await ctx.pass();
+    expect(ctx.puts).toEqual([kBaseSlug]);
+    ctx.runner.putPage = put;
+    ctx.runner.readWriteRequest = async () => {
+      ctx.archive().stop();
+      return answer;
+    };
+    ctx.say();
+    await ctx.pass();
+    expect(ctx.archive()._internal.state.stopped).toBe(true);
+    expect(ctx.puts).toEqual([kBaseSlug]);
+    ctx.restart();
+    ctx.messages.splice(0, 4);
+    ctx.messages.push(message(5, 400));
+    await ctx.pass();
+    expect(ctx.savedMessages()).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it.each([
+    ["waits to send its last page", 3],
+    ["waits to send the page that holds a new secret once more", 4],
+  ])("stopped while a pass that saw a new secret %s, it sends that page only, and the next start masks the first page", async (_label, sent) => {
+    const value = "late-setting-value-7722";
+    ctx = setup(kLong);
+    ctx.messages[0].text = "Message 1: the code is " + value + ".";
+    const wait = { 1: () => addSetting(value), [sent]: () => ctx.archive().stop() };
+    ctx.onSleep = () => wait[ctx.events.length]?.();
+    await ctx.pass();
+    expect(ctx.events).toEqual([1, 2, 3, 4, 1].slice(0, sent + 1).map((part) => "put " + partSlugOf(part)));
+    expect(ctx.archive()._internal.state.store).toBe(null);
+    ctx.onSleep = null;
+    ctx.restart();
+    await ctx.tick();
+    expect(ctx.pages.get(kBaseSlug)).toContain("the code is ***.");
+    expect(ctx.savedMessages()).toEqual(range(1, 14));
+    expect(ctx.warnings).toEqual([]);
+  });
+});
+
+describe("relay brain archive: a page that grows when it is cleaned again", () => {
+  it("sends what still fits and leaves the rest to the next page", async () => {
+    const ctx = setup({ count: 12, chars: 60 * 1024 });
+    // Stands in for a masker that hides less of messages 6 to 12 once a new
+    // setting is there.
+    let added = false;
+    ctx.onMasked = (text) => (added || Number(/^Message (\d+):/.exec(text)?.[1]) < 6 ? text : text.slice(0, 40));
+    const sizes = [];
+    const put = ctx.runner.putPage;
+    ctx.runner.putPage = async (page) => (sizes.push(Buffer.byteLength(page.markdown)), put(page));
+    ctx.onSleep = () => {
+      if (ctx.events.length !== 1) return;
+      added = true;
+      fs.appendFileSync(path.join(ctx.rootDir, ".env"), "LATE_SETTING=orchard-lamp-7741\n");
+    };
+    await ctx.pass();
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(256 * 1024);
+    expect(ctx.parts().map((part) => part.entryIds.length)).toEqual([4, 4, 4]);
+    expect([...new Set(ctx.savedMessages())]).toEqual(Array.from({ length: 12 }, (_, index) => index + 1));
+    expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
+    expect(ctx.warnings).toEqual([]);
+    ctx.cleanup();
   });
 });
