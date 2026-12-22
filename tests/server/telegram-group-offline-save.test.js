@@ -562,6 +562,36 @@ it("keeps a block until the join watcher sees OpenClaw running the saved rule, a
   expect(left).toEqual([]);
 });
 
+it("keeps a block while OpenClaw still runs another bot account's older rule", async () => {
+  const cfg = readConfig();
+  const { groups: _groups, ...account } = cfg.channels.telegram;
+  cfg.channels.telegram = { ...account, accounts: { "bot-a": { ...account, groups: {} }, "bot-b": { ...account, groups: {} } } };
+  fs.writeFileSync(kConfigPath, JSON.stringify(cfg));
+  await save(make(), trusted(talks(kAnn)), "bot-a");
+  await save(make(), { mode: "blocked" }, "bot-b");
+  const onDisk = (accountId) => readConfig().channels.telegram.accounts[accountId].groups[kGroup];
+  const loaded = { "bot-b": { groupPolicy: "open" } };
+  const groups = make({
+    readGatewayRpc: async (method, params) =>
+      method === kRuntimeStateMethod
+        ? {
+            ok: true,
+            reloadMode: "hybrid",
+            groupPolicy: "allowlist",
+            noopReloadPrefixes: kTelegramGroupNoopReloadPrefixes,
+            groups: { [kGroup]: { hash: hashTelegramGroupRule(loaded[params.accountId] || onDisk(params.accountId)) } },
+          }
+        : {},
+  });
+  const result = await save(groups, trusted({ ...talks(kAnn), label: "Ann" }), "bot-a");
+  expect(result.activation.state).toBe("verified_active");
+  await groups.releaseActivatedBlocks();
+  expect(isBlockedGroupRecord(readRules().groups[kGroup])).toBe(true);
+  delete loaded["bot-b"];
+  await groups.releaseActivatedBlocks();
+  expect(isBlockedGroupRecord(readRules().groups[kGroup])).toBe(false);
+});
+
 it("never puts a person back on the host's list when retrying their removal fails", async () => {
   const host = makeHost();
   await save(make({ hostConsent: host.hook }), trusted(talks(kAnn), talks(kBob)));
