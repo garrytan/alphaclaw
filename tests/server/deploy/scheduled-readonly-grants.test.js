@@ -321,6 +321,50 @@ describe("deploy/scheduled-readonly-grants", () => {
     });
   });
 
+  it("keeps the backup under a protected openclaw.json rotation name (not readable via browse)", () => {
+    // The browse secret guard only protects openclaw.json and its `.pre-`/.bak
+    // rotations; a copy under any other name would leak inline credentials.
+    expect(kBackupBasename.startsWith("openclaw.json.pre-")).toBe(true);
+  });
+
+  it("re-checks the hash immediately before the live write and never writes over a late change", () => {
+    const { openclawDir, configPath, specPath } = make(kBaseWithGhome);
+    const realReadFileSync = fs.readFileSync;
+    let binaryConfigReads = 0;
+    const fsModule = new Proxy(fs, {
+      get(target, prop) {
+        if (prop === "readFileSync") {
+          return (p, opts) => {
+            const isBinaryConfig =
+              String(p) === configPath &&
+              (opts === undefined || (opts && typeof opts !== "string" && opts.encoding == null));
+            if (isBinaryConfig) {
+              binaryConfigReads += 1;
+              // First binary read is the initial hash; simulate a concurrent
+              // writer mutating the file before the late re-check and write.
+              if (binaryConfigReads >= 2) {
+                return Buffer.from(JSON.stringify({ ...kBaseWithGhome, changed: true }, null, 2));
+              }
+            }
+            return realReadFileSync.call(target, p, opts);
+          };
+        }
+        return target[prop];
+      },
+    });
+    const before = fs.readFileSync(configPath);
+    const result = applyScheduledReadOnlyGrantsOnce({
+      openclawDir,
+      specPath,
+      logger: silentLogger,
+      validate: okValidate,
+      fsModule,
+    });
+    expect(result.outcome).toBe("hash_mismatch");
+    expect(Buffer.compare(before, fs.readFileSync(configPath))).toBe(0);
+    expect(markerExists(openclawDir)).toBe(false);
+  });
+
   it("grantsEqual is order-sensitive on the array and key-order-insensitive per entry", () => {
     expect(grantsEqual(kEntries, kEntries)).toBe(true);
     expect(grantsEqual(kEntries, [kEntries[1], kEntries[0]])).toBe(false);
