@@ -170,7 +170,7 @@ describeLive(`LIVE wedge sweep against the ${kCandidateBinDir ? "candidate" : re
           expect([...classified.lost, ...classified.unstarted].map((entry) => entry.row.key)).toEqual([sessionKey]);
           expect(result).toEqual({ alerted: [sessionKey] });
           expect(notify).toHaveBeenCalledTimes(1);
-          expect(notify.mock.calls[0][0]).toContain("so a turn it was running was lost:");
+          expect(notify.mock.calls[0][0]).toContain("The last restart cut off work in this conversation");
           expect(notify.mock.calls[0][0]).toContain(sessionKey);
           expect(notify.mock.calls[0][1]).toEqual({ eventType: "session_wedge", id: expect.stringMatching(/^session-lost-[0-9a-f]{16}$/) });
           expect(insertEvent.mock.calls.map(([e]) => [e.status, e.details.sessionKey, e.details.reason])).toEqual([["alerted", sessionKey, "lost"]]);

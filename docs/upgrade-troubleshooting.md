@@ -399,8 +399,8 @@ View logs for the `stop_failed survivors=` line — a survivor with
 
 ## A turn was lost when the gateway stopped without a clean shutdown
 
-**What it means:** after a gateway relaunch the watchdog sent "⚠️ The gateway
-stopped without a clean shutdown, so a turn it was running was lost:" with the
+**What it means:** after a gateway relaunch the watchdog sent "⚠️ The last restart
+cut off work in this conversation, and OpenClaw has not picked it up again:" with the
 session names, and the Health page has a `session_wedge` event with status
 `alerted` and reason `lost` (v0.10.348). The log line is
 `[alphaclaw] wedge-sweep alerted session=<key> reason=lost generation=<n>`.
@@ -427,12 +427,21 @@ an AlphaClaw boot), so one loss is reported once, in at most one notice per
 launch. A Doctor session whose restarted Doctor turn AlphaClaw stopped is
 skipped.
 
+OpenClaw resumes an agent's turns only once that agent's database is ready,
+which after an unclean stop can take minutes past ready. While OpenClaw's log
+shows an agent waiting (`resume deferred`, `agent database startup preparation
+still running`), AlphaClaw holds the notice (`wedge-sweep waiting`). It reads
+the sessions again after the agent's `startup restart resume:` summary, 5
+minutes later when that pass resumed something, and names only what is still
+lost. With no summary it waits until 5 minutes after ready, and never longer
+than an hour.
+
 AlphaClaw never resets or resumes a session, never reads OpenClaw's SQLite files
 and never posts into the session's own chat; the notice goes to the watchdog's
 admin targets.
 
-**What to do:** open the session and send a message (for example "continue")
-to pick the work up again. If SIGKILLs are frequent, look at why the gateway
+**What to do:** open the session and send "continue" to pick the work up
+again; the original message does not need to be sent again. If SIGKILLs are frequent, look at why the gateway
 did not stop cleanly: an out-of-memory kill (see Pre-OOM auto-restart) or a
 restart's drain that ran past its kill step.
 
