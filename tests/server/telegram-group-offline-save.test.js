@@ -9,7 +9,7 @@ process.env.ALPHACLAW_ROOT_DIR = tmpRoot;
 
 const { OPENCLAW_DIR, kRootDir } = require("../../lib/server/constants");
 const { createTelegramGroups, isBlockedGroupRecord } = require("../../lib/server/telegram-groups");
-const { kRuntimeStateMethod, kTelegramGroupNoopReloadPrefixes, hashTelegramGroupRule } = require("../../lib/plugin/group-guard");
+const { kRuntimeStateMethod, summarizeRuntimeTelegramGroups } = require("../../lib/plugin/group-guard");
 const { createTelegramJoinWatch } = require("../../lib/server/telegram-join-watch");
 const { registerTelegramGroupRoutes } = require("../../lib/server/routes/telegram-groups");
 
@@ -39,6 +39,19 @@ const editEntry = (edit) => {
   const cfg = readConfig();
   edit(cfg.channels.telegram.groups[kGroup]);
   fs.writeFileSync(kConfigPath, JSON.stringify(cfg));
+};
+
+// What the gateway's own group-guard plugin answers when OpenClaw runs
+// openclaw.json, except for the rules in `loaded` (by bot account).
+const guardAnswer = (params, loaded = {}, edit = () => {}) => {
+  const cfg = readConfig();
+  for (const [accountId, entry] of Object.entries(loaded)) {
+    const container = cfg.channels.telegram.accounts?.[accountId] || cfg.channels.telegram;
+    if (entry) container.groups = { ...container.groups, [kGroup]: entry };
+    else delete container.groups?.[kGroup];
+  }
+  edit(cfg);
+  return summarizeRuntimeTelegramGroups(cfg, params?.accountId);
 };
 
 const offline = {
@@ -488,15 +501,9 @@ describe("every old rule replaced by every new rule, while OpenClaw has not load
     state.rpc = async (method, params) => {
       if (state.kind === "stopped") throw new Error("gateway socket closed");
       if (method !== kRuntimeStateMethod) return {};
-      const loading = state.kind !== "current" && params.accountId === kAccount;
-      const entry = loading ? state.loaded : diskEntry(params.accountId);
-      return {
-        ok: true,
-        reloadMode: state.kind === "reload off" ? "off" : "hybrid",
-        groupPolicy: "allowlist",
-        noopReloadPrefixes: kTelegramGroupNoopReloadPrefixes,
-        groups: entry ? { [kGroup]: { hash: hashTelegramGroupRule(entry) } } : {},
-      };
+      return guardAnswer(params, state.kind === "current" ? {} : { [kAccount]: state.loaded }, (cfg) => {
+        if (state.kind === "reload off") cfg.gateway = { reload: { mode: "off" } };
+      });
     };
     return state;
   };
@@ -552,16 +559,8 @@ it("keeps a block until the join watcher sees OpenClaw running the saved rule, a
   const left = [];
   const groups = make({
     telegramApi: { leaveChat: async (id) => left.push(id) },
-    readGatewayRpc: async (method) =>
-      method === kRuntimeStateMethod
-        ? {
-            ok: true,
-            reloadMode: "hybrid",
-            groupPolicy: "allowlist",
-            noopReloadPrefixes: kTelegramGroupNoopReloadPrefixes,
-            groups: { [kGroup]: { hash: hashTelegramGroupRule(loaded) } },
-          }
-        : {},
+    readGatewayRpc: async (method, params) =>
+      method === kRuntimeStateMethod ? guardAnswer(params, { default: loaded }) : {},
   });
   const result = await save(groups, trusted(talks(kAnn)));
   expect(result.activation.state).toBe("pending_activation");
@@ -595,15 +594,7 @@ it("keeps a block while OpenClaw still runs another bot account's older rule", a
   const loaded = { "bot-b": { groupPolicy: "open" } };
   const groups = make({
     readGatewayRpc: async (method, params) =>
-      method === kRuntimeStateMethod
-        ? {
-            ok: true,
-            reloadMode: "hybrid",
-            groupPolicy: "allowlist",
-            noopReloadPrefixes: kTelegramGroupNoopReloadPrefixes,
-            groups: { [kGroup]: { hash: hashTelegramGroupRule(loaded[params.accountId] || onDisk(params.accountId)) } },
-          }
-        : {},
+      method === kRuntimeStateMethod ? guardAnswer(params, loaded) : {},
   });
   const result = await save(groups, trusted({ ...talks(kAnn), label: "Ann" }), "bot-a");
   expect(result.activation.state).toBe("verified_active");
@@ -629,14 +620,7 @@ it("does not lift a newer block with a check that started before it", async () =
     readGatewayRpc: async (method, params) => {
       if (!reachable) throw new Error("gateway socket closed");
       if (method !== kRuntimeStateMethod) return {};
-      const entry = params.accountId === "bot-a" ? onDisk("bot-a") : liveB;
-      const answer = {
-        ok: true,
-        reloadMode: "hybrid",
-        groupPolicy: "allowlist",
-        noopReloadPrefixes: kTelegramGroupNoopReloadPrefixes,
-        groups: { [kGroup]: { hash: hashTelegramGroupRule(entry) } },
-      };
+      const answer = guardAnswer(params, { "bot-b": liveB });
       if (holdProbe) await holdProbe;
       return answer;
     },
@@ -666,15 +650,9 @@ it("does not lift a newer block of the same bot account with a check that starte
   let live = null;
   let holdProbe = null;
   const groups = make({
-    readGatewayRpc: async (method) => {
+    readGatewayRpc: async (method, params) => {
       if (method !== kRuntimeStateMethod) return {};
-      const answer = {
-        ok: true,
-        reloadMode: "hybrid",
-        groupPolicy: "allowlist",
-        noopReloadPrefixes: kTelegramGroupNoopReloadPrefixes,
-        groups: { [kGroup]: { hash: hashTelegramGroupRule(live || entryOf()) } },
-      };
+      const answer = guardAnswer(params, live ? { default: live } : {});
       if (holdProbe) await holdProbe;
       return answer;
     },
@@ -707,15 +685,9 @@ it("does not lift a newer block of the same bot account when the server clock gi
   const now = () => Date.parse("2026-12-22T00:00:00.000Z");
   const groups = make({
     now,
-    readGatewayRpc: async (method) => {
+    readGatewayRpc: async (method, params) => {
       if (method !== kRuntimeStateMethod) return {};
-      const answer = {
-        ok: true,
-        reloadMode: "hybrid",
-        groupPolicy: "allowlist",
-        noopReloadPrefixes: kTelegramGroupNoopReloadPrefixes,
-        groups: { [kGroup]: { hash: hashTelegramGroupRule(live || entryOf()) } },
-      };
+      const answer = guardAnswer(params, live ? { default: live } : {});
       if (holdProbe) await holdProbe;
       return answer;
     },
@@ -766,19 +738,13 @@ it.each([
   });
   const groups = make({
     fsModule,
-    readGatewayRpc: async (method) => {
+    readGatewayRpc: async (method, params) => {
       if (stalled) {
         live = entryOf();
         throw new Error("gateway socket closed");
       }
       if (method !== kRuntimeStateMethod) return {};
-      const answer = {
-        ok: true,
-        reloadMode: "hybrid",
-        groupPolicy: "allowlist",
-        noopReloadPrefixes: kTelegramGroupNoopReloadPrefixes,
-        groups: { [kGroup]: { hash: hashTelegramGroupRule(live || entryOf()) } },
-      };
+      const answer = guardAnswer(params, live ? { default: live } : {});
       if (holdProbe) await holdProbe;
       return answer;
     },
@@ -844,16 +810,9 @@ describe("a block is not lifted by a check when openclaw.json is changed outside
   };
   const gateway = () => {
     const state = { live: null, whileAnswering: null };
-    state.rpc = async (method) => {
+    state.rpc = async (method, params) => {
       if (method !== kRuntimeStateMethod) return {};
-      const entry = state.live || entryOf();
-      const answer = {
-        ok: true,
-        reloadMode: "hybrid",
-        groupPolicy: "allowlist",
-        noopReloadPrefixes: kTelegramGroupNoopReloadPrefixes,
-        groups: entry ? { [kGroup]: { hash: hashTelegramGroupRule(entry) } } : {},
-      };
+      const answer = guardAnswer(params, state.live ? { default: state.live } : {});
       const change = state.whileAnswering;
       state.whileAnswering = null;
       if (change) state.live = change() || null;
@@ -922,15 +881,7 @@ const runningDisk = (state = { reachable: true }) => ({
   readGatewayRpc: async (method, params) => {
     if (!state.reachable) throw new Error("gateway socket closed");
     if (method !== kRuntimeStateMethod) return {};
-    const telegram = readConfig().channels.telegram;
-    const entry = (telegram.accounts?.[params.accountId] || telegram).groups[kGroup];
-    return {
-      ok: true,
-      reloadMode: "hybrid",
-      groupPolicy: "allowlist",
-      noopReloadPrefixes: kTelegramGroupNoopReloadPrefixes,
-      groups: entry ? { [kGroup]: { hash: hashTelegramGroupRule(entry) } } : {},
-    };
+    return guardAnswer(params);
   },
 });
 const useTwoBots = () => {
@@ -1117,4 +1068,111 @@ it("answers the page with 200 for a removal and a problem body for a mixed chang
   expect(mixed.status).toBe(502);
   expect(mixed.body).toMatchObject({ code: "activation_partly_saved", sideEffects: "partial" });
   expect(mixed.body.fix).toMatch(/Nobody was given new access.*next time the gateway starts/);
+});
+
+describe("a block covers every bot, so it stays until OpenClaw runs the saved rules of all of them", () => {
+  const kOpen = { groupPolicy: "open" };
+  const kOwnerOnly = { groupPolicy: "allowlist", allowFrom: [kOwner] };
+  // Each case: what openclaw.json says about the second bot, and the older
+  // settings OpenClaw still runs for it.
+  const kCases = {
+    "its own rule for the group": [(t) => (t.accounts["bot-b"].groups = { [kGroup]: kOwnerOnly }), (t) => (t.accounts["bot-b"].groups = { [kGroup]: kOpen })],
+    "the shared rule for the group": [
+      (t) => {
+        t.groups = { [kGroup]: kOwnerOnly };
+        delete t.accounts["bot-b"].groups;
+      },
+      (t) => (t.groups = { [kGroup]: kOpen }),
+    ],
+    'its own groups["*"]': [(t) => (t.accounts["bot-b"].groups = { "*": kOwnerOnly }), (t) => (t.accounts["bot-b"].groups = { "*": kOpen })],
+    'the shared groups["*"]': [
+      (t) => {
+        t.groups = { "*": kOwnerOnly };
+        delete t.accounts["bot-b"].groups;
+      },
+      (t) => (t.groups = { "*": kOpen }),
+    ],
+    "a rule that is no longer in the file": [() => {}, (t) => (t.accounts["bot-b"].groups = { [kGroup]: kOpen })],
+    "its own group policy": [(t) => (t.accounts["bot-b"].groupPolicy = "disabled"), (t) => (t.accounts["bot-b"].groupPolicy = "open")],
+    "its own sender list": [() => {}, (t) => (t.accounts["bot-b"].groupAllowFrom = [kOwner, kBob])],
+    "the shared sender list": [(t) => delete t.accounts["bot-b"].allowFrom, (t) => (t.allowFrom = [kOwner, kBob])],
+    "an access group its sender list names": [
+      (t, cfg) => {
+        t.accounts["bot-b"].groupAllowFrom = ["accessGroup:team"];
+        cfg.accessGroups = { team: { type: "message.senders", members: { telegram: [kOwner] } } };
+      },
+      (_t, cfg) => cfg.accessGroups.team.members.telegram.push(kBob),
+    ],
+    "a topic rule": [
+      (t) => (t.accounts["bot-b"].groups = { [kGroup]: { ...kOwnerOnly, topics: { 5: { enabled: false } } } }),
+      (t) => (t.accounts["bot-b"].groups = { [kGroup]: { ...kOwnerOnly, topics: { 5: kOpen } } }),
+    ],
+    "the default bot beside the named ones": [(t) => (t.groups = { [kGroup]: kOwnerOnly }), (t) => (t.groups = { [kGroup]: kOpen })],
+    "a bot turned off in the file": [(t) => (t.accounts["bot-b"].enabled = false), (t) => delete t.accounts["bot-b"].enabled],
+    "a bot removed from the file": [(t) => delete t.accounts["bot-b"], (t) => (t.accounts["bot-b"] = { groupPolicy: "open" })],
+  };
+  const start = async (saved) => {
+    useTwoBots();
+    const cfg = readConfig();
+    saved(cfg.channels.telegram, cfg);
+    fs.writeFileSync(kConfigPath, JSON.stringify(cfg));
+    await save(make(), { mode: "blocked" }, "bot-a");
+  };
+  const gateway = (older = null) => {
+    const state = { older, reachable: true, status: {} };
+    state.rpc = async (method, params) => {
+      if (!state.reachable) throw new Error("gateway socket closed");
+      if (method === "channels.status") return state.status;
+      return method === kRuntimeStateMethod ? guardAnswer(params, {}, (cfg) => state.older?.(cfg.channels.telegram, cfg)) : {};
+    };
+    return state;
+  };
+
+  for (const [name, [saved, older]] of Object.entries(kCases)) {
+    it("the second bot runs an older version of " + name, async () => {
+      await start(saved);
+      const live = gateway(older);
+      const groups = make({ readGatewayRpc: live.rpc });
+      const result = await save(groups, { mode: "silent" }, "bot-a");
+      expect(result.activation.state).toBe("verified_active");
+      expect(guarded()).toBe(true);
+      await groups.releaseActivatedBlocks();
+      expect(guarded()).toBe(true);
+      live.older = null;
+      await groups.releaseActivatedBlocks();
+      expect(guarded()).toBe(false);
+    });
+  }
+
+  it("lifts at once when OpenClaw already runs all of them", async () => {
+    await start(kCases["the shared rule for the group"][0]);
+    await save(make({ readGatewayRpc: gateway().rpc }), { mode: "silent" }, "bot-a");
+    expect(guarded()).toBe(false);
+  });
+
+  it.each(["Telegram channel paused for reload", "Telegram reload deferred"])("stays while the second bot reports: %s", async (message) => {
+    await start(() => {});
+    const live = gateway();
+    live.status = { channelAccounts: { telegram: [{ accountId: "bot-b", statusIssues: [{ message }] }] } };
+    const groups = make({ readGatewayRpc: live.rpc });
+    await save(groups, { mode: "silent" }, "bot-a");
+    expect(guarded()).toBe(true);
+    live.status = {};
+    await groups.releaseActivatedBlocks();
+    expect(guarded()).toBe(false);
+  });
+
+  it("stays when the running group-guard is too old to answer for every bot", async () => {
+    await start(() => {});
+    const { rpc } = gateway();
+    const groups = make({
+      readGatewayRpc: async (method, params) => {
+        const { accessHash: _accessHash, ...answer } = await rpc(method, params);
+        return answer;
+      },
+    });
+    await save(groups, { mode: "silent" }, "bot-a");
+    await groups.releaseActivatedBlocks();
+    expect(guarded()).toBe(true);
+  });
 });

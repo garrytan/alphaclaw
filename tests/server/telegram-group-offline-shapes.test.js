@@ -8,6 +8,7 @@ process.env.ALPHACLAW_ROOT_DIR = tmpRoot;
 
 const { OPENCLAW_DIR, kRootDir } = require("../../lib/server/constants");
 const { createTelegramGroups } = require("../../lib/server/telegram-groups");
+const { hashTelegramAccess } = require("../../lib/plugin/group-guard");
 
 const kOwner = "11001";
 const kAnn = "22001";
@@ -329,4 +330,41 @@ it("keeps a removal for a group upgraded to a supergroup, whose old entry OpenCl
       for (const who of Object.keys(after)) expect(after[who], ruleName + " / " + who).toBeLessThanOrEqual(chosen[who]);
     }
   }
+});
+
+describe("the fingerprint a block waits for", () => {
+  const kToken = "123456:" + "A".repeat(35);
+  const kRule = { groupPolicy: "allowlist", allowFrom: [kOwner, Number(kAnn), "tg:" + kBob], toolsBySender: { "*": kDenied } };
+  const kConfigs = {
+    "one bot": { telegram: { groupPolicy: "allowlist", allowFrom: [kOwner], groups: { [kGroup]: kRule } } },
+    "one bot with no policy or groups": { telegram: {} },
+    "a default policy for every channel": { defaults: { groupPolicy: "open" }, telegram: { groups: { "*": { requireMention: true } } } },
+    "topics and number ids": { telegram: { groupAllowFrom: [Number(kOwner)], groups: { [kGroup]: { topics: { 5: { allowFrom: [Number(kAnn)] }, "*": { enabled: false } } } } } },
+    "several bots, shared rules": { telegram: { groups: { "*": kRule, [kGroup]: { enabled: false } }, accounts: { "bot-a": {}, "bot-b": { groups: {} }, "bot-c": { enabled: false, groups: { [kGroup]: kRule } } } } },
+  };
+
+  it.each(Object.entries(kConfigs))("is the same for openclaw.json and for what OpenClaw loads from it: %s", async (_name, channels) => {
+    const { clearConfigCache, clearRuntimeConfigSnapshot, getRuntimeConfig } = await import(
+      pathToFileURL(path.resolve(__dirname, "../../node_modules/openclaw/dist/plugin-sdk/runtime-config-snapshot.js")).href
+    );
+    const accessGroups = { team: { type: "message.senders", members: { telegram: [kOwner] } } };
+    const cfg = structuredClone({ gateway: { mode: "local" }, accessGroups, channels });
+    cfg.channels.telegram.botToken = kToken;
+    for (const account of Object.values(cfg.channels.telegram.accounts || {})) account.botToken = kToken;
+    fs.mkdirSync(OPENCLAW_DIR, { recursive: true });
+    fs.writeFileSync(kConfigPath, JSON.stringify(cfg));
+    vi.stubEnv("OPENCLAW_STATE_DIR", OPENCLAW_DIR);
+    vi.stubEnv("OPENCLAW_CONFIG_PATH", kConfigPath);
+    try {
+      clearConfigCache();
+      clearRuntimeConfigSnapshot();
+      const loaded = getRuntimeConfig();
+      expect(loaded.channels.telegram.botToken).toBe(kToken);
+      expect(hashTelegramAccess(loaded)).toBe(hashTelegramAccess(cfg));
+    } finally {
+      clearRuntimeConfigSnapshot();
+      clearConfigCache();
+      vi.unstubAllEnvs();
+    }
+  });
 });
