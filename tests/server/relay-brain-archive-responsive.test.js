@@ -578,6 +578,29 @@ describe("relay brain archive: closed parts are left alone while nothing they we
     expect(ctx.conversation()).toMatchObject({ state: "parked", code: "masked_refused" });
   });
 
+  it("a page kept for a retry is refused when a secret on it appears while gbrain is asked about the earlier write", async () => {
+    ctx = setup({ count: 2, chars: 1024 });
+    ctx.messages[1].text = "Message 2: the code is " + kLateValue + ".";
+    const { putPage: put, readWriteRequest: read } = ctx.runner;
+    ctx.runner.putPage = async () => ({ exitCode: null, timedOut: true, json: null });
+    await ctx.pass();
+    ctx.messages.splice(0, 1);
+    ctx.say();
+    ctx.runner.putPage = put;
+    const asked = [];
+    ctx.runner.readWriteRequest = async (id) => {
+      asked.push(id);
+      addSetting(kLateValue);
+      return { exitCode: 1, json: { code: "not_found" } };
+    };
+    ctx.advance(60 * 60 * 1000);
+    await ctx.tick();
+    ctx.runner.readWriteRequest = read;
+    expect(asked).toHaveLength(1);
+    expect(ctx.pages.size).toBe(0);
+    expect(ctx.conversation()).toMatchObject({ state: "parked", code: "masked_refused" });
+  });
+
   it("a secret added and removed again before the last page is masked on every page after it appeared, and on the first one by the same tick's end", async () => {
     const sent = setupLateValueEverywhere();
     const changes = { 1: () => addSetting(kLateValue), 2: removeSetting };
