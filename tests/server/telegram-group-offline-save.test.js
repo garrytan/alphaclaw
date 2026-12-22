@@ -302,6 +302,19 @@ describe("a save that both adds and takes away access, while the gateway is offl
     expect(entryOf().topics[5].allowFrom).toContain("*");
   });
 
+  it("does not take a bot account's own * as access when the shared list is stricter", async () => {
+    const cfg = readConfig();
+    const { groups: _groups, ...account } = cfg.channels.telegram;
+    cfg.channels.telegram = { ...account, allowFrom: [kOwner, kAnn], accounts: { "bot-a": { ...account, allowFrom: ["*"], groups: {} } } };
+    fs.writeFileSync(kConfigPath, JSON.stringify(cfg));
+    await save(make(), approved(), "bot-a");
+    const edited = readConfig();
+    edited.channels.telegram.accounts["bot-a"].groups[kGroup].topics = { 5: { groupPolicy: "allowlist" } };
+    fs.writeFileSync(kConfigPath, JSON.stringify(edited));
+    expectPartly(await fail(save(make(offline), { ...trusted(talks(kAnn), talks(kBob)), normalizeTopics: true }, "bot-a")));
+    expect(readConfig().channels.telegram.accounts["bot-a"].groups[kGroup].topics[5].allowFrom).toEqual([kOwner, kAnn]);
+  });
+
   it("says the undo is incomplete, and keeps the row readable, when openclaw.json cannot be written again", async () => {
     await save(make(), trusted(talks(kAnn), talks(kBob)));
     let writes = 0;
@@ -319,6 +332,8 @@ describe("a save that both adds and takes away access, while the gateway is offl
     });
     const error = await fail(save(make({ ...offline, fsModule }), trusted(talks(kBob), talks(kCal))));
     expect(error).toMatchObject({ code: "activation_undo_incomplete", sideEffects: "partial" });
+    expect(error.message).toMatch(/could not finish undoing the new access/);
+    expect(error.message).not.toMatch(/Only the removed access was saved/);
     expect(rowOf(make())).toMatchObject({ mode: "trusted", trusted: [talks(kBob), talks(kCal)] });
     await save(make(offline), trusted(talks(kBob)));
     expect(entryOf().allowFrom).toEqual([kOwner, kBob]);
