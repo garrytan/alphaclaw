@@ -15,13 +15,12 @@ Saving a long Agent Relay conversation to the brain no longer freezes AlphaClaw.
 - **Closed parts are left alone (`lib/server/relay/brain-archive/index.js`, `render.js`):** Each pass cleaned and rendered every part of the conversation again to find that nothing had changed. AlphaClaw now remembers, in memory, what a closed part's page was made from and renders it again only when that changes. The first pass after a start renders every part once. `archive.db` and the pages themselves are unchanged.
 - **A new setting can no longer uncover a password on a saved page (`lib/server/relay/brain-archive/privacy.js`):** With a setting whose value is a word like `password`, masking that word also hid the label that `password=<value>` is recognized by, and the value was saved readable. What the pattern hides in the original message now stays hidden.
 - **An exit no longer cuts a page short (`lib/server/relay/brain-archive/gbrain.js`):** AlphaClaw gave gbrain the page through a pipe, so exiting right after starting gbrain could leave only the first 146 KB of it in the brain. gbrain now gets the page as an open file and reads all of it. The file is private to AlphaClaw, has no name on disk while it holds text, and is gone when gbrain ends. Pages an earlier version cut short stay as they are.
-- **A kept page is checked against a secret that appears while gbrain is asked about its earlier write (`lib/server/relay/brain-archive/index.js`):** A page whose messages the engine no longer has is sent as it was made. It was checked for secrets before that question and not after, so a value that became a secret in between was saved readable. It is now checked again right before it is sent, and refused.
+- **A page kept for a retry is masked with the settings of the moment it is sent (`lib/server/relay/brain-archive/index.js`, `render.js`):** A page whose messages the engine no longer has is sent as it was made. A value that became a secret after that was only looked for as a plain copy, and a page with one was refused, which lost its messages; an encoded copy was saved readable. The messages on the page are now masked again right before it is sent.
 
 ### Known issues
 Unchanged from earlier versions, to be fixed separately:
 - A message is lost to the brain when the engine's retention or a session reset removes it before its page was written. A page an earlier version planned and did not write can also lose its other messages that way.
 - Refusing a page that still holds a secret after masking forgets an earlier write of it that gbrain may still be working on, so a message can stay out of the brain.
-- A page kept for a retry is checked only for plain copies of the current secrets, so an encoded copy of a value that became a secret after the page was made can be saved.
 
 ## [0.10.425] - 2026-12-21
 

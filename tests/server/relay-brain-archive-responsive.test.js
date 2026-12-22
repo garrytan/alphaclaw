@@ -559,14 +559,18 @@ describe("relay brain archive: closed parts are left alone while nothing they we
     expectNeverSent(sent);
   });
 
-  it("a page kept for a retry is refused when it holds a secret that appeared after the pass started", async () => {
-    ctx = setup({ count: 2, chars: 1024 });
-    ctx.messages[1].text = "Message 2: the code is " + kLateValue + ".";
+  it.each([
+    ["a plain copy", kLateValue],
+    ["an encoded copy", kLateEncoded],
+  ])("a page kept for a retry with %s of a secret that appeared after the pass started is masked before it is sent", async (_label, copy) => {
+    ctx = setup({ count: 3, chars: 1024 });
+    ctx.messages[1].text = "Message 2: the code is " + copy + ".";
     const put = ctx.runner.putPage;
     ctx.runner.putPage = async () => ({ exitCode: 75, json: { code: "gbrain_busy" } });
     await ctx.pass();
-    ctx.runner.putPage = put;
-    ctx.messages.splice(0, 1);
+    const sent = [];
+    ctx.runner.putPage = async (page) => (sent.push(page.markdown), put(page));
+    ctx.messages.splice(0, 2);
     ctx.say();
     ctx.onMask = () => {
       ctx.onMask = null;
@@ -574,19 +578,22 @@ describe("relay brain archive: closed parts are left alone while nothing they we
     };
     ctx.advance(60 * 60 * 1000);
     await ctx.tick();
-    expect(ctx.pages.size).toBe(0);
-    expect(ctx.conversation()).toMatchObject({ state: "parked", code: "masked_refused" });
+    expect(sent.length).toBeGreaterThan(0);
+    for (const page of sent) expect(page).not.toContain(copy);
+    expect(ctx.savedMessages()).toEqual(expect.arrayContaining([1, 3]));
+    expect(ctx.pages.get(kBaseSlug).match(/^### /gm)).toHaveLength(3);
+    expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
   });
 
-  it("a page kept for a retry is refused when a secret on it appears while gbrain is asked about the earlier write", async () => {
+  it("a page kept for a retry is masked when a secret on it appears while gbrain is asked about the earlier write", async () => {
     ctx = setup({ count: 2, chars: 1024 });
-    ctx.messages[1].text = "Message 2: the code is " + kLateValue + ".";
+    ctx.messages[0].text = "Message 1: the code is " + kLateValue + ".";
     const { putPage: put, readWriteRequest: read } = ctx.runner;
     ctx.runner.putPage = async () => ({ exitCode: null, timedOut: true, json: null });
     await ctx.pass();
     ctx.messages.splice(0, 1);
-    ctx.say();
-    ctx.runner.putPage = put;
+    const sent = [];
+    ctx.runner.putPage = async (page) => (sent.push(page.markdown), put(page));
     const asked = [];
     ctx.runner.readWriteRequest = async (id) => {
       asked.push(id);
@@ -597,8 +604,10 @@ describe("relay brain archive: closed parts are left alone while nothing they we
     await ctx.tick();
     ctx.runner.readWriteRequest = read;
     expect(asked).toHaveLength(1);
-    expect(ctx.pages.size).toBe(0);
-    expect(ctx.conversation()).toMatchObject({ state: "parked", code: "masked_refused" });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain("Message 1: the code is ***.");
+    expect(sent[0]).toContain("Message 2");
+    expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
   });
 
   it("a secret added and removed again before the last page is masked on every page after it appeared, and on the first one by the same tick's end", async () => {
