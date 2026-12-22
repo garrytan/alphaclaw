@@ -8,7 +8,7 @@ const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "alphaclaw-tg-offline-save
 process.env.ALPHACLAW_ROOT_DIR = tmpRoot;
 
 const { OPENCLAW_DIR, kRootDir } = require("../../lib/server/constants");
-const { createTelegramGroups } = require("../../lib/server/telegram-groups");
+const { createTelegramGroups, isBlockedGroupRecord } = require("../../lib/server/telegram-groups");
 const { registerTelegramGroupRoutes } = require("../../lib/server/routes/telegram-groups");
 
 const kOwner = "11001";
@@ -322,6 +322,32 @@ describe("a save that both adds and takes away access, while the gateway is offl
     expect(entryOf().allowFrom).toEqual([kOwner, kBob]);
   });
 
+  it("keeps the guard's block when a Custom rule is replaced, so a gateway still holding Custom hears nobody", async () => {
+    const custom = { groupPolicy: "allowlist", allowFrom: [kOwner, kAnn, kBob] };
+    const cfg = readConfig();
+    cfg.channels.telegram.groups[kGroup] = custom;
+    fs.writeFileSync(kConfigPath, JSON.stringify(cfg));
+    fs.mkdirSync(path.dirname(kStatePath), { recursive: true });
+    fs.writeFileSync(kStatePath, JSON.stringify({ version: 1, groups: { [kGroup]: { pendingBlockAt: "2026-12-22T00:00:00.000Z" } } }));
+    const host = makeHost();
+    const groups = make({ ...offline, hostConsent: host.hook });
+    expectPartly(await fail(save(groups, { ...trusted(talks(kBob)), convert: true })));
+    expect(isBlockedGroupRecord(readRules().groups[kGroup])).toBe(true);
+    expect(entryOf().allowFrom).toEqual([kOwner, kBob]);
+    expect(rowOf(groups)).toMatchObject({ mode: "trusted", trusted: [talks(kBob)] });
+    expect(host.people()).toEqual([]);
+
+    const { groups: _groups, ...account } = cfg.channels.telegram;
+    cfg.channels.telegram = { ...account, accounts: { "bot-a": { ...account, groups: { [kGroup]: custom } }, "bot-b": { ...account, groups: {} } } };
+    fs.writeFileSync(kConfigPath, JSON.stringify(cfg));
+    fs.rmSync(kStatePath);
+    await save(make(), { mode: "blocked" }, "bot-b");
+    expectPartly(await fail(save(make(offline), { ...trusted(talks(kBob)), convert: true }, "bot-a")));
+    expect(readRules().groups[kGroup].mode).toBe("blocked");
+    expect(readRules().groups[kGroup].accounts["bot-a"]).toMatchObject({ mode: "trusted", trusted: [talks(kBob)] });
+    expect(readConfig().channels.telegram.accounts["bot-a"].groups[kGroup].allowFrom).toEqual([kOwner, kBob]);
+  });
+
   it("does not lift another bot account's block", async () => {
     const cfg = readConfig();
     const { groups: _groups, ...account } = cfg.channels.telegram;
@@ -380,26 +406,26 @@ describe("a save that both adds and takes away access, while the gateway is offl
   });
 });
 
-describe("a save whose rules file write fails after openclaw.json was written", () => {
-  const brokenRulesFs = () => {
-    let failing = true;
-    return new Proxy(fs, {
-      get(target, prop) {
-        if (prop === "renameSync") {
-          return (from, to) => {
-            if (failing && String(to) === kStatePath) {
-              failing = false;
-              throw Object.assign(new Error("EIO synthetic rules write failure"), { code: "EIO" });
-            }
-            return target.renameSync(from, to);
-          };
-        }
-        const value = target[prop];
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    });
-  };
+const brokenRulesFs = () => {
+  let failing = true;
+  return new Proxy(fs, {
+    get(target, prop) {
+      if (prop === "renameSync") {
+        return (from, to) => {
+          if (failing && String(to) === kStatePath) {
+            failing = false;
+            throw Object.assign(new Error("EIO synthetic rules write failure"), { code: "EIO" });
+          }
+          return target.renameSync(from, to);
+        };
+      }
+      const value = target[prop];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+};
 
+describe("a save whose rules file write fails after openclaw.json was written", () => {
   it.each([
     ["removing a person", trusted(talks(kBob)), [kOwner, kBob]],
     ["Silent", { mode: "silent" }, undefined],
@@ -420,6 +446,18 @@ describe("a save whose rules file write fails after openclaw.json was written", 
     expect(host.people()).toEqual([kBob]);
     expect(rowOf(groups)).toMatchObject({ mode: "trusted", trusted: [talks(kBob)], downstream: { state: "granted", people: [kBob] } });
   });
+});
+
+it("never puts a person back on the host's list when retrying their removal fails", async () => {
+  const host = makeHost();
+  await save(make({ hostConsent: host.hook }), trusted(talks(kAnn), talks(kBob)));
+  host.refuseWhen((envelope) => !envelope.people.some((person) => person.id === kCal));
+  await fail(save(make({ ...offline, hostConsent: host.hook }), trusted(talks(kBob), talks(kCal))));
+  host.refuseWhen(null);
+  expect(host.people()).toEqual([kBob, kCal]);
+  const error = await fail(save(make({ fsModule: brokenRulesFs(), hostConsent: host.hook }), trusted(talks(kBob))));
+  expect(error).toMatchObject({ code: "internal_error", sideEffects: "partial" });
+  expect(host.people()).toEqual([kBob]);
 });
 
 it("answers the page with 200 for a removal and a problem body for a mixed change", async () => {
