@@ -399,6 +399,18 @@ View logs for the `stop_failed survivors=` line — a survivor with
 `verdict=unknown` means `/proc` could not be read for that pid, a
 `verdict=alive` survivor after SIGKILL is a kernel-stuck process.
 
+## The log says "main thread stopped for N s"
+
+**What it means:** AlphaClaw itself (not OpenClaw) answered nothing for that
+long, `/health` included. The line gives the start, whether the thread was
+computing or waiting (for a disk, a lock or a free CPU), and the requests and
+repeating tasks that had started, with their offset from the last sign of life.
+The step right before the longest gap is the likely cause.
+
+**What to do:** one short stop needs nothing. When the same step keeps coming
+back, report the line: that step has to move off the main thread. "Waiting"
+with changing steps points at a slow disk or a busy host.
+
 ## A turn was lost when the gateway stopped without a clean shutdown
 
 **What it means:** after a gateway relaunch the watchdog sent "⚠️ The last restart

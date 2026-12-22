@@ -7,9 +7,10 @@ Versions follow this repository's `package.json` release counter.
 
 ## [0.10.431] - 2026-12-22
 
-A shutdown now tells OpenClaw to stop first, so the turns it is running are picked up again after the restart; a restart does less work before OpenClaw may start; and the places where AlphaClaw still expected an older OpenClaw read what 2026.12.4 writes.
+A shutdown now tells OpenClaw to stop first, so the turns it is running are picked up again after the restart; a restart does less work before OpenClaw may start; opening the Setup UI no longer freezes AlphaClaw on a large box; and the places where AlphaClaw still expected an older OpenClaw read what 2026.12.4 writes.
 
 ### Fixed
+- **Opening the Setup UI no longer stops AlphaClaw from answering (`lib/server/agents/path-size.js`, `lib/server/db/usage/`, `lib/server/routes/browse/index.js`, `lib/server/utils/worker-jobs.js`):** Three requests of the page did all their work on the thread that answers everything else, `/health` included: the size of an agent's workspace, the 30-day usage summary and the file tree. The first two now run in a worker thread, one job at a time, and the file tree reads one folder at a time without blocking. A workspace's size is kept for 10 minutes. A folder deleted while the tree is read is left out instead of failing the request.
 - **The gateway is told to stop at once on a shutdown (`lib/server/gateway.js`, `lib/server/init/server-lifecycle.js`, `lib/server/gateway-identity.js`):** AlphaClaw first closed its own HTTP connections and read the whole process table, and a host that ended the container meanwhile killed OpenClaw before it was told anything, so no running turn was marked for resume. The gateway AlphaClaw started now gets SIGTERM before anything else, while HTTP closes at the same time. OpenClaw cuts its turns short on it, marks them and exits, and the next gateway resumes them. A gateway AlphaClaw did not start is still identified before any signal. A turn that would have ended within the old 7 to 10 s drain is now cut short and resumed too.
 - **The lost-turn notice waits for OpenClaw's own resume pass (`lib/server/session-wedge-sweep.js`):** It could name turns that OpenClaw resumed a minute later. It now waits for each agent's resume summary, at most an hour, reads the sessions again and names only what is still lost. It asks for "continue", not for the message to be sent again.
 - **OpenClaw 2026.12.4's startup checks read as starting (`lib/server/gateway-readiness.js`):** `agent-database-inspection` and `chat-startup` in `/readyz` counted as a fault.
@@ -19,6 +20,9 @@ A shutdown now tells OpenClaw to stop first, so the turns it is running are pick
 - **Telegram topic names are found again (`lib/server/topic-name-cache.js`):** They are read under the agent that owns the Telegram account, then under the older place.
 - **A memory crash sends one message (`lib/server/watchdog.js`):** The memory advice is part of the went-down or crash-loop notice of the same exit instead of a second message.
 - **Saving a cron job keeps what the Cron tab does not show (`lib/public/js/components/cron-tab/use-cron-tab.js`, `lib/server/cron-service.js`):** Only changed fields are sent, and the targets `current` and `session:<id>` are accepted.
+
+### Added
+- **One log line after a freeze (`lib/server/main-thread-stall.js`):** When AlphaClaw's main thread stood still for more than a second, the log says when, for how long, whether it was computing or waiting, and which requests and repeating tasks had started. Requests are named by method and route pattern, never by their full address.
 
 ### Changed
 - **No `openclaw plugins list` before a launch or a restart (`lib/server/gateway.js`):** It started a whole OpenClaw process, its result stopped nothing, and OpenClaw 2026.12.4 no longer leaves the install folders it cleaned up. The restart card has one step less.

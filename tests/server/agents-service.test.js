@@ -3,6 +3,7 @@ const os = require("os");
 const path = require("path");
 const { DatabaseSync } = require("node:sqlite");
 const { createAgentsService } = require("../../lib/server/agents/service");
+const { calculatePathSizeBytes } = require("../../lib/server/agents/path-size");
 
 const buildFsMock = ({ initialConfig = {}, fileContents = {} } = {}) => {
   let currentConfig = JSON.parse(JSON.stringify(initialConfig));
@@ -383,7 +384,7 @@ describe("server/agents/service", () => {
     );
   });
 
-  it("calculates workspace size recursively for an agent", () => {
+  it("calculates workspace size recursively for an agent", async () => {
     let currentConfig = {
       agents: {
         list: [
@@ -440,9 +441,10 @@ describe("server/agents/service", () => {
     const service = createAgentsService({
       fs: fsMock,
       OPENCLAW_DIR: "/tmp/openclaw",
+      readPathSize: async ({ targetPath }) => calculatePathSizeBytes({ fsImpl: fsMock, targetPath }),
     });
 
-    expect(service.getAgentWorkspaceSize("main")).toEqual({
+    expect(await service.getAgentWorkspaceSize("main")).toEqual({
       workspacePath: "/tmp/openclaw/workspace",
       exists: true,
       sizeBytes: 1000,
