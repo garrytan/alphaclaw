@@ -280,6 +280,25 @@ describe("server/cost-utils openclaw dist pricing scraper", () => {
     expect(unqualifiedLuna.totalCost).toBeCloseTo(7, 8);
   });
 
+  it("an all-zero manifest price is an unknown price, so another manifest's or the static one is used", () => {
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "alphaclaw-cost-utils-"));
+    const distDir = path.join(tmpRoot, "dist");
+    fs.mkdirSync(distDir);
+    const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    writeManifest(distDir, "reseller", { reseller: { models: [{ id: "only-here", cost: zero }, { id: "shared", cost: zero }, { id: "gpt-5.6-luna", cost: zero }] } });
+    writeManifest(distDir, "maker", { maker: { models: [{ id: "shared", cost: { input: 3, output: 9 } }, { id: "free-input", cost: { input: 0, output: 2 } }] } });
+    patchOpenclawResolution(path.join(distDir, "index.js"));
+    const costUtils = loadFreshCostUtils();
+    const pricingMap = costUtils.loadOpenclawNodeModulesPricingMap();
+    expect(pricingMap.has("reseller/only-here")).toBe(false);
+    expect(pricingMap.get("shared")).toMatchObject({ input: 3, output: 9 });
+    expect(pricingMap.get("maker/free-input")).toMatchObject({ input: 0, output: 2 });
+
+    const cost = (provider, model) => costUtils.deriveCostBreakdown({ provider, model, inputTokens: 1_000_000, outputTokens: 1_000_000 });
+    expect(cost("reseller", "only-here").pricingFound).toBe(false);
+    expect(cost("reseller", "gpt-5.6-luna").totalCost).toBeGreaterThan(0);
+  });
+
   it("falls back to the static pricing map when openclaw is not installed", () => {
     patchOpenclawResolution(null);
     const costUtils = loadFreshCostUtils();

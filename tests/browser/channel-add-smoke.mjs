@@ -60,7 +60,7 @@ try {
 
   await release("install");
   await step("register", "done").waitFor();
-  await step("stop", "active").getByText("Asking OpenClaw to finish", { exact: false }).waitFor();
+  await step("stop", "active").getByText("Asking OpenClaw to pause its current work", { exact: false }).waitFor();
   await page.waitForTimeout(2200);
   const stopTimer = await step("stop", "active").locator(".tabular-nums").innerText();
   assert.match(stopTimer, /^[2-9]s$/, "the active row counts up: " + stopTimer);

@@ -603,7 +603,7 @@ describe("server/cron-service command execution", () => {
 
       await expect(
         service.updateJobRouting({ jobId: "job-a", sessionTarget: "bogus" }),
-      ).rejects.toThrow("sessionTarget must be main or isolated");
+      ).rejects.toThrow("sessionTarget must be main, isolated, current or session:<id>");
       await expect(
         service.updateJobRouting({ jobId: "job-a", wakeMode: "bogus" }),
       ).rejects.toThrow("wakeMode must be now or next-heartbeat");
@@ -629,6 +629,15 @@ describe("server/cron-service command execution", () => {
         "cron edit 'job-a' --session 'main' --wake 'now'",
         expect.objectContaining({ quiet: true }),
       );
+
+      for (const [sessionTarget, sent] of [["Current", "current"], ["session: Weekly-Report", "session:Weekly-Report"]]) {
+        await service.updateJobRouting({ jobId: "job-a", sessionTarget });
+        expect(clawCmd).toHaveBeenLastCalledWith(
+          `cron edit 'job-a' --session '${sent}'`,
+          expect.objectContaining({ quiet: true }),
+        );
+      }
+      await expect(service.updateJobRouting({ jobId: "job-a", sessionTarget: "session:" })).rejects.toThrow("sessionTarget must be");
 
       await service.updateJobRouting({ jobId: "job-a", deliveryChannel: "slack" });
       expect(clawCmd).toHaveBeenLastCalledWith(

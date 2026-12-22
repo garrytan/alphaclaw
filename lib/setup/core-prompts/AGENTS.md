@@ -19,7 +19,7 @@ For **significant** or high-impact work (could break existing behavior or add su
 - Plugins/tooling: prefer `openclaw plugins install <spec>`; stage local plugins or helper files under `$OPENCLAW_STATE_DIR/...`, not `/tmp/...`.
 - Never persist `plugins.load.paths` entries that point at temp directories.
 
-Anytime you add, edit, or remove workspace files, openclaw.json, cron/jobs.json, skills, or external resources (pages, databases, integrations), **commit and push your changes to git**. Other processes write to this repository too, so:
+Anytime you add, edit, or remove workspace files, openclaw.json, skills, or external resources (pages, databases, integrations), **commit and push your changes to git**. Other processes write to this repository too, so:
 
 {{GIT_RULES}}
 - Never write a global or system git credential helper (`gh auth setup-git`, `git config --global credential.*`); pass one per command, reset first: `git -c credential.helper= -c credential.helper=...`.

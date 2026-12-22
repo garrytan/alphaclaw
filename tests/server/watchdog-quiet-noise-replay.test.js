@@ -1110,7 +1110,7 @@ describe("WD-27944 synthetic replay: quiet-mode memory trends, delivery accounti
 
       const sent = pipeline.fanout.mock.calls.map(([msg]) => msg);
       expect(sent).toHaveLength(1);
-      expect(sent[0]).toContain("turn it was running was lost");
+      expect(sent[0]).toContain("The last restart cut off work in this conversation");
     }
   });
 

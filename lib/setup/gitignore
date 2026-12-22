@@ -32,7 +32,8 @@ skills/alphaclaw-admin/
 !hooks/transforms/**
 !cron/
 !cron/jobs.json
-# OpenClaw 2026.4.20+: runtime execution state (job definitions stay in cron/jobs.json).
+# OpenClaw keeps cron jobs and their run state in its SQLite state database,
+# so they are not in this repo; the names here cover files older versions left.
 cron/jobs-state.json
 !openclaw.json
 # AlphaClaw's own prefs (feature flags, release-channel selection, team mode):

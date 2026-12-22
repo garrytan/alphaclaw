@@ -140,7 +140,7 @@ describeLive(`LIVE restart ladder against the ${readDeclaredPin()} pin`, () => {
 
       expect(result).toMatchObject({ ok: true, how: "graceful", durationMs: expect.any(Number), downtimeMs: expect.any(Number) });
       expect(restartMs).toBeLessThan(120_000);
-      expect(steps.map((s) => s.step)).toEqual(["preparing_plugins", "preparing_plugins", "stopping", "stopping", "launching", "launching", "waiting_ready"]);
+      expect(steps.map((s) => s.step)).toEqual(["stopping", "stopping", "launching", "launching", "waiting_ready"]);
       expect(steps.find((s) => s.step === "stopping")).toMatchObject({ detail: { phase: "asking" } });
       expect((await readyz()).status).toBe(200);
       const after = gateway.resolveGatewayIdentity();

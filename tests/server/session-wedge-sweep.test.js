@@ -130,9 +130,9 @@ describe("post-relaunch lost-turn check (OpenClaw 2026.11.5+)", () => {
     expect(notify).toHaveBeenCalledTimes(1);
     const [message, opts] = notify.mock.calls[0];
     expect(message).toContain("🐺 *AlphaClaw Watchdog*");
-    expect(message).toContain("The gateway stopped without a clean shutdown, so a turn it was running was lost:");
+    expect(message).toContain("The last restart cut off work in this conversation, and OpenClaw has not picked it up again:");
     expect(message).toContain("• Garry DM");
-    expect(message).toContain("Send a message in that session to pick the work up again.");
+    expect(message).toContain("No need to resend your message: reply “continue” there to carry on.");
     expect(opts).toEqual({ eventType: "session_wedge", id: expect.stringMatching(/^session-lost-[0-9a-f]{16}$/) });
     expect(insertEvent.mock.calls.map(([event]) => [event.status, event.details.sessionKey, event.details.reason])).toEqual([["alerted", "agent:main:telegram:direct:1", "lost"]]);
     expect(lines()).toEqual([
@@ -182,7 +182,7 @@ describe("post-relaunch lost-turn check (OpenClaw 2026.11.5+)", () => {
       { sessionKey: "agent:main:unreadable", limit: 3 },
     ]);
     expect(notify).toHaveBeenCalledTimes(1);
-    expect(notify.mock.calls[0][0]).toContain("so a turn it was running was lost:");
+    expect(notify.mock.calls[0][0]).toContain("The last restart cut off work in this conversation");
     expect(insertEvent.mock.calls.map(([event]) => [event.status, event.details.sessionKey, event.details.reason])).toEqual([["alerted", "agent:main:lost", "lost"]]);
   });
 
@@ -191,7 +191,7 @@ describe("post-relaunch lost-turn check (OpenClaw 2026.11.5+)", () => {
     const { sweep, notify } = createSweep(gateway);
     expect(await sweep.onGatewayLaunch({ generation: 3, startedAt: kLaunchAt })).toEqual({ alerted: ["agent:main:a", "agent:ops:b"] });
     expect(notify).toHaveBeenCalledTimes(1);
-    expect(notify.mock.calls[0][0]).toContain("so 2 turns it was running were lost:");
+    expect(notify.mock.calls[0][0]).toContain("The last restart cut off work in these 2 conversations");
   });
 
   it("after a graceful restart OpenClaw resumed the turn itself, so the check stays silent", async () => {
@@ -278,5 +278,103 @@ describe("post-relaunch lost-turn check (OpenClaw 2026.11.5+)", () => {
     const gateway = createGateway({ "sessions.list": () => ({ body: { sessions: [lostRow("agent:main:a")] } }) });
     const { sweep } = createSweep(gateway, { probeReadiness: vi.fn(async () => (++probes > 96 ? { ok: true, kind: "ready" } : { ok: true, kind: "starting" })) });
     expect(await sweep.onGatewayLaunch({ generation: 14, startedAt: kLaunchAt })).toEqual({ alerted: ["agent:main:a"] });
+  });
+
+  describe("while OpenClaw's own resume pass is still running", () => {
+    const kPending = (agentId) => `[gateway] 2026-12-22T19:06:54.391+00:00 [gateway] Agent ${agentId} resume deferred: agent database unavailable (agent-database-inspection-pending)\n`;
+    const kStillRunning = (agentId) => `[gateway] 2026-12-22T19:09:10.669+00:00 [state/agent-admission] agent database startup preparation still running agentId=${agentId} phase=input-recovery elapsedMs=239999 phaseElapsedMs=123425\n`;
+    const kSummary = (entries) => `[gateway] 2026-12-22T19:11:39.000+00:00 [restart-resume] startup restart resume: ${JSON.stringify(entries)}\n`;
+    const kResumed = [{ agentId: "main", resumed: 1, skipped: 22, reasons: { "marker-not-current-or-legacy-ineligible": 22 } }];
+
+    // Plays gateway output at offsets from the launch while the check sleeps.
+    const playBack = ({ rowsAt, events }) => {
+      let clock = kLaunchAt;
+      const pending = [...events].sort(([a], [b]) => a - b);
+      const gateway = createGateway({ "sessions.list": () => ({ body: { sessions: rowsAt(clock - kLaunchAt) } }) });
+      const built = createSweep(gateway, {
+        now: () => clock,
+        sleep: async (ms) => {
+          const until = clock + ms;
+          while (pending.length && kLaunchAt + pending[0][0] <= until) {
+            const [at, text] = pending.shift();
+            clock = Math.max(clock, kLaunchAt + at);
+            built.sweep.observeGatewayOutput(text);
+          }
+          clock = until;
+        },
+      });
+      return { ...built, gateway, at: () => clock - kLaunchAt };
+    };
+    const resumedRow = (key) => lostRow(key, { startedAt: kLaunchAt + 260_000, hasActiveRun: true });
+
+    it("does not call a turn lost that OpenClaw resumes after the first read (deferred agent database, resume pass finishing minutes after ready)", async () => {
+      const { sweep, notify, insertEvent, gateway, at } = playBack({
+        rowsAt: (ms) => [ms < 260_000 ? lostRow("agent:main:a") : resumedRow("agent:main:a")],
+        events: [
+          [1_000, kPending("main") + kPending("ops")],
+          [2_000, kSummary([])],
+          [60_000, kStillRunning("main")],
+          [120_000, kStillRunning("main")],
+          [180_000, kStillRunning("main")],
+          [240_000, kStillRunning("main")],
+          [285_000, kSummary(kResumed)],
+        ],
+      });
+      expect(await sweep.onGatewayLaunch({ generation: 50, startedAt: kLaunchAt })).toEqual({ alerted: [] });
+      expect(notify).not.toHaveBeenCalled();
+      expect(insertEvent).not.toHaveBeenCalled();
+      expect(gateway.calls).toHaveLength(2);
+      expect(at()).toBeGreaterThanOrEqual(285_000 + 5 * 60_000);
+      expect(lines()).toContain("[alphaclaw] wedge-sweep waiting generation=50 candidates=1 agents=main");
+    });
+
+    it("names, once, only the turn still not resumed after that agent's pass finished", async () => {
+      const { sweep, notify } = playBack({
+        rowsAt: (ms) => [ms < 260_000 ? lostRow("agent:main:a") : resumedRow("agent:main:a"), lostRow("agent:main:b")],
+        events: [[1_000, kPending("main")], [120_000, kStillRunning("main")], [240_000, kStillRunning("main")], [285_000, kSummary(kResumed)]],
+      });
+      expect(await sweep.onGatewayLaunch({ generation: 51, startedAt: kLaunchAt })).toEqual({ alerted: ["agent:main:b"] });
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(notify.mock.calls[0][0]).toContain("• agent:main:b");
+      expect(notify.mock.calls[0][0]).not.toContain("• agent:main:a");
+    });
+
+    it("a finished pass that resumed nothing, or another agent still waiting, does not hold the notice back", async () => {
+      const { sweep, at } = playBack({
+        rowsAt: () => [lostRow("agent:main:a")],
+        events: [[1_000, kPending("ops")], [2_000, kSummary([{ agentId: "main", resumed: 0, skipped: 3, reasons: {} }])], [61_000, kStillRunning("ops")]],
+      });
+      expect(await sweep.onGatewayLaunch({ generation: 52, startedAt: kLaunchAt })).toEqual({ alerted: ["agent:main:a"] });
+      expect(at()).toBe(90_000);
+    });
+
+    it("still reports the loss when no summary ever comes: 5 minutes after ready, or an hour while the agent never becomes ready", async () => {
+      const silent = playBack({ rowsAt: () => [lostRow("agent:main:a")], events: [[1_000, "[gateway] listening\n"]] });
+      expect((await silent.sweep.onGatewayLaunch({ generation: 53, startedAt: kLaunchAt })).alerted).toEqual(["agent:main:a"]);
+      expect(silent.at()).toBe(5 * 60_000);
+
+      const stuck = playBack({
+        rowsAt: () => [lostRow("agent:main:a")],
+        events: Array.from({ length: 90 }, (_, minute) => [minute * 60_000 + 1_000, kStillRunning("main")]),
+      });
+      expect((await stuck.sweep.onGatewayLaunch({ generation: 54, startedAt: kLaunchAt })).alerted).toEqual(["agent:main:a"]);
+      expect(stuck.at()).toBe(60 * 60_000);
+      expect(stuck.notify).toHaveBeenCalledTimes(1);
+    });
+
+    it("reads a line split across output chunks, and a new launch ignores what the previous gateway logged", async () => {
+      const line = kPending("main");
+      const { sweep, advance } = createSweep(createGateway({ "sessions.list": () => ({ body: { sessions: [lostRow("agent:main:a")] } }) }));
+      sweep.observeGatewayOutput(line.slice(0, 70));
+      sweep.observeGatewayOutput(line.slice(70));
+      expect((await sweep.onGatewayLaunch({ generation: 55, startedAt: kLaunchAt })).alerted).toEqual(["agent:main:a"]);
+      expect(lines()).toContain("[alphaclaw] wedge-sweep waiting generation=55 candidates=1 agents=main");
+      log.mockClear();
+      advance(60_000);
+      sweep.observeGatewayOutput(line);
+      advance(1_000);
+      await sweep.onGatewayLaunch({ generation: 56 });
+      expect(lines().filter((entry) => entry.includes(" waiting "))).toEqual([]);
+    });
   });
 });

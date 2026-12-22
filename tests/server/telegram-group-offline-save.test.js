@@ -352,6 +352,16 @@ describe("a save that both adds and takes away access, while the gateway is offl
     expect(entryOf().allowFrom).toEqual([kOwner, kBob]);
   });
 
+  it("keeps the saved record matching openclaw.json when openclaw.json cannot be written again", async () => {
+    await save(make(), trusted(talks(kAnn), talks(kBob)));
+    let configWrites = 0;
+    const fsModule = failWrites((to) => to === kConfigPath && (configWrites += 1) === 2);
+    await fail(save(make({ ...offline, fsModule }), trusted(talks(kBob), talks(kCal))));
+    expect(configWrites).toBe(2);
+    expect(entryOf().allowFrom).toEqual([kOwner, kBob, kCal]);
+    expect(rowOf(make())).toMatchObject({ mode: "trusted", trusted: [talks(kBob), talks(kCal)] });
+  });
+
   it("does not lift another bot account's block", async () => {
     const cfg = readConfig();
     const { groups: _groups, ...account } = cfg.channels.telegram;
@@ -919,6 +929,23 @@ describe("a block that was not fully saved", () => {
     expect(guarded()).toBe(false);
   });
 
+  it.each([
+    ["an Approved group, gateway running", null, approved(), true],
+    ["a Custom group, gateway stopped", { groupPolicy: "open" }, { ...approved(), convert: true }, false],
+  ])("still blocks the group after a save from a page read before it: %s", async (_name, custom, body, reachable) => {
+    const gatewayState = { reachable };
+    const groups = make(runningDisk(gatewayState));
+    if (custom) editConfigGroup(custom);
+    else await save(make(), body);
+    const { revision } = groups.plan({ accountId: "default", groupId: kGroup, body });
+    await failBlock("default", custom ? { convert: true } : {});
+
+    await Promise.allSettled([groups.setPolicy({ accountId: "default", groupId: kGroup, body, ifMatch: revision })]);
+    gatewayState.reachable = true;
+    await groups.releaseActivatedBlocks();
+    expect(guarded()).toBe(true);
+  });
+
   it("can be finished from a page read before it", async () => {
     await save(make(), approved());
     const { revision } = rowOf(make());
@@ -948,6 +975,20 @@ describe("a block that was not fully saved", () => {
     await save(groups, trusted(talks(kAnn)), "bot-a");
     expect(guarded()).toBe(false);
     expect(readConfig().channels.telegram.accounts["bot-b"].groups[kGroup].enabled).toBe(false);
+  });
+
+  it.each([["silent"], ["blocked"]])("still blocks the group for its own bot account after another one saves %s", async (mode) => {
+    useTwoBots();
+    await save(make(), approved(), "bot-a");
+    await save(make(), approved(), "bot-b");
+    await failBlock("bot-b");
+    const groups = make(runningDisk());
+
+    await save(groups, { mode }, "bot-a");
+    await save(groups, approved(), "bot-a");
+    await groups.releaseActivatedBlocks();
+    expect(readConfig().channels.telegram.accounts["bot-b"].groups[kGroup].enabled).not.toBe(false);
+    expect(guarded()).toBe(true);
   });
 });
 
