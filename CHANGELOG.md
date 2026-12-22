@@ -5,6 +5,19 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.426] - 2026-12-22
+
+The hourly Capy reporter for AgentRun no longer fails every run, or keeps a turn forever, because the turn's thread was archived before it was sent.
+
+### Fixed
+- **Turns of archived threads are sent instead of held forever (`scripts/capy-agentrun-reporter.mjs`):** Capy's thread list leaves archived threads out, so their queued turns were never proven not private. After a complete listing the reporter now reads each such thread by itself, at most 20 a pass, under the same privacy rule: not private sends, private drops. Turns held for over a day are left alone.
+- **Held turns no longer fail every run:** a turn that failed 6 times and is now held is not counted in `rows_waiting`, and a watch run no longer exits 1 for a failed read a later pass cleared.
+- **A state file caught half written is read again** up to three times, 10 seconds apart, before the reporter starts empty and queues the last 24 hours again.
+
+### Added
+- **`--replay <rows>` for turns held for over a day:** run by hand, it sends them one at a time under their old keys, completes only runs AgentRun did not have, and stops at the first slow or failed answer.
+- **One alert after three failed watch runs in a row:** the script counts failed, unconfigured and killed runs beside its state file and prints `alert_due` once until a run succeeds; the documented automation prompt sends that line to the owning Captain.
+
 ## [0.10.425] - 2026-12-21
 
 Anthropic's Claude Opus 5.6 (`anthropic/claude-opus-5-6`) is now priced accurately across usage accounting and recognized in Drift Doctor, the curated/fallback model catalog, and the Setup UI model picker, without changing any default model.

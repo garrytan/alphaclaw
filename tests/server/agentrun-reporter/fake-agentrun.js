@@ -42,6 +42,12 @@ const createFakeAgentrun = ({ token = "t".repeat(40), now = () => Date.now() } =
     }
     const auth = String(headers.authorization || "").replace(/^Bearer /, "");
     let match;
+    if ((match = /^\/sdk-runs\/([^/]+)$/.exec(path)) && method === "GET") {
+      const run = runs.get(match[1]);
+      if (!run) return error(404, "not_found");
+      if (auth !== run.token) return error(401, "unauthenticated");
+      return { status: 200, body: { run_id: run.id, state: run.completion ? "completed" : run.stopped ? "cancelled" : "running" } };
+    }
     if ((match = /^\/sdk-runs\/([^/]+)\/(events|complete)$/.exec(path)) && method === "POST") {
       const run = runs.get(match[1]);
       if (!run) return error(404, "not_found");

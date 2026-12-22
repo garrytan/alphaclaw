@@ -7,6 +7,10 @@
 //
 //   node scripts/capy-agentrun-reporter.mjs --state <path to state.json> [--watch <minutes>]
 //
+// Turns held for over a day are left alone until someone runs it by hand with
+// --replay <rows>, which works through that many of them, oldest first, and
+// stops at AgentRun's first slow or failed answer.
+//
 // One run at a time holds a lease beside the state file; a run that finds
 // another's live lease exits 0 (watch_skipped). The state file is merged on
 // every write, never overwritten blind.
@@ -24,13 +28,17 @@
 // window, sends its input, replies and one-line tool summaries; a standing
 // (single) automation thread's turns and every other turn send metadata plus
 // the thread title. A title or contents goes only when the same pass's
-// complete listing proved the thread not private; otherwise the turn stays
-// queued. A subagent's turns are always metadata only, with a title only
-// when its thread may send one. Private threads report under one shared agent
+// complete listing, or the same pass's read of a thread that listing leaves
+// out, proved the thread not private; otherwise the turn stays queued. A
+// subagent's turns are always metadata only, with a title only when its
+// thread may send one. Private threads report under one shared agent
 // with no crew in its name; a crew agent is named after its Captain only at
 // send, from this pass's live Captain when it and its project are org and it
 // is not listed, and otherwise by id; the name is never stored. Tool inputs and outputs are never
-// read into a row. Values of keys and tokens are never printed. Exit 0 on success, 1 on a failed pass, 2 on a usage error.
+// read into a row. Values of keys and tokens are never printed. Exit 0 on
+// success, 1 on a failed pass (a failed read counts in watch mode only when
+// the last pass still had one), 2 on a usage error. The third failed watch
+// run in a row prints one alert_due line, and no more until a good run.
 // Contract and log codes: docs/designs/agentrun-reporter.md, "Capy reporter".
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -54,6 +62,14 @@ const kMaxRateLimitWaits = 5;
 const kMaxRetryAfterMs = 120000;
 const kMaxUnsentRows = 20000;
 const kStuckAttempts = 6;
+const kHeldThreadsPerPass = 20;
+const kHeldMaxAgeMs = 24 * 60 * 60 * 1000;
+const kReplayMaxRows = 100;
+const kReplaySlowMs = 5000;
+const kStateReads = 4;
+const kStateReadWaitMs = 10000;
+const kRunsFile = "capy-reporter.runs.json";
+const kAlertFailures = 3;
 const kAutomationRunsRead = 100;
 const kAutomationRunStatuses = new Set(["running", "completed", "failed"]);
 const kAutomationEarlyMs = 2 * 60 * 1000;
@@ -222,6 +238,23 @@ const parseState = (text) => {
   }
 };
 
+// The state file lives on a synced drive, so a read can meet it half written.
+// One that does not parse is read again a few times before it counts as lost.
+const readable = (statePath) => {
+  try {
+    return parseState(fs.readFileSync(statePath, "utf8")) !== null;
+  } catch (error) {
+    return error?.code === "ENOENT";
+  }
+};
+const settleState = async (statePath, sleep) => {
+  for (let read = 1; !readable(statePath); read += 1) {
+    if (read === kStateReads) return false;
+    await sleep(kStateReadWaitMs);
+  }
+  return true;
+};
+
 // Returns the state and the file's text as read, the base of the next merge.
 const loadState = (statePath, log) => {
   let text;
@@ -322,6 +355,46 @@ const createLease = ({ dir, holder, now, log }) => {
   return { take, renew, renewIfDue, release, isLost: () => lost };
 };
 
+// How the last watch runs ended, in a file beside the state file: failures in
+// a row, when the first of them started and whether alert_due went out for
+// them. A run stays open until it ends, so one that was killed is counted by
+// the run after it.
+const createRunLog = ({ dir, holder, now, log }) => {
+  const file = path.join(dir, kRunsFile);
+  const read = () => {
+    try {
+      return { open: null, failures: 0, since: null, alerted: false, ...JSON.parse(fs.readFileSync(file, "utf8")) };
+    } catch {
+      return { open: null, failures: 0, since: null, alerted: false };
+    }
+  };
+  const write = (runs) => {
+    fs.mkdirSync(dir, { recursive: true });
+    const temp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(temp, JSON.stringify(runs), { mode: 0o600 });
+    fs.renameSync(temp, file);
+  };
+  const addFailure = (runs, startedAt) => {
+    const next = { ...runs, failures: runs.failures + 1, since: runs.since || startedAt };
+    if (next.failures < kAlertFailures || next.alerted) return next;
+    log(`alert_due failures=${next.failures} since=${next.since} (this many watch runs in a row failed or were killed; said once until a run succeeds)`);
+    return { ...next, alerted: true };
+  };
+  const startedAt = new Date(now()).toISOString();
+  return {
+    start: () => {
+      const runs = read();
+      write({ ...(runs.open ? addFailure(runs, runs.open.started_at) : runs), open: { holder, started_at: startedAt } });
+    },
+    end: (failed) => {
+      const runs = read();
+      if (runs.open?.holder !== holder) return;
+      write(failed ? { ...addFailure(runs, startedAt), open: null } : { open: null, failures: 0, since: null, alerted: false });
+    },
+    notStarted: () => write(addFailure(read(), startedAt)),
+  };
+};
+
 export const runCapyReporter = async ({
   env = process.env,
   statePath = env.AGENTRUN_CAPY_STATE,
@@ -332,19 +405,27 @@ export const runCapyReporter = async ({
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   logger = console,
   watchMinutes,
+  replayRows,
   holder = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`,
 } = {}) => {
   const log = (line) => logger.warn?.(`[alphaclaw] agentrun-reporter ${line}`);
   const missing = ["CAPY_REPORTER_API_KEY", "AGENTRUN_BASE_URL", "AGENTRUN_CAPY_REPORTER_TOKEN"].filter((name) => !String(env[name] || "").trim());
   if (!statePath) missing.push("--state (or AGENTRUN_CAPY_STATE)");
+  const watch = watchMinutes !== undefined && watchMinutes !== null;
+  const runLog = watch && statePath ? createRunLog({ dir: path.dirname(path.resolve(statePath)), holder, now, log }) : null;
   if (missing.length) {
     log(`config_missing op=capy fix=set ${missing.join(", ")} (nothing read or sent)`);
+    runLog?.notStarted();
     return 2;
   }
-  const watch = watchMinutes !== undefined && watchMinutes !== null;
   const minutes = watch && /^\d+$/.test(String(watchMinutes)) ? Number(watchMinutes) : 0;
   if (watch && (minutes < 1 || minutes > kWatchMaxMinutes)) {
     log(`config_invalid op=capy fix=--watch takes minutes from 1 to ${kWatchMaxMinutes} (nothing read or sent)`);
+    return 2;
+  }
+  const replay = replayRows !== undefined && replayRows !== null;
+  if (replay && (watch || !/^\d+$/.test(String(replayRows)) || Number(replayRows) < 1 || Number(replayRows) > kReplayMaxRows)) {
+    log(`config_invalid op=capy fix=--replay takes a number of rows from 1 to ${kReplayMaxRows} and no --watch (nothing read or sent)`);
     return 2;
   }
   const runtimeSetting = String(env.AGENTRUN_CAPY_RUNTIME || "").trim() || kDefaultRuntime;
@@ -353,6 +434,7 @@ export const runCapyReporter = async ({
   const privateIds = new Set(listOf(env.AGENTRUN_CAPY_PRIVATE_CAPTAINS));
   const lease = createLease({ dir: path.dirname(path.resolve(statePath)), holder, now, log });
   if (!lease.take()) return 0;
+  runLog?.start();
   // Each pass reads the state file again; baseText is the file as this
   // process last read or wrote it, the base of the merge on write.
   let state = emptyState();
@@ -381,10 +463,28 @@ export const runCapyReporter = async ({
     },
     baseUrl: capyBaseUrl,
   });
-  const client = createAgentrunClient({ baseUrl: String(env.AGENTRUN_BASE_URL).trim().replace(/\/+$/, ""), fetchImpl });
+  const agentrun = createAgentrunClient({ baseUrl: String(env.AGENTRUN_BASE_URL).trim().replace(/\/+$/, ""), fetchImpl, ...(replay ? { timeoutMs: kReplaySlowMs } : {}) });
+  // A replay asks AgentRun nothing more after its first slow or failed
+  // answer. A mismatch, an expired and an ended run are answers about a run
+  // AgentRun already has, and an agent it does not have yet is made.
+  let replayStop = "";
+  const client = {
+    call: async (request) => {
+      if (!replay) return agentrun.call(request);
+      if (replayStop) return { kind: "retry", status: 0, code: "replay_stopped", message: "" };
+      const askedAt = now();
+      const result = await agentrun.call(request);
+      const known = ["ok", "expired", "ended"].includes(result.kind) || result.code === "idempotency_mismatch" || (result.kind === "not_found" && request.path.startsWith("/agents/") && request.method === "GET");
+      if (!known) replayStop = `agentrun_${result.code || result.status}`;
+      else if (now() - askedAt >= kReplaySlowMs) replayStop = "agentrun_slow";
+      return result;
+    },
+  };
   const token = String(env.AGENTRUN_CAPY_REPORTER_TOKEN).trim();
   let counts = {};
   let seenIds = new Set();
+  let listedIds = new Set();
+  const goneIds = new Set();
   let privateNow = new Set();
   let listedOpen = new Set();
   let projectsById = new Map();
@@ -759,6 +859,7 @@ export const runCapyReporter = async ({
     const threads = await capy.all("/threads", { projectId: project.id });
     for (const thread of threads) {
       seenIds.add(thread.id);
+      listedIds.add(thread.id);
       const captainId = typeof thread.captain === "string" ? thread.captain : thread.captain?.jamId;
       if (captainId) seenIds.add(captainId);
       if (isPrivate(thread, project)) privateNow.add(thread.id);
@@ -809,6 +910,38 @@ export const runCapyReporter = async ({
     return threads.length;
   };
 
+  // Capy's thread list leaves archived threads out, so a turn whose thread was
+  // archived before it was sent is never proven by a listing. After a complete
+  // listing each such thread is read by itself, at most kHeldThreadsPerPass a
+  // pass, and judged by the same rule as a listed one: open sends its turns,
+  // private drops them (runPass). A thread Capy no longer finds is read once a
+  // run and its turns stay held. A turn over a day old is left to --replay.
+  const isOld = (row) => Number(row.ended_at || row.started_at || 0) < now() - kHeldMaxAgeMs;
+  const checkHeld = async () => {
+    if (!listedAll) return;
+    const held = state.rows.filter((row) => row.state === "queued" && row.class !== "private" && !isOld(row) && !listedIds.has(row.session_label));
+    const waiting = [...new Set(held.map((row) => row.session_label))].filter((id) => !goneIds.has(id));
+    if (!waiting.length) return;
+    const found = { open: 0, private: 0, gone: 0 };
+    const batch = waiting.slice(0, kHeldThreadsPerPass);
+    for (const id of batch) {
+      try {
+        const thread = await capy.get(`/threads/${encodeURIComponent(id)}`);
+        const hidden = isPrivate(thread, projectsById.get(thread.projectId));
+        (hidden ? privateNow : listedOpen).add(id);
+        found[hidden ? "private" : "open"] += 1;
+      } catch (error) {
+        if (error?.status !== 404) {
+          readFailed("held", id, error);
+          continue;
+        }
+        goneIds.add(id);
+        found.gone += 1;
+      }
+    }
+    log(`held_checked op=capy threads=${batch.length} open=${found.open} private=${found.private} gone=${found.gone} left=${waiting.length - batch.length} (threads the listing left out, read one by one)`);
+  };
+
   // Live turns need AgentRun's sdk_runs capability (started_at, title and
   // labels on a start, and empty event batches as heartbeats). It is read at
   // most once an hour and kept in the state file; without it nothing starts
@@ -825,8 +958,9 @@ export const runCapyReporter = async ({
   };
 
   // A turn that carries a title or contents is sent only when this pass's
-  // complete listing of its project showed its thread as not private and its
-  // transcript read succeeded. A missing thread, a failed or partial listing
+  // complete listing of its project (or checkHeld, for a thread the listing
+  // leaves out) showed its thread as not private and its transcript read
+  // succeeded. A missing thread, a failed or partial listing
   // or a failed read leaves it held in the queue for a later pass.
   const sendable = (row) => row.class === "private" || listedOpen.has(row.session_label);
   const sender = createSender({
@@ -880,10 +1014,12 @@ export const runCapyReporter = async ({
   // retries off, since the next loop retries within a minute.
   const runPass = async (retryRounds) => {
     passStartedAt = now();
+    await settleState(statePath, sleep);
     ({ state, text: baseText } = loadState(statePath, log));
     Object.assign(capy.stats, { pages: 0, rateLimited: 0, retryAfterMs: 0 });
     counts = { threads: 0, subagents: 0, queued: 0, live: 0 };
     seenIds = new Set();
+    listedIds = new Set();
     privateNow = new Set();
     listedOpen = new Set();
     projectsById = new Map();
@@ -894,6 +1030,7 @@ export const runCapyReporter = async ({
 
     try {
       await collect();
+      await checkHeld();
     } catch (error) {
       failed = true;
       if (error?.status === 401 || error?.status === 403) log(`capy_rejected op=read status=${error.status} fix=check CAPY_REPORTER_API_KEY and the service user's project access (queued metadata-only turns are still sent)`);
@@ -973,12 +1110,76 @@ export const runCapyReporter = async ({
     }
     state.rows = state.rows.filter((row) => row.state === "queued" || row.state === "live");
     save();
-    const stuck = state.rows.filter((row) => row.attempts >= kStuckAttempts).length;
+    const stuck = state.rows.filter((row) => row.attempts >= kStuckAttempts && (row.state === "live" || sendable(row))).length;
     if (stuck) log(`rows_waiting op=send count=${stuck} (AgentRun has refused or missed these ${kStuckAttempts}+ times; check AGENTRUN_BASE_URL)`);
     logger.log?.(
       `[alphaclaw] agentrun-reporter capy_pass threads=${counts.threads} subagents=${counts.subagents} queued=${counts.queued} live=${counts.live} sent=${sent.sent} retry=${sent.retry} dropped=${sent.dropped} expired=${sent.expired} waiting=${state.rows.length} pages=${capy.stats.pages} rate_limited=${capy.stats.rateLimited}`,
     );
-    return failed || sent.paused || stuck ? 1 : 0;
+    return { readFailed: failed, sendFailed: Boolean(sent.paused || stuck) };
+  };
+
+  // Turns held for over a day, oldest first, one at a time. Each one's thread
+  // is read by itself and judged as in checkHeld. AgentRun has no read by
+  // start key, so its start is sent under its old key: AgentRun answers with
+  // the run it already has, or makes the one that was missing. That run is
+  // then read by its id, and only one still open gets events and a completion.
+  const replayHeld = async (limit) => {
+    if (!(await settleState(statePath, sleep))) {
+      log("state_unreadable op=replay (nothing read or sent, the file is left as it is)");
+      return { readFailed: true, sendFailed: false };
+    }
+    ({ state, text: baseText } = loadState(statePath, log));
+    const done = { already: 0, sent: 0, private: 0, gone: 0 };
+    const threads = new Map();
+    const old = () => state.rows.filter((row) => row.state === "queued" && row.class !== "private" && isOld(row));
+    const held = old().length;
+    const capyGet = async (read) => {
+      try {
+        return await read();
+      } catch (error) {
+        if (error?.status === 404) return null;
+        replayStop = `capy_${error?.status || "network"}`;
+        return null;
+      }
+    };
+    for (const project of (await capyGet(() => capy.get("/projects")))?.items || []) projectsById.set(project.id, project);
+    if (!replayStop) for (const captain of (await capyGet(() => capy.all("/captains"))) || []) captains.set(captain.id, captain);
+    const batch = old().sort((a, b) => Number(a.started_at || 0) - Number(b.started_at || 0)).slice(0, limit);
+    for (const row of batch) {
+      if (replayStop) break;
+      const id = row.session_label;
+      if (!threads.has(id)) threads.set(id, await capyGet(() => capy.get(`/threads/${encodeURIComponent(id)}`)));
+      if (replayStop) break;
+      const thread = threads.get(id);
+      const revoked = thread && (isPrivate(thread, projectsById.get(thread.projectId)) || privateIds.has(row.agent_key.replace(/^capy-captain-/, "")));
+      if (!thread || revoked) {
+        row.state = "dropped";
+        done[thread ? "private" : "gone"] += 1;
+        continue;
+      }
+      const sending = { ...row, agent_name: sendNameOf(row) };
+      const started = await sender.startOnly(sending);
+      if (started.outcome !== "started") {
+        if (row.last_error !== "start:idempotency_mismatch") break;
+        done.already += 1;
+        continue;
+      }
+      const run = await client.call({ method: "GET", path: `/sdk-runs/${encodeURIComponent(sending.agentrun_run_id)}`, token: started.runToken });
+      if (run.kind !== "ok") break;
+      if (run.body?.state !== "running") {
+        row.state = "sent";
+        done.already += 1;
+        continue;
+      }
+      const outcome = await sender.sendRow(sending);
+      if (outcome === "sent") done.sent += 1;
+      else if (outcome === "expired" || outcome === "ended") done.already += 1;
+      else break;
+    }
+    state.rows = state.rows.filter((row) => row.state === "queued" || row.state === "live");
+    save();
+    log(`replay_done op=capy held=${held} already=${done.already} sent=${done.sent} private=${done.private} gone=${done.gone} left=${old().length} stopped=${replayStop || "no"}`);
+    return { readFailed: Boolean(replayStop), sendFailed: false };
   };
 
   // Sleeps in steps of at most a minute, renewing the lease after each.
@@ -989,9 +1190,17 @@ export const runCapyReporter = async ({
     }
   };
 
-  let code = 0;
+  // The next watch pass reads again what one failed to read, so only the last
+  // pass's failed reads fail the run; a failed send fails it whenever it was.
+  let last = { readFailed: false };
+  let sendFailed = false;
+  const pass = async (retryRounds) => {
+    last = await runPass(retryRounds);
+    sendFailed ||= last.sendFailed;
+  };
   try {
-    if (!watch) code = await runPass(kRetryRounds);
+    if (replay) last = await replayHeld(Number(replayRows));
+    else if (!watch) await pass(kRetryRounds);
     else {
       // Watch mode (F13): a pass every 60 s until the minutes are up. A pass
       // that met a Capy 429 doubles the interval, at least the retry-after
@@ -1001,7 +1210,7 @@ export const runCapyReporter = async ({
       for (;;) {
         const loopStart = now();
         if (!lease.renew()) break;
-        code = Math.max(code, await runPass(0));
+        await pass(0);
         if (lease.isLost()) break;
         const { rateLimited, retryAfterMs } = capy.stats;
         interval = rateLimited ? Math.min(kWatchMaxIntervalMs, Math.max(interval * 2, kWatchIntervalMs + retryAfterMs)) : kWatchIntervalMs;
@@ -1010,13 +1219,14 @@ export const runCapyReporter = async ({
         await nap(loopStart + interval - now());
       }
     }
+    runLog?.end(last.readFailed || sendFailed);
   } finally {
     lease.release();
   }
-  return code;
+  return last.readFailed || sendFailed ? 1 : 0;
 };
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  const { values } = parseArgs({ options: { state: { type: "string" }, watch: { type: "string" } }, strict: true });
-  process.exitCode = await runCapyReporter({ statePath: values.state || process.env.AGENTRUN_CAPY_STATE, watchMinutes: values.watch });
+  const { values } = parseArgs({ options: { state: { type: "string" }, watch: { type: "string" }, replay: { type: "string" } }, strict: true });
+  process.exitCode = await runCapyReporter({ statePath: values.state || process.env.AGENTRUN_CAPY_STATE, watchMinutes: values.watch, replayRows: values.replay });
 }
