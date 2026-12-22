@@ -466,6 +466,7 @@ describeLive("LIVE queued-message-notice and subagent-spawn-ack against the " + 
         expect(line).not.toContain(kTopicId);
         expect(line).not.toContain("LIVE_TRACK");
       }
+      await waitFor(async () => ackEvents.some((event) => event.status === "sent"), 10_000, "the ack's own record of the send");
       expect(ackLogs.join("\n")).toContain("[alphaclaw] subagent-ack: sent chat=topic count=2");
       expect(ackLogs.join("\n")).not.toContain(kForumGroupId);
       expect(ackLogs.join("\n")).not.toContain(kTopicId);
