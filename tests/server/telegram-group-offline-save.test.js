@@ -701,6 +701,130 @@ it("does not lift a newer block of the same bot account with a check that starte
   expect(isBlockedGroupRecord(readRules().groups[kGroup])).toBe(true);
 });
 
+const failWrites = (shouldFail) =>
+  new Proxy(fs, {
+    get(target, prop) {
+      const value = target[prop];
+      if (prop !== "renameSync") return typeof value === "function" ? value.bind(target) : value;
+      return (from, to) => {
+        if (shouldFail(String(to))) throw Object.assign(new Error("EIO"), { code: "EIO" });
+        return target.renameSync(from, to);
+      };
+    },
+  });
+const guarded = () => isBlockedGroupRecord(readRules().groups[kGroup]);
+const runningDisk = (state = { reachable: true }) => ({
+  readGatewayRpc: async (method, params) => {
+    if (!state.reachable) throw new Error("gateway socket closed");
+    if (method !== kRuntimeStateMethod) return {};
+    const telegram = readConfig().channels.telegram;
+    const entry = (telegram.accounts?.[params.accountId] || telegram).groups[kGroup];
+    return {
+      ok: true,
+      reloadMode: "hybrid",
+      groupPolicy: "allowlist",
+      noopReloadPrefixes: kTelegramGroupNoopReloadPrefixes,
+      groups: entry ? { [kGroup]: { hash: hashTelegramGroupRule(entry) } } : {},
+    };
+  },
+});
+const useTwoBots = () => {
+  const cfg = readConfig();
+  const { groups: _groups, ...account } = cfg.channels.telegram;
+  cfg.channels.telegram = { ...account, accounts: { "bot-a": { ...account, groups: {} }, "bot-b": { ...account, groups: {} } } };
+  fs.writeFileSync(kConfigPath, JSON.stringify(cfg));
+};
+const failBlock = async (accountId = "default", extra = {}) => {
+  const groups = make({ fsModule: failWrites((to) => to === kConfigPath) });
+  const error = await fail(save(groups, { mode: "blocked", ...extra }, accountId));
+  expect(error.sideEffects).toBe("partial");
+  expect(guarded()).toBe(true);
+};
+
+describe("a block that was not fully saved", () => {
+  it.each([
+    ["an Approved group, gateway running", null, approved(), true],
+    ["a Custom group, gateway stopped", { groupPolicy: "open" }, { ...approved(), convert: true }, false],
+  ])("is not lifted by a page read before it: %s", async (_name, custom, body, reachable) => {
+    const gatewayState = { reachable };
+    const groups = make(runningDisk(gatewayState));
+    if (custom) {
+      const cfg = readConfig();
+      cfg.channels.telegram.groups[kGroup] = custom;
+      fs.writeFileSync(kConfigPath, JSON.stringify(cfg));
+    } else await save(make(), body);
+    const before = groups.plan({ accountId: "default", groupId: kGroup, body }).revision;
+    await failBlock("default", custom ? { convert: true } : {});
+
+    const put = (ifMatch) => groups.setPolicy({ accountId: "default", groupId: kGroup, body, ifMatch });
+    expect(await fail(put(before))).toMatchObject({ code: "revision_mismatch", status: 412 });
+    gatewayState.reachable = true;
+    await groups.releaseActivatedBlocks();
+    expect(guarded()).toBe(true);
+
+    await put(rowOf(groups).revision);
+    expect(guarded()).toBe(false);
+  });
+
+  it("can be finished from a page read before it", async () => {
+    await save(make(), approved());
+    const { revision } = rowOf(make());
+    await failBlock();
+    await make().setPolicy({ accountId: "default", groupId: kGroup, body: { mode: "blocked" }, ifMatch: revision });
+    expect(entryOf().enabled).toBe(false);
+    expect(readRules().groups[kGroup].pendingBlockAt).toBeUndefined();
+  });
+
+  it.each([["silent"], ["blocked"]])("stays until its own bot account finishes it when another one saves %s", async (mode) => {
+    useTwoBots();
+    await save(make(), approved(), "bot-a");
+    await save(make(), approved(), "bot-b");
+    await failBlock("bot-b");
+    const groups = make(runningDisk());
+    expect(rowOf(groups, "bot-a").warnings.map((warning) => warning.code)).toContain("block_unfinished_other_account");
+    expect(rowOf(groups, "bot-a").pendingBlockAt).toBeNull();
+    expect(rowOf(groups, "bot-b").pendingBlockAt).toEqual(expect.any(String));
+
+    await save(groups, { mode }, "bot-a");
+    await save(groups, approved(), "bot-a");
+    await groups.releaseActivatedBlocks();
+    expect(guarded()).toBe(true);
+    expect(rowOf(groups, "bot-b").pendingBlockAt).toEqual(expect.any(String));
+
+    await save(groups, { mode: "blocked" }, "bot-b");
+    await save(groups, trusted(talks(kAnn)), "bot-a");
+    expect(guarded()).toBe(false);
+    expect(readConfig().channels.telegram.accounts["bot-b"].groups[kGroup].enabled).toBe(false);
+  });
+});
+
+it.each([
+  ["openclaw.json", (to) => to === kConfigPath],
+  ["openclaw.json and the rules file", () => true],
+])("keeps a block when a failed save could not be undone in %s", async (_name, breaks) => {
+  useTwoBots();
+  await save(make(), trusted(talks(kAnn)), "bot-a");
+  await save(make(), { mode: "blocked" }, "bot-b");
+  const gatewayState = { reachable: false };
+  let configWrites = 0;
+  let broken = false;
+  const fsModule = failWrites((to) => {
+    if (to === kConfigPath) configWrites += 1;
+    broken ||= configWrites === 2;
+    return broken && breaks(to);
+  });
+  const error = await fail(save(make({ ...runningDisk(gatewayState), fsModule }), trusted(actions(kBob)), "bot-a"));
+  expect(error).toMatchObject({ code: "activation_undo_incomplete", sideEffects: "partial" });
+  expect(readConfig().channels.telegram.accounts["bot-a"].groups[kGroup].allowFrom).toContain(kBob);
+
+  gatewayState.reachable = true;
+  const groups = make(runningDisk(gatewayState));
+  await groups.releaseActivatedBlocks();
+  expect(guarded()).toBe(true);
+  await save(groups, trusted(talks(kAnn)), "bot-a");
+  expect(guarded()).toBe(false);
+});
+
 it("tells the host about a person again after only the openclaw.json undo failed", async () => {
   const host = makeHost();
   await save(make({ hostConsent: host.hook }), trusted(talks(kAnn), talks(kBob)));
