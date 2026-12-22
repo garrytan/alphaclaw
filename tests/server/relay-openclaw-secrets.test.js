@@ -330,13 +330,21 @@ describe("a store that is not there holds nothing", () => {
 
 describe("a store that cannot be read is reported, and what it held stays masked", () => {
   it("a locked database: a reply waits only briefly, keeps the last values, and picks up new ones once it is free", () => {
-    const mask = masker();
+    let tries = 0;
+    const fsModule = {
+      ...fs,
+      statSync: (file, ...args) => {
+        if (file === files.state) tries += 1;
+        return fs.statSync(file, ...args);
+      },
+    };
+    const mask = createRelayMasker({ rootDir, env: {}, fsModule });
     expect(mask(kValues["stored secret"])).toBe("***");
     const release = lock(files.state);
     try {
-      const startedAt = performance.now();
+      tries = 0;
       for (let i = 0; i < 50; i += 1) expect(mask("say " + kValues["stored secret"])).toBe("say ***");
-      expect(performance.now() - startedAt).toBeLessThan(1000);
+      expect(tries).toBe(1);
       expect(mask.unreadableStores()).toEqual([{ store: path.join("state", "openclaw.sqlite"), reason: "busy", since: new Date(clock).toISOString(), lasting: false }]);
     } finally {
       release();
