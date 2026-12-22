@@ -151,6 +151,25 @@ describe("a save that only takes access away, while the gateway is offline", () 
     expect(entryOf().allowFrom).toEqual([kOwner, kAnn]);
   });
 
+  it("keeps the rule that replaces a Custom one, so a person only Custom let in loses access", async () => {
+    const cfg = readConfig();
+    cfg.channels.telegram.groups[kGroup] = { groupPolicy: "allowlist", allowFrom: [kOwner, kAnn, kBob], systemPrompt: "keep" };
+    fs.writeFileSync(kConfigPath, JSON.stringify(cfg));
+    const host = makeHost();
+    const groups = make({ ...offline, hostConsent: host.hook });
+    expect(rowOf(groups).mode).toBe("custom");
+    expectKept(await save(groups, { ...trusted(talks(kBob)), convert: true }));
+    expect(entryOf()).toEqual({
+      enabled: true,
+      groupPolicy: "allowlist",
+      allowFrom: [kOwner, kBob],
+      toolsBySender: { ["id:" + kOwner]: {}, ["id:" + kBob]: kDenied, "*": kDenied },
+      systemPrompt: "keep",
+    });
+    expect(rowOf(groups)).toMatchObject({ mode: "trusted", trusted: [talks(kBob)] });
+    expect(host.people()).toEqual([kBob]);
+  });
+
   it("still saves Silent, a blocked group and a blocked person", async () => {
     await save(make(), trusted(actions(kAnn)));
     const groups = make(offline);
@@ -252,6 +271,16 @@ describe("a save that both adds and takes away access, while the gateway is offl
     });
   });
 
+  it("keeps a person heard only in one topic heard there, and nowhere else", async () => {
+    await save(make(), trusted(talks(kAnn), talks(kBob)));
+    editEntry((entry) => {
+      entry.topics = { 5: { allowFrom: ["tg:" + kCal] } };
+    });
+    expectPartly(await fail(save(make(offline), { ...trusted(talks(kBob), talks(kCal)), normalizeTopics: true })));
+    expect(entryOf().allowFrom).toEqual([kOwner, kBob]);
+    expect(entryOf().topics).toEqual({ 5: { groupPolicy: "allowlist", allowFrom: [kOwner, kCal] } });
+  });
+
   it("does not lift another bot account's block", async () => {
     const cfg = readConfig();
     const { groups: _groups, ...account } = cfg.channels.telegram;
@@ -308,6 +337,48 @@ describe("a save that both adds and takes away access, while the gateway is offl
     host.refuseWhen(null);
     await save(groups, { mode: "silent" });
     expect(host.people()).toEqual([]);
+  });
+});
+
+describe("a save whose rules file write fails after openclaw.json was written", () => {
+  const brokenRulesFs = () => {
+    let failing = true;
+    return new Proxy(fs, {
+      get(target, prop) {
+        if (prop === "renameSync") {
+          return (from, to) => {
+            if (failing && String(to) === kStatePath) {
+              failing = false;
+              throw Object.assign(new Error("EIO synthetic rules write failure"), { code: "EIO" });
+            }
+            return target.renameSync(from, to);
+          };
+        }
+        const value = target[prop];
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  };
+
+  it.each([
+    ["removing a person", trusted(talks(kBob)), [kOwner, kBob]],
+    ["Silent", { mode: "silent" }, undefined],
+  ])("does not put access back after %s", async (_name, body, allowFrom) => {
+    await save(make(), trusted(actions(kAnn), talks(kBob)));
+    const error = await fail(save(make({ fsModule: brokenRulesFs() }), body));
+    expect(error).toMatchObject({ code: "internal_error", sideEffects: "partial" });
+    expect(entryOf().allowFrom).toEqual(allowFrom);
+    expect(entryOf().enabled).toBe(body.mode !== "silent");
+  });
+
+  it("leaves a mixed change with the removal only", async () => {
+    const host = makeHost();
+    await save(make({ hostConsent: host.hook }), trusted(actions(kAnn), talks(kBob)));
+    const groups = make({ fsModule: brokenRulesFs(), hostConsent: host.hook });
+    expect(await fail(save(groups, trusted(talks(kBob), talks(kCal))))).toMatchObject({ code: "internal_error", sideEffects: "partial" });
+    expect(entryOf().allowFrom).toEqual([kOwner, kBob]);
+    expect(host.people()).toEqual([kBob]);
+    expect(rowOf(groups)).toMatchObject({ mode: "trusted", trusted: [talks(kBob)], downstream: { state: "granted", people: [kBob] } });
   });
 });
 
