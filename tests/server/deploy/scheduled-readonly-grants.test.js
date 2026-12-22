@@ -75,6 +75,83 @@ const kBaseWithGhome = {
   plugins: { entries: { ghome: { config: { health: {} } } } },
 };
 
+// A minimal real OpenClaw plugin whose manifest declares the load-bearing
+// subset of ghome's health.scheduledReadOnlyGrants schema: scope is locked to
+// "health.read", channel to "telegram", and each grant is a closed object.
+// Dropped on disk and referenced via plugins.load.paths so the real
+// `openclaw config validate` actually inspects the candidate grants against
+// this schema. Proving the strict validator: a widened grant (scope outside
+// the enum) and a stale/absent plugin (grants never inspected) must BOTH fail
+// open, and only a schema-valid grant with a loaded plugin applies.
+const kFixturePluginManifest = {
+  id: "ghome",
+  name: "GHome Fixture",
+  description: "fixture plugin for scheduled-readonly-grants validation tests",
+  categories: ["other"],
+  activation: { onStartup: false },
+  configSchema: {
+    type: "object",
+    additionalProperties: true,
+    properties: {
+      health: {
+        type: "object",
+        additionalProperties: true,
+        properties: {
+          scheduledReadOnlyGrants: {
+            type: "array",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["jobId", "channel", "to"],
+              properties: {
+                jobId: { type: "string", pattern: "^[A-Za-z0-9._-]+$" },
+                enabled: { type: "boolean" },
+                scope: { type: "string", enum: ["health.read"] },
+                channel: { type: "string", enum: ["telegram"] },
+                to: { type: "string", minLength: 1 },
+                threadId: {
+                  anyOf: [
+                    { type: "integer", minimum: 1 },
+                    { type: "string", pattern: "^[1-9][0-9]{0,19}$" },
+                  ],
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+};
+
+const writeFixturePlugin = (root) => {
+  const dir = path.join(root, "ghome-fixture-plugin");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "package.json"),
+    JSON.stringify(
+      {
+        name: "@fixture/openclaw-ghome",
+        version: "1.0.0",
+        type: "module",
+        peerDependencies: { openclaw: "*" },
+        openclaw: { extensions: ["./index.mjs"] },
+      },
+      null,
+      2,
+    ),
+  );
+  fs.writeFileSync(
+    path.join(dir, "index.mjs"),
+    'export default { id: "ghome", name: "GHome Fixture", register() {} };\n',
+  );
+  fs.writeFileSync(
+    path.join(dir, "openclaw.plugin.json"),
+    JSON.stringify(kFixturePluginManifest, null, 2),
+  );
+  return dir;
+};
+
 const cleanup = (root) => {
   try {
     fs.rmSync(root, { recursive: true, force: true });
@@ -93,6 +170,33 @@ describe("deploy/scheduled-readonly-grants", () => {
   afterEach(() => {
     while (roots.length) cleanup(roots.pop());
   });
+
+  // Scaffold a config whose ghome plugin is really present on disk (via
+  // plugins.load.paths) so the installed `openclaw config validate` inspects
+  // the candidate grants against the fixture schema.
+  const makeFixtureScaffold = (entries = kEntries) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "sched-grants-fixture-"));
+    roots.push(root);
+    const fixtureDir = writeFixturePlugin(root);
+    const openclawDir = path.join(root, ".openclaw");
+    fs.mkdirSync(openclawDir, { recursive: true });
+    const configPath = path.join(openclawDir, "openclaw.json");
+    const baseConfig = {
+      gateway: {},
+      plugins: {
+        load: { paths: [fixtureDir] },
+        entries: { ghome: { config: { health: {} } } },
+      },
+    };
+    fs.writeFileSync(configPath, JSON.stringify(baseConfig, null, 2));
+    const expectedSha256 = sha256(fs.readFileSync(configPath));
+    const specPath = path.join(root, "spec.json");
+    fs.writeFileSync(
+      specPath,
+      JSON.stringify({ pluginId: "ghome", expectedSha256, entries }, null, 2),
+    );
+    return { root, openclawDir, configPath, specPath };
+  };
 
   it("applies the grants once when the config check passes, writes a 0600 backup and a one-shot marker", () => {
     const { openclawDir, configPath } = make(kBaseWithGhome);
@@ -288,16 +392,56 @@ describe("deploy/scheduled-readonly-grants", () => {
     const bin = resolveOpenclawBin();
     const maybe = bin ? it : it.skip;
 
+    // The installed OpenClaw CLI mutes its own stdout (including `--json`) when
+    // it sees VITEST in the environment — it is itself vitest-tested. The real
+    // deploy box never sets VITEST, so these integration tests spawn the probe
+    // with a production-like env (VITEST cleared for the synchronous applier
+    // call only) so the child actually emits its verdict and we exercise the
+    // real schema/warning rejection rather than a muted-output parse failure.
+    const applyReal = (args) => {
+      const saved = process.env.VITEST;
+      delete process.env.VITEST;
+      try {
+        return applyScheduledReadOnlyGrantsOnce(args);
+      } finally {
+        if (saved !== undefined) process.env.VITEST = saved;
+      }
+    };
+
     maybe("applies against a config the real OpenClaw validates (good check on a copy)", () => {
-      const { openclawDir, configPath, specPath } = make(kBaseWithGhome);
-      const result = applyScheduledReadOnlyGrantsOnce({
-        openclawDir,
-        specPath,
-        logger: silentLogger,
-      });
+      // The ghome plugin is really loaded (plugins.load.paths), so the real
+      // `config validate` inspects the grants against its schema and passes.
+      const { openclawDir, configPath, specPath } = makeFixtureScaffold();
+      const result = applyReal({ openclawDir, specPath, logger: silentLogger });
       expect(result.outcome).toBe("applied");
       expect(grantsAt(readConfig(configPath))).toEqual(kEntries);
       expect(markerExists(openclawDir)).toBe(true);
+    });
+
+    maybe("fails open when the real schema rejects a widened grant (scope outside health.read)", () => {
+      // A grant that widens access beyond the fixed read-only scope. The real
+      // schema (scope enum = ["health.read"]) rejects it (valid:false), so the
+      // applier must never commit it.
+      const widened = [{ ...kEntries[0], scope: "admin.write" }];
+      const { openclawDir, configPath, specPath } = makeFixtureScaffold(widened);
+      const before = fs.readFileSync(configPath);
+      const result = applyReal({ openclawDir, specPath, logger: silentLogger });
+      expect(result.outcome).toBe("validate_failed");
+      expect(Buffer.compare(before, fs.readFileSync(configPath))).toBe(0);
+      expect(markerExists(openclawDir)).toBe(false);
+    });
+
+    maybe("fails open when the configured plugin never loads (grants left uninspected)", () => {
+      // ghome entry present but NO plugin on disk: the real `config validate`
+      // exits 0 with only a `plugins.entries.ghome` "plugin not found" warning.
+      // The strict validator must treat that as a failure — the grants were
+      // never schema-checked — rather than letting an unvetted grant commit.
+      const { openclawDir, configPath, specPath } = make(kBaseWithGhome);
+      const before = fs.readFileSync(configPath);
+      const result = applyReal({ openclawDir, specPath, logger: silentLogger });
+      expect(result.outcome).toBe("validate_failed");
+      expect(Buffer.compare(before, fs.readFileSync(configPath))).toBe(0);
+      expect(markerExists(openclawDir)).toBe(false);
     });
 
     maybe("fails open when the real OpenClaw rejects the candidate (failed check on a copy)", () => {
@@ -309,11 +453,7 @@ describe("deploy/scheduled-readonly-grants", () => {
       };
       const { openclawDir, configPath, specPath } = make(base);
       const before = fs.readFileSync(configPath);
-      const result = applyScheduledReadOnlyGrantsOnce({
-        openclawDir,
-        specPath,
-        logger: silentLogger,
-      });
+      const result = applyReal({ openclawDir, specPath, logger: silentLogger });
       expect(result.outcome).toBe("validate_failed");
       // Live config untouched — the gateway would still boot on the original.
       expect(Buffer.compare(before, fs.readFileSync(configPath))).toBe(0);
