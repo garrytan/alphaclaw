@@ -307,6 +307,34 @@ describe("relay brain archive: a message counts as saved only when a page holds 
     expect(ctx.state()).toEqual(idle);
   });
 
+  // The plan used to be stored for every page before the first one was sent.
+  it.each([
+    ["an earlier page finds gbrain busy", async () => {
+      ctx.set("EARLIER", "earlier-setting-value-3311");
+      ctx.brain.next = ["busy"];
+      await ctx.pass();
+      expect(ctx.brain.puts.at(-1).slug).toBe(kSlug);
+    }],
+    ["an older version only planned it", async () => {
+      ctx.asOlderRow(2);
+      ctx.olderVersionWrites(2, { entry_ids: [...ctx.parts()[1].entryIds, "m:7"] });
+      ctx.restart();
+    }],
+  ])("a message added to a page that is already saved is saved when the session is reset before its write: %s", async (_how, interrupt) => {
+    const long = (name) => name + " earlier-setting-value-3311 " + name[0].repeat(60 * 1024);
+    ctx = setup({ texts: [..."abcde"].map(long).concat("foxtrot") });
+    ctx.session.push({ role: "assistant", content: "a working note", timestamp: kT0, __openclaw: { id: "row-1" } });
+    await ctx.pass();
+    expect(ctx.parts().map((row) => [row.closed, Boolean(row.savedHash), row.entryIds.some((id) => id.startsWith("s:"))])).toEqual([[true, true, false], [false, true, true]]);
+    ctx.say("golf");
+    await interrupt();
+    expect(ctx.saved("golf")).toBe(0);
+    ctx.session.splice(0);
+    for (let i = 0; i < 3; i += 1) await ctx.pass();
+    expect(["foxtrot", "a working note", "golf"].map(ctx.saved)).toEqual([1, 1, 1]);
+    expect(ctx.state()).toEqual(idle);
+  });
+
   it("a stored row never lists a message its page does not hold, whenever the pass ends", async () => {
     ctx = setup();
     await ctx.pass();
