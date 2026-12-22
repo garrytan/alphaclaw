@@ -155,7 +155,6 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
   const pages = new Map();
   const events = [];
   const puts = [];
-  const reads = [];
   const warnings = [];
   const maskedTexts = [];
   const masker = createRelayMasker({ rootDir, env, fsModule });
@@ -168,7 +167,6 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
       return { exitCode: 0, json: { state: "committed", revision: "rev-" + slug } };
     },
     getPage: async (slug) => {
-      reads.push(slug);
       const page = pages.get(slug);
       if (!page) return { exitCode: 1, json: { code: "page_not_found" } };
       return { exitCode: 0, json: JSON.parse(JSON.stringify({ revision: "rev-" + slug, frontmatter: { conversation_id: "conv1" }, compiled_truth: page.replace(/^---\n[\s\S]*?\n---\n/, "") })) };
@@ -217,7 +215,7 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
     runner,
     env,
     now: () => t,
-    sleep: async () => {},
+    sleep: async () => ctx.onSleep?.(),
     logger: { log: () => {}, warn: (line) => warnings.push(line) },
   });
   let archive = null;
@@ -226,7 +224,6 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
     messages,
     pages,
     puts,
-    reads,
     events,
     maskedTexts,
     runner,
@@ -247,10 +244,6 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
     say: () => messages.push(message(Number(messages.at(-1).id) + 1, chars)),
     parts: () => archive._internal.store().listParts("conv1"),
     conversation: () => archive._internal.store().getConversation("conv1"),
-    // The rows as v0.10.425 left them: without the columns added since.
-    asOlderVersion: () => {
-      for (const { part } of ctx.parts()) archive._internal.store().updatePart("conv1", part, { savedEntries: null, pendingEntries: null, sourceDigest: null });
-    },
     // Every message as often as a page holds it, by its number.
     savedMessages: () => [...pages.values()].flatMap((page) => [...page.matchAll(/^Message (\d+):/gm)].map((match) => Number(match[1]))).sort((a, b) => a - b),
     restart: () => {
@@ -301,7 +294,7 @@ describe("relay brain archive: /health stays responsive during a pass", () => {
     const warm = await measure(async () => (next = await ctx.pass()));
     report("one more message puts=" + next.puts.length, warm);
     expect(next.puts).toEqual([partSlugOf(ctx.pages.size)]);
-    expect(next.secretReads).toBe(3);
+    expect(next.secretReads).toBe(5);
     expectResponsive(warm);
 
     fs.appendFileSync(path.join(ctx.rootDir, ".env"), "ROTATED_SETTING=" + fakeValue("rotated", 1) + "\n");
@@ -311,19 +304,15 @@ describe("relay brain archive: /health stays responsive during a pass", () => {
     expect(next.puts).toEqual([partSlugOf(ctx.pages.size)]);
     expectResponsive(rotated);
 
-    // The first pass after an update from v0.10.425, at its slowest: every
-    // closed part has lost a message, so every page is read back.
-    const closed = ctx.parts().filter((row) => row.closed);
-    const lost = new Set(closed.map((row) => row.entryIds.filter((id) => id.startsWith("m:"))[1]));
-    ctx.messages.splice(0, ctx.messages.length, ...ctx.messages.filter((entry) => !lost.has("m:" + entry.id)));
-    ctx.asOlderVersion();
+    // What closed pages were made from is kept in memory, so the first pass
+    // after a start or an update renders every part again and writes none.
+    const pages = new Map(ctx.pages);
     ctx.restart();
     ctx.say();
     const upgraded = await measure(async () => (next = await ctx.pass()));
-    report("first pass after an update pages_read=" + ctx.reads.length + " puts=" + next.puts.length, upgraded);
-    expect(ctx.reads).toEqual(closed.map((row) => row.slug));
+    report("first pass after an update puts=" + next.puts.length, upgraded);
     expect(next.puts).toEqual([partSlugOf(ctx.pages.size)]);
-    expect(ctx.parts().slice(0, closed.length).map((row) => row.entryIds)).toEqual(closed.map((row) => row.entryIds));
+    for (const slug of pages.keys()) if (slug !== next.puts[0]) expect(ctx.pages.get(slug)).toBe(pages.get(slug));
     expectResponsive(upgraded);
   });
 });
@@ -335,27 +324,29 @@ describe("relay brain archive: closed parts are left alone while nothing they we
   // Four messages of 60 KB fill a part, so 14 messages make three closed
   // parts and an open one.
   const kLong = { count: 14, chars: 60 * 1024 };
-  const closedParts = () => ctx.parts().filter((row) => row.closed);
 
-  it("reads the secrets once to mask a pass, and again only before each page it writes", async () => {
+  it("reads the secrets once to mask a pass, and again only around each page it writes and at its end", async () => {
     ctx = setup(kLong);
     const first = await ctx.pass();
     expect(first.puts).toEqual([1, 2, 3, 4].map(partSlugOf));
-    expect(first.secretReads).toBe(1 + 4 * 2);
-    expect(closedParts().map((row) => [row.part, Boolean(row.sourceDigest)])).toEqual([[1, true], [2, true], [3, true]]);
+    expect(first.secretReads).toBe(1 + 4 * 3 + 1);
     ctx.say();
-    expect(await ctx.pass()).toEqual({ puts: [partSlugOf(4)], secretReads: 3 });
+    expect(await ctx.pass()).toEqual({ puts: [partSlugOf(4)], secretReads: 1 + 3 + 1 });
   });
 
-  it("masks only the open part's messages again, after a restart too", async () => {
+  it("masks only the open part's messages again, and every message once more after a restart", async () => {
     ctx = setup(kLong);
+    const masked = async () => {
+      ctx.maskedTexts.length = 0;
+      ctx.say();
+      const { puts } = await ctx.pass();
+      expect(puts).toEqual([partSlugOf(4)]);
+      return ctx.maskedTexts.map((text) => Number(/^Message (\d+):/.exec(text)[1]));
+    };
     await ctx.pass();
+    expect(await masked()).toEqual([13, 14, 15]);
     ctx.restart();
-    ctx.maskedTexts.length = 0;
-    ctx.say();
-    const { puts } = await ctx.pass();
-    expect(puts).toEqual([partSlugOf(4)]);
-    expect(ctx.maskedTexts.map((text) => Number(/^Message (\d+):/.exec(text)[1]))).toEqual([13, 14, 15]);
+    expect(await masked()).toEqual(Array.from({ length: 16 }, (_, index) => index + 1));
   });
 
   it("a value that becomes a secret is masked on the closed page that holds it at the next pass, without a restart", async () => {
@@ -382,31 +373,80 @@ describe("relay brain archive: closed parts are left alone while nothing they we
     expect(ctx.pages.get(partSlugOf(1))).toContain(" · answered\n");
   });
 
-  it("a secret that appears after the pass masked its texts still refuses the page (masked_refused)", async () => {
+  const kLateValue = "late-setting-value-7722";
+  const kLateEncoded = Buffer.from(kLateValue).toString("base64");
+  const addSetting = (value) => fs.appendFileSync(path.join(ctx.rootDir, ".env"), "LATE_SETTING=" + value + "\n");
+
+  it.each([
+    ["a plain copy", kLateValue],
+    ["an encoded copy", kLateEncoded],
+  ])("a page with %s of a secret that appears while the pass still masks is masked again before it is sent", async (_label, copy) => {
     ctx = setup(kLong);
-    const value = "a-plain-word-until-now-7722";
-    ctx.messages[13].text = "The code is " + value + ".";
-    const put = ctx.runner.putPage;
-    ctx.runner.putPage = async (page) => {
-      if (page.slug === kBaseSlug) fs.appendFileSync(path.join(ctx.rootDir, ".env"), "LATE_SETTING=" + value + "\n");
-      return put(page);
-    };
-    const { puts } = await ctx.pass();
-    expect(puts).toEqual([1, 2, 3].map(partSlugOf));
-    expect(ctx.archive()._internal.store().getConversation("conv1")).toMatchObject({ state: "parked", code: "masked_refused" });
+    ctx.messages[0].text = "First " + copy + ".";
+    ctx.messages[13].text = "Last " + copy + ".";
+    ctx.onMask = () => ctx.maskedTexts.length === 2 && addSetting(kLateValue);
+    await ctx.pass();
+    expect(ctx.pages.size).toBe(3);
+    expect([...ctx.pages.values()].join("")).not.toContain(copy);
+    expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
+    expect(ctx.warnings).toEqual([]);
   });
 
-
-  it("an encoded copy of a secret that appears after the pass began refuses the page too", async () => {
+  it("a secret that appears while a page waits for its turn is masked on it, and on the page already sent by the same tick's end", async () => {
     ctx = setup(kLong);
-    const value = "late-setting-value-7722";
-    const encoded = Buffer.from(value).toString("base64");
-    ctx.messages[13].text = "It is " + encoded + ".";
-    ctx.onMask = () => ctx.maskedTexts.length === 1 && fs.appendFileSync(path.join(ctx.rootDir, ".env"), "LATE_SETTING=" + value + "\n");
-    const { puts } = await ctx.pass();
-    expect(puts).toEqual([1, 2, 3].map(partSlugOf));
-    expect(ctx.archive()._internal.store().getConversation("conv1")).toMatchObject({ state: "parked", code: "masked_refused" });
-    expect([...ctx.pages.values()].join("")).not.toContain(encoded);
+    ctx.messages[0].text = "First " + kLateEncoded + ".";
+    ctx.messages[5].text = "Second " + kLateEncoded + ".";
+    const sent = [];
+    const put = ctx.runner.putPage;
+    ctx.runner.putPage = async (page) => (sent.push(page), put(page));
+    ctx.onSleep = () => sent.length === 1 && addSetting(kLateValue);
+    await ctx.pass();
+    expect(sent.map((page) => page.slug)).toEqual([1, 2, 3, 1].map(partSlugOf));
+    expect(sent[1].markdown).not.toContain(kLateEncoded);
+    expect([...ctx.pages.values()].join("")).not.toContain(kLateEncoded);
+    expect(ctx.conversation()).toMatchObject({ state: "idle" });
+  });
+
+  it("settings that change at every read and every turn do not keep a conversation from being saved", async () => {
+    ctx = setup(kLong);
+    let changes = 0;
+    const change = () => addSetting("changing-setting-" + (changes += 1));
+    ctx.onMask = change;
+    ctx.onSleep = change;
+    await ctx.pass();
+    expect(changes).toBeGreaterThan(14);
+    expect(ctx.savedMessages()).toEqual(Array.from({ length: 14 }, (_, index) => index + 1));
+    expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
+  });
+
+  it("a setting that matches a page's heading once spaces are removed does not hold the page back", async () => {
+    ctx = setup({ count: 3, chars: 1024 });
+    const put = ctx.runner.putPage;
+    ctx.runner.putPage = async () => ({ exitCode: 75, json: { code: "gbrain_busy" } });
+    await ctx.pass();
+    ctx.runner.putPage = put;
+    ctx.messages.splice(0, 1);
+    addSetting("AgentRelay");
+    ctx.advance(60 * 60 * 1000);
+    await ctx.tick();
+    expect(ctx.savedMessages()).toEqual([1, 2, 3]);
+    expect(ctx.conversation()).toMatchObject({ state: "idle" });
+  });
+
+  it("a masked message on a page that lost another one is not written again when its setting is removed", async () => {
+    ctx = setup({ count: 2, chars: 1024 });
+    const env = path.join(ctx.rootDir, ".env");
+    const before = fs.readFileSync(env);
+    addSetting(kLateValue);
+    ctx.messages[1].text = "Message 2: the code is " + kLateValue + ".";
+    await ctx.pass();
+    fs.writeFileSync(env, before);
+    ctx.restart();
+    ctx.messages.splice(0, 1);
+    ctx.say();
+    await ctx.pass();
+    expect(ctx.savedMessages()).toEqual([1, 2, 3]);
+    expect([...ctx.pages.values()].join("")).not.toContain(kLateValue);
   });
 });
 
@@ -467,367 +507,37 @@ describe("relay brain archive: a pass cut short by a restart", () => {
     expect(ctx.warnings).toEqual([]);
   });
 
-  it("messages planned onto parts it never wrote are not lost when retention removes one of them before the restart", async () => {
-    ctx = setup(kLong);
-    const resume = stopAtPut(1);
-    await ctx.pass();
-    expect(ctx.savedMessages()).toEqual(range(1, 4));
-    resume();
-    ctx.restart();
-    ctx.messages.splice(0, 5);
-    await ctx.pass();
-    expect(ctx.savedMessages()).toEqual([...range(1, 4), ...range(6, 14)]);
-    ctx.say();
-    await ctx.pass();
-    expect(ctx.savedMessages()).toEqual([...range(1, 4), ...range(6, 15)]);
-    const ids = ctx.parts().flatMap((row) => row.entryIds);
-    expect(new Set(ids).size).toBe(ids.length);
-  });
-
-  it.each([
-    ["saved by this version", false],
-    ["saved before the entry counts were kept", true],
-  ])("messages added to an open part %s and not written again are not lost either", async (_label, fromOlderVersion) => {
-    ctx = setup({ count: 5, chars: 60 * 1024 });
-    await ctx.pass();
-    if (fromOlderVersion) ctx.asOlderVersion();
-    ctx.messages[0].bridge = { state: "answered", code: null };
-    ctx.say();
-    ctx.say();
-    const resume = stopAtPut(1);
-    await ctx.pass();
-    expect(ctx.puts).toEqual([partSlugOf(1)]);
-    resume();
-    ctx.restart();
-    ctx.messages.splice(0, 5);
-    await ctx.pass();
-    expect(ctx.savedMessages()).toEqual(range(1, 7));
-  });
-
-  it("a message on a page that was refused is saved after Retry, retention of an older one included", async () => {
-    ctx = setup({ count: 1, chars: 1024 });
-    await ctx.pass();
-    const value = "a-plain-word-until-now-7722";
-    ctx.say();
-    ctx.messages[1].text = "Message 2: the code is " + value + ".";
-    const masked = ctx.maskedTexts.length;
-    ctx.onMask = () => ctx.maskedTexts.length === masked + 2 && fs.appendFileSync(path.join(ctx.rootDir, ".env"), "LATE_SETTING=" + value + "\n");
-    await ctx.pass();
-    expect(ctx.conversation()).toMatchObject({ state: "parked", code: "masked_refused" });
-    ctx.onMask = null;
-    ctx.messages.splice(0, 1);
-    ctx.archive().retry();
-    await ctx.pass();
-    expect(ctx.savedMessages()).toEqual([1, 2]);
-    expect(ctx.pages.get(partSlugOf(2))).toContain("the code is ***.");
-  });
-
-  // v0.10.425 planned a message onto a saved page before the peer's daily
-  // budget or a restart stopped the write, and kept no count of what the
-  // page holds.
-  const planWithoutWriting = async () => {
-    const put = ctx.runner.putPage;
-    ctx.runner.putPage = async () => ({ exitCode: 75, json: { code: "gbrain_busy" } });
-    await ctx.pass();
-    ctx.runner.putPage = put;
-    ctx.archive()._internal.store().updatePart("conv1", 1, { pendingMarkdown: null, pendingHash: null, requestId: null });
-    ctx.asOlderVersion();
-    ctx.advance(60 * 60 * 1000);
-  };
-
-  it.each([
-    ["an open", false],
-    ["a closed", true],
-  ])("a message an older version planned onto %s page and never wrote is found missing on that page and saved", async (_label, closed) => {
-    ctx = setup({ count: 2, chars: 1024 });
-    await ctx.pass();
-    ctx.say();
-    ctx.say();
-    await planWithoutWriting();
-    if (closed) ctx.archive()._internal.store().updatePart("conv1", 1, { closed: true });
-    ctx.messages.splice(0, 1);
-    await ctx.pass();
-    expect(ctx.reads).toEqual([partSlugOf(1)]);
-    expect(ctx.savedMessages()).toEqual([1, 2, 3, 4]);
-    expect(ctx.parts().map((row) => [row.entryIds, row.savedEntries])).toEqual([
-      [["m:1", "m:2"], 2],
-      [["m:3", "m:4"], 2],
-    ]);
-    ctx.say();
-    await ctx.pass();
-    expect(ctx.reads).toHaveLength(1);
-    expect(ctx.savedMessages()).toEqual([1, 2, 3, 4, 5]);
-  });
-
-  it("a message on an older version's page whose text is masked now is still found there, not saved twice", async () => {
-    ctx = setup({ count: 2, chars: 1024 });
-    const value = "a-plain-word-until-now-7722";
-    ctx.messages[1].text = "Message 2: the code is " + value + ".";
-    await ctx.pass();
-    ctx.asOlderVersion();
-    fs.appendFileSync(path.join(ctx.rootDir, ".env"), "ROTATED_SETTING=" + value + "\n");
-    ctx.messages.splice(0, 1);
-    ctx.say();
-    await ctx.pass();
-    expect(ctx.reads).toEqual([partSlugOf(1)]);
-    expect(ctx.savedMessages()).toEqual([1, 2, 3]);
-  });
-
-  it("the page an older version saved is not counted while it cannot be read, and the conversation is not idle meanwhile", async () => {
-    ctx = setup({ count: 2, chars: 1024 });
-    await ctx.pass();
-    ctx.say();
-    await planWithoutWriting();
-    ctx.messages.splice(0, 1);
-    const getPage = ctx.runner.getPage;
-    ctx.runner.getPage = async () => ({ exitCode: 75, json: { code: "writer_busy" } });
-    await ctx.pass();
-    expect(ctx.conversation()).toMatchObject({ state: "backoff", code: "gbrain_failed" });
-    expect(ctx.parts().map((row) => [row.entryIds, row.savedEntries])).toEqual([[["m:1", "m:2", "m:3"], null]]);
-    ctx.runner.getPage = getPage;
-    ctx.advance(60 * 60 * 1000);
-    await ctx.tick();
-    expect(ctx.savedMessages()).toEqual([1, 2, 3]);
-    expect(ctx.conversation()).toMatchObject({ state: "idle" });
-  });
-
-  it("a page an older version saved that is gone from the brain does not hold the conversation up", async () => {
-    ctx = setup({ count: 2, chars: 1024 });
-    await ctx.pass();
-    ctx.asOlderVersion();
-    ctx.pages.clear();
-    ctx.messages.splice(0, 1);
-    ctx.say();
-    await ctx.pass();
-    expect([...ctx.pages.keys()]).toEqual([partSlugOf(2)]);
-    expect(ctx.savedMessages()).toEqual([2, 3]);
-    expect(ctx.conversation()).toMatchObject({ state: "idle" });
-  });
-
-  it.each([
-    ["a page an older version had rendered but not saved", true],
-    ["a page this version had rendered but not saved", false],
-  ])("messages planned after %s are saved on the next page", async (_label, fromOlderVersion) => {
-    ctx = setup({ count: 2, chars: 1024 });
-    const put = ctx.runner.putPage;
-    ctx.runner.putPage = async () => ({ exitCode: 75, json: { code: "gbrain_busy" } });
-    await ctx.pass();
-    ctx.archive()._internal.store().upsertPart({ conversationId: "conv1", part: 1, slug: partSlugOf(1), entryIds: ["m:1", "m:2", "m:3"], closed: false });
-    if (fromOlderVersion) ctx.asOlderVersion();
-    ctx.runner.putPage = put;
-    ctx.say();
-    ctx.messages.splice(0, 1);
-    ctx.advance(60 * 60 * 1000);
-    await ctx.pass();
-    expect(ctx.reads).toEqual([]);
-    expect(ctx.savedMessages()).toEqual([1, 2, 3]);
-  });
-
-  // A put of messages 1 and 2 that gbrain may have accepted, and a secret in
-  // message 2 that only appears while the next pass runs.
-  const kLateValue = "late-setting-value-7722";
-  const kLateEncoded = Buffer.from(kLateValue).toString("base64");
-  const addLateSecret = () => fs.appendFileSync(path.join(ctx.rootDir, ".env"), "LATE_SETTING=" + kLateValue + "\n");
-  const withOutstandingPut = async (answer) => {
-    ctx = setup({ count: 1, chars: 1024 });
-    await ctx.pass();
-    ctx.say();
-    const put = ctx.runner.putPage;
-    const requests = [];
-    ctx.runner.putPage = async (page) => (requests.push(page), answer);
-    await ctx.pass();
-    ctx.runner.putPage = async (page) => (requests.push(page), put(page));
-    const polls = [];
-    ctx.answerPolls = (json) => (ctx.runner.readWriteRequest = async (id) => (polls.push(id), { exitCode: json.code ? 1 : 0, json }));
-    return { requests, polls };
-  };
-
-  it.each([
-    ["queued (exit 10)", { exitCode: 10, json: { state: "queued" } }],
-    ["cut off (exit 124)", { exitCode: 124, json: null }],
-  ])("a put that was %s is read back before a page that would be refused, and its request id outlives the refusal", async (_label, answer) => {
-    const { requests, polls } = await withOutstandingPut(answer);
-    const { requestId } = requests[0];
-    ctx.answerPolls({ state: "queued" });
-    ctx.say();
-    ctx.messages[2].text = "It is " + kLateEncoded + ".";
-    const masked = ctx.maskedTexts.length;
-    ctx.onMask = () => ctx.maskedTexts.length === masked + 1 && addLateSecret();
-    ctx.advance(60 * 60 * 1000);
-    await ctx.tick();
-    ctx.onMask = null;
-    ctx.archive().retry();
-    await ctx.pass();
-    expect(new Set(polls)).toEqual(new Set([requestId]));
-    expect(polls.length).toBeGreaterThanOrEqual(2);
-    expect(requests).toHaveLength(1);
-    expect(ctx.conversation()).toMatchObject({ state: "backoff", code: "write_pending" });
-    expect(ctx.parts()).toMatchObject([{ requestPending: true, requestId, pendingEntries: 2 }]);
-
-    ctx.answerPolls({ code: "not_found" });
-    ctx.messages.splice(0, 1);
-    ctx.advance(60 * 60 * 1000);
-    await ctx.pass();
-    expect(ctx.savedMessages()).toEqual([1, 2]);
-    expect([...ctx.pages.values()].join("")).not.toContain(kLateEncoded);
-    expect(ctx.parts().flatMap((row) => row.entryIds)).toEqual(["m:1", "m:2", "m:3"]);
-    expect(ctx.parts().every((row) => row.savedHash && !row.requestPending && !row.requestId)).toBe(true);
-    expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
-  });
-
-  it("a request id an older version's refusal erased: the page is read to see what landed, and the rest is saved", async () => {
-    await withOutstandingPut({ exitCode: 10, json: { state: "queued" } });
-    ctx.archive()._internal.store().updatePart("conv1", 1, { pendingMarkdown: null, pendingHash: null, requestId: null });
-    ctx.asOlderVersion();
-    ctx.messages.splice(0, 1);
-    ctx.archive().retry();
-    await ctx.pass();
-    expect(ctx.savedMessages()).toEqual([1, 2]);
-    expect(ctx.parts().some((row) => row.requestPending)).toBe(false);
-    expect(ctx.conversation()).toMatchObject({ state: "idle" });
-  });
-
-  it.each([
-    ["landed", true, [1, 2]],
-    ["never landed", false, [2]],
-  ])("a first page whose request id an older version's refusal erased and that %s: no message is lost or saved twice", async (_label, landed, saved) => {
-    ctx = setup({ count: 2, chars: 1024 });
-    const put = ctx.runner.putPage;
-    ctx.runner.putPage = async (page) => (landed && (await put(page)), { exitCode: 10, json: { state: "queued" } });
-    await ctx.pass();
-    ctx.runner.putPage = put;
-    ctx.archive()._internal.store().updatePart("conv1", 1, { pendingMarkdown: null, pendingHash: null, requestId: null });
-    ctx.asOlderVersion();
-    ctx.messages.splice(0, 1);
-    ctx.archive().retry();
-    await ctx.pass();
-    expect(ctx.savedMessages()).toEqual(saved);
-    ctx.say();
-    await ctx.pass();
-    expect(ctx.savedMessages()).toEqual([...saved, 3]);
-    expect(ctx.conversation()).toMatchObject({ state: "idle" });
-  });
-
-  // A page waiting to be sent again whose first message the engine no longer
-  // has, so the page is the only copy of it.
-  const withStoredPage = async (secondText) => {
-    ctx = setup({ count: 3, chars: 1024 });
-    ctx.messages[1].text = secondText;
-    const put = ctx.runner.putPage;
-    const sent = [];
-    ctx.runner.putPage = async (page) => (sent.push(page), { exitCode: 75, json: { code: "gbrain_busy" } });
-    await ctx.pass();
-    ctx.runner.putPage = async (page) => (sent.push(page), put(page));
-    ctx.messages.splice(0, 1);
-    ctx.advance(60 * 60 * 1000);
-    return sent;
-  };
-
-  it("a stored page is sent again as it was, under the same request id, while the secrets are the same", async () => {
-    const sent = await withStoredPage("Message 2: nothing to hide.");
-    await ctx.tick();
-    expect(sent).toHaveLength(2);
-    expect(sent[1]).toEqual(sent[0]);
-    expect(ctx.conversation()).toMatchObject({ state: "idle" });
-  });
-
-  it.each([
-    ["an encoded copy", "between two passes", kLateEncoded],
-    ["a plain copy", "between two passes", kLateValue],
-    ["an encoded copy", "during the pass", kLateEncoded],
-  ])("a stored page with %s of a secret that appeared %s is masked again and saved, not sent as it was or parked", async (_label, when, copy) => {
-    const sent = await withStoredPage("It is " + copy + ".");
-    if (when === "between two passes") addLateSecret();
-    else {
-      const masked = ctx.maskedTexts.length;
-      ctx.onMask = () => ctx.maskedTexts.length === masked + 2 && addLateSecret();
+  it("stopped at any turn before its first put, it has planned and written nothing, so retention meanwhile strands no message", async () => {
+    const turns = [];
+    const setImmediateBefore = globalThis.setImmediate;
+    const now = vi.spyOn(performance, "now").mockImplementation(() => turns.length * 1000 + (turns.clock = (turns.clock || 0) + 1000));
+    try {
+      for (let stopAt = 1; ; stopAt += 1) {
+        ctx = setup({ count: 5, chars: 60 * 1024 });
+        await ctx.tick();
+        ctx.advance(3 * 60 * 1000);
+        turns.length = 0;
+        globalThis.setImmediate = (fn, ...args) => {
+          turns.push(ctx.events.length);
+          if (turns.length === stopAt) ctx.archive().stop();
+          return setImmediateBefore(fn, ...args);
+        };
+        await ctx.tick();
+        globalThis.setImmediate = setImmediateBefore;
+        if (ctx.events.length) {
+          expect(stopAt).toBeGreaterThan(10);
+          break;
+        }
+        ctx.restart();
+        expect(ctx.parts()).toEqual([]);
+        ctx.messages.splice(0, 2);
+        await ctx.pass();
+        expect(ctx.savedMessages()).toEqual([3, 4, 5]);
+        ctx.cleanup();
+      }
+    } finally {
+      globalThis.setImmediate = setImmediateBefore;
+      now.mockRestore();
     }
-    await ctx.tick();
-    expect(sent).toHaveLength(2);
-    expect(sent[1].markdown).not.toContain(copy);
-    expect(sent[1].requestId).not.toBe(sent[0].requestId);
-    expect(ctx.savedMessages()).toEqual([1, 3]);
-    expect(ctx.pages.get(partSlugOf(1))).toMatch(/^### .* · @capy-peer \(peer\)\n\n\x60\x60\x60text\n.+\n\x60\x60\x60$/m);
-    expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
-    ctx.say();
-    await ctx.pass();
-    expect(ctx.savedMessages()).toEqual([1, 3, 4]);
-  });
-
-  it("a stored page that needs the page's revision first is checked again before its second put", async () => {
-    const sent = await withStoredPage("It is " + kLateEncoded + ".");
-    ctx.archive()._internal.store().updatePart("conv1", 1, { savedHash: "an-earlier-page", savedEntries: 0 });
-    const put = ctx.runner.putPage;
-    ctx.runner.putPage = async (page) => {
-      if (sent.length > 1) return put(page);
-      sent.push(page);
-      return { exitCode: 1, json: { code: "revision_required" } };
-    };
-    ctx.runner.getPage = async () => {
-      addLateSecret();
-      return { exitCode: 0, json: { revision: "rev-found", frontmatter: { conversation_id: "conv1" }, compiled_truth: "" } };
-    };
-    await ctx.tick();
-    expect(sent).toHaveLength(3);
-    expect(sent[2].markdown).not.toContain(kLateEncoded);
-    expect(sent[2].requestId).not.toBe(sent[1].requestId);
-    expect(ctx.savedMessages()).toEqual([1, 3]);
-  });
-
-  it("stopped before its first put, with retention taking a message meanwhile, it still starts at the first page", async () => {
-    ctx = setup(kLong);
-    const store = ctx.archive()._internal.store();
-    const upsertPart = store.upsertPart;
-    store.upsertPart = (row) => {
-      upsertPart(row);
-      if (row.part === 4) ctx.archive().stop();
-    };
-    await ctx.pass();
-    expect(ctx.events).toEqual([]);
-    ctx.restart();
-    expect(ctx.parts().map((row) => row.entryIds.length)).toEqual([4, 4, 4, 2]);
-    ctx.messages.splice(0, 1);
-    await ctx.pass();
-    expect([...ctx.pages.keys()]).toEqual([1, 2, 3, 4].map(partSlugOf));
-    expect(ctx.savedMessages()).toEqual(range(2, 14));
-  });
-
-  it("stopped while a put answers revision_required, it does not read the page until the next start", async () => {
-    ctx = setup(kLong);
-    let reads = 0;
-    ctx.runner.getPage = async () => ((reads += 1), { exitCode: 1, json: null });
-    const put = ctx.runner.putPage;
-    ctx.runner.putPage = async () => {
-      ctx.archive().stop();
-      return { exitCode: 1, json: { code: "revision_required" } };
-    };
-    await ctx.pass();
-    expect(reads).toBe(0);
-    ctx.runner.putPage = put;
-    ctx.restart();
-    await ctx.tick();
-    expect(ctx.savedMessages()).toEqual(range(1, 14));
-    expect(ctx.warnings).toEqual([]);
-  });
-
-  it("a first put that was busy, then a lost archive.db's page and retention: what the page holds is booked to it and only the rest is saved", async () => {
-    ctx = setup({ count: 5, chars: 60 * 1024 });
-    await ctx.pass();
-    const found = ctx.pages.get(partSlugOf(1));
-    ctx.cleanup();
-    ctx = setup({ count: 5, chars: 60 * 1024 });
-    const put = ctx.runner.putPage;
-    ctx.runner.putPage = async () => ({ exitCode: 75, json: { code: "gbrain_busy" } });
-    await ctx.pass();
-    ctx.runner.putPage = async (page) => (page.slug === partSlugOf(1) ? { exitCode: 1, json: { code: "revision_required" } } : put(page));
-    ctx.runner.getPage = async () => ({ exitCode: 0, json: { revision: "rev-found", frontmatter: { conversation_id: "conv1" }, compiled_truth: found } });
-    ctx.messages.splice(0, 1);
-    ctx.advance(60 * 60 * 1000);
-    await ctx.tick();
-    expect(ctx.parts().map((row) => [row.part, row.frozen, row.entryIds])).toEqual([
-      [1, true, ["m:2", "m:3", "m:4"]],
-      [2, false, ["m:5"]],
-    ]);
-    expect(ctx.savedMessages()).toEqual([5]);
   });
 });
