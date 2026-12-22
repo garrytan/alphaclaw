@@ -1224,7 +1224,7 @@ describe("scripts/capy-agentrun-reporter.mjs", () => {
     expect(first.lines.join("\n")).toContain("replay_done op=capy held=5 already=2 sent=0 private=0 gone=0 left=3 stopped=no");
     expect(fake.runs.size).toBe(2);
     expect(fake.requests.filter((request) => /\/(events|complete)$/.test(request.path))).toEqual([]);
-    const second = await run(capy, {}, { replayRows: "100" });
+    const second = await run(capy, {}, { replayRows: "25" });
     expect(second.lines.join("\n")).toContain("replay_done op=capy held=3 already=0 sent=1 private=1 gone=1 left=0 stopped=no");
     expect(fake.runs.size).toBe(3);
     expect([...fake.runs.values()].every((item) => item.completion?.status === "completed")).toBe(true);
@@ -1233,13 +1233,17 @@ describe("scripts/capy-agentrun-reporter.mjs", () => {
     expect(fake.requests.every((request) => request.method !== "GET" || /^\/(agents|sdk-runs)\/[^/?]+$/.test(request.path))).toBe(true);
   });
 
-  it("counts a turn AgentRun holds under another body as already there", async () => {
-    const capy = await heldForDays(["jam_A"], ["jam_A"]);
+  it("stops a replay at a 409 and keeps the turn it was about", async () => {
+    const capy = await heldForDays(["jam_A", "jam_B"], ["jam_A"]);
     const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
-    Object.assign(state.rows[0], { start_body: null, input_text: "changed since" });
+    Object.assign(state.rows.find((row) => row.session_label === "jam_A"), { start_body: null, input_text: "changed since" });
     fs.writeFileSync(statePath, JSON.stringify(state));
-    expect((await run(capy, {}, { replayRows: 10 })).lines.join("\n")).toContain("already=1 sent=0 private=0 gone=0 left=0 stopped=no");
+    const result = await run(capy, {}, { replayRows: 10 });
+    expect(result.code).toBe(1);
+    expect(result.lines.join("\n")).toContain("replay_done op=capy held=2 already=0 sent=0 private=0 gone=0 left=2 stopped=agentrun_idempotency_mismatch");
+    expect(starts()).toHaveLength(1);
     expect(fake.runs.size).toBe(1);
+    expect(savedRows().map((row) => row.state)).toEqual(["queued", "queued"]);
   });
 
   it("stops a replay at the first failed or slow AgentRun answer and keeps the rest", async () => {
@@ -1286,9 +1290,9 @@ describe("scripts/capy-agentrun-reporter.mjs", () => {
     expect(starts()).toEqual([]);
   });
 
-  it("refuses a --replay that is not 1 to 100 rows, or that comes with --watch", async () => {
+  it("refuses a --replay that is not 1 to 25 rows, or that comes with --watch", async () => {
     const capy = createFakeCapy();
-    for (const options of [{ replayRows: "0" }, { replayRows: "101" }, { replayRows: "all" }, { replayRows: 5, watchMinutes: 5 }]) {
+    for (const options of [{ replayRows: "0" }, { replayRows: "26" }, { replayRows: "all" }, { replayRows: 5, watchMinutes: 5 }]) {
       const result = await run(capy, {}, options);
       expect(result.code).toBe(2);
       expect(result.lines.join("\n")).toContain("config_invalid op=capy fix=--replay");

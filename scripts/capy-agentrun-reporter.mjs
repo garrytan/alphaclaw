@@ -64,7 +64,7 @@ const kMaxUnsentRows = 20000;
 const kStuckAttempts = 6;
 const kHeldThreadsPerPass = 20;
 const kHeldMaxAgeMs = 24 * 60 * 60 * 1000;
-const kReplayMaxRows = 100;
+const kReplayMaxRows = 25;
 const kReplaySlowMs = 5000;
 const kStateReads = 4;
 const kStateReadWaitMs = 10000;
@@ -465,8 +465,7 @@ export const runCapyReporter = async ({
   });
   const agentrun = createAgentrunClient({ baseUrl: String(env.AGENTRUN_BASE_URL).trim().replace(/\/+$/, ""), fetchImpl, ...(replay ? { timeoutMs: kReplaySlowMs } : {}) });
   // A replay asks AgentRun nothing more after its first slow or failed
-  // answer. A mismatch, an expired and an ended run are answers about a run
-  // AgentRun already has, and an agent it does not have yet is made.
+  // answer, a 409 included. An agent it does not have yet is made.
   let replayStop = "";
   const client = {
     call: async (request) => {
@@ -474,8 +473,8 @@ export const runCapyReporter = async ({
       if (replayStop) return { kind: "retry", status: 0, code: "replay_stopped", message: "" };
       const askedAt = now();
       const result = await agentrun.call(request);
-      const known = ["ok", "expired", "ended"].includes(result.kind) || result.code === "idempotency_mismatch" || (result.kind === "not_found" && request.path.startsWith("/agents/") && request.method === "GET");
-      if (!known) replayStop = `agentrun_${result.code || result.status}`;
+      const newAgent = result.kind === "not_found" && request.path.startsWith("/agents/") && request.method === "GET";
+      if (result.kind !== "ok" && !newAgent) replayStop = `agentrun_${result.code || result.status}`;
       else if (now() - askedAt >= kReplaySlowMs) replayStop = "agentrun_slow";
       return result;
     },
@@ -1160,9 +1159,8 @@ export const runCapyReporter = async ({
       const sending = { ...row, agent_name: sendNameOf(row) };
       const started = await sender.startOnly(sending);
       if (started.outcome !== "started") {
-        if (row.last_error !== "start:idempotency_mismatch") break;
-        done.already += 1;
-        continue;
+        row.state = "queued";
+        break;
       }
       const run = await client.call({ method: "GET", path: `/sdk-runs/${encodeURIComponent(sending.agentrun_run_id)}`, token: started.runToken });
       if (run.kind !== "ok") break;
@@ -1174,7 +1172,7 @@ export const runCapyReporter = async ({
       const outcome = await sender.sendRow(sending);
       if (outcome === "sent") done.sent += 1;
       else if (outcome === "expired" || outcome === "ended") done.already += 1;
-      else break;
+      else row.state = "queued";
     }
     state.rows = state.rows.filter((row) => row.state === "queued" || row.state === "live");
     save();
