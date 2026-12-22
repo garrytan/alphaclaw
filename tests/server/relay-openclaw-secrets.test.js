@@ -3,6 +3,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { execFileSync } = require("child_process");
+const { pathToFileURL } = require("url");
 const { DatabaseSync } = require("node:sqlite");
 const { createRelayMasker } = require("../../lib/server/relay/mask");
 const { createRelayService } = require("../../lib/server/relay/index");
@@ -42,6 +43,13 @@ const kValues = {
   "provider key in an agent's model catalog": "CatalogKey73GbNhYu5Mk",
   "provider header in an agent's model catalog": "CatalogHeader19PlOkM6Nj",
   "provider key in an agent's models.json": "ModelsFileKey28XsWqA7Zc",
+};
+
+// OpenClaw's own encoder for the model accounts a person adds.
+const userModelAccountEncoder = async () => {
+  const name = fs.readdirSync(kOpenclawDist).find((file) => /^user-model-accounts-.+\.mjs$/.test(file));
+  const module = await import(pathToFileURL(path.join(kOpenclawDist, name)).href);
+  return Object.values(module).find((value) => value.name === "encodeUserModelAuthProfile");
 };
 
 const openclawFiles = (openclawDir) => {
@@ -275,6 +283,30 @@ describe("the relay masker hides what OpenClaw keeps in its databases", () => {
     });
   });
 
+  it.each([
+    ["a personal model account's key", async () => (await userModelAccountEncoder())({ credential: { type: "api_key", provider: "mistral", key: "MadeUpAccountKey77QmX41ab" } }), ["MadeUpAccountKey77QmX41ab"]],
+    ["a personal model account's sign-in", async () => (await userModelAccountEncoder())({ credential: { type: "oauth", provider: "openai-codex", access: "MadeUpAccess88sdkQ21mnZ", refresh: "MadeUpRefresh55tYq9Zx3", expires: 1 } }), ["MadeUpAccess88sdkQ21mnZ", "MadeUpRefresh55tYq9Zx3"]],
+    ["a GitHub connection", async () => JSON.stringify({ version: 1, refreshToken: "MadeUpGithub31VbNc84" }), ["MadeUpGithub31VbNc84"]],
+    ["a GitHub sign-in under way", async () => JSON.stringify({ version: 1, deviceCode: "MadeUpDeviceCode19Pl" }), ["MadeUpDeviceCode19Pl"]],
+    ["a secret that only looks like JSON", async () => "{made-up-61KmNb", ["{made-up-61KmNb"]],
+  ])("%s in the secret store, in plain text and encoded", async (_name, encode, held) => {
+    const stored = await encode();
+    write(files.state, (db) => insert(db, "secret_store_entries", { scope_kind: "identity", scope_id: "one", name: "made-up-entry", value: stored, kind: "secret", created_at_ms: 0, updated_at_ms: 0 }));
+    const mask = masker();
+    for (const value of [...held, stored]) {
+      expect(mask("it is " + value)).toBe("it is ***");
+      expect(mask(Buffer.from(value).toString("base64"))).toBe(kRelayWithheldText);
+    }
+    expect(mask.unreadableStores()).toEqual([]);
+  });
+
+  it("a header kept as text inside a sign-in, and a token without its Bearer", () => {
+    const configJson = JSON.stringify({ models: { providers: { x: { headers: { "X-Api-Key": "MadeUpSetupHeader19Pl" } } } } });
+    write(files.helper, (db) => insert(db, "auth_profile_store", { store_key: "primary", store_json: JSON.stringify({ profiles: { a: { type: "api_key", key: "MadeUpHelperKey31VbNc84", setup: { configJson } } } }) }));
+    fs.writeFileSync(path.join(openclawDir, "openclaw.json"), JSON.stringify({ mcp: { servers: { s: { headers: { Authorization: "Bearer MadeUpMcpHeader25PoIu", Accept: "application/json" } } } } }));
+    expect(masker()("MadeUpSetupHeader19Pl MadeUpMcpHeader25PoIu application/json")).toBe("*** *** application/json");
+  });
+
   it("a value written after the last read, without a restart", () => {
     const mask = masker();
     expect(mask("RotatedValue91LpZx")).toBe("RotatedValue91LpZx");
@@ -300,6 +332,102 @@ describe("the relay masker hides what OpenClaw keeps in its databases", () => {
     expect(before.some((line) => line.includes("-wal"))).toBe(false);
     expect(masker()(kValues["stored secret"])).toBe("***");
     expect(list()).toEqual(before);
+  });
+});
+
+describe("what was read once stays masked until AlphaClaw restarts", () => {
+  const kHeld = "another agent's API key";
+  it.each([
+    ["the agent is removed", () => fs.rmSync(path.join(openclawDir, "agents", "helper"), { recursive: true })],
+    ["its database is moved away", () => fs.renameSync(files.helper, files.helper + ".aside")],
+    ["the key is replaced", () => write(files.helper, (db) => insert(db, "auth_profile_store", { store_key: "primary", store_json: JSON.stringify({ profiles: {} }) }))],
+  ])("when %s", (_name, change) => {
+    const mask = masker();
+    expect(mask(kValues[kHeld])).toBe("***");
+    change();
+    clock += 2000;
+    expect(mask("say " + kValues[kHeld])).toBe("say ***");
+    expect(mask(Buffer.from(kValues[kHeld]).toString("base64"))).toBe(kRelayWithheldText);
+    expect(mask.unreadableStores()).toEqual([]);
+  });
+
+  it("the oldest go first once there are too many, and none that a store still holds", () => {
+    const file = path.join(path.dirname(files.helper), "auth-profiles.json");
+    const hold = (values) => {
+      fs.writeFileSync(file, JSON.stringify({ profiles: Object.fromEntries(values.map((key, i) => ["p" + i, { type: "api_key", key }])) }));
+      clock += 2000;
+      return new Set(readOpenclawSecrets({ openclawDir }).values);
+    };
+    const old = Array.from({ length: 350 }, (_, i) => "OldRotatedKey-" + i + "-x");
+    const recent = Array.from({ length: 350 }, (_, i) => "RecentRotatedKey-" + i + "-x");
+    hold(old);
+    hold(recent);
+    const seen = hold([]);
+    expect(old.filter((value) => seen.has(value)).length).toBeLessThan(200);
+    expect(recent.every((value) => seen.has(value))).toBe(true);
+    expect(seen.has(kValues["main agent's API key"])).toBe(true);
+  });
+});
+
+describe("openclaw.json", () => {
+  const save = (name, config) => fs.writeFileSync(path.join(openclawDir, name), JSON.stringify(config));
+
+  it("every credential OpenClaw's own list names in it, and in a model catalog", () => {
+    // Not secrets, or a name nobody can know: a header or variable is taken
+    // when its name or value looks like a credential.
+    const isLeftOut = (field) => /\.(?:ca|cert|clientId|sessionKey)$|\.(?:headers|env)\.\*$/.test(field);
+    const { entries } = JSON.parse(fs.readFileSync(path.join(kOpenclawDist, "..", "docs", "reference", "secretref-user-supplied-credentials-matrix.json"), "utf8"));
+    const fields = [...new Set(entries.filter((entry) => entry.configFile === "openclaw.json").map((entry) => entry.path))].filter((field) => !isLeftOut(field));
+    expect(fields.length).toBeGreaterThan(90);
+    const build = (names) => {
+      const config = {};
+      const values = names.map((field, i) => {
+        const keys = field.replace(/\[\]/g, ".*").split(".").map((key, depth) => (key === "*" ? "n" + depth : key));
+        const value = "MadeUpField" + i + "xQ7zK" + (i * 7919 + 13);
+        let at = config;
+        for (const key of keys.slice(0, -1)) at = at[key] = typeof at[key] === "object" ? at[key] : {};
+        at[keys.at(-1)] = value;
+        return value;
+      });
+      return { config, values };
+    };
+    const missed = (names, values) => {
+      const mask = masker();
+      return names.filter((_, i) => mask("say " + values[i]) !== "say ***");
+    };
+    const all = build(fields);
+    save("openclaw.json", all.config);
+    expect(missed(fields, all.values)).toEqual([]);
+    resetOpenclawSecretsForTests();
+    save("openclaw.json", {});
+    const providers = fields.filter((field) => field.startsWith("models.providers."));
+    const catalog = build(providers.map((field) => field.replace("models.", "")));
+    fs.writeFileSync(path.join(path.dirname(files.helper), "models.json"), JSON.stringify(catalog.config));
+    expect(missed(providers, catalog.values)).toEqual([]);
+  });
+
+  it("a Postgres connection, and a variable named like a credential for a tool server", () => {
+    save("openclaw.json", { database: { postgres: { connection: "host=db user=me password=MadeUpPg61" } }, plugins: { entries: { acpx: { config: { mcpServers: { one: { env: { SERVICE_KEY: "MadeUpToolKey72Jh", MODE: "production" } } } } } } } });
+    expect(masker()("host=db user=me password=MadeUpPg61 | MadeUpToolKey72Jh | production")).toBe("*** | *** | production");
+  });
+
+  it("the files it includes: their credentials, the agents they name, and those they include in turn", () => {
+    const elsewhere = path.join(rootDir, "elsewhere");
+    fs.mkdirSync(elsewhere);
+    fs.mkdirSync(path.join(openclawDir, "parts"));
+    fs.writeFileSync(path.join(elsewhere, "auth-profiles.json"), JSON.stringify({ profiles: { one: { type: "api_key", key: "ElsewhereKey46VmTq" } } }));
+    save("openclaw.json", { $include: ["./parts/gateway.json", "./parts/loop.json"], agents: { entries: { $include: "./parts/agents.json" } } });
+    save("parts/gateway.json", { gateway: { auth: { $include: "auth.json" } } });
+    save("parts/auth.json", { token: "MadeUpIncluded31Token" });
+    save("parts/agents.json", { far: { agentDir: elsewhere } });
+    save("parts/loop.json", { $include: "./loop.json", hooks: { token: "MadeUpLooping42Token" } });
+    const mask = masker();
+    expect(mask("MadeUpIncluded31Token ElsewhereKey46VmTq MadeUpLooping42Token")).toBe("*** *** ***");
+    expect(mask.unreadableStores()).toEqual([]);
+    fs.writeFileSync(path.join(openclawDir, "parts", "agents.json"), "{ cut off");
+    clock += 2000;
+    expect(mask.unreadableStores()).toMatchObject([{ store: path.join("parts", "agents.json"), reason: "unreadable" }]);
+    expect(mask("ElsewhereKey46VmTq")).toBe("***");
   });
 });
 
@@ -443,6 +571,15 @@ describe("a store that cannot be read is reported, and what it held stays masked
     expect(mask.unreadableStores()).toEqual([]);
   });
 
+  it("a database with keys in it and no version is read, not taken for one that is not set up", () => {
+    write(files.helper, (db) => db.exec("PRAGMA user_version = 0"));
+    expect(masker()(kValues["another agent's API key"])).toBe("***");
+    expect(masker().unreadableStores()).toEqual([]);
+    write(files.helper, (db) => db.exec("DROP TABLE cache_entries"));
+    clock += 2000;
+    expect(masker().unreadableStores()).toMatchObject([{ reason: "unsupported" }]);
+  });
+
   it("one bad row or missing table does not hide the rest of a database that was never read before", () => {
     write(files.state, (db) => {
       insert(db, "mcp_oauth_stores", { store_key: "bad", format_version: 1, store_json: "{ cut off" });
@@ -484,13 +621,13 @@ describe("the brain archive waits for a store it cannot read", () => {
   let onSleep;
   let onRead;
   let pages;
-  const makeArchive = () => {
+  const makeArchive = (secret = kValues["stored secret"]) => {
     slept = 0;
     onSleep = () => {};
     onRead = () => {};
     pages = [];
     fs.mkdirSync(path.join(rootDir, "relay"), { recursive: true });
-    const message = { id: "1", from: "peer", text: "The key is " + kValues["stored secret"] + ".", createdAt: new Date(clock - 600_000).toISOString() };
+    const message = { id: "1", from: "peer", text: "The key is " + secret + ".", createdAt: new Date(clock - 600_000).toISOString() };
     archive = createRelayBrainArchive({
       config: { brainMode: "auto" },
       paths: { dir: path.join(rootDir, "relay"), archiveDb: path.join(rootDir, "relay", "archive.db") },
@@ -564,6 +701,18 @@ describe("the brain archive waits for a store it cannot read", () => {
     expect(pages).toHaveLength(1);
     expect(pages[0]).toContain("The key is ***.");
     expect(archive.getStatus().lastError).toBe(null);
+  });
+
+  it("a page saved masked is not saved again with the key once its agent is gone", async () => {
+    makeArchive(kValues["another agent's API key"]);
+    await settle();
+    expect(pages).toHaveLength(1);
+    fs.rmSync(path.join(openclawDir, "agents", "helper"), { recursive: true });
+    for (let hour = 0; hour < 3; hour += 1) {
+      clock += 3_700_000;
+      await archive._internal.tick();
+    }
+    expect(pages.filter((page) => page.includes(kValues["another agent's API key"]))).toEqual([]);
   });
 
   it("a store that fails after the pass began: its page is not sent, and is once the store can be read", async () => {
@@ -737,7 +886,7 @@ describe("the owner is told about a store that stays unreadable", () => {
     expect(sent[0]).toMatchObject({ eventType: "relay", id: expect.stringMatching(/^relay-secret-stores-[0-9a-f]{16}$/) });
     expect(sent[0].verbose).toBeUndefined();
     expect(sent[0].text.split("\n").slice(0, 2)).toEqual(["🐺 *AlphaClaw Watchdog*", "🔴 AlphaClaw can't read one of OpenClaw's secret stores - [View logs](https://box.example.com/#/watchdog)"]);
-    expect(sent[0].text).toContain("agent `helper` (`" + kHelperStore + "`): Check its owner and permissions. If it is damaged, stop OpenClaw and restore it from a backup");
+    expect(sent[0].text).toContain("agent `helper` (`" + kHelperStore + "`): Check its owner and permissions. If it is damaged, stop OpenClaw and restore it from a backup. If the agent is no longer needed, revoke its keys first, then move the file away.");
     expect(sent[0].text).toContain("No relay conversation is saved to the brain until this is fixed.");
     for (const value of Object.values(kValues)) expect(sent[0].text).not.toContain(value);
     await pass(60);
