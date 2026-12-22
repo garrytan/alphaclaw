@@ -8,6 +8,8 @@ const { createRelayMasker } = require("../../lib/server/relay/mask");
 const { createRelayService } = require("../../lib/server/relay/index");
 const { createRelayBrainArchive } = require("../../lib/server/relay/brain-archive");
 const { buildRelayCards } = require("../../lib/server/relay/doctor-card");
+const { openBridgeStore } = require("../../lib/server/relay/bridge-store");
+const { createSecretStoreAlerts } = require("../../lib/server/relay/secret-store-alerts");
 const { kRelayWithheldText } = require("../../lib/server/relay/constants");
 const { readOpenclawSecrets, resetOpenclawSecretsForTests, isMarker, kReportAfterMs, kStateTables, kAgentTables, kClientTables } = require("../../lib/server/relay/openclaw-secrets");
 
@@ -494,5 +496,114 @@ describe("the installed OpenClaw keeps its secrets where the masker looks", () =
     expect(variables).toContain("AWS_PROFILE");
     expect(plugins).toContain("ollama-local");
     expect([...constants, ...variables, ...plugins].filter((marker) => !isMarker(marker))).toEqual([]);
+  });
+});
+
+describe("the owner is told about a store that stays unreadable", () => {
+  let store;
+  let sent;
+  let answer;
+  let alerts;
+  const kHelperStore = path.join("agents", "helper", "agent", "openclaw-agent.sqlite");
+  const start = () => {
+    alerts = createSecretStoreAlerts({
+      getStore: () => store,
+      unreadableStores: masker().unreadableStores,
+      notify: async (text, opts) => {
+        sent.push({ text, ...opts });
+        return answer;
+      },
+      isArchiveWaiting: () => true,
+      resolveSetupUrl: () => "https://box.example.com/",
+    });
+  };
+  // A new process: nothing in memory, the same bridge.db.
+  const restart = () => {
+    store.close();
+    store = openBridgeStore({ dbPath: path.join(rootDir, "bridge.db") });
+    resetOpenclawSecretsForTests();
+    start();
+  };
+  const pass = async (minutes) => {
+    for (let i = 0; i < minutes; i += 1) {
+      clock += 60_000;
+      await alerts._internal.tick();
+    }
+  };
+  const breakHelper = () => fs.writeFileSync(files.helper, "x".repeat(8192));
+  beforeEach(() => {
+    sent = [];
+    answer = { ok: true };
+    store = openBridgeStore({ dbPath: path.join(rootDir, "bridge.db") });
+    start();
+  });
+  afterEach(() => store.close());
+
+  it("once after ten minutes, with the agent, the file and the fix, and once on recovery, across restarts", async () => {
+    const copy = fs.readFileSync(files.helper);
+    await pass(1);
+    breakHelper();
+    await pass(10);
+    expect(sent).toEqual([]);
+    await pass(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ eventType: "relay", id: expect.stringMatching(/^relay-secret-stores-[0-9a-f]{16}$/) });
+    expect(sent[0].verbose).toBeUndefined();
+    expect(sent[0].text.split("\n").slice(0, 2)).toEqual(["🐺 *AlphaClaw Watchdog*", "🔴 AlphaClaw can't read one of OpenClaw's secret stores - [View logs](https://box.example.com/#/watchdog)"]);
+    expect(sent[0].text).toContain("agent `helper` (`" + kHelperStore + "`): Check its owner and permissions. If it is damaged, stop OpenClaw and restore it from a backup");
+    expect(sent[0].text).toContain("No relay conversation is saved to the brain until this is fixed.");
+    for (const value of Object.values(kValues)) expect(sent[0].text).not.toContain(value);
+    await pass(60);
+    restart();
+    await pass(60);
+    expect(sent).toHaveLength(1);
+    store.close();
+    fs.writeFileSync(files.helper, copy);
+    store = openBridgeStore({ dbPath: path.join(rootDir, "bridge.db") });
+    restart();
+    await pass(5);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toMatchObject({ id: sent[0].id + "-ok", verbose: true });
+    expect(sent[1].text).toContain("🟢 AlphaClaw can read OpenClaw's secret stores again");
+    breakHelper();
+    await pass(12);
+    expect(sent).toHaveLength(3);
+    expect(sent[2].id).not.toBe(sent[0].id);
+  });
+
+  it("not for a store that recovers sooner", async () => {
+    const copy = fs.readFileSync(files.helper);
+    breakHelper();
+    await pass(9);
+    fs.writeFileSync(files.helper, copy);
+    await pass(30);
+    expect(sent).toEqual([]);
+  });
+
+  it("in one message for stores that break together, and in another for one that breaks later", async () => {
+    breakHelper();
+    fs.writeFileSync(files.client, "x".repeat(8192));
+    await pass(12);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].text).toContain("can't read 2 of OpenClaw's secret stores");
+    expect(sent[0].text).toContain("this box's device keys");
+    write(files.state, (db) => db.exec("DROP TABLE mcp_oauth_stores"));
+    await pass(12);
+    expect(sent).toHaveLength(2);
+    expect(sent[1].text).toContain("OpenClaw's main database (`" + path.join("state", "openclaw.sqlite") + "`): Its layout is not one this AlphaClaw version knows. Run `openclaw doctor --fix`.");
+    expect(sent[1].text).not.toContain("helper");
+  });
+
+  it("again under the same id when the notice could not be queued, a restart in between included", async () => {
+    answer = { ok: false };
+    breakHelper();
+    await pass(12);
+    restart();
+    answer = { ok: true };
+    await pass(3);
+    expect(new Set(sent.map((notice) => notice.id)).size).toBe(1);
+    const count = sent.length;
+    await pass(30);
+    expect(sent).toHaveLength(count);
   });
 });
