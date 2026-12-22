@@ -112,6 +112,10 @@ OpenClaw could not activate a change that adds access, so config, state, and hos
 
 OpenClaw could not activate a change that both adds and takes away access. The removals were saved and take effect at the next gateway start; nobody got new access. Add it again. Retry: after the gateway is healthy.
 
+### activation_undo_incomplete
+
+As above, but undoing the new access also failed, so it may still be saved here or on the host. Read the groups, check who is listed, and save again. Retry: after reading the groups.
+
 ### leave_failed
 
 Group is blocked and silent, but leaving failed; retry the same request or let join-watch retry on re-add. Retry: safe to retry.
