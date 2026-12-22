@@ -447,7 +447,7 @@ describe("every old rule replaced by every new rule, while OpenClaw has not load
     const tools = entry.toolsBySender?.["id:" + id] ?? entry.toolsBySender?.["*"];
     return tools?.deny?.includes("*") ? 1 : 2;
   };
-  const diskEntry = () => readConfig().channels.telegram.accounts[kAccount].groups[kGroup];
+  const diskEntry = (accountId = kAccount) => readConfig().channels.telegram.accounts[accountId].groups[kGroup];
   const guardBlocks = () => fs.existsSync(kStatePath) && isBlockedGroupRecord(readRules().groups[kGroup]);
   const reached = (entry) => Object.fromEntries(kPeople.map((id) => [id, guardBlocks() ? 0 : reach(entry, id)]));
 
@@ -470,10 +470,11 @@ describe("every old rule replaced by every new rule, while OpenClaw has not load
   };
   const gateway = (kind) => {
     const state = { kind, loaded: null };
-    state.rpc = async (method) => {
+    state.rpc = async (method, params) => {
       if (state.kind === "stopped") throw new Error("gateway socket closed");
       if (method !== kRuntimeStateMethod) return {};
-      const entry = state.kind === "current" ? diskEntry() : state.loaded;
+      const loading = state.kind !== "current" && params.accountId === kAccount;
+      const entry = loading ? state.loaded : diskEntry(params.accountId);
       return {
         ok: true,
         reloadMode: state.kind === "reload off" ? "off" : "hybrid",
