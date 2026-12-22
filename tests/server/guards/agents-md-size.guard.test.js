@@ -60,6 +60,12 @@ describe("guard: AGENTS.md size and architecture doc links", () => {
     }
   });
 
+  it("never tells agents how to switch off branch protection", () => {
+    const content = readFileSync(path.join(kRepoRoot, "AGENTS.md"), "utf8");
+    expect(content).not.toMatch(/enforcement[=:]\s*"?(disabled|evaluate)|break-?glass|--admin\b/i);
+    expect(content).toContain("Agents never disable, edit or bypass the ruleset or a required check");
+  });
+
   it("keeps every relative link in AGENTS.md and docs/architecture/*.md resolving on disk", () => {
     const broken = [];
     for (const relDoc of kDocFiles) {

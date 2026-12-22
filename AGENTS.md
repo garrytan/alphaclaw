@@ -100,7 +100,7 @@ GitHub ruleset on `main`: PRs required (no direct pushes), squash-only, required
 - **Version guard (`scripts/ci/assert-version-advances.mjs`):** Every PR (including reverts) must strictly advance `package.json` version over `main`; claim final version at merge time (`package.json` is source of truth; no `VERSION` file).
 - **Soak window removed (v0.9.65):** Do not resurrect `soak.yml`.
 - **Tags (`tag-release.yml`):** Every `main` push tags `v<version>` and fails loudly on duplicate-version collisions.
-- **Break-glass:** Temporarily disable ruleset via `gh api --method PUT repos/<owner>/<repo>/rulesets/<id> -f enforcement=disabled` and re-enable after.
+- **No bypass:** Agents never disable, edit or bypass the ruleset or a required check, in any situation. Only the repository owner changes it, by hand in GitHub settings; if a merge is blocked, report the blocker and wait.
 
 ### Release Flow (Beta -> Production)
 
