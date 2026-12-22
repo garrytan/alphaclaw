@@ -5,6 +5,15 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.426] - 2026-12-22
+
+Saving a long Agent Relay conversation to the brain no longer freezes AlphaClaw. On a 130-part, 31 MB conversation one archive pass held the main thread for 12.3 s, long enough for a host's 5 s `/health` check to fail and restart the box; it now holds it for under 0.1 s at a time.
+
+### Fixed
+- **The brain archive gives the event loop a turn every 25 ms (`lib/server/relay/brain-archive/index.js`):** Reading, cleaning, rendering and checking a conversation run in slices, so `/health` and every other request are answered while a pass runs, the first save of a long conversation included. A pass that is stopped part-way writes nothing more and finishes after the next start.
+- **Secrets are read once per archive pass, not once per message (`lib/server/relay/mask.js`):** The relay masker re-read every secret file and rebuilt each secret's encoded forms for every text. `maskText.forPass()` does that once at the start of a pass; a secret rotated since the last pass is still masked without a restart, and the check that refuses a page still holding a secret still reads them fresh before each write. Relay replies and sends, which mask one text at a time, read them on every call as before.
+- **Closed parts are left alone (`lib/server/relay/brain-archive/render.js`, `store.js`):** Each pass cleaned and rendered every part of the conversation again to find that nothing had changed. A closed part now keeps a digest of what its page was made from (`archive.db`, new nullable column `source_digest`) and is rendered again only when that changes: a secret, a message's status, or the AlphaClaw version. The first pass after this update renders every part once more. What is masked or withheld and the pages themselves are unchanged.
+
 ## [0.10.425] - 2026-12-21
 
 Anthropic's Claude Opus 5.6 (`anthropic/claude-opus-5-6`) is now priced accurately across usage accounting and recognized in Drift Doctor, the curated/fallback model catalog, and the Setup UI model picker, without changing any default model.

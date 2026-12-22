@@ -371,6 +371,11 @@ describe("relay brain archive: writes through the gbrain CLI", () => {
     old.close();
     const store = openArchiveStore({ dbPath });
     expect(store.listParts("c")[0]).toMatchObject({ frozen: false, savedBytes: 0, savedHash: "h" });
+    expect(store.getPart("c", 1).sourceDigest).toBeNull();
+    store.updatePart("c", 1, { sourceDigest: "d" });
+    expect(store.getPart("c", 1)).toEqual(store.listParts("c")[0]);
+    expect(store.getPart("c", 1).sourceDigest).toBe("d");
+    expect(store.getPart("c", 2)).toBeNull();
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });

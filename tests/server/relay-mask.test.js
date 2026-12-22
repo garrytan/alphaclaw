@@ -78,6 +78,28 @@ describe("relay masker (ALPH-63)", () => {
     expect(createRelayMasker({ rootDir, env: {} })("pass custom-keyring-pass")).toBe("pass ***");
   });
 
+  it("forPass masks what a call per text masks, keeps the secrets it read, and its digest changes when a secret does", () => {
+    const mask = createRelayMasker({ rootDir, env: {} });
+    const pass = mask.forPass();
+    const value = kSecrets.gatewayToken;
+    const texts = [
+      "nothing secret here",
+      leakText(),
+      "b64 " + Buffer.from(value).toString("base64"),
+      "shifted " + Buffer.from("x" + value).toString("base64url"),
+      "hex " + Buffer.from(value).toString("hex").toUpperCase(),
+      "spaced " + value.split("").join(" "),
+      "zero width " + value.split("").join("\u200b"),
+    ];
+    expect(texts.map(pass.maskText)).toEqual(texts.map((text) => mask(text)));
+    expect(mask.forPass().digest).toBe(pass.digest);
+    fs.appendFileSync(path.join(rootDir, ".env"), "ROTATED=rotated-value-5566\n");
+    expect(pass.maskText("now rotated-value-5566")).toBe("now rotated-value-5566");
+    expect(mask("now rotated-value-5566")).toBe("now ***");
+    expect(mask.forPass().maskText("now rotated-value-5566")).toBe("now ***");
+    expect(mask.forPass().digest).not.toBe(pass.digest);
+  });
+
   const kDeployOnly = "f".repeat(16) + "0123456789abcdef".repeat(3);
 
   // AlphaClaw's real mask route on a real port, backed by the real relay
