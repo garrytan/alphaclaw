@@ -1,0 +1,994 @@
+{
+  "schemaVersion": 1,
+  "channel": "telegram",
+  "source": "ghome_user_discovery",
+  "deliveryMode": "portable_snapshot",
+  "accountScope": {
+    "accountId": "tg_acct_synthetic_1001",
+    "label": "Synthetic Personal Account"
+  },
+  "grantId": "grnt_synthetic_v1_001",
+  "selectionScope": "owner_selected",
+  "fetchedAt": "2026-12-20T19:45:00Z",
+  "recommendedExpiresAt": "2026-12-27T19:45:00Z",
+  "complete": true,
+  "partialReason": null,
+  "missedPages": false,
+  "revoked": false,
+  "revokedAt": null,
+  "groups": [
+    {
+      "chatId": "-1009900001001",
+      "kind": "forum",
+      "title": "Operations Sync",
+      "folder": "main",
+      "deactivated": false,
+      "migrated": false,
+      "migratedFromChatId": null,
+      "migratedToChatId": null,
+      "updatedAt": "2026-12-20T19:44:00Z"
+    },
+    {
+      "chatId": "-1009900001002",
+      "kind": "supergroup",
+      "title": "Operations Sync",
+      "folder": "archive",
+      "deactivated": false,
+      "migrated": false,
+      "migratedFromChatId": null,
+      "migratedToChatId": null,
+      "updatedAt": "2026-12-20T19:41:00Z"
+    },
+    {
+      "chatId": "-990001007",
+      "kind": "basic_group",
+      "title": "Quarterly Retro Archive",
+      "folder": "archive",
+      "deactivated": false,
+      "migrated": false,
+      "migratedFromChatId": null,
+      "migratedToChatId": null,
+      "updatedAt": "2026-12-20T19:39:00Z"
+    },
+    {
+      "chatId": "-990001003",
+      "kind": "basic_group",
+      "title": "Launch Ops",
+      "folder": "main",
+      "deactivated": true,
+      "migrated": true,
+      "migratedFromChatId": null,
+      "migratedToChatId": "-1009900001004",
+      "updatedAt": "2026-12-20T19:40:00Z"
+    },
+    {
+      "chatId": "-1009900001004",
+      "kind": "forum",
+      "title": "Launch Ops",
+      "folder": "main",
+      "deactivated": false,
+      "migrated": true,
+      "migratedFromChatId": "-990001003",
+      "migratedToChatId": null,
+      "updatedAt": "2026-12-20T19:44:30Z"
+    },
+    {
+      "chatId": "-990001005",
+      "kind": "basic_group",
+      "title": "Legacy Release Room",
+      "folder": "archive",
+      "deactivated": true,
+      "migrated": true,
+      "migratedFromChatId": null,
+      "migratedToChatId": null,
+      "updatedAt": "2026-12-20T19:35:00Z"
+    }
+  ],
+  "topicsByChatId": {
+    "-1009900001001": {
+      "fetchedAt": "2026-12-20T19:44:50Z",
+      "complete": true,
+      "partialReason": null,
+      "missedPages": false,
+      "topics": [
+        {
+          "topicId": 1,
+          "title": "General",
+          "isGeneral": true,
+          "closed": false,
+          "hidden": true
+        },
+        {
+          "topicId": 2,
+          "title": "Topic 002",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 3,
+          "title": "Topic 003",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 4,
+          "title": "Topic 004",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 5,
+          "title": "Topic 005",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 6,
+          "title": "Topic 006",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 7,
+          "title": "Topic 007",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 8,
+          "title": "Topic 008",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 9,
+          "title": "Topic 009",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 10,
+          "title": "Topic 010",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 11,
+          "title": "Topic 011",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 12,
+          "title": "Topic 012",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 13,
+          "title": "Topic 013",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 14,
+          "title": "Topic 014",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 15,
+          "title": "Topic 015",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 16,
+          "title": "Topic 016",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 17,
+          "title": "Topic 017",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 18,
+          "title": "Topic 018",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 19,
+          "title": "Topic 019",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 20,
+          "title": "Topic 020",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 21,
+          "title": "Topic 021",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 22,
+          "title": "Topic 022",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 23,
+          "title": "Topic 023",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 24,
+          "title": "Topic 024",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 25,
+          "title": "Topic 025",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 26,
+          "title": "Topic 026",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 27,
+          "title": "Topic 027",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 28,
+          "title": "Topic 028",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 29,
+          "title": "Topic 029",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 30,
+          "title": "Topic 030",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 31,
+          "title": "Topic 031",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 32,
+          "title": "Topic 032",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 33,
+          "title": "Topic 033",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 34,
+          "title": "Topic 034",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 35,
+          "title": "Topic 035",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 36,
+          "title": "Topic 036",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 37,
+          "title": "Topic 037",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 38,
+          "title": "Topic 038",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 39,
+          "title": "Topic 039",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 40,
+          "title": "Topic 040",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 41,
+          "title": "Topic 041",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 42,
+          "title": "Incidents",
+          "isGeneral": false,
+          "closed": true,
+          "hidden": false
+        },
+        {
+          "topicId": 43,
+          "title": "Topic 043",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 44,
+          "title": "Topic 044",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 45,
+          "title": "Topic 045",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 46,
+          "title": "Topic 046",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 47,
+          "title": "Topic 047",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 48,
+          "title": "Topic 048",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 49,
+          "title": "Topic 049",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 50,
+          "title": "Topic 050",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 51,
+          "title": "Topic 051",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 52,
+          "title": "Topic 052",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 53,
+          "title": "Topic 053",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 54,
+          "title": "Topic 054",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 55,
+          "title": "Topic 055",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 56,
+          "title": "Topic 056",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 57,
+          "title": "Topic 057",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 58,
+          "title": "Topic 058",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 59,
+          "title": "Topic 059",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 60,
+          "title": "Topic 060",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 61,
+          "title": "Topic 061",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 62,
+          "title": "Topic 062",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 63,
+          "title": "Topic 063",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 64,
+          "title": "Topic 064",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 65,
+          "title": "Topic 065",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 66,
+          "title": "Topic 066",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 67,
+          "title": "Topic 067",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 68,
+          "title": "Topic 068",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 69,
+          "title": "Topic 069",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 70,
+          "title": "Topic 070",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 71,
+          "title": "Topic 071",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 72,
+          "title": "Topic 072",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 73,
+          "title": "Topic 073",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 74,
+          "title": "Topic 074",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 75,
+          "title": "Topic 075",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 76,
+          "title": "Topic 076",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 77,
+          "title": "Deploy Checklist",
+          "isGeneral": false,
+          "closed": true,
+          "hidden": false
+        },
+        {
+          "topicId": 78,
+          "title": "Topic 078",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 79,
+          "title": "Topic 079",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 80,
+          "title": "Topic 080",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 81,
+          "title": "Topic 081",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 82,
+          "title": "Topic 082",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 83,
+          "title": "Topic 083",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 84,
+          "title": "Topic 084",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 85,
+          "title": "Topic 085",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 86,
+          "title": "Topic 086",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 87,
+          "title": "Topic 087",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 88,
+          "title": "Topic 088",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 89,
+          "title": "Topic 089",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 90,
+          "title": "Topic 090",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 91,
+          "title": "Topic 091",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 92,
+          "title": "Topic 092",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 93,
+          "title": "Topic 093",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 94,
+          "title": "Topic 094",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 95,
+          "title": "Topic 095",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 96,
+          "title": "Topic 096",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 97,
+          "title": "Topic 097",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 98,
+          "title": "Topic 098",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 99,
+          "title": "Topic 099",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 100,
+          "title": "Topic 100",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 101,
+          "title": "Topic 101",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 102,
+          "title": "Topic 102",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 103,
+          "title": "Topic 103",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 104,
+          "title": "Topic 104",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 105,
+          "title": "Topic 105",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 106,
+          "title": "Topic 106",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 107,
+          "title": "Topic 107",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 108,
+          "title": "Topic 108",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 109,
+          "title": "Topic 109",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 110,
+          "title": "Topic 110",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 111,
+          "title": "Topic 111",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 112,
+          "title": "Topic 112",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 113,
+          "title": "Topic 113",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 114,
+          "title": "Topic 114",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 115,
+          "title": "Topic 115",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 116,
+          "title": "Topic 116",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 117,
+          "title": "Topic 117",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 118,
+          "title": "Topic 118",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 119,
+          "title": "Topic 119",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 120,
+          "title": "Topic 120",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 121,
+          "title": "Topic 121",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 122,
+          "title": "Topic 122",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 123,
+          "title": "Topic 123",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 124,
+          "title": "Topic 124",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 125,
+          "title": "Topic 125",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        }
+      ]
+    },
+    "-1009900001004": {
+      "fetchedAt": "2026-12-20T19:44:55Z",
+      "complete": false,
+      "partialReason": "page_cap_reached",
+      "missedPages": true,
+      "topics": [
+        {
+          "topicId": 1,
+          "title": "General",
+          "isGeneral": true,
+          "closed": false,
+          "hidden": false
+        },
+        {
+          "topicId": 9,
+          "title": "Migration Notes",
+          "isGeneral": false,
+          "closed": false,
+          "hidden": false
+        }
+      ]
+    }
+  }
+}
