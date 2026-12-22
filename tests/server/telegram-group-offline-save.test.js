@@ -712,6 +712,11 @@ const failWrites = (shouldFail) =>
       };
     },
   });
+const editConfigGroup = (entry) => {
+  const cfg = readConfig();
+  cfg.channels.telegram.groups[kGroup] = entry;
+  fs.writeFileSync(kConfigPath, JSON.stringify(cfg));
+};
 const guarded = () => isBlockedGroupRecord(readRules().groups[kGroup]);
 const runningDisk = (state = { reachable: true }) => ({
   readGatewayRpc: async (method, params) => {
@@ -748,11 +753,8 @@ describe("a block that was not fully saved", () => {
   ])("is not lifted by a page read before it: %s", async (_name, custom, body, reachable) => {
     const gatewayState = { reachable };
     const groups = make(runningDisk(gatewayState));
-    if (custom) {
-      const cfg = readConfig();
-      cfg.channels.telegram.groups[kGroup] = custom;
-      fs.writeFileSync(kConfigPath, JSON.stringify(cfg));
-    } else await save(make(), body);
+    if (custom) editConfigGroup(custom);
+    else await save(make(), body);
     const before = groups.plan({ accountId: "default", groupId: kGroup, body }).revision;
     await failBlock("default", custom ? { convert: true } : {});
 
@@ -823,6 +825,45 @@ it.each([
   expect(guarded()).toBe(true);
   await save(groups, trusted(talks(kAnn)), "bot-a");
   expect(guarded()).toBe(false);
+});
+
+it.each([
+  ["disabled", { groupPolicy: "disabled" }],
+  ["turned off", { enabled: false }],
+])("opens no topic that topics[\"*\"] keeps %s after a partly saved change", async (_name, wildcard) => {
+  await save(make(), trusted(talks(kAnn), talks(kBob)));
+  editEntry((entry) => {
+    entry.topics = { "*": wildcard, 5: { allowFrom: [kBob] } };
+  });
+  const before = entryOf().topics;
+  const error = await fail(save(make(offline), { ...trusted(talks(kBob), talks(kCal)), normalizeTopics: true }));
+  expect(error.code).toBe("activation_partly_saved");
+  expect(entryOf().allowFrom).toEqual([kOwner, kBob]);
+  const topic = { ...entryOf().topics["*"], ...entryOf().topics[5] };
+  expect(topic.groupPolicy === "disabled" || topic.enabled === false).toBe(true);
+  if (wildcard.groupPolicy) expect(entryOf().topics).toEqual(before);
+});
+
+it("keeps the people topics[\"*\"] lets a topic hear when a change is partly saved", async () => {
+  await save(make(), trusted(talks(kAnn), talks(kBob)));
+  editEntry((entry) => {
+    entry.topics = { "*": { allowFrom: [kBob] }, 5: { groupPolicy: "allowlist" } };
+  });
+  await fail(save(make(offline), { ...trusted(talks(kBob), talks(kCal)), normalizeTopics: true }));
+  expect(entryOf().topics[5].allowFrom).toEqual([kOwner, kBob]);
+  expect(entryOf().topics["*"].allowFrom).toEqual([kOwner, kBob]);
+});
+
+it("leaves nobody on the host's list that no record names after Custom rules are replaced", async () => {
+  const host = makeHost();
+  editConfigGroup({ groupPolicy: "open" });
+  await fail(save(make({ fsModule: brokenRulesFs(), hostConsent: host.hook }), { ...trusted(talks(kAnn)), convert: true }));
+  expect(entryOf().allowFrom).toEqual([kOwner, kAnn]);
+  expect(host.people()).toEqual([]);
+  await save(make({ hostConsent: host.hook }), { ...trusted(talks(kAnn)), convert: true });
+  expect(host.people()).toEqual([kAnn]);
+  await save(make({ hostConsent: host.hook }), { mode: "silent" });
+  expect(host.people()).toEqual([]);
 });
 
 it("tells the host about a person again after only the openclaw.json undo failed", async () => {
