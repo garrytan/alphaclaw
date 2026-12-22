@@ -809,6 +809,98 @@ it.each([
   expect(isBlockedGroupRecord(readRules().groups[kGroup])).toBe(false);
 });
 
+describe("a block is not lifted by a check when openclaw.json is changed outside the Groups page meanwhile", () => {
+  const kOpen = { groupPolicy: "open" };
+  const editFile = (edit) => {
+    const cfg = readConfig();
+    edit(cfg.channels.telegram);
+    fs.writeFileSync(kConfigPath, JSON.stringify(cfg));
+  };
+  const replaceFile = (edit) => {
+    const cfg = readConfig();
+    edit(cfg.channels.telegram);
+    fs.writeFileSync(kConfigPath + ".new", JSON.stringify(cfg));
+    fs.renameSync(kConfigPath + ".new", kConfigPath);
+  };
+  // Each change returns what OpenClaw may be running once it has loaded it.
+  const kOutsideChanges = {
+    "the Telegram reset removes the groups": () => editFile((telegram) => delete telegram.groups),
+    "the group's rule is removed and groups[\"*\"] is open": () => editFile((telegram) => (telegram.groups = { "*": kOpen })),
+    "the group's rule is opened": () => editFile((telegram) => (telegram.groups[kGroup] = kOpen)),
+    "the group's rule is opened and put back": () => {
+      const text = fs.readFileSync(kConfigPath);
+      editFile((telegram) => (telegram.groups[kGroup] = kOpen));
+      fs.writeFileSync(kConfigPath, text);
+      return kOpen;
+    },
+    "the file is replaced and put back": () => {
+      const text = fs.readFileSync(kConfigPath);
+      replaceFile((telegram) => (telegram.groups[kGroup] = kOpen));
+      fs.writeFileSync(kConfigPath + ".old", text);
+      fs.renameSync(kConfigPath + ".old", kConfigPath);
+      return kOpen;
+    },
+    "the file is removed": () => fs.unlinkSync(kConfigPath),
+  };
+  const gateway = () => {
+    const state = { live: null, whileAnswering: null };
+    state.rpc = async (method) => {
+      if (method !== kRuntimeStateMethod) return {};
+      const entry = state.live || entryOf();
+      const answer = {
+        ok: true,
+        reloadMode: "hybrid",
+        groupPolicy: "allowlist",
+        noopReloadPrefixes: kTelegramGroupNoopReloadPrefixes,
+        groups: entry ? { [kGroup]: { hash: hashTelegramGroupRule(entry) } } : {},
+      };
+      const change = state.whileAnswering;
+      state.whileAnswering = null;
+      if (change) state.live = change() || null;
+      return answer;
+    };
+    return state;
+  };
+  const holdSilent = async (state, groups) => {
+    await save(make(), { mode: "blocked" });
+    state.live = kOpen;
+    await save(groups, { mode: "silent" });
+    state.live = null;
+    expect(readRules().groups[kGroup].blockHeldForAccount).toBe("default");
+  };
+
+  it.each(Object.entries(kOutsideChanges))("a background check, while %s", async (_name, change) => {
+    const state = gateway();
+    const groups = make({ readGatewayRpc: state.rpc });
+    await holdSilent(state, groups);
+    const text = fs.readFileSync(kConfigPath);
+    state.whileAnswering = change;
+    await groups.releaseActivatedBlocks();
+    expect(guarded()).toBe(true);
+    fs.writeFileSync(kConfigPath, text);
+    state.live = null;
+    await groups.releaseActivatedBlocks();
+    expect(guarded()).toBe(false);
+  });
+
+  it.each(Object.entries(kOutsideChanges).filter(([name]) => name !== "the file is removed"))("the save's own check, while %s", async (_name, change) => {
+    const state = gateway();
+    const groups = make({ readGatewayRpc: state.rpc });
+    await save(make(), { mode: "blocked" });
+    state.whileAnswering = change;
+    await save(groups, { mode: "silent" });
+    expect(guarded()).toBe(true);
+  });
+
+  it("still lifts it when nothing changed", async () => {
+    const state = gateway();
+    const groups = make({ readGatewayRpc: state.rpc });
+    await holdSilent(state, groups);
+    await groups.releaseActivatedBlocks();
+    expect(guarded()).toBe(false);
+  });
+});
+
 const failWrites = (shouldFail) =>
   new Proxy(fs, {
     get(target, prop) {
