@@ -103,6 +103,17 @@ describe("relay service", () => {
     }
   });
 
+  it("reads OpenClaw's secret stores when it starts, so a store locked by the first reply is already known", async () => {
+    ctx = setup();
+    const agentDir = path.join(ctx.root, ".openclaw", "agents", "helper", "agent");
+    fs.mkdirSync(agentDir, { recursive: true });
+    const file = path.join(agentDir, "auth-profiles.json");
+    fs.writeFileSync(file, JSON.stringify({ profiles: { one: { type: "api_key", key: "KnownAtStart52HnYt" } } }));
+    await ctx.service._internal.run();
+    fs.writeFileSync(file, "{ cut off");
+    expect(ctx.service.maskText("KnownAtStart52HnYt")).toBe("***");
+  });
+
   it("a download failure is retried with backoff; platform_unsupported and secrets_missing wait for a person", async () => {
     ctx = setup({ ensureBinary: async () => { throw new RelayError("engine_download_failed", "offline"); } });
     await ctx.service._internal.run();
