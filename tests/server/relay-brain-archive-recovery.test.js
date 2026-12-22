@@ -129,7 +129,7 @@ const setup = ({ texts = ["alpha", "bravo"], budget = {} } = {}) => {
       env: {},
       now: () => t,
       setTimer: () => null,
-      sleep: async () => {},
+      sleep: async () => ctx.onSleep?.(),
       logger: { log: () => {}, warn: (line) => warnings.push(line) },
     });
     archives.push(archive);
@@ -182,6 +182,7 @@ const setup = ({ texts = ["alpha", "bravo"], budget = {} } = {}) => {
       archive.stop();
       archive = createArchive();
     },
+    stop: () => archive.stop(),
     retry: () => archive.retry(),
     parts: () => archive._internal.store().listParts("conv1"),
     state: () => (({ state, code }) => ({ state, code }))(archive._internal.store().getConversation("conv1")),
@@ -534,6 +535,46 @@ describe("relay brain archive: an outstanding write is settled before its page c
       expect([landed, ...["alpha", "bravo", "charlie"].map(ctx.saved)]).toEqual([landed, 1, 1, 1]);
       expect(ctx.state()).toEqual(idle);
     }
+  });
+
+  it("a stop between two conversations does not leave out messages of the second one", async () => {
+    ctx = setup({ texts: Array.from({ length: 6 }, (_, index) => "text " + index + " " + "x".repeat(60 * 1024)) });
+    ctx.other = { id: "o1", from: "other-peer", text: "from the other one", createdAt: new Date(ctx.now() - 60 * 60 * 1000).toISOString() };
+    await ctx.tick();
+    ctx.advance(3 * 60 * 1000);
+    ctx.onSleep = () => {
+      ctx.onSleep = null;
+      ctx.stop();
+    };
+    await ctx.tick();
+    expect(ctx.onSleep).toBe(null);
+    ctx.messages.splice(0);
+    ctx.restart();
+    await ctx.pass();
+    expect(ctx.text().match(/^text \d /gm)).toHaveLength(6);
+  });
+
+  it("a write stays open when gbrain is gone while it is read back", async () => {
+    ctx = setup();
+    await ctx.pass();
+    ctx.set("BRAVO", "bravo-setting-1");
+    ctx.say("it is bravo-setting-1");
+    ctx.brain.next = ["queue"];
+    await ctx.pass();
+    const read = ctx.brain.runner.readWriteRequest;
+    ctx.brain.runner.readWriteRequest = async () => ({ spawnError: "ENOENT", exitCode: null, json: null });
+    ctx.retry();
+    await ctx.tick();
+    expect(ctx.phase()).toBe("unavailable");
+    expect(ctx.row(1).request_pending).toBe(1);
+    ctx.brain.runner.readWriteRequest = read;
+    ctx.messages.pop();
+    ctx.brain.commitQueued();
+    await ctx.pass();
+    ctx.say("delta");
+    await ctx.pass();
+    expect(["alpha", "bravo", "it is ***", "delta"].map(ctx.saved)).toEqual([1, 1, 1, 1]);
+    expect(ctx.state()).toEqual(idle);
   });
 
   it.each([["the first save"], ["a later save"]])("a restart while gbrain saves a page does not lose track of that write (%s)", async (which) => {
