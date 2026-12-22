@@ -15,6 +15,7 @@ The relay brain archive no longer loses a message when a save is interrupted, an
 - **A page is masked with the current secrets right before every send:** A page kept for a retry was checked only for plain copies of a secret. Its messages are now masked again, encoded copies and the rest of a value that contains an already masked one included, and the byte budget counts the result. A page that is refused or over budget is kept instead of erased, because it can be the only copy left of a message.
 
 ### Changed
+- A page that waits for the next tick because the settings kept changing while it was cleaned is logged with its name.
 - `relay/archive.db` gains one optional column, `page_proof`. Earlier versions ignore it, so going back and forward again is safe.
 
 ### Known limits
@@ -26,13 +27,13 @@ The relay brain archive no longer loses a message when a save is interrupted, an
 Saving a long Agent Relay conversation to the brain no longer freezes AlphaClaw. On a conversation of 30,000 entries across 152 parts one archive pass held the main thread for 32.6 s, long enough for a host's 5 s `/health` check to fail and restart the box; it now holds it for under 0.1 s at a time.
 
 ### Fixed
-- **The brain archive gives the event loop a turn every 25 ms (`lib/server/relay/brain-archive/index.js`):** Reading, cleaning, rendering and checking a conversation run in slices, so `/health` and every other request are answered while a pass runs, the first save of a long conversation included. A stop during the slices before the first write leaves nothing half planned: the plan is stored in one transaction with the last check of the secrets, and not at all when the page has to be cleaned again.
+- **The brain archive gives the event loop a turn every 25 ms (`lib/server/relay/brain-archive/index.js`):** Reading, cleaning, rendering and checking a conversation run in slices, so `/health` and every other request are answered while a pass runs, the first save of a long conversation included. Which messages a page holds is stored together with the page itself, right before it is sent, so a pass that ends early leaves the messages it did not get to for the next one to plan again. Once AlphaClaw starts to shut down, a pass gives no more turns, so the page it is making is on its way before the process can end, also when a second signal follows at once.
 - **Secrets are read once per archive pass, not once per message (`lib/server/relay/mask.js`):** The relay masker re-read every secret file and rebuilt each secret's encoded forms for every text. `maskText.forPass()` does that once at the start of a pass. The secrets are read again right before every write; when there are new ones, the page's messages are cleaned again from the start with all of them, in slices, and the page is sent only once it is up to date. A value read once stays masked until that timer tick ends, so a setting removed meanwhile, or a secret file that cannot be read for a moment, never puts it back on a page. Relay replies and sends, which mask one text at a time, read them on every call as before.
 - **Closed parts are left alone (`lib/server/relay/brain-archive/index.js`, `render.js`):** Each pass cleaned and rendered every part of the conversation again to find that nothing had changed. AlphaClaw now remembers, in memory, what a closed part's page was made from and renders it again only when that changes. The first pass after a start renders every part once. `archive.db` and the pages themselves are unchanged.
 
 ### Known issues
 Unchanged from earlier versions, to be fixed separately:
-- A message planned onto a page that was not written yet stays out of the brain when the engine's retention or a session reset removes another message of that page first.
+- A message is lost to the brain when the engine's retention or a session reset removes it before its page was written. A page an earlier version planned and did not write can also lose its other messages that way.
 - Refusing a page that still holds a secret after masking forgets an earlier write of it that gbrain may still be working on, so a message can stay out of the brain.
 - A page kept for a retry is checked only for plain copies of the current secrets, so an encoded copy of a value that became a secret after the page was made can be saved.
 
