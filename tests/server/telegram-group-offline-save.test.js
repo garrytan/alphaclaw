@@ -701,6 +701,114 @@ it("does not lift a newer block of the same bot account with a check that starte
   expect(isBlockedGroupRecord(readRules().groups[kGroup])).toBe(true);
 });
 
+it("does not lift a newer block of the same bot account when the server clock gives both the same time", async () => {
+  let live = null;
+  let holdProbe = null;
+  const now = () => Date.parse("2026-12-22T00:00:00.000Z");
+  const groups = make({
+    now,
+    readGatewayRpc: async (method) => {
+      if (method !== kRuntimeStateMethod) return {};
+      const answer = {
+        ok: true,
+        reloadMode: "hybrid",
+        groupPolicy: "allowlist",
+        noopReloadPrefixes: kTelegramGroupNoopReloadPrefixes,
+        groups: { [kGroup]: { hash: hashTelegramGroupRule(live || entryOf()) } },
+      };
+      if (holdProbe) await holdProbe;
+      return answer;
+    },
+  });
+  await save(make({ now }), { mode: "blocked" });
+  live = { groupPolicy: "open" };
+  await save(groups, { mode: "silent" });
+  expect(readRules().groups[kGroup].blockHeldForAccount).toBe("default");
+  live = null;
+  let answerNow;
+  holdProbe = new Promise((resolve) => {
+    answerNow = resolve;
+  });
+  const olderCheck = groups.listWithActivation();
+  await new Promise((resolve) => setImmediate(resolve));
+  holdProbe = null;
+  await save(groups, approved());
+  live = entryOf();
+  await save(groups, { mode: "blocked" });
+  await save(groups, { mode: "silent" });
+  answerNow();
+  await olderCheck;
+  expect(live.groupPolicy).toBe("open");
+  expect(isBlockedGroupRecord(readRules().groups[kGroup])).toBe(true);
+});
+
+it.each([
+  ["after OpenClaw loaded it", {}],
+  ["because the rules file could not be written", { fsModule: "broken rules" }],
+])("does not lift a block with a check that started before a save that was rolled back %s", async (_name, options) => {
+  let live = null;
+  let stalled = false;
+  let holdProbe = null;
+  let brokenWrites = false;
+  const fsModule = new Proxy(fs, {
+    get(target, prop) {
+      const value = target[prop];
+      if (prop !== "renameSync") return typeof value === "function" ? value.bind(target) : value;
+      return (from, to) => {
+        if (String(to) === kConfigPath && live === null && brokenWrites) live = JSON.parse(fs.readFileSync(from, "utf8")).channels.telegram.groups[kGroup];
+        if (String(to) === kStatePath && brokenWrites) {
+          brokenWrites = false;
+          throw Object.assign(new Error("EIO"), { code: "EIO" });
+        }
+        return target.renameSync(from, to);
+      };
+    },
+  });
+  const groups = make({
+    fsModule,
+    readGatewayRpc: async (method) => {
+      if (stalled) {
+        live = entryOf();
+        throw new Error("gateway socket closed");
+      }
+      if (method !== kRuntimeStateMethod) return {};
+      const answer = {
+        ok: true,
+        reloadMode: "hybrid",
+        groupPolicy: "allowlist",
+        noopReloadPrefixes: kTelegramGroupNoopReloadPrefixes,
+        groups: { [kGroup]: { hash: hashTelegramGroupRule(live || entryOf()) } },
+      };
+      if (holdProbe) await holdProbe;
+      return answer;
+    },
+  });
+  await save(make(), { mode: "blocked" });
+  live = { groupPolicy: "open" };
+  await save(groups, { mode: "silent" });
+  expect(readRules().groups[kGroup].blockHeldForAccount).toBe("default");
+  live = null;
+  let answerNow;
+  holdProbe = new Promise((resolve) => {
+    answerNow = resolve;
+  });
+  const olderCheck = groups.listWithActivation();
+  await new Promise((resolve) => setImmediate(resolve));
+  holdProbe = null;
+  if (options.fsModule) brokenWrites = true;
+  else stalled = true;
+  await fail(save(groups, approved()));
+  stalled = false;
+  expect(entryOf()).toEqual({ enabled: false });
+  expect(live.groupPolicy).toBe("open");
+  answerNow();
+  await olderCheck;
+  expect(isBlockedGroupRecord(readRules().groups[kGroup])).toBe(true);
+  live = null;
+  await groups.releaseActivatedBlocks();
+  expect(isBlockedGroupRecord(readRules().groups[kGroup])).toBe(false);
+});
+
 const failWrites = (shouldFail) =>
   new Proxy(fs, {
     get(target, prop) {
