@@ -56,6 +56,7 @@ const createBrain = () => {
         const how = brain.next.shift() || "commit";
         const known = requests.get(requestId);
         if (known?.state === "committed") return { exitCode: 0, json: { state: "committed", revision: known.revision } };
+        if (how === "gone") return { spawnError: "ENOENT", exitCode: null, json: null };
         if (how === "busy") return { exitCode: 75, json: { code: "migrations_running", retryable: true } };
         if (how === "timeout, never accepted") return { exitCode: null, timedOut: true, json: null };
         const request = { slug, markdown, expectedRevision, state: "queued" };
@@ -106,10 +107,10 @@ const setup = ({ texts = ["alpha", "bravo"], budget = {} } = {}) => {
       config: { brainMode: "auto", ...budget },
       paths: { dir: path.dirname(archiveDb), archiveDb },
       engine: {
-        conversations: async () => [{ id: "conv1", participants: ["box-agent", "capy-peer"], message_count: lastId, last_message: { id: messages.at(-1)?.id, created_at: messages.at(-1)?.createdAt } }],
+        conversations: async () => [...(ctx.other ? [{ id: "conv0", participants: ["box-agent", "other-peer"], message_count: 1, last_message: ctx.other }] : []), { id: "conv1", participants: ["box-agent", "capy-peer"], message_count: lastId, last_message: { id: messages.at(-1)?.id, created_at: messages.at(-1)?.createdAt } }],
       },
       getAuth: () => ({ workspaceKey: "wk", agentName: "box-agent" }),
-      conversations: { transcript: async () => ({ messages: [...messages], nextBefore: null }) },
+      conversations: { transcript: async (id) => ({ messages: id === "conv0" ? [ctx.other] : [...messages], nextBefore: null }) },
       requestGateway: async () => ({ messages: [...session] }),
       maskText: Object.assign((text) => masker(text), {
         forPass: () => {
@@ -168,6 +169,9 @@ const setup = ({ texts = ["alpha", "bravo"], budget = {} } = {}) => {
       brain.onPut = null;
       archive = createArchive();
     },
+    tick: () => archive._internal.tick(),
+    advance: (ms) => (t += ms),
+    phase: () => archive.getStatus().phase,
     restart: () => {
       archive.stop();
       archive = createArchive();
@@ -253,6 +257,33 @@ describe("relay brain archive: a message counts as saved only when a page holds 
     ctx.restart();
     await ctx.pass();
     expect(ctx.brain.reads.length).toBe(reads);
+  });
+
+  it.each([
+    ["when its page is read", async () => (ctx.brain.nextGets = [{ spawnError: "ENOENT", exitCode: null, json: null }])],
+    ["while another conversation is saved before it", async () => {
+      ctx.other = { id: "o1", from: "other-peer", text: "from the other one", createdAt: new Date(ctx.now()).toISOString() };
+      await ctx.tick();
+      ctx.advance(3 * 60 * 1000);
+      ctx.brain.next = ["gone"];
+    }],
+  ])("that check is not forgotten when gbrain is gone %s", async (_when, gone) => {
+    ctx = setup({ texts: ["alpha", "bravo", "charlie"] });
+    await ctx.pass();
+    for (let i = 0; i < 5; i += 1) await ctx.pass();
+    ctx.asOlderRow(1);
+    const page = ctx.brain.pages.get(kSlug);
+    page.markdown = page.markdown.slice(0, page.markdown.indexOf("### " + ctx.messages[2].createdAt));
+    ctx.evict("alpha");
+    await gone();
+    ctx.restart();
+    await ctx.tick();
+    expect(ctx.phase()).toBe("unavailable");
+    expect(ctx.saved("charlie")).toBe(0);
+    await ctx.pass();
+    await ctx.pass();
+    expect(["bravo", "charlie"].map(ctx.saved)).toEqual([1, 1]);
+    expect(ctx.state()).toEqual(idle);
   });
 
   it("that check waits for the next tick when settings keep changing, and is not forgotten", async () => {
