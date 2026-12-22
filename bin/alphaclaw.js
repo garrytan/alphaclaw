@@ -195,6 +195,7 @@ Commands:
   telegram topics list  List registered, discovered, and stale Telegram topics
   diagnose  Print a read-only diagnostic bundle from the data volume (boot reports, channel state, pidfile, state DB schema, incidents, backups, log tail)
   openclaw-package check [--pin <version>] [--json]  Verify the pinned OpenClaw package setting (ALPHACLAW_OPENCLAW_PACKAGES) without applying it
+  apply-scheduled-health-grants  One-shot, fail-open pre-launch deploy hook that grafts pre-approved scheduledReadOnlyGrants into openclaw.json (inert unless ALPHACLAW_SCHEDULED_GRANTS_SPEC is set)
   bobochang <provision|status|canary> [--json]  Provision, inspect, or run the isolation canary for the non-owner bobochang-kid profile
   transcript-delta  Stream redacted OpenClaw SQLite transcript and trajectory deltas as NDJSON
   guest-notes sweep [--apply]  List (and with --apply, delete) guest notes AlphaClaw can no longer reach
@@ -427,6 +428,37 @@ if (command === "openclaw-package") {
     );
   }
   process.exit(result.ok ? 0 : result.usage ? 2 : 1);
+}
+
+// 1a'''. `alphaclaw apply-scheduled-health-grants`: one-shot, FAIL-OPEN deploy
+// hook. Run from the Render template's start.sh BEFORE `alphaclaw start`, in
+// the gateway-DOWN pre-launch window, it grafts a pre-approved
+// scheduledReadOnlyGrants array into openclaw.json (hash-guarded, 0600 backup,
+// `openclaw config validate` on a copy, consumed one-shot marker). It is inert
+// unless ALPHACLAW_SCHEDULED_GRANTS_SPEC points at an operator-dropped spec,
+// and ALWAYS exits 0 so a failure can never block the gateway from booting.
+if (command === "apply-scheduled-health-grants") {
+  try {
+    const {
+      applyScheduledReadOnlyGrantsOnce,
+    } = require("../lib/server/deploy/scheduled-readonly-grants");
+    const specFlagIndex = commandArgs.indexOf("--spec");
+    const specPath =
+      specFlagIndex >= 0 && commandArgs[specFlagIndex + 1]
+        ? commandArgs[specFlagIndex + 1]
+        : process.env.ALPHACLAW_SCHEDULED_GRANTS_SPEC || "";
+    applyScheduledReadOnlyGrantsOnce({
+      openclawDir: path.join(rootDir, ".openclaw"),
+      specPath: specPath || null,
+    });
+  } catch (error) {
+    // Belt-and-braces: the applier never throws, but if require() or argv
+    // parsing does, the deploy must still boot the gateway.
+    console.error(
+      `[scheduled-grants] unexpected failure (booting without grants): ${error?.stack || error}`,
+    );
+  }
+  process.exit(0);
 }
 
 // 1a''''. `alphaclaw transcript-delta`: host-local read-only OpenClaw SQLite

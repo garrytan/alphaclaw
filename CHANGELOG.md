@@ -27,6 +27,13 @@ A shutdown now tells OpenClaw to stop first, so the turns it is running are pick
 - **The check for a restarted Doctor turn runs only when there can be one (`lib/server/doctor/resumed-turns.js`):** It starts no OpenClaw command unless a Doctor run that did not finish was open within the last hour.
 - **Texts say what OpenClaw 2026.12.4 does:** A restart asks OpenClaw to pause its work and stop, not to finish it; channels its crash-loop breaker paused start again by themselves once it stays up; the agent instructions no longer name `cron/jobs.json`.
 
+## [0.10.428] - 2026-12-22
+
+A deploy can now add read-only health permissions that were approved in advance, before the gateway starts. It does nothing unless the deployment points it at a settings file.
+
+### Added
+- **One-time step before start (`alphaclaw apply-scheduled-health-grants`, `lib/server/deploy/scheduled-readonly-grants.js`):** With `ALPHACLAW_SCHEDULED_GRANTS_SPEC` set in the deployment environment, it writes the approved `scheduledReadOnlyGrants` list for one plugin into `openclaw.json` while no gateway is running. It writes only when the file still matches the recorded sha256 and OpenClaw's own `config validate` accepts the result with that plugin loaded. It keeps a private backup and runs once. On any failure the gateway starts without the new permissions. The start script has to call the command; this release does not add that call.
+
 ## [0.10.427] - 2026-12-22
 
 The repository's agent instructions no longer show how to switch off branch protection on `main`. Nothing in the running product changes.
