@@ -14,6 +14,13 @@ Taking access away on the Telegram Groups page is saved even when the gateway is
 - **A block stays until OpenClaw runs the new rule (`lib/server/telegram-groups.js`, `lib/server/telegram-join-watch.js`):** Saving Approved, Trusted people or Silent on a group the group guard was blocking lifted the block at once, even when the running gateway still held an older, looser rule. The guard now keeps ignoring the group until OpenClaw is seen running the saved rule; the Groups page and the join watcher then lift the block on their own. With several bots, it waits until OpenClaw runs the saved rules of all of them (`lib/plugin/group-guard/index.js`). A check never lifts it if a group rule or `openclaw.json` was touched after the check started, whoever touched it and even if the change was undone.
 - **A block that was not fully saved is no longer lifted by another save (`lib/server/telegram-groups.js`):** When a block reached the group guard but not `openclaw.json`, a save from a page opened before the block lifted it. Such a save now answers `412 revision_mismatch`; retrying the block itself still works. With several bot accounts, a save through one bot no longer lifts a block that another bot still has to finish, and the row says which bot that is. When a failed save cannot be undone on disk, the block stays until a rule is saved again.
 
+## [0.10.427] - 2026-12-22
+
+The repository's agent instructions no longer show how to switch off branch protection on `main`. Nothing in the running product changes.
+
+### Changed
+- **No bypass of the merge gate (`AGENTS.md`):** the "break-glass" line gave coding agents the exact command to disable the GitHub ruleset, with no limit to a person. It now says agents never disable, edit or bypass the ruleset or a required check, and that only the repository owner changes it. `tests/server/guards/agents-md-size.guard.test.js` keeps the command from coming back.
+
 ## [0.10.426] - 2026-12-22
 
 Saving a long Agent Relay conversation to the brain no longer freezes AlphaClaw. On a conversation of 30,000 entries across 152 parts one archive pass held the main thread for 32.6 s, long enough for a host's 5 s `/health` check to fail and restart the box; it now holds it for under 0.1 s at a time.
