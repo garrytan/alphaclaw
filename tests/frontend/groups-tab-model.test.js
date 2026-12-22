@@ -404,6 +404,20 @@ describe("groups-tab model: activation lifecycle and migrations", () => {
         group: sampleGroup,
         mode: "approved",
         message: "Trusted people saved",
+        result: {
+          backup: "old.json",
+          activation: { state: "failed", summary: "OpenClaw gateway unreachable", action: "It takes effect the next time the gateway starts." },
+        },
+      }),
+    ).toEqual({
+      text: "Trusted people saved, but activation failed (OpenClaw gateway unreachable). The old rules are backed up. It takes effect the next time the gateway starts.",
+      level: "error",
+    });
+    expect(
+      describeSaveToast({
+        group: sampleGroup,
+        mode: "approved",
+        message: "Trusted people saved",
         result: { activation: { state: "verified_active" } },
       }),
     ).toEqual({

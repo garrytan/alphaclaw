@@ -106,7 +106,15 @@ The host access policy hook refused or failed; nothing was saved (OpenClaw confi
 
 ### activation_failed
 
-OpenClaw could not activate the new group rules, so config, state, and host consent were rolled back. Check gateway health and hot reload. Retry: after the gateway is healthy.
+OpenClaw could not activate a change that adds access, so config, state, and host consent were rolled back. A change that only takes access away, or replaces Custom rules, is saved instead and takes effect at the next gateway start. A group that was blocked stays ignored until OpenClaw runs the saved rule. Check gateway health and hot reload. Retry: after the gateway is healthy.
+
+### activation_partly_saved
+
+OpenClaw could not activate a change that both adds and takes away access. The removals were saved and take effect at the next gateway start; nobody got new access. Add it again. Retry: after the gateway is healthy.
+
+### activation_undo_incomplete
+
+As above, but undoing the new access also failed, so it may still be saved here or on the host. Read the groups, check who is listed, and save again. Retry: after reading the groups.
 
 ### leave_failed
 
