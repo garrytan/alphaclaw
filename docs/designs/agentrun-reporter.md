@@ -189,6 +189,7 @@ The script logs with the same `[alphaclaw] agentrun-reporter` prefix and `source
 | `agent_rename_error` | A crew agent could not be read back or renamed to its id; the pass exits 1 and the next pass tries again. |
 | `row_held` | Queued turns that carry a title or contents whose thread this pass did not prove not private (missing from the listing, a failed or partial listing, or a failed read); kept unsent for a later pass. |
 | `held_checked` | Threads the listing left out that have held turns, read one by one this pass: how many were read, `open`, `private` or `gone`, and how many are `left` for later passes. |
+| `replay_row` | One replayed turn's AgentRun run id and the state it was found in: `running` was still open or just made, so its evidence follows; anything else counts as `already`. AgentRun ends a run it never got a completion for as `failed` after an hour. |
 | `replay_done` | What a `--replay` run did: turns `held` for over a day when it began, those AgentRun `already` had, `sent`, dropped as `private` or `gone`, `left`, and why it `stopped` (`no`, `agentrun_slow`, `agentrun_<code>` or `capy_<status>`). |
 | `rows_waiting` | Turns that have failed to send 6 or more times (in-pass retries count), held turns left out; check `AGENTRUN_BASE_URL`. |
 | `alert_due` | The third failed watch run in a row (`failures=`, and when the first of them started as `since=`). Printed once, then not again until a run succeeds. |

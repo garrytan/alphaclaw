@@ -1167,6 +1167,7 @@ export const runCapyReporter = async ({
       }
       const run = await client.call({ method: "GET", path: `/sdk-runs/${encodeURIComponent(sending.agentrun_run_id)}`, token: started.runToken });
       if (run.kind !== "ok") break;
+      log(`replay_row op=capy run=${sending.agentrun_run_id} found=${run.body?.state}`);
       if (run.body?.state !== "running") {
         row.state = "sent";
         done.already += 1;

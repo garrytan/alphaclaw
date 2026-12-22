@@ -1223,6 +1223,7 @@ describe("scripts/capy-agentrun-reporter.mjs", () => {
     expect(first.code).toBe(0);
     expect(first.lines.join("\n")).toContain("replay_done op=capy held=5 already=2 sent=0 private=0 gone=0 left=3 stopped=no");
     expect(fake.runs.size).toBe(2);
+    expect(first.lines.filter((line) => line.includes("replay_row")).map((line) => line.split("replay_row ")[1])).toEqual([...fake.runs.keys()].map((id) => "op=capy run=" + id + " found=completed"));
     expect(fake.requests.filter((request) => /\/(events|complete)$/.test(request.path))).toEqual([]);
     const second = await run(capy, {}, { replayRows: "25" });
     expect(second.lines.join("\n")).toContain("replay_done op=capy held=3 already=0 sent=1 private=1 gone=1 left=0 stopped=no");
