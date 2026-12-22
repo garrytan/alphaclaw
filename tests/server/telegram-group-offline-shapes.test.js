@@ -229,14 +229,26 @@ const kFailures = {
   "the rules file cannot be written": () => ({ fsModule: brokenRulesFs() }),
 };
 
-const seed = async (shape) => {
+const makeHost = () => {
+  const grants = new Map();
+  return {
+    hook: async ({ phase, groupId, people }) => {
+      if (phase === "revoke") grants.delete(groupId);
+      else grants.set(groupId, people.map((person) => person.id));
+      return { ok: true };
+    },
+    people: () => grants.get(kGroup) || [],
+  };
+};
+
+const seed = async (shape, options = {}) => {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   writeConfig({
     commands: { ownerAllowFrom: ["telegram:" + kOwner] },
     accessGroups: { friends: { type: "message.senders", members: { telegram: [kAnn, kBob] } } },
     channels: { telegram: { groupPolicy: "allowlist", allowFrom: [kOwner], ...structuredClone(shape.telegram) } },
   });
-  for (const rule of shape.rules || []) expect(await save(make(), rule)).toBe("saved");
+  for (const rule of shape.rules || []) expect(await save(make(options), rule)).toBe("saved");
   if (shape.topics) {
     const cfg = readConfig();
     cfg.channels.telegram.groups[kGroup].topics = shape.topics;
@@ -273,6 +285,31 @@ describe.each(Object.entries(kFailures))("when %s, a failed save leaves everyone
       const kept = JSON.stringify(after) === JSON.stringify(chosen);
       if (result === "saved") expect(kept, ruleName + " answered as saved").toBe(true);
       if (result === "activation_failed") expect(after, ruleName + " answered as not saved").toEqual(before);
+    }
+  });
+});
+
+describe.each(Object.entries(kFailures))("when %s, the host's list follows the same rule", (_failure, options) => {
+  it.each(Object.entries(kShapes))("%s", async (_name, shape) => {
+    const accountId = shape.accountId || "default";
+    for (const ruleName of ["Approved", "Trusted, Ann", "Trusted, Ann with Actions and Cal"]) {
+      const rule = kNewRules[ruleName];
+      const host = makeHost();
+      await seed(shape, { hostConsent: host.hook });
+      const body = { ...rule, convert: true, normalizeTopics: true };
+      const before = await readAccess(readConfig(), { accountId });
+      const toldBefore = host.people();
+      const chosen = await readAccess(withEntry(readConfig(), accountId, planOf(make(), body, accountId).nextEntry), { accountId });
+      await save(make({ ...options(), hostConsent: host.hook }), body, accountId);
+      const after = await readAccess(readConfig(), { accountId });
+      for (const who of Object.keys(after)) expect(after[who], ruleName + " / " + who).toBeLessThanOrEqual(Math.min(before[who], chosen[who]));
+      const records = fs.existsSync(kStatePath) ? JSON.parse(fs.readFileSync(kStatePath, "utf8")).groups : {};
+      const recorded = records[kGroup]?.accounts?.[accountId]?.downstream?.people || [];
+      for (const id of host.people()) {
+        expect(rule.mode === "trusted" && rule.trusted.map((person) => person.id), ruleName + " / the host was told about someone not chosen").toContain(id);
+        expect(toldBefore.includes(id) || before[kPeople[id]] > 0, ruleName + " / the host was told about someone new: " + id).toBe(true);
+        expect(recorded, ruleName + " / no record names who the host was told about").toContain(id);
+      }
     }
   });
 });
