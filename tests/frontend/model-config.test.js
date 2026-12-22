@@ -88,6 +88,24 @@ describe("frontend/model-config", () => {
     }
   });
 
+  it("features Claude Opus 5.6 ahead of Opus 5.5 when listed in the catalog", async () => {
+    const modelConfig = await loadModelConfig();
+    const with56 = modelConfig.getFeaturedModels([
+      { key: "anthropic/claude-opus-5-5", label: "Claude Opus 5.5" },
+      { key: "anthropic/claude-opus-5-6", label: "Claude Opus 5.6" },
+    ]);
+    expect(with56.map((entry) => [entry.key, entry.featuredLabel])).toEqual([
+      ["anthropic/claude-opus-5-6", "Opus 5.6"],
+    ]);
+
+    const only55 = modelConfig.getFeaturedModels([
+      { key: "anthropic/claude-opus-5-5", label: "Claude Opus 5.5" },
+    ]);
+    expect(only55.map((entry) => [entry.key, entry.featuredLabel])).toEqual([
+      ["anthropic/claude-opus-5-5", "Opus 5.5"],
+    ]);
+  });
+
   it("features GPT-6.3 Astra ahead of older Astra rows when listed in the catalog", async () => {
     const modelConfig = await loadModelConfig();
     const row = (id, label) => ({ key: id, label });

@@ -5,6 +5,14 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.425] - 2026-12-21
+
+Anthropic's Claude Opus 5.6 (`anthropic/claude-opus-5-6`) is now priced accurately across usage accounting and recognized in Drift Doctor, the curated/fallback model catalog, and the Setup UI model picker, without changing any default model.
+
+### Added
+- **Claude Opus 5.6 pricing accuracy (`lib/server/usage/pricing-contract.js`, `lib/server/cost-utils.js`):** Added `anthropic:claude-opus-5-6` ($4 input / $20 output / $0.20 cache read / $5 5-minute cache write per MTok) to the canonical usage pricing contract (`2026-12-21.v1`) and the static fallback pricing table (scoped to direct `anthropic`, `claude-cli`, and unqualified events) so Claude Opus 5.6 turns bill accurately before OpenClaw's bundled manifest ships it.
+- **Model catalog, Drift Doctor registry, and Setup UI picker recognition (`lib/server/model-catalog-curated.json`, `lib/server/doctor/model-registry.js`, `lib/public/js/lib/model-config.js`):** Registered `anthropic/claude-opus-5-6` (1M context window, 128K max output, `current` status alongside `claude-opus-5-5`) in the curated/fallback catalogs, Drift Doctor's Anthropic model taxonomy, and the Setup UI featured Opus slot (`claude-opus-5-6 -> claude-opus-5-5`) while keeping existing onboarding and fallback defaults unchanged.
+
 ## [0.10.424] - 2026-12-21
 
 Adding a fresh Telegram forum group and the people who may talk to the agent there now takes one approval on the Groups page: tick the people by name, confirm once, and the row says whether the host was told.

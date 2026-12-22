@@ -132,7 +132,19 @@ describe("server/doctor/model-registry", () => {
     ).toBeNull();
     // Unrestricted: the newest same-tier entry wins (declaration order, no
     // float version math).
-    expect(findNewerSameTierEntry(entry).id).toBe("claude-opus-5-5");
+    expect(findNewerSameTierEntry(entry).id).toBe("claude-opus-5-6");
+    const opus56 = getAnthropicRegistryEntry("anthropic/claude-opus-5-6");
+    expect(opus56).toMatchObject({
+      id: "claude-opus-5-6",
+      label: "Claude Opus 5.6",
+      tier: "opus",
+      generation: "5.6",
+      status: "current",
+      contextWindow: 1000000,
+      maxOutputTokens: 128000,
+    });
+    expect(canonicalizeAnthropicModelId("claude-opus-5.6")).toBe("claude-opus-5-6");
+    expect(getAnthropicRegistryEntry("anthropic/claude-opus-5-5").status).toBe("current");
     // A deprecated model is never offered as a successor.
     const opus45 = getAnthropicRegistryEntry("claude-opus-4-5");
     expect(
@@ -1154,9 +1166,9 @@ describe("server/doctor/model-drift catalog fallback", () => {
             row.sourceKey === "det:model-drift:binding-deprecated:claude-opus-4-6",
         );
       expect(card).toBeTruthy();
-      // The bundled fallback carries opus-5-5 (a curated row) but not opus-5,
+      // The bundled fallback carries opus-5-6 (a curated row) but not opus-5,
       // so the fallback path is visible in the successor the card names.
-      expect(card.recommendation).toContain("anthropic/claude-opus-5-5");
+      expect(card.recommendation).toContain("anthropic/claude-opus-5-6");
       // And the catalog-miss hedge proves source === "bootstrap" flowed through.
       const missCard = doctorDb
         .getDoctorCardsByRunId(run.runId)
