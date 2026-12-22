@@ -568,8 +568,14 @@ it("keeps a block until the join watcher sees OpenClaw running the saved rule, a
   expect(isBlockedGroupRecord(readRules().groups[kGroup])).toBe(true);
   expect(rowOf(groups)).toMatchObject({ mode: "trusted", blockHeldForAccount: "default" });
 
+  const logFile = path.join(tmpRoot, "gateway.log");
+  const cfg = readConfig();
+  fs.writeFileSync(kConfigPath, JSON.stringify({ ...cfg, logging: { file: logFile } }));
+  const join = { channel: "telegram", accountId: "default", conversationId: kGroup, kind: "skipped", reason: "room-not-allowed" };
+  fs.writeFileSync(logFile, JSON.stringify({ 0: "channel room join introduction settled", 1: join, time: "2026-12-22T09:00:00.000Z" }) + "\n");
+
   const watch = createTelegramJoinWatch({ openclawDir: OPENCLAW_DIR, rootDir: kRootDir, groups, notify: async () => {}, log: () => {} });
-  await watch.tick();
+  expect((await watch.tick()).outcomes).toEqual([{ groupId: kGroup, action: "recorded" }]);
   expect(isBlockedGroupRecord(readRules().groups[kGroup])).toBe(true);
   loaded = entryOf();
   await watch.tick();
@@ -606,6 +612,77 @@ it("keeps a block while OpenClaw still runs another bot account's older rule", a
   delete loaded["bot-b"];
   await groups.releaseActivatedBlocks();
   expect(isBlockedGroupRecord(readRules().groups[kGroup])).toBe(false);
+});
+
+it("does not lift a newer block with a check that started before it", async () => {
+  const cfg = readConfig();
+  const { groups: _groups, ...account } = cfg.channels.telegram;
+  cfg.channels.telegram = { ...account, accounts: { "bot-a": { ...account, groups: {} }, "bot-b": { ...account, groups: {} } } };
+  fs.writeFileSync(kConfigPath, JSON.stringify(cfg));
+  const onDisk = (accountId) => readConfig().channels.telegram.accounts[accountId].groups[kGroup];
+  await save(make(), approved(), "bot-b");
+  const liveB = onDisk("bot-b");
+  await save(make(), { mode: "blocked" }, "bot-a");
+  let holdProbe = null;
+  let reachable = false;
+  const groups = make({
+    readGatewayRpc: async (method, params) => {
+      if (!reachable) throw new Error("gateway socket closed");
+      if (method !== kRuntimeStateMethod) return {};
+      const entry = params.accountId === "bot-a" ? onDisk("bot-a") : liveB;
+      const answer = {
+        ok: true,
+        reloadMode: "hybrid",
+        groupPolicy: "allowlist",
+        noopReloadPrefixes: kTelegramGroupNoopReloadPrefixes,
+        groups: { [kGroup]: { hash: hashTelegramGroupRule(entry) } },
+      };
+      if (holdProbe) await holdProbe;
+      return answer;
+    },
+  });
+  const rules = readRules();
+  await save(make(), trusted(talks(kAnn)), "bot-a");
+  const held = readRules();
+  held.groups[kGroup] = { ...held.groups[kGroup], pendingBlockAt: rules.groups[kGroup].blockedAt, blockHeldForAccount: "bot-a" };
+  fs.writeFileSync(kStatePath, JSON.stringify(held));
+
+  reachable = true;
+  let answerNow;
+  holdProbe = new Promise((resolve) => {
+    answerNow = resolve;
+  });
+  const olderCheck = groups.listWithActivation({ accountId: "bot-a" });
+  await new Promise((resolve) => setImmediate(resolve));
+  holdProbe = null;
+  await save(groups, trusted(talks(kAnn)), "bot-b");
+  expect(readRules().groups[kGroup].blockHeldForAccount).toBe("bot-b");
+  answerNow();
+  await olderCheck;
+  expect(isBlockedGroupRecord(readRules().groups[kGroup])).toBe(true);
+});
+
+it("tells the host about a person again after only the openclaw.json undo failed", async () => {
+  const host = makeHost();
+  await save(make({ hostConsent: host.hook }), trusted(talks(kAnn), talks(kBob)));
+  let writes = 0;
+  const fsModule = new Proxy(fs, {
+    get(target, prop) {
+      if (prop === "renameSync") {
+        return (from, to) => {
+          if (String(to) === kConfigPath && (writes += 1) === 2) throw Object.assign(new Error("EIO"), { code: "EIO" });
+          return target.renameSync(from, to);
+        };
+      }
+      const value = target[prop];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  await fail(save(make({ ...offline, fsModule, hostConsent: host.hook }), trusted(talks(kBob), talks(kCal))));
+  expect(host.people()).toEqual([kBob]);
+  expect(rowOf(make({ hostConsent: host.hook })).downstream.state).toBe("not_connected");
+  await save(make({ hostConsent: host.hook }), trusted(talks(kBob), talks(kCal)));
+  expect(host.people()).toEqual([kBob, kCal]);
 });
 
 it("never puts a person back on the host's list when retrying their removal fails", async () => {
