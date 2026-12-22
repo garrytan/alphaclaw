@@ -484,6 +484,7 @@ describe("scripts/capy-agentrun-reporter.mjs", () => {
   });
 
   it("renames a crew agent to its id in the next pass after its Captain turns private, with no new turn", async () => {
+    fake.state.renames = true;
     const capy = createFakeCapy({ captains: [captain("jam_crewR", "NAME-R")], threads: [inCrew("jam_R", "jam_crewR")], messages: { jam_R: turnOf("jam_R") } });
     expect((await run(capy)).code).toBe(0);
     expect(fake.agents.get("capy-captain-jam_crewR").definition.name).toBe("Capy crew: NAME-R");
@@ -500,6 +501,7 @@ describe("scripts/capy-agentrun-reporter.mjs", () => {
   });
 
   it("renames a crew agent to its id after a readable-name update whose answer was lost, once its Captain turns private", async () => {
+    fake.state.renames = true;
     const capy = createFakeCapy({ captains: [captain("jam_crewR", "LOST-NAME", { visibility: "private" })], threads: [inCrew("jam_R", "jam_crewR")], messages: { jam_R: turnOf("jam_R") } });
     expect((await run(capy)).code).toBe(0);
     expect(fake.agents.get("capy-captain-jam_crewR").definition.name).toBe("Capy crew jam_crewR");
@@ -518,6 +520,7 @@ describe("scripts/capy-agentrun-reporter.mjs", () => {
   });
 
   it("logs a failed crew rename, exits 1 and renames on the next pass", async () => {
+    fake.state.renames = true;
     const capy = createFakeCapy({ captains: [captain("jam_crewR", "NAME-R")], threads: [inCrew("jam_R", "jam_crewR")], messages: { jam_R: turnOf("jam_R") } });
     expect((await run(capy)).code).toBe(0);
     capy.captains[0].visibility = "private";
@@ -533,12 +536,45 @@ describe("scripts/capy-agentrun-reporter.mjs", () => {
   });
 
   it("renames a crew agent to its id in the next pass after its Captain is listed", async () => {
+    fake.state.renames = true;
     const capy = createFakeCapy({ captains: [captain("jam_crewR", "NAME-R")], threads: [inCrew("jam_R", "jam_crewR")], messages: { jam_R: turnOf("jam_R") } });
     expect((await run(capy)).code).toBe(0);
     expect(fake.agents.get("capy-captain-jam_crewR").definition.name).toBe("Capy crew: NAME-R");
     clock += 60 * 60 * 1000;
     expect((await run(capy, { AGENTRUN_CAPY_PRIVATE_CAPTAINS: "jam_crewR" })).code).toBe(0);
     expect(fake.agents.get("capy-captain-jam_crewR").definition.name).toBe("Capy crew jam_crewR");
+  });
+
+  it("exits 0 when AgentRun keeps a crew agent's name after its Captain turns private", async () => {
+    const capy = createFakeCapy({ captains: [captain("jam_crewR", "NAME-R")], threads: [inCrew("jam_R", "jam_crewR")], messages: { jam_R: turnOf("jam_R") } });
+    expect((await run(capy)).code).toBe(0);
+    capy.captains[0].visibility = "private";
+    clock += 60 * 60 * 1000;
+    const puts = () => fake.requests.filter((request) => request.method === "PUT").length;
+    const { code, lines } = await run(capy, {}, { watchMinutes: 3 });
+    expect(code).toBe(0);
+    expect(puts()).toBe(1);
+    expect(lines.filter((line) => line.includes("agent_name_kept op=rename source=capy agent=capy-captain-jam_crewR"))).toHaveLength(1);
+    expect(lines.join("\n")).not.toContain("agent_rename_error");
+    expect(lines.join("\n")).not.toContain("NAME-R");
+  });
+
+  it("still sends a crew's turns after its Captain is renamed and AgentRun keeps the old name", async () => {
+    const capy = createFakeCapy({ captains: [captain("jam_crewR", "NAME-R")], threads: [inCrew("jam_R", "jam_crewR")], messages: { jam_R: turnOf("jam_R") } });
+    expect((await run(capy)).code).toBe(0);
+    capy.captains[0].name = "NAME-S";
+    const puts = () => fake.requests.filter((request) => request.method === "PUT").length;
+    for (const [n, minutes] of [[2, -50], [3, -110]]) {
+      clock += 60 * 60 * 1000;
+      capy.messages.jam_R.push(user(`jam_R-${n}`, minutes), reply(`jam_R-r${n}`, minutes - 1));
+      capy.threads[0].lastActivityAt = at(minutes - 1);
+      const { code, lines } = await run(capy);
+      expect(code).toBe(0);
+      expect(lines.join("\n")).not.toContain("agent_refused");
+      expect(fake.runs.size).toBe(n);
+      expect(puts()).toBe(1);
+    }
+    expect(fake.agents.get("capy-captain-jam_crewR").definition.name).toBe("Capy crew: NAME-R");
   });
 
   it("retries a started turn through two failed rounds within the same pass", async () => {

@@ -49,7 +49,7 @@ import { parseArgs } from "node:util";
 
 const require = createRequire(import.meta.url);
 const { createAgentrunClient } = require("../lib/server/agentrun-reporter/agentrun-client.js");
-const { createSender } = require("../lib/server/agentrun-reporter/sender.js");
+const { createSender, updateAgent } = require("../lib/server/agentrun-reporter/sender.js");
 const { agentDefinition, cut, eventBatches, completeBody } = require("../lib/server/agentrun-reporter/bodies.js");
 
 const kCapyBaseUrl = "https://api.capy.ai/api/v1";
@@ -484,6 +484,7 @@ export const runCapyReporter = async ({
   let seenIds = new Set();
   let listedIds = new Set();
   const goneIds = new Set();
+  const nameKept = new Set();
   let privateNow = new Set();
   let listedOpen = new Set();
   let archivedOpen = new Set();
@@ -1084,9 +1085,10 @@ export const runCapyReporter = async ({
     // from AgentRun and renamed if AgentRun shows any other name (a Captain gone
     // private, listed or unreadable), without waiting for that crew's next turn.
     // The cached hash never decides this: a rename whose answer was lost leaves
-    // it stale. A readable name only ever goes out with a turn.
+    // it stale. A readable name only ever goes out with a turn. An AgentRun that
+    // keeps names from creation is asked once a run, and that fails nothing.
     for (const [agentKey, known] of Object.entries(state.agents)) {
-      if (sent.paused || !agentKey.startsWith(kCrewPrefix)) continue;
+      if (sent.paused || !agentKey.startsWith(kCrewPrefix) || nameKept.has(agentKey)) continue;
       const captainId = agentKey.slice(kCrewPrefix.length);
       if (crewNameOf(captainId) !== `Capy crew ${captainId}`) continue;
       const definition = agentDefinition({ agentId: agentKey, name: `Capy crew ${captainId}`, description: kCrewDescription, runtime });
@@ -1097,14 +1099,13 @@ export const runCapyReporter = async ({
         delete state.agents[agentKey];
         continue;
       }
-      const current = got.body?.definition || {};
-      const stale = current.sdk?.runtime !== runtime || current.name !== definition.name || current.learning !== false;
-      const put =
-        got.kind === "ok" && stale
-          ? await client.call({ method: "PUT", path: `${path}/definition`, token, ifMatch: got.etag, body: { definition: { ...definition, description: String(current.description ?? definition.description) } } })
-          : got;
+      const put = got.kind === "ok" ? await updateAgent({ client, token, path, got, definition }) : got;
       if (put.kind === "ok") {
         state.agents[agentKey] = { ...known, definition_hash: definitionHash };
+        if (put.nameKept) {
+          nameKept.add(agentKey);
+          log(`agent_name_kept op=rename source=capy agent=${agentKey} (AgentRun keeps an agent's name from its creation; it still shows the earlier one)`);
+        }
         continue;
       }
       failed = true;

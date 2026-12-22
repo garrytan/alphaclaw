@@ -25,7 +25,8 @@ const createFakeAgentrun = ({ token = "t".repeat(40), now = () => Date.now() } =
   // capabilities: the body GET /capabilities answers; sdkRuns: shorthand
   // for { features: { sdk_runs: true } }. With neither set the route answers
   // 404, like a server that does not advertise sdk_runs.
-  const state = { down: false, failNext: [], loseAnswer: null, capabilities: null, sdkRuns: false };
+  // renames: whether an edit may change an agent's name. beta.41 refuses it.
+  const state = { down: false, failNext: [], loseAnswer: null, capabilities: null, sdkRuns: false, renames: false };
   const sdkRunsOn = () => state.sdkRuns || Boolean(state.capabilities?.features?.sdk_runs);
   const kStartFields = ["started_at", "title", "labels"];
   const expired = (run) => now() > (sdkRunsOn() ? run.activeAt : run.startedAt) + 3600000;
@@ -108,6 +109,7 @@ const createFakeAgentrun = ({ token = "t".repeat(40), now = () => Date.now() } =
       const agent = agents.get(decodeURIComponent(match[1]));
       if (!agent) return error(404, "not_found");
       if (body.definition.description !== agent.definition.description) return error(422, "input_invalid", "description is kept from creation");
+      if (!state.renames && body.definition.name !== agent.definition.name) return error(422, "input_invalid", "The agent store keeps an agent's name from its creation; an edit does not change it.");
       agent.definition = { ...body.definition };
       agent.revisions += 1;
       return { status: 200, body: agent };
