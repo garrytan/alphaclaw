@@ -154,6 +154,7 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
   const session = Array.from({ length: sessionCount }, (_, index) => sessionStep(index + 1));
   const pages = new Map();
   const events = [];
+  const reads = [];
   const puts = [];
   const warnings = [];
   const maskedTexts = [];
@@ -167,6 +168,7 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
       return { exitCode: 0, json: { state: "committed", revision: "rev-" + slug } };
     },
     getPage: async (slug) => {
+      reads.push(slug);
       const page = pages.get(slug);
       if (!page) return { exitCode: 1, json: { code: "page_not_found" } };
       return { exitCode: 0, json: JSON.parse(JSON.stringify({ revision: "rev-" + slug, frontmatter: { conversation_id: "conv1" }, compiled_truth: page.replace(/^---\n[\s\S]*?\n---\n/, "") })) };
@@ -225,6 +227,7 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
     pages,
     puts,
     events,
+    reads,
     maskedTexts,
     runner,
     warnings,
@@ -307,6 +310,10 @@ describe("relay brain archive: /health stays responsive during a pass", () => {
     // What closed pages were made from is kept in memory, so the first pass
     // after a start or an update renders every part again and writes none.
     const pages = new Map(ctx.pages);
+    const forgetProofs = () => {
+      for (const { part } of ctx.parts()) ctx.archive()._internal.store().updatePart("conv1", part, { pageProof: null });
+    };
+    forgetProofs();
     ctx.restart();
     ctx.say();
     const upgraded = await measure(async () => (next = await ctx.pass()));
@@ -314,6 +321,41 @@ describe("relay brain archive: /health stays responsive during a pass", () => {
     expect(next.puts).toEqual([partSlugOf(ctx.pages.size)]);
     for (const slug of pages.keys()) if (slug !== next.puts[0]) expect(ctx.pages.get(slug)).toBe(pages.get(slug));
     expectResponsive(upgraded);
+
+    // An update from before 0.10.427 at its slowest: every closed part has
+    // lost a message and no row says what its page holds, so each is read.
+    const closed = ctx.parts().filter((row) => row.closed);
+    const lost = new Set(closed.map((row) => row.entryIds.filter((id) => id.startsWith("m:"))[1]));
+    ctx.messages.splice(0, ctx.messages.length, ...ctx.messages.filter((entry) => !lost.has("m:" + entry.id)));
+    forgetProofs();
+    ctx.restart();
+    ctx.say();
+    const checked = await measure(async () => (next = await ctx.pass()));
+    report("first pass after an update pages_read=" + ctx.reads.length + " puts=" + next.puts.length, checked);
+    expect(ctx.reads).toEqual(closed.map((row) => row.slug));
+    expect(next.puts).toEqual([partSlugOf(ctx.pages.size)]);
+    expect(ctx.parts().slice(0, closed.length).map((row) => row.entryIds)).toEqual(closed.map((row) => row.entryIds));
+    expectResponsive(checked);
+  });
+
+  it("masks a full stored page again before it is sent without holding the main thread", { timeout: 60000 }, async () => {
+    ctx = setup({ count: 860, chars: 220 });
+    const value = "late-setting-value-7722";
+    const encoded = Buffer.from(value).toString("base64");
+    ctx.messages[1].text = "It is " + encoded + ".";
+    const put = ctx.runner.putPage;
+    ctx.runner.putPage = async () => ({ exitCode: 75, json: { code: "gbrain_busy" } });
+    await ctx.pass();
+    expect(Buffer.byteLength(ctx.parts()[0].pendingMarkdown)).toBeGreaterThan(200 * 1024);
+    ctx.runner.putPage = put;
+    fs.appendFileSync(path.join(ctx.rootDir, ".env"), "LATE_SETTING=" + value + "\n");
+    ctx.messages.splice(0, 1);
+    ctx.advance(60 * 60 * 1000);
+    const sent = await measure(ctx.tick);
+    report("stored page masked again", sent);
+    expect(ctx.pages.size).toBeGreaterThan(0);
+    expect([...ctx.pages.values()].join("")).not.toContain(encoded);
+    expectResponsive(sent);
   });
 });
 
