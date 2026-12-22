@@ -347,8 +347,9 @@ describe("the fingerprint a block waits for", () => {
     const { clearConfigCache, clearRuntimeConfigSnapshot, getRuntimeConfig } = await import(
       pathToFileURL(path.resolve(__dirname, "../../node_modules/openclaw/dist/plugin-sdk/runtime-config-snapshot.js")).href
     );
+    const commands = { ownerAllowFrom: ["telegram:" + kOwner, Number(kOwner)], allowFrom: { telegram: [kOwner, Number(kAnn)], "*": [kBob] } };
     const accessGroups = { team: { type: "message.senders", members: { telegram: [kOwner] } } };
-    const cfg = structuredClone({ gateway: { mode: "local" }, accessGroups, channels });
+    const cfg = structuredClone({ gateway: { mode: "local" }, accessGroups, commands, channels });
     cfg.channels.telegram.botToken = kToken;
     for (const account of Object.values(cfg.channels.telegram.accounts || {})) account.botToken = kToken;
     fs.mkdirSync(OPENCLAW_DIR, { recursive: true });

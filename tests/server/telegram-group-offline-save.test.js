@@ -1103,6 +1103,11 @@ describe("a block covers every bot, so it stays until OpenClaw runs the saved ru
       },
       (_t, cfg) => cfg.accessGroups.team.members.telegram.push(kBob),
     ],
+    "who may run commands": [
+      (_t, cfg) => (cfg.commands.allowFrom = { telegram: [kOwner] }),
+      (_t, cfg) => cfg.commands.allowFrom.telegram.push(kBob),
+    ],
+    "who the owners are": [() => {}, (_t, cfg) => cfg.commands.ownerAllowFrom.push("telegram:" + kBob)],
     "a topic rule": [
       (t) => (t.accounts["bot-b"].groups = { [kGroup]: { ...kOwnerOnly, topics: { 5: { enabled: false } } } }),
       (t) => (t.accounts["bot-b"].groups = { [kGroup]: { ...kOwnerOnly, topics: { 5: kOpen } } }),
