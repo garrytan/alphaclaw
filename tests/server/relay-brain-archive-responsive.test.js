@@ -7,7 +7,8 @@ const { DatabaseSync } = require("node:sqlite");
 const { monitorEventLoopDelay } = require("perf_hooks");
 const { Worker } = require("worker_threads");
 const { createRelayBrainArchive } = require("../../lib/server/relay/brain-archive");
-const { buildEntries, renderPage } = require("../../lib/server/relay/brain-archive/render");
+const { renderPage } = require("../../lib/server/relay/brain-archive/render");
+const { buildEntries } = require("./helpers/relay-archive-entries");
 const { createRelayMasker, collectRelaySecrets } = require("../../lib/server/relay/mask");
 
 // Render restarts a service whose /health check takes 5,000 ms. An archive
@@ -215,6 +216,10 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
         ctx.secrets = pass.secrets;
         return {
           ...pass,
+          read: () => {
+            ctx.onSecretsRead?.();
+            return pass.read();
+          },
           masker: () => {
             const mask = pass.masker();
             return (text) => {
@@ -776,5 +781,64 @@ describe("relay brain archive: a pass cut short by a restart", () => {
       globalThis.setImmediate = setImmediateBefore;
       now.mockRestore();
     }
+  });
+
+  it("a setting that changes once the plan is stored, then a stop: nothing is planned or written, so a message that expires meanwhile strands no other", async () => {
+    ctx = setup({ count: 3, chars: 400 });
+    await ctx.tick();
+    ctx.advance(3 * 60 * 1000);
+    const setImmediateBefore = globalThis.setImmediate;
+    let clock = 0;
+    const now = vi.spyOn(performance, "now").mockImplementation(() => (clock += 1000));
+    try {
+      ctx.onSecretsRead = () => {
+        if (!ctx.parts().length) return;
+        ctx.onSecretsRead = null;
+        fs.appendFileSync(path.join(ctx.rootDir, ".env"), "LATE_SETTING=orchard-lamp-7741\n");
+        globalThis.setImmediate = (fn, ...args) => {
+          globalThis.setImmediate = setImmediateBefore;
+          ctx.archive().stop();
+          return setImmediateBefore(fn, ...args);
+        };
+      };
+      await ctx.tick();
+      expect(ctx.onSecretsRead).toBe(null);
+      expect(globalThis.setImmediate).toBe(setImmediateBefore);
+    } finally {
+      globalThis.setImmediate = setImmediateBefore;
+      now.mockRestore();
+    }
+    expect(ctx.puts).toEqual([]);
+    ctx.restart();
+    expect(ctx.parts()).toEqual([]);
+    ctx.messages.shift();
+    await ctx.pass();
+    expect(ctx.savedMessages()).toEqual([2, 3]);
+    expect(ctx.conversation().state).toBe("idle");
+  });
+
+  it("stopped while it asks about a write gbrain had queued, it sends and plans nothing more, and the next start saves every message once", async () => {
+    ctx = setup({ count: 3, chars: 400 });
+    const put = ctx.runner.putPage;
+    ctx.runner.putPage = async (page) => {
+      await put(page);
+      return { exitCode: 10, json: { state: "queued" } };
+    };
+    await ctx.pass();
+    expect(ctx.puts).toEqual([kBaseSlug]);
+    ctx.runner.putPage = put;
+    ctx.runner.readWriteRequest = async () => {
+      ctx.archive().stop();
+      return { exitCode: 0, json: { state: "committed", revision: "rev-" + kBaseSlug } };
+    };
+    ctx.say();
+    await ctx.pass();
+    expect(ctx.archive()._internal.state.stopped).toBe(true);
+    expect(ctx.puts).toEqual([]);
+    ctx.runner.readWriteRequest = async () => ({ exitCode: 1, json: { code: "not_found" } });
+    ctx.restart();
+    expect(ctx.parts().flatMap((part) => part.entryIds)).toEqual(["m:1", "m:2", "m:3"]);
+    await ctx.pass();
+    expect(ctx.savedMessages()).toEqual([1, 2, 3, 4]);
   });
 });
