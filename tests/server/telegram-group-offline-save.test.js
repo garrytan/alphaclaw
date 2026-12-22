@@ -9,6 +9,8 @@ process.env.ALPHACLAW_ROOT_DIR = tmpRoot;
 
 const { OPENCLAW_DIR, kRootDir } = require("../../lib/server/constants");
 const { createTelegramGroups, isBlockedGroupRecord } = require("../../lib/server/telegram-groups");
+const { kRuntimeStateMethod, kTelegramGroupNoopReloadPrefixes, hashTelegramGroupRule } = require("../../lib/plugin/group-guard");
+const { createTelegramJoinWatch } = require("../../lib/server/telegram-join-watch");
 const { registerTelegramGroupRoutes } = require("../../lib/server/routes/telegram-groups");
 
 const kOwner = "11001";
@@ -322,32 +324,6 @@ describe("a save that both adds and takes away access, while the gateway is offl
     expect(entryOf().allowFrom).toEqual([kOwner, kBob]);
   });
 
-  it("keeps the guard's block when a Custom rule is replaced, so a gateway still holding Custom hears nobody", async () => {
-    const custom = { groupPolicy: "allowlist", allowFrom: [kOwner, kAnn, kBob] };
-    const cfg = readConfig();
-    cfg.channels.telegram.groups[kGroup] = custom;
-    fs.writeFileSync(kConfigPath, JSON.stringify(cfg));
-    fs.mkdirSync(path.dirname(kStatePath), { recursive: true });
-    fs.writeFileSync(kStatePath, JSON.stringify({ version: 1, groups: { [kGroup]: { pendingBlockAt: "2026-12-22T00:00:00.000Z" } } }));
-    const host = makeHost();
-    const groups = make({ ...offline, hostConsent: host.hook });
-    expectPartly(await fail(save(groups, { ...trusted(talks(kBob)), convert: true })));
-    expect(isBlockedGroupRecord(readRules().groups[kGroup])).toBe(true);
-    expect(entryOf().allowFrom).toEqual([kOwner, kBob]);
-    expect(rowOf(groups)).toMatchObject({ mode: "trusted", trusted: [talks(kBob)] });
-    expect(host.people()).toEqual([]);
-
-    const { groups: _groups, ...account } = cfg.channels.telegram;
-    cfg.channels.telegram = { ...account, accounts: { "bot-a": { ...account, groups: { [kGroup]: custom } }, "bot-b": { ...account, groups: {} } } };
-    fs.writeFileSync(kConfigPath, JSON.stringify(cfg));
-    fs.rmSync(kStatePath);
-    await save(make(), { mode: "blocked" }, "bot-b");
-    expectPartly(await fail(save(make(offline), { ...trusted(talks(kBob)), convert: true }, "bot-a")));
-    expect(readRules().groups[kGroup].mode).toBe("blocked");
-    expect(readRules().groups[kGroup].accounts["bot-a"]).toMatchObject({ mode: "trusted", trusted: [talks(kBob)] });
-    expect(readConfig().channels.telegram.accounts["bot-a"].groups[kGroup].allowFrom).toEqual([kOwner, kBob]);
-  });
-
   it("does not lift another bot account's block", async () => {
     const cfg = readConfig();
     const { groups: _groups, ...account } = cfg.channels.telegram;
@@ -446,6 +422,144 @@ describe("a save whose rules file write fails after openclaw.json was written", 
     expect(host.people()).toEqual([kBob]);
     expect(rowOf(groups)).toMatchObject({ mode: "trusted", trusted: [talks(kBob)], downstream: { state: "granted", people: [kBob] } });
   });
+});
+
+describe("every old rule replaced by every new rule, while OpenClaw has not loaded the new one", () => {
+  const kAccount = "bot-a";
+  const kPeople = [kAnn, kBob, kCal, "55004"];
+  const kOldRules = {
+    Custom: { groupPolicy: "allowlist", allowFrom: [kOwner, kAnn, kBob] },
+    Approved: approved(actions(kAnn)),
+    Trusted: trusted(actions(kAnn), talks(kBob)),
+    Silent: { mode: "silent" },
+    Blocked: { mode: "blocked" },
+  };
+  const kNewRules = {
+    Approved: approved(actions(kBob)),
+    Trusted: trusted(talks(kBob), actions(kCal)),
+    Silent: { mode: "silent" },
+    Blocked: { mode: "blocked" },
+  };
+  const kOpenRule = { groupPolicy: "open" };
+  const reach = (entry, id) => {
+    if (!entry || entry.enabled === false) return 0;
+    if (entry.groupPolicy !== "open" && !entry.allowFrom?.includes(id)) return 0;
+    const tools = entry.toolsBySender?.["id:" + id] ?? entry.toolsBySender?.["*"];
+    return tools?.deny?.includes("*") ? 1 : 2;
+  };
+  const diskEntry = () => readConfig().channels.telegram.accounts[kAccount].groups[kGroup];
+  const guardBlocks = () => fs.existsSync(kStatePath) && isBlockedGroupRecord(readRules().groups[kGroup]);
+  const reached = (entry) => Object.fromEntries(kPeople.map((id) => [id, guardBlocks() ? 0 : reach(entry, id)]));
+
+  const seed = async (oldRule, block) => {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    writeConfig();
+    const cfg = readConfig();
+    const { groups: _groups, ...account } = cfg.channels.telegram;
+    cfg.channels.telegram = { ...account, accounts: { [kAccount]: { ...account, groups: {} }, "bot-b": { ...account, groups: {} } } };
+    if (oldRule === "Custom") cfg.channels.telegram.accounts[kAccount].groups[kGroup] = kOldRules.Custom;
+    fs.writeFileSync(kConfigPath, JSON.stringify(cfg));
+    if (oldRule !== "Custom") await save(make(), kOldRules[oldRule], kAccount);
+    if (block === "another bot") await save(make(), { mode: "blocked" }, "bot-b");
+    if (block === "unfinished") {
+      const rules = fs.existsSync(kStatePath) ? readRules() : { version: 1, groups: {} };
+      rules.groups[kGroup] = { ...rules.groups[kGroup], pendingBlockAt: "2026-12-22T00:00:00.000Z" };
+      fs.mkdirSync(path.dirname(kStatePath), { recursive: true });
+      fs.writeFileSync(kStatePath, JSON.stringify(rules));
+    }
+  };
+  const gateway = (kind) => {
+    const state = { kind, loaded: null };
+    state.rpc = async (method) => {
+      if (state.kind === "stopped") throw new Error("gateway socket closed");
+      if (method !== kRuntimeStateMethod) return {};
+      const entry = state.kind === "current" ? diskEntry() : state.loaded;
+      return {
+        ok: true,
+        reloadMode: state.kind === "reload off" ? "off" : "hybrid",
+        groupPolicy: "allowlist",
+        noopReloadPrefixes: kTelegramGroupNoopReloadPrefixes,
+        groups: entry ? { [kGroup]: { hash: hashTelegramGroupRule(entry) } } : {},
+      };
+    };
+    return state;
+  };
+
+  const cases = [];
+  for (const oldRule of Object.keys(kOldRules)) {
+    for (const block of ["none", "another bot", "unfinished"]) {
+      for (const kind of ["stopped", "reload off", "still loading", "current"]) cases.push([oldRule, block, kind]);
+    }
+  }
+  it.each(cases)("old rule %s, guard block %s, gateway %s: nobody unchosen is heard or can act", async (oldRule, block, kind) => {
+    for (const [newRule, body] of Object.entries(kNewRules)) {
+      for (const runsOpenRule of [false, true]) {
+        await seed(oldRule, block);
+        const at = [oldRule, block, kind, newRule, runsOpenRule].join(" / ");
+        const oldEntry = diskEntry();
+        const live = gateway(kind);
+        live.loaded = runsOpenRule ? kOpenRule : oldEntry;
+        const liveBefore = reached(live.loaded);
+        const startBefore = reached(oldEntry);
+        const groups = make({ readGatewayRpc: live.rpc });
+        const result = await save(groups, { ...body, convert: true }, kAccount).then(
+          () => "saved",
+          (error) => error.code,
+        );
+        expect(["saved", "activation_failed", "activation_partly_saved"], at).toContain(result);
+        const chosen = Object.fromEntries(
+          kPeople.map((id) => [id, body.mode === "approved" ? (id === kBob ? 2 : 1) : body.mode === "trusted" ? { [kBob]: 1, [kCal]: 2 }[id] || 0 : 0]),
+        );
+
+        const liveAfter = reached(kind === "current" ? diskEntry() : live.loaded);
+        if (kind === "current") expect(liveAfter, at).toEqual(chosen);
+        else for (const id of kPeople) expect(liveAfter[id], at + " / running now / " + id).toBeLessThanOrEqual(liveBefore[id]);
+
+        live.kind = "current";
+        await groups.releaseActivatedBlocks();
+        const startAfter = reached(diskEntry());
+        if (result === "saved") expect(startAfter, at + " / next start").toEqual(chosen);
+        for (const id of kPeople) {
+          if (result === "saved") continue;
+          expect(startAfter[id], at + " / next start / " + id).toBeLessThanOrEqual(startBefore[id]);
+          if (result === "activation_partly_saved") expect(startAfter[id], at + " / kept removal / " + id).toBeLessThanOrEqual(chosen[id]);
+          else expect(startBefore[id], at + " / nothing to remove / " + id).toBeLessThanOrEqual(chosen[id]);
+        }
+      }
+    }
+  });
+});
+
+it("keeps a block until the join watcher sees OpenClaw running the saved rule, and does not leave the group meanwhile", async () => {
+  await save(make(), { mode: "blocked" });
+  let loaded = { groupPolicy: "open" };
+  const left = [];
+  const groups = make({
+    telegramApi: { leaveChat: async (id) => left.push(id) },
+    readGatewayRpc: async (method) =>
+      method === kRuntimeStateMethod
+        ? {
+            ok: true,
+            reloadMode: "hybrid",
+            groupPolicy: "allowlist",
+            noopReloadPrefixes: kTelegramGroupNoopReloadPrefixes,
+            groups: { [kGroup]: { hash: hashTelegramGroupRule(loaded) } },
+          }
+        : {},
+  });
+  const result = await save(groups, trusted(talks(kAnn)));
+  expect(result.activation.state).toBe("pending_activation");
+  expect(isBlockedGroupRecord(readRules().groups[kGroup])).toBe(true);
+  expect(rowOf(groups)).toMatchObject({ mode: "trusted", blockHeldForAccount: "default" });
+
+  const watch = createTelegramJoinWatch({ openclawDir: OPENCLAW_DIR, rootDir: kRootDir, groups, notify: async () => {}, log: () => {} });
+  await watch.tick();
+  expect(isBlockedGroupRecord(readRules().groups[kGroup])).toBe(true);
+  loaded = entryOf();
+  await watch.tick();
+  expect(isBlockedGroupRecord(readRules().groups[kGroup])).toBe(false);
+  expect(rowOf(groups)).toMatchObject({ mode: "trusted", trusted: [talks(kAnn)], pendingBlockAt: null, blockHeldForAccount: null });
+  expect(left).toEqual([]);
 });
 
 it("never puts a person back on the host's list when retrying their removal fails", async () => {
