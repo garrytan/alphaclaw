@@ -111,7 +111,13 @@ const setup = ({ texts = ["alpha", "bravo"], budget = {} } = {}) => {
       },
       getAuth: () => ({ workspaceKey: "wk", agentName: "box-agent" }),
       conversations: { transcript: async (id) => ({ messages: id === "conv0" ? [ctx.other] : [...messages], nextBefore: null }) },
-      requestGateway: async () => ({ messages: [...session] }),
+      requestGateway: async () => {
+        if (ctx.failHistory) {
+          ctx.failHistory -= 1;
+          throw new Error("gateway not reachable");
+        }
+        return { messages: [...session] };
+      },
       maskText: Object.assign((text) => masker(text), {
         forPass: () => {
           const pass = masker.forPass();
@@ -246,6 +252,7 @@ describe("relay brain archive: a message counts as saved only when a page holds 
     await ctx.pass();
     expect(ctx.brain.puts.length).toBe(1);
     // The older version planned two more onto it, then lost one and went idle.
+    ctx.asOlderRow(1);
     ctx.brain.pages.get(kSlug).markdown = page.slice(0, page.indexOf("### " + ctx.messages[2].createdAt));
     ctx.evict("bravo");
     ctx.restart();
@@ -303,6 +310,84 @@ describe("relay brain archive: a message counts as saved only when a page holds 
     ctx.onMasker = null;
     await ctx.pass();
     expect(["bravo", "charlie"].map(ctx.saved)).toEqual([1, 1]);
+    expect(ctx.state()).toEqual(idle);
+  });
+
+  it.each([
+    ["the session cannot be read", async () => (ctx.failHistory = 1), "backoff"],
+    ["gbrain is busy", async () => (ctx.brain.nextGets = [{ exitCode: 75, json: { code: "migrations_running", retryable: true } }]), "backoff"],
+    ["gbrain asks for a person", async () => (ctx.brain.nextGets = [{ exitCode: 3, json: null }]), "parked"],
+  ])("a check that is tried again because %s still leaves a saved page as it is, after a restart too", async (_why, fail, state) => {
+    for (const restarted of [false, true]) {
+      ctx?.cleanup();
+      ctx = setup({ texts: ["alpha is removed-later-value-7722", "bravo"] });
+      ctx.set("LATER", "removed-later-value-7722");
+      await ctx.pass();
+      for (let i = 0; i < 5; i += 1) await ctx.pass();
+      ctx.asOlderRow(1);
+      ctx.set("LATER", undefined);
+      await fail();
+      ctx.restart();
+      await ctx.tick();
+      expect(ctx.state().state).toBe(state);
+      if (restarted) ctx.restart();
+      if (state === "parked") ctx.retry();
+      await ctx.pass();
+      expect(ctx.state()).toEqual(idle);
+      expect(ctx.brain.puts.length).toBe(1);
+      expect(ctx.text()).not.toContain("removed-later-value-7722");
+      // Someone writes in it again: the check is over, the message is saved.
+      ctx.say("charlie");
+      await ctx.pass();
+      expect(["bravo", "charlie"].map(ctx.saved)).toEqual([1, 1]);
+    }
+  });
+
+  it("that check finds a missing message while every message is still there", async () => {
+    ctx = setup({ texts: ["alpha", "bravo", "charlie"] });
+    await ctx.pass();
+    for (let i = 0; i < 5; i += 1) await ctx.pass();
+    ctx.asOlderRow(1);
+    const page = ctx.brain.pages.get(kSlug);
+    page.markdown = page.markdown.slice(0, page.markdown.indexOf("### " + ctx.messages[2].createdAt));
+    ctx.olderVersionWrites(1, { saved_hash: crypto.createHash("sha256").update(page.markdown).digest("hex") });
+    ctx.restart();
+    await ctx.pass();
+    expect(["alpha", "bravo", "charlie"].map(ctx.saved)).toEqual([1, 1, 1]);
+    expect(ctx.state()).toEqual(idle);
+  });
+
+  it("that check does not bring back a page someone removed from the brain", async () => {
+    ctx = setup();
+    await ctx.pass();
+    for (let i = 0; i < 5; i += 1) await ctx.pass();
+    ctx.asOlderRow(1);
+    ctx.brain.pages.clear();
+    ctx.restart();
+    await ctx.pass();
+    expect(ctx.brain.reads).toEqual([kSlug]);
+    expect(ctx.brain.puts.length).toBe(1);
+    expect(ctx.state()).toEqual(idle);
+  });
+
+  it("a page someone changed in the brain waits for Retry, also when its row is from an older version", async () => {
+    ctx = setup();
+    await ctx.pass();
+    ctx.asOlderRow(1);
+    ctx.say("charlie");
+    ctx.olderVersionWrites(1, { entry_ids: ["m:1", "m:2", "m:3"] });
+    ctx.evict("charlie");
+    const page = ctx.brain.pages.get(kSlug);
+    page.markdown += "\nA note someone added.\n";
+    page.revision = "rev-by-someone";
+    ctx.say("delta");
+    ctx.restart();
+    await ctx.pass();
+    expect(ctx.state()).toEqual({ state: "parked", code: "revision_conflict" });
+    expect(ctx.saved("A note someone added.")).toBe(1);
+    ctx.retry();
+    await ctx.pass();
+    expect(["alpha", "bravo", "delta"].map(ctx.saved)).toEqual([1, 1, 1]);
     expect(ctx.state()).toEqual(idle);
   });
 
@@ -536,6 +621,19 @@ describe("relay brain archive: the exact bytes are checked right before every se
       expect(ctx.saved("alpha")).toBe(1);
       expect(ctx.state()).toEqual(idle);
     }
+  });
+
+  it("a stored page keeps its own ***emphasis***, however often it is tried again", async () => {
+    const text = "read ***Note*** and ***a*** now";
+    await waitingPage(["alpha", text, "charlie"]);
+    ctx.set("ONE", "one-setting-value-N");
+    ctx.set("TWO", "e-two-setting-valuea");
+    ctx.set("THREE", "t-three-setting-value-No");
+    ctx.brain.next = ["busy", "busy", "busy"];
+    for (let i = 0; i < 4; i += 1) await ctx.pass();
+    expect(ctx.brain.puts.length).toBeGreaterThan(3);
+    expect(["alpha", text, "charlie"].map(ctx.saved)).toEqual([1, 1, 1]);
+    expect(ctx.state()).toEqual(idle);
   });
 
   it("a heading that matches a setting once its spaces are removed neither parks a stored page nor loses a message", async () => {
