@@ -5,7 +5,7 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.429] - 2026-12-22
+## [0.10.430] - 2026-12-22
 
 The relay masker now knows the credentials OpenClaw 2026.12.4 keeps in its databases. It still read only each agent's old `auth-profiles.json`, which OpenClaw no longer writes, so a model provider key, an MCP sign-in token or a stored secret was hidden in a relay reply or a saved relay conversation only when its shape gave it away.
 
@@ -16,6 +16,29 @@ The relay masker now knows the credentials OpenClaw 2026.12.4 keeps in its datab
 
 ### Known limits
 - Secrets that plugins keep in OpenClaw's plugin state, login files channels keep under `credentials/`, phone push tokens, pairing codes, and the keys and tokens OpenClaw uses only inside the box are not masked by value.
+
+## [0.10.429] - 2026-12-22
+
+Taking access away on the Telegram Groups page is saved even when the gateway is offline. Since 0.10.424 such a save was undone, so a person removed from Trusted people, or moved from Actions to Conversation, kept their old access.
+
+### Fixed
+- **Removals survive a failed activation (`lib/server/telegram-groups.js`, `lib/server/telegram-group-access.js`):** When OpenClaw cannot activate an approved or trusted save, AlphaClaw now compares who had which access before and after. A save that adds no access is kept, and the page says it is not confirmed active and takes effect the next time the gateway starts. A save that only adds access is still rolled back (`502 activation_failed`). A save that does both leaves everyone with the lower of their old and new access and answers `502 activation_partly_saved`: removed people stay removed and nobody gets new access. Host consent follows the same rule, so a person taken off the host's list is never granted again by an undo. The old access is read the way OpenClaw reads it, wherever it comes from: the group's own entry (AlphaClaw's or Custom), `groups["*"]`, topics and `topics["*"]`, groups shared with a bot account, and the account's sender list. Before, a group covered only by `groups["*"]` kept its old access when such a save failed. If AlphaClaw's own rules file fails to save, the host is told to forget people it was just given and no record names. The same holds when a later disk write fails after `openclaw.json` was written: access the save took away is not put back.
+- **A block stays until OpenClaw runs the new rule (`lib/server/telegram-groups.js`, `lib/server/telegram-join-watch.js`):** Saving Approved, Trusted people or Silent on a group the group guard was blocking lifted the block at once, even when the running gateway still held an older, looser rule. The guard now keeps ignoring the group until OpenClaw is seen running the saved rule; the Groups page and the join watcher then lift the block on their own. With several bots, it waits until OpenClaw runs the saved rules of all of them (`lib/plugin/group-guard/index.js`). A check never lifts it if a group rule or `openclaw.json` was touched after the check started, whoever touched it and even if the change was undone.
+- **A block that was not fully saved is no longer lifted by another save (`lib/server/telegram-groups.js`):** When a block reached the group guard but not `openclaw.json`, a save from a page opened before the block lifted it. Such a save now answers `412 revision_mismatch`; retrying the block itself still works. With several bot accounts, a save through one bot no longer lifts a block that another bot still has to finish, and the row says which bot that is. When a failed save cannot be undone on disk, the block stays until a rule is saved again.
+
+## [0.10.428] - 2026-12-22
+
+A deploy can now add read-only health permissions that were approved in advance, before the gateway starts. It does nothing unless the deployment points it at a settings file.
+
+### Added
+- **One-time step before start (`alphaclaw apply-scheduled-health-grants`, `lib/server/deploy/scheduled-readonly-grants.js`):** With `ALPHACLAW_SCHEDULED_GRANTS_SPEC` set in the deployment environment, it writes the approved `scheduledReadOnlyGrants` list for one plugin into `openclaw.json` while no gateway is running. It writes only when the file still matches the recorded sha256 and OpenClaw's own `config validate` accepts the result with that plugin loaded. It keeps a private backup and runs once. On any failure the gateway starts without the new permissions. The start script has to call the command; this release does not add that call.
+
+## [0.10.427] - 2026-12-22
+
+The repository's agent instructions no longer show how to switch off branch protection on `main`. Nothing in the running product changes.
+
+### Changed
+- **No bypass of the merge gate (`AGENTS.md`):** the "break-glass" line gave coding agents the exact command to disable the GitHub ruleset, with no limit to a person. It now says agents never disable, edit or bypass the ruleset or a required check, and that only the repository owner changes it. `tests/server/guards/agents-md-size.guard.test.js` keeps the command from coming back.
 
 ## [0.10.426] - 2026-12-22
 
