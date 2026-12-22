@@ -27,6 +27,13 @@ A shutdown now tells OpenClaw to stop first, so the turns it is running are pick
 - **The check for a restarted Doctor turn runs only when there can be one (`lib/server/doctor/resumed-turns.js`):** It starts no OpenClaw command unless a Doctor run that did not finish was open within the last hour.
 - **Texts say what OpenClaw 2026.12.4 does:** A restart asks OpenClaw to pause its work and stop, not to finish it; channels its crash-loop breaker paused start again by themselves once it stays up; the agent instructions no longer name `cron/jobs.json`.
 
+## [0.10.427] - 2026-12-22
+
+The repository's agent instructions no longer show how to switch off branch protection on `main`. Nothing in the running product changes.
+
+### Changed
+- **No bypass of the merge gate (`AGENTS.md`):** the "break-glass" line gave coding agents the exact command to disable the GitHub ruleset, with no limit to a person. It now says agents never disable, edit or bypass the ruleset or a required check, and that only the repository owner changes it. `tests/server/guards/agents-md-size.guard.test.js` keeps the command from coming back.
+
 ## [0.10.426] - 2026-12-22
 
 Saving a long Agent Relay conversation to the brain no longer freezes AlphaClaw. On a conversation of 30,000 entries across 152 parts one archive pass held the main thread for 32.6 s, long enough for a host's 5 s `/health` check to fail and restart the box; it now holds it for under 0.1 s at a time.
