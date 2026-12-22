@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.428] - 2026-12-22
+
+Taking access away on the Telegram Groups page is saved even when the gateway is offline. Since 0.10.424 such a save was undone, so a person removed from Trusted people, or moved from Actions to Conversation, kept their old access.
+
+### Fixed
+- **Removals survive a failed activation (`lib/server/telegram-groups.js`, `lib/server/telegram-group-access.js`):** When OpenClaw cannot activate an approved or trusted save, AlphaClaw now compares who had which access before and after. A save that adds no access is kept, and the page says it is not confirmed active and takes effect the next time the gateway starts. A save that only adds access is still rolled back (`502 activation_failed`). A save that does both leaves everyone with the lower of their old and new access and answers `502 activation_partly_saved`: removed people stay removed and nobody gets new access. Host consent follows the same rule, so a person taken off the host's list is never granted again by an undo. Replacing Custom rules, which AlphaClaw did not write and cannot compare, is still rolled back as a whole.
+
 ## [0.10.425] - 2026-12-21
 
 Anthropic's Claude Opus 5.6 (`anthropic/claude-opus-5-6`) is now priced accurately across usage accounting and recognized in Drift Doctor, the curated/fallback model catalog, and the Setup UI model picker, without changing any default model.
