@@ -205,8 +205,10 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
         return { messages: messages.slice(start, end), nextBefore: start > 0 ? String(start) : null };
       },
     },
-    requestGateway: async (_method, { limit, cursor }) => {
-      ctx.onHistory?.();
+    getBridgeStore: () => ctx.bridge,
+    requestGateway: async (_method, { limit, cursor, sessionKey }) => {
+      ctx.onHistory?.(sessionKey);
+      if (sessionKey.includes(":lane-")) return { messages: ctx.laneSession };
       const end = cursor ? Number(cursor) : session.length;
       const start = Math.max(0, end - limit);
       return { messages: session.slice(start, end), ...(start > 0 ? { olderCursor: String(start) } : {}) };
@@ -226,7 +228,7 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
             return (text) => {
               maskedTexts.push(text);
               ctx.onMask?.();
-              return mask(text);
+              return ctx.onMasked ? ctx.onMasked(mask(text)) : mask(text);
             };
           },
         };
@@ -249,6 +251,8 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
     maskedTexts,
     runner,
     warnings,
+    bridge: null,
+    laneSession: [],
     advance: (ms) => (t += ms),
     archive: () => archive,
     tick: () => archive._internal.tick(),
@@ -432,6 +436,27 @@ describe("relay brain archive: closed parts are left alone while nothing they we
     for (const [page] of put.mock.calls) expect(page.markdown).not.toContain(copy);
     expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
     expect(ctx.warnings).toEqual([]);
+  });
+
+  it.each([
+    ["password", "password=orchard8501lamp"],
+    ["Bearer", "Authorization: Bearer orchard8501lamp"],
+  ])("a value stays masked when a new setting is the word %s that marks it, in the same pass and in the next", async (word, text) => {
+    for (const during of [true, false]) {
+      ctx = setup(kLong);
+      ctx.messages[0].text = "Message 1:\n" + text;
+      ctx.messages[5].text = "Message 6:\n" + text;
+      const put = vi.spyOn(ctx.runner, "putPage");
+      ctx.onSleep = () => during && put.mock.calls.length === 1 && addSetting(word);
+      await ctx.pass();
+      if (!during) addSetting(word);
+      ctx.say();
+      await ctx.pass();
+      expect([...new Set(ctx.savedMessages())]).toEqual(Array.from({ length: 15 }, (_, index) => index + 1));
+      for (const [page] of put.mock.calls) expect(page.markdown).not.toContain("orchard8501lamp");
+      expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
+      ctx.cleanup();
+    }
   });
 
   it("a secret that appears while a page waits for its turn is masked on it, and on the page already sent by the same tick's end", async () => {
@@ -745,6 +770,34 @@ describe("relay brain archive: a pass cut short by a restart", () => {
   };
   const addSetting = (value) => fs.appendFileSync(path.join(ctx.rootDir, ".env"), "LATE_SETTING=" + value + "\n");
 
+  it("stopped right after it read the default session, it leaves the conversation due, and the next start saves what a lane's session holds", async () => {
+    const lanes = { latestPerConversation: () => [], lanesForSender: () => ["a"] };
+    await setupDue({ count: 2, chars: 100 });
+    ctx.bridge = lanes;
+    await ctx.tick();
+    ctx.laneSession.push({ role: "assistant", id: "lane-1", timestamp: kT0, content: "Said on the lane." });
+    ctx.advance(23 * 60 * 60 * 1000);
+    let read = false;
+    ctx.onHistory = () => (read = true);
+    await withEveryTurn(
+      () => {
+        if (!read || !ctx.bridge) return;
+        // What the relay service's stop does.
+        ctx.archive().stop();
+        ctx.bridge = null;
+      },
+      () => ctx.tick(),
+    );
+    expect(ctx.bridge).toBe(null);
+    ctx.onHistory = null;
+    ctx.bridge = lanes;
+    ctx.restart();
+    ctx.advance(2 * 60 * 60 * 1000);
+    await ctx.tick();
+    expect([...ctx.pages.values()].join("")).toContain("Said on the lane.");
+    expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
+  });
+
   it.each([1, 2, 3])("stopped while it waits to send the page after put %i, it still sends that page and no other", async (sent) => {
     ctx = setup(kLong);
     ctx.onSleep = () => ctx.events.length === sent && ctx.archive().stop();
@@ -943,15 +996,19 @@ describe("relay brain archive: a pass cut short by a restart", () => {
 describe("relay brain archive: a page that grows when it is cleaned again", () => {
   it("sends what still fits and leaves the rest to the next page", async () => {
     const ctx = setup({ count: 12, chars: 60 * 1024 });
-    // A long value of a setting-like name is masked, until a new setting hides
-    // the name.
-    for (const entry of ctx.messages.slice(5)) entry.text = "Message " + entry.id + ":\ntoken_count=" + entry.text.replace(/\s+/g, "-");
+    // Stands in for a masker that hides less of messages 6 to 12 once a new
+    // setting is there.
+    let added = false;
+    ctx.onMasked = (text) => (added || Number(/^Message (\d+):/.exec(text)?.[1]) < 6 ? text : text.slice(0, 40));
     const sizes = [];
     const put = ctx.runner.putPage;
     ctx.runner.putPage = async (page) => (sizes.push(Buffer.byteLength(page.markdown)), put(page));
-    ctx.onSleep = () => ctx.events.length === 1 && fs.appendFileSync(path.join(ctx.rootDir, ".env"), "LATE_SETTING=token_count\n");
+    ctx.onSleep = () => {
+      if (ctx.events.length !== 1) return;
+      added = true;
+      fs.appendFileSync(path.join(ctx.rootDir, ".env"), "LATE_SETTING=orchard-lamp-7741\n");
+    };
     await ctx.pass();
-    expect(ctx.pages.get(partSlugOf(2))).toContain("\n***=");
     expect(Math.max(...sizes)).toBeLessThanOrEqual(256 * 1024);
     expect(ctx.parts().map((part) => part.entryIds.length)).toEqual([4, 4, 4]);
     expect([...new Set(ctx.savedMessages())]).toEqual(Array.from({ length: 12 }, (_, index) => index + 1));
