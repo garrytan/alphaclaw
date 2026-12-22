@@ -212,8 +212,7 @@ describe("gateway reap e2e (real child processes via PATH-shimmed openclaw)", ()
     trackedPgroups = [];
     caseDir = fs.mkdtempSync(path.join(kTmpRoot, "case-"));
     gatewayPort = await acquirePort();
-    // Minimal openclaw.json: no enabled channels (plugin preflight — the
-    // only other CLI traffic — is skipped) and a verified-free gateway port
+    // Minimal openclaw.json: no enabled channels and a verified-free gateway port
     // below the kernel ephemeral range, so isGatewayRunning()/waitForGatewayReady
     // poll a connection-refused loopback port instead of 18789 or another
     // parallel worker's ephemeral socket.

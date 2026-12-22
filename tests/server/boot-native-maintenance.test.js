@@ -85,6 +85,38 @@ describe("boot native maintenance runs once per OpenClaw build", () => {
     await expect(boot()).resolves.toEqual({ status: "skipped", reason: "current" });
   });
 
+  it("a config write outside the settings the helpers read does not run it again", async () => {
+    const config = {
+      agents: { defaults: { model: { primary: "openai/gpt-6-astra" } } },
+      channels: { telegram: { enabled: true, groups: {} } },
+      hooks: { mappings: [{ id: "a", model: "openai/gpt-6-astra" }] },
+    };
+    const write = (next) => fs.writeFileSync(env.OPENCLAW_CONFIG_PATH, JSON.stringify(next));
+    write(config);
+    await boot();
+    write({ ...config, meta: { lastTouchedAt: "later" }, gateway: { port: 1 }, channels: { telegram: { enabled: false, groups: { "-1": {} } } } });
+    await expect(boot()).resolves.toEqual({ status: "skipped", reason: "current" });
+    expect(ranHelpers()).toBe(2);
+  });
+
+  it.each([
+    ["agents", (config) => { config.agents.defaults.model.primary = "openai/gpt-6"; }],
+    ["models", (config) => { config.models = { providers: { openai: {} } }; }],
+    ["plugins", (config) => { config.plugins = { allow: ["codex"] }; }],
+    ["the session store", (config) => { config.session = { store: "/data/other/{agentId}/sessions.json" }; }],
+    ["a hook's model", (config) => { config.hooks.mappings[0].model = "codex-cli/gpt-6"; }],
+    ["a channel's model", (config) => { config.channels = { modelByChannel: { telegram: { "-1": "codex-cli/gpt-6" } } }; }],
+    ["the speech summary model", (config) => { config.tts = { summaryModel: "codex-cli/gpt-6" }; }],
+  ])("a change to %s runs it again", async (_label, change) => {
+    const config = { agents: { defaults: { model: { primary: "openai/gpt-6-astra" } } }, hooks: { mappings: [{ id: "a", model: "openai/gpt-6-astra" }] } };
+    fs.writeFileSync(env.OPENCLAW_CONFIG_PATH, JSON.stringify(config));
+    await boot();
+    change(config);
+    fs.writeFileSync(env.OPENCLAW_CONFIG_PATH, JSON.stringify(config));
+    await expect(boot()).resolves.toEqual({ status: "ok" });
+    expect(ranHelpers()).toBe(4);
+  });
+
   it("records the config the migration left, so its own write does not run it again", async () => {
     deps.execFileCmd.mockImplementationOnce(async () => {
       fs.writeFileSync(env.OPENCLAW_CONFIG_PATH, JSON.stringify({ migrated: true }));

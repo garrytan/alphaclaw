@@ -129,8 +129,8 @@ const kRunningOperation = {
   startedAt: kNow - 12000,
   phase: "running",
   steps: [
-    step("preparing_plugins", "running", { at: kNow - 12000 }),
-    step("preparing_plugins", "done", { at: kNow - 11000 }),
+    step("box_lock", "running", { at: kNow - 12000 }),
+    step("box_lock", "done", { at: kNow - 11000 }),
     step("stopping", "running", { at: kNow - 11000, detail: { phase: "asking", activeWork: 2 } }),
     step("stopping", "done", { at: kNow - 8000, detail: { how: "graceful" } }),
     step("launching", "running", { at: kNow - 8000 }),
@@ -146,14 +146,11 @@ describe("frontend/restart-progress-card", () => {
   // Every phase line in the server ↔ UI contract, in emission order.
   it.each([
     [[step(kOptimisticStepName, "running")], "contacting AlphaClaw…"],
-    [[step("preparing_plugins", "running")], "checking plugins (gateway still running)"],
-    [[step("preparing_plugins", "skipped")], null],
-    [[step("preparing_plugins", "warning")], "checking plugins (plugin check had warnings)"],
-    [[step("stopping", "running", { detail: { phase: "asking" } })], "asking OpenClaw to finish its current work"],
-    [[step("stopping", "running", { detail: { phase: "asking", activeWork: 3 } })], "asking OpenClaw to finish its current work (3 tasks)"],
-    [[step("stopping", "running", { detail: { phase: "asking", activeWork: 1 } })], "asking OpenClaw to finish its current work (1 task)"],
-    [[step("stopping", "running", { detail: { phase: "asking", graceSeconds: 180 } })], "asking OpenClaw to finish its current work (up to 3 min)"],
-    [[step("stopping", "running", { detail: { phase: "asking", graceSeconds: 30, activeWork: 2 } })], "asking OpenClaw to finish its current work (2 tasks, up to 30s)"],
+    [[step("stopping", "running", { detail: { phase: "asking" } })], "asking OpenClaw to pause its current work and stop"],
+    [[step("stopping", "running", { detail: { phase: "asking", activeWork: 3 } })], "asking OpenClaw to pause its current work and stop (3 tasks)"],
+    [[step("stopping", "running", { detail: { phase: "asking", activeWork: 1 } })], "asking OpenClaw to pause its current work and stop (1 task)"],
+    [[step("stopping", "running", { detail: { phase: "asking", graceSeconds: 180 } })], "asking OpenClaw to pause its current work and stop (up to 3 min)"],
+    [[step("stopping", "running", { detail: { phase: "asking", graceSeconds: 30, activeWork: 2 } })], "asking OpenClaw to pause its current work and stop (2 tasks, up to 30s)"],
     [[step("stopping", "running", { detail: { phase: "terminating" } })], "stopping OpenClaw"],
     [[step("stopping", "running")], "stopping OpenClaw"],
     [[step("stopping", "running", { detail: { phase: "forcing", graceSeconds: 10 } })], "OpenClaw didn't stop in 10s, forcing it (active work may be interrupted)"],
@@ -175,7 +172,7 @@ describe("frontend/restart-progress-card", () => {
     const onExpedite = vi.fn();
     const operation = { ...kRunningOperation, steps: [...kRunningOperation.steps.slice(0, 2), asking] };
     const tree = renderCard({ operation, onExpedite });
-    expect(treeText(tree)).toContain("asking OpenClaw to finish its current work (up to 3 min)");
+    expect(treeText(tree)).toContain("asking OpenClaw to pause its current work and stop (up to 3 min)");
     const button = findButton(tree, "Restart now");
     expect(button.props.tone).toBe("secondary");
     button.props.onClick();
@@ -191,7 +188,7 @@ describe("frontend/restart-progress-card", () => {
   it("the latest step with copy wins; terminal statuses keep the previous line", () => {
     expect(describeRestartPhase(kRunningOperation.steps)).toBe("starting OpenClaw");
     expect(describeRestartPhase(kRunningOperation.steps.slice(0, 4))).toBe(
-      "asking OpenClaw to finish its current work (2 tasks)",
+      "asking OpenClaw to pause its current work and stop (2 tasks)",
     );
     expect(describeRestartPhase([])).toBeNull();
     expect(describeRestartPhase(null)).toBeNull();

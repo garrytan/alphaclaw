@@ -182,7 +182,7 @@ const kCliContractRows = [
       expect(Array.isArray(doc.sessions)).toBe(true);
     },
   },
-  { kind: "help", argv: ["plugins", "list"], flags: ["--json"], site: "gateway.js plugin preflight, scripts/reconcile-codex-plugin.js" },
+  { kind: "help", argv: ["plugins", "list"], flags: ["--json"], site: "openclaw-package-override.js" },
   { kind: "help", argv: ["plugins", "install"], site: "buzz-setup.js" },
   {
     kind: "json-shape",

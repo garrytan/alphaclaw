@@ -4,9 +4,8 @@ const path = require("path");
 
 // Point the constants-derived default paths at a temp root BEFORE any module
 // under test is required (same idiom as restart-required-state.test.js): the
-// REAL gateway module probes `${OPENCLAW_DIR}/openclaw.json` for channel
-// config and the gateway port, and both must resolve inside a temp dir — no
-// openclaw.json there means the plugin preflight deterministically skips and
+// REAL gateway module probes `${OPENCLAW_DIR}/openclaw.json` for the gateway
+// port, which must resolve inside a temp dir — no openclaw.json there means
 // the default gateway port is used, and nothing touches ~/.alphaclaw.
 const kTempRoot = fs.mkdtempSync(
   path.join(os.tmpdir(), "alphaclaw-restart-drill-"),
@@ -650,11 +649,8 @@ describe("server/gateway restart drills (e2e)", () => {
 
       const events = client.events();
       // Full step timeline, in publish order, with the public labels the UI
-      // renders (internal ids never surface as labels). preparing_plugins is
-      // skipped: no enabled channels means no plugin preflight.
+      // renders (internal ids never surface as labels).
       expect(events.filter((e) => e.event === "step").map(stepTuple)).toEqual([
-        ["step", "Checking plugins", "running"],
-        ["step", "Checking plugins", "skipped"],
         ["step", "Stopping gateway", "running"],
         ["step", "Stopping gateway", "done"],
         ["step", "Starting gateway", "running"],
@@ -760,8 +756,6 @@ describe("server/gateway restart drills (e2e)", () => {
 
       const events = client.events();
       expect(events.filter((e) => e.event === "step").map(stepTuple)).toEqual([
-        ["step", "Checking plugins", "running"],
-        ["step", "Checking plugins", "skipped"],
         ["step", "Stopping gateway", "running"],
         ["step", "Stopping gateway", "running"],
         ["step", "Stopping gateway", "running"],
@@ -1096,17 +1090,15 @@ describe("server/gateway restart drills (e2e)", () => {
     // `openclaw gateway stop`.
     await waitUntil(() => typeof fake.releaseStop === "function");
 
-    // Subscribe AFTER three step events were published: they replay first.
+    // Subscribe AFTER a step event was published: it replays first.
     const client = openSseClient(sseHandler, operationId);
     try {
       expect(client.res.headers["Content-Type"]).toBe("text/event-stream");
       const replayed = client.events();
       expect(replayed.map(stepTuple)).toEqual([
-        ["step", "Checking plugins", "running"],
-        ["step", "Checking plugins", "skipped"],
         ["step", "Stopping gateway", "running"],
       ]);
-      expect(replayed.map((e) => e.id)).toEqual(["1", "2", "3"]);
+      expect(replayed.map((e) => e.id)).toEqual(["1"]);
 
       fake.releaseStop();
       await waitUntil(() =>
@@ -1116,11 +1108,11 @@ describe("server/gateway restart drills (e2e)", () => {
       const events = client.events();
       // The replayed prefix is untouched, and live events continue the same
       // monotonically increasing id sequence in publish order.
-      expect(events.slice(0, 3)).toEqual(replayed);
+      expect(events.slice(0, 1)).toEqual(replayed);
       expect(events.map((e) => Number(e.id))).toEqual(
         events.map((_, index) => index + 1),
       );
-      expect(events.slice(3).map(stepTuple)).toEqual([
+      expect(events.slice(1).map(stepTuple)).toEqual([
         ["step", "Stopping gateway", "done"],
         ["step", "Starting gateway", "running"],
         ["step", "Starting gateway", "done"],
@@ -1258,16 +1250,12 @@ describe("server/gateway restart drills (e2e)", () => {
       await waitUntil(() => client.events().some((event) => event.event === "done"));
       const steps = client.events().filter((e) => e.event === "step").map(stepTuple);
       expect(steps).toEqual([
-        ["step", "Checking plugins", "running"],
-        ["step", "Checking plugins", "skipped"],
         ["step", "Stopping gateway", "running"],
         ["step", "Stopping gateway", "done"],
         ["step", "Upgrading OpenClaw data", "running"],
         ["step", "Upgrading OpenClaw data", "failed"],
         ["step", "Re-applying AlphaClaw settings", "running"],
         ["step", "Re-applying AlphaClaw settings", "done"],
-        ["step", "Checking plugins", "running"],
-        ["step", "Checking plugins", "skipped"],
         ["step", "Starting gateway", "running"],
         ["step", "Starting gateway", "done"],
         ["step", "Waiting for health check", "running"],
