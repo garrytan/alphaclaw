@@ -2,7 +2,8 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { createRelayBrainArchive, classifyWrite } = require("../../lib/server/relay/brain-archive");
-const { planParts, buildEntries, renderPage } = require("../../lib/server/relay/brain-archive/render");
+const { planParts, renderPage } = require("../../lib/server/relay/brain-archive/render");
+const { buildEntries } = require("./helpers/relay-archive-entries");
 const { cleanForBrain, findSecretResidue } = require("../../lib/server/relay/brain-archive/privacy");
 const { redactSecretText } = require("../../lib/server/utils/redact");
 const { resolveGbrainBin } = require("../../lib/server/relay/brain-archive/gbrain");
@@ -110,7 +111,7 @@ const setup = ({ brainMode = "auto", brainBin = kFakeGbrain, maskText = null, ti
     logger: { log: () => {}, warn: (line) => warnings.push(line) },
     ...(fsModule ? { fsModule } : {}),
     ...(wrapperPath ? { wrapperPath } : {}),
-    ...(timeoutMs ? { runner: require("../../lib/server/relay/brain-archive/gbrain").createGbrainRunner({ bin: brainBin, env: { ...process.env, GBRAIN_FAKE_DIR: fakeDir }, timeoutMs }) } : {}),
+    ...(timeoutMs ? { runner: require("../../lib/server/relay/brain-archive/gbrain").createGbrainRunner({ bin: brainBin, env: { ...process.env, GBRAIN_FAKE_DIR: fakeDir }, pageDir: root, timeoutMs }) } : {}),
   });
   ctx.tick = () => ctx.archive._internal.tick();
   // First sight of a conversation starts its 2-minute debounce.
@@ -745,7 +746,7 @@ describe("relay brain archive: pure parts", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-archive-runner-"));
     fs.writeFileSync(path.join(dir, "script.json"), JSON.stringify({ put: [{ hangGrandchild: true }] }));
     const { createGbrainRunner } = require("../../lib/server/relay/brain-archive/gbrain");
-    const runner = createGbrainRunner({ bin: kFakeGbrain, env: { ...process.env, GBRAIN_FAKE_DIR: dir }, timeoutMs: 300 });
+    const runner = createGbrainRunner({ bin: kFakeGbrain, env: { ...process.env, GBRAIN_FAKE_DIR: dir }, pageDir: dir, timeoutMs: 300 });
     const result = await runner.putPage({ slug: "relay/a/b/c", markdown: "x", requestId: "r1" });
     expect(result).toMatchObject({ timedOut: true, exitCode: null });
     const grandchild = Number(fs.readFileSync(path.join(dir, "grandchild.pid"), "utf8"));
@@ -761,6 +762,88 @@ describe("relay brain archive: pure parts", () => {
     expect(alive).toBe(false);
     fs.rmSync(dir, { recursive: true, force: true });
   }, 20_000);
+
+  it("gbrain gets the whole page when AlphaClaw exits right after starting it", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-archive-exit-"));
+    const text = "One line of a long page.\n".repeat(40_000);
+    const runnerPath = require.resolve("../../lib/server/relay/brain-archive/gbrain");
+    const source = [
+      "const { createGbrainRunner } = require(" + JSON.stringify(runnerPath) + ");",
+      "const runner = createGbrainRunner({ bin: " + JSON.stringify(kFakeGbrain) + ", env: process.env, pageDir: " + JSON.stringify(dir) + " });",
+      'runner.putPage({ slug: "relay/a/b/c", markdown: "One line of a long page.\\n".repeat(40000), requestId: "r1" });',
+      "process.exit(0);",
+    ].join("\n");
+    require("child_process").execFileSync(process.execPath, ["-e", source], { env: { ...process.env, GBRAIN_FAKE_DIR: dir } });
+    const calls = path.join(dir, "calls.jsonl");
+    await vi.waitFor(() => expect(fs.readFileSync(calls, "utf8")).toMatch(/\n$/), { timeout: 10_000 });
+    expect(JSON.parse(fs.readFileSync(calls, "utf8")).stdin === text).toBe(true);
+    expect(fs.readdirSync(dir).filter((name) => name.startsWith(".page-"))).toEqual([]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }, 20_000);
+
+  it("the page file is private and has no name by the time gbrain starts", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-archive-file-"));
+    const { createGbrainRunner } = require("../../lib/server/relay/brain-archive/gbrain");
+    const seen = [];
+    const umask = process.umask(0);
+    try {
+      const runner = createGbrainRunner({
+        bin: kFakeGbrain,
+        env: { ...process.env, GBRAIN_FAKE_DIR: dir },
+        pageDir: dir,
+        spawnImpl: (bin, args, options) => {
+          const { mode, nlink, size } = fs.fstatSync(options.stdio[0]);
+          seen.push({ fd: options.stdio[0], mode: mode & 0o777, nlink, size, names: fs.readdirSync(dir) });
+          return require("child_process").spawn(bin, args, options);
+        },
+      });
+      const result = await runner.putPage({ slug: "relay/a/b/c", markdown: "caf\u00e9", requestId: "r1" });
+      expect(result.exitCode).toBe(0);
+    } finally {
+      process.umask(umask);
+    }
+    expect(seen).toMatchObject([{ mode: 0o600, nlink: 0, size: 5, names: [] }]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a page file that cannot be written in full sends nothing to gbrain, leaves nothing behind, and the page is sent later", async () => {
+    const ctx = setup();
+    const write = fs.writeSync;
+    let failing = true;
+    const full = vi.spyOn(fs, "writeSync").mockImplementation((fd, data, ...rest) => {
+      if (!failing || !Buffer.isBuffer(data)) return write(fd, data, ...rest);
+      if (rest[0] > 0) throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+      return write(fd, data, 0, 10, 0);
+    });
+    try {
+      await ctx.settle();
+      expect(ctx.puts()).toEqual([]);
+      expect(fs.readdirSync(ctx.root).filter((name) => name.startsWith(".page-"))).toEqual([]);
+      expect(conversationState(ctx)).toMatchObject({ state: "backoff", code: "gbrain_failed" });
+      const [waiting] = ctx.archive._internal.store().listParts("conv1");
+      expect(waiting).toMatchObject({ savedHash: null, requestPending: false });
+      expect(waiting.pendingMarkdown).toContain("Please check the disk usage.");
+      failing = false;
+      ctx.advance(60 * 60 * 1000);
+      await ctx.tick();
+      const [put] = ctx.puts();
+      expect(put.stdin).toBe(waiting.pendingMarkdown);
+      expect(put.argv[put.argv.indexOf("--request-id") + 1]).toBe(waiting.requestId);
+      expect(conversationState(ctx)).toMatchObject({ state: "idle", code: null });
+    } finally {
+      full.mockRestore();
+      ctx.cleanup();
+    }
+  });
+
+  it("a page file left by a kill is removed at the next start", async () => {
+    const ctx = setup();
+    fs.writeFileSync(path.join(ctx.root, ".page-left"), "");
+    await ctx.tick();
+    expect(fs.readdirSync(ctx.root)).not.toContain(".page-left");
+    expect(fs.existsSync(path.join(ctx.root, "archive.db"))).toBe(true);
+    ctx.cleanup();
+  });
 
   it("gbrain runs with an allowlisted environment: no provider keys or AlphaClaw secrets", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-archive-env-"));
