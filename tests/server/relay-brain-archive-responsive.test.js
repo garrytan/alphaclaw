@@ -13,13 +13,15 @@ const { createRelayMasker, collectRelaySecrets } = require("../../lib/server/rel
 // pass shares the thread that answers it, so its longest block has to stay
 // far below that on a slow, shared CI runner too.
 const kMaxBlockMs = 500;
-const kMinParts = 130;
+// The longest conversation seen on a live box, on 2026-12-22, had 25,818
+// entries on 131 parts, about 20 MB.
+const kMinEntries = 30000;
+const kMinParts = 140;
 const kMinBytes = 20 * 1024 * 1024;
-const kMessageChars = 8 * 1024;
-const kMessageCount = 4000;
+const kLarge = { count: 12000, chars: 3000, sessionCount: 9000 };
 // sha256 over every page v0.10.425 (54cd69a2) wrote for this conversation.
 // A deliberate change to masking or page layout changes it.
-const kPagesDigest = "381671e42214eac87fa02157d464e057b3a885da591c2e294ff3c2d630b5d754";
+const kPagesDigest = "1fbd949a2fa525f517a65c661a237cb22d886952cf30b5bfb29af4051cf2e86f";
 const kT0 = Date.parse("2026-01-05T00:00:00Z");
 
 const fakeValue = (label, index) => label + "-" + String(index).padStart(4, "0") + "-" + "q7w8e9r0t1y2u3i4".repeat(2);
@@ -73,6 +75,18 @@ const message = (index, chars) => {
   };
 };
 
+// One step of the box agent's session: a short note and a tool call, which
+// become two entries.
+const sessionStep = (index) => ({
+  role: "assistant",
+  content: [
+    { type: "text", text: "Working note " + index + ": " + "checked the next file and moved on. ".repeat(4) },
+    { type: "toolCall", id: "call-" + index, name: "exec", arguments: { command: "true" } },
+  ],
+  timestamp: kT0 + index * 1300 + 500,
+  __openclaw: { id: "row-" + index },
+});
+
 const startHealthProbe = async () => {
   const server = http.createServer((req, res) => res.end("ok"));
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -124,7 +138,7 @@ const digestPages = (pages) => {
   return hash.digest("hex");
 };
 
-const setup = ({ count = kMessageCount, chars = kMessageChars } = {}) => {
+const setup = ({ count, chars, sessionCount = 0 }) => {
   const rootDir = makeRoot();
   let secretReads = 0;
   const fsModule = {
@@ -137,7 +151,9 @@ const setup = ({ count = kMessageCount, chars = kMessageChars } = {}) => {
   const env = {};
   let t = kT0 + 30 * 24 * 60 * 60 * 1000;
   const messages = Array.from({ length: count }, (_, index) => message(index + 1, chars));
+  const session = Array.from({ length: sessionCount }, (_, index) => sessionStep(index + 1));
   const pages = new Map();
+  const events = [];
   const puts = [];
   const warnings = [];
   const maskedTexts = [];
@@ -146,12 +162,16 @@ const setup = ({ count = kMessageCount, chars = kMessageChars } = {}) => {
     listSources: async () => ({ exitCode: 0, json: { sources: [{ id: "relay", local_path: path.join(rootDir, "relay-src"), federated: false }] } }),
     putPage: async ({ slug, markdown }) => {
       puts.push(slug);
+      events.push("put " + slug);
       pages.set(slug, markdown);
       return { exitCode: 0, json: { state: "committed", revision: "rev-" + slug } };
     },
     getPage: async () => ({ exitCode: 1, json: null }),
     readWriteRequest: async () => ({ exitCode: 1, json: { code: "not_found" } }),
-    commitPush: async () => ({ exitCode: 0, json: { outcome: "ok" } }),
+    commitPush: async () => {
+      events.push("commit");
+      return { exitCode: 0, json: { outcome: "ok" } };
+    },
   };
   const createArchive = () => createRelayBrainArchive({
     config: { brainMode: "auto", brainPeerDailyBytes: 1024 ** 3, brainPeerTotalBytes: 1024 ** 3 },
@@ -169,11 +189,22 @@ const setup = ({ count = kMessageCount, chars = kMessageChars } = {}) => {
         return { messages: messages.slice(start, end), nextBefore: start > 0 ? String(start) : null };
       },
     },
-    requestGateway: async () => ({ messages: [] }),
+    requestGateway: async (_method, { limit, cursor }) => {
+      const end = cursor ? Number(cursor) : session.length;
+      const start = Math.max(0, end - limit);
+      return { messages: session.slice(start, end), ...(start > 0 ? { olderCursor: String(start) } : {}) };
+    },
     maskText: Object.assign((text) => masker(text), {
       forPass: () => {
         const pass = masker.forPass();
-        return { ...pass, maskText: (text) => maskedTexts.push(text) && pass.maskText(text) };
+        return {
+          ...pass,
+          maskText: (text) => {
+            maskedTexts.push(text);
+            ctx.onMask?.();
+            return pass.maskText(text);
+          },
+        };
       },
     }),
     collectSecrets: () => Array.from(collectRelaySecrets({ rootDir, env, fsModule })),
@@ -189,6 +220,7 @@ const setup = ({ count = kMessageCount, chars = kMessageChars } = {}) => {
     messages,
     pages,
     puts,
+    events,
     maskedTexts,
     runner,
     warnings,
@@ -205,7 +237,10 @@ const setup = ({ count = kMessageCount, chars = kMessageChars } = {}) => {
       await archive._internal.tick();
       return { puts: [...puts], secretReads: secretReads - before };
     },
-    say: () => messages.push(message(messages.length + 1, chars)),
+    say: () => messages.push(message(Number(messages.at(-1).id) + 1, chars)),
+    parts: () => archive._internal.store().listParts("conv1"),
+    // Every message as often as a page holds it, by its number.
+    savedMessages: () => [...pages.values()].flatMap((page) => [...page.matchAll(/^Message (\d+):/gm)].map((match) => Number(match[1]))).sort((a, b) => a - b),
     restart: () => {
       archive.stop();
       archive = createArchive();
@@ -225,33 +260,43 @@ describe("relay brain archive: /health stays responsive during a pass", () => {
   let ctx;
   afterEach(() => ctx?.cleanup());
 
-  it("saves a conversation of 130+ parts and 20+ MB without holding the main thread", { timeout: 300000 }, async () => {
-    ctx = setup();
+  const report = (label, { totalMs, blockMs, health }) =>
+    console.log("[relay-archive-responsive] " + label + " total_ms=" + Math.round(totalMs) + " longest_block_ms=" + Math.round(blockMs) + " health_max_ms=" + Math.round(health.maxMs) + " health_failed=" + health.failed + "/" + health.count);
+  const expectResponsive = ({ blockMs, health }) => {
+    expect(health.failed).toBe(0);
+    expect(blockMs).toBeLessThan(kMaxBlockMs);
+    expect(health.maxMs).toBeLessThan(kMaxBlockMs);
+  };
+
+  it("saves a conversation longer than any live one without holding the main thread, then a new message, then a rotated secret", { timeout: 300000 }, async () => {
+    ctx = setup(kLarge);
     await ctx.tick();
     ctx.advance(3 * 60 * 1000);
     const cold = await measure(ctx.tick);
     const bytes = [...ctx.pages.values()].reduce((sum, page) => sum + Buffer.byteLength(page), 0);
-    console.log(
-      "[relay-archive-responsive] cold parts=" + ctx.pages.size + " MB=" + (bytes / 1024 / 1024).toFixed(1) + " messages=" + ctx.messages.length +
-        " total_ms=" + Math.round(cold.totalMs) + " longest_block_ms=" + Math.round(cold.blockMs) + " health_max_ms=" + Math.round(cold.health.maxMs) + " health_failed=" + cold.health.failed,
-    );
+    const entries = ctx.parts().reduce((sum, row) => sum + row.entryIds.length, 0);
+    report("first save parts=" + ctx.pages.size + " entries=" + entries + " MB=" + (bytes / 1024 / 1024).toFixed(1), cold);
     expect(ctx.warnings).toEqual([]);
+    expect(entries).toBeGreaterThanOrEqual(kMinEntries);
     expect(ctx.pages.size).toBeGreaterThanOrEqual(kMinParts);
     expect(bytes).toBeGreaterThanOrEqual(kMinBytes);
-    expect(cold.health.failed).toBe(0);
-    expect(cold.blockMs).toBeLessThan(kMaxBlockMs);
-    expect(cold.health.maxMs).toBeLessThan(kMaxBlockMs);
+    expectResponsive(cold);
     expect(digestPages(ctx.pages)).toBe(kPagesDigest);
 
     ctx.say();
     let next;
     const warm = await measure(async () => (next = await ctx.pass()));
-    console.log("[relay-archive-responsive] one more message: puts=" + next.puts.length + " total_ms=" + Math.round(warm.totalMs) + " longest_block_ms=" + Math.round(warm.blockMs) + " health_max_ms=" + Math.round(warm.health.maxMs));
+    report("one more message puts=" + next.puts.length, warm);
     expect(next.puts).toEqual([partSlugOf(ctx.pages.size)]);
     expect(next.secretReads).toBe(2);
-    expect(warm.health.failed).toBe(0);
-    expect(warm.blockMs).toBeLessThan(kMaxBlockMs);
-    expect(warm.health.maxMs).toBeLessThan(kMaxBlockMs);
+    expectResponsive(warm);
+
+    fs.appendFileSync(path.join(ctx.rootDir, ".env"), "ROTATED_SETTING=" + fakeValue("rotated", 1) + "\n");
+    ctx.say();
+    const rotated = await measure(async () => (next = await ctx.pass()));
+    report("rotated secret puts=" + next.puts.length, rotated);
+    expect(next.puts).toEqual([partSlugOf(ctx.pages.size)]);
+    expectResponsive(rotated);
   });
 });
 
@@ -262,7 +307,7 @@ describe("relay brain archive: closed parts are left alone while nothing they we
   // Four messages of 60 KB fill a part, so 14 messages make three closed
   // parts and an open one.
   const kLong = { count: 14, chars: 60 * 1024 };
-  const closedParts = () => ctx.archive()._internal.store().listParts("conv1").filter((row) => row.closed);
+  const closedParts = () => ctx.parts().filter((row) => row.closed);
 
   it("reads the secrets once to mask a pass, and once more before each page it writes", async () => {
     ctx = setup(kLong);
@@ -323,19 +368,116 @@ describe("relay brain archive: closed parts are left alone while nothing they we
     expect(ctx.archive()._internal.store().getConversation("conv1")).toMatchObject({ state: "parked", code: "masked_refused" });
   });
 
-  it("stopping during a pass writes nothing more, and the next start finishes it", async () => {
-    ctx = setup(kLong);
+});
+
+describe("relay brain archive: a pass cut short by a restart", () => {
+  let ctx;
+  afterEach(() => ctx?.cleanup());
+
+  const kLong = { count: 14, chars: 60 * 1024 };
+  const range = (from, to) => Array.from({ length: to - from + 1 }, (_, index) => from + index);
+  const saveAll = async (options) => {
+    const whole = setup(options);
+    await whole.pass();
+    const pages = new Map(whole.pages);
+    whole.cleanup();
+    return pages;
+  };
+  const stopAtPut = (part) => {
     const put = ctx.runner.putPage;
     ctx.runner.putPage = async (page) => {
       const result = await put(page);
-      ctx.archive().stop();
+      if (page.slug === partSlugOf(part)) ctx.archive().stop();
       return result;
     };
-    expect((await ctx.pass()).puts).toEqual([kBaseSlug]);
-    ctx.runner.putPage = put;
+    return () => (ctx.runner.putPage = put);
+  };
+
+  it("runs gbrain no more once stopped, and the next start saves the same pages an uncut pass does, each message once", async () => {
+    const uncut = await saveAll(kLong);
+    ctx = setup(kLong);
+    const resume = stopAtPut(2);
+    await ctx.pass();
+    expect(ctx.events).toEqual(["put " + partSlugOf(1), "put " + partSlugOf(2)]);
+    resume();
     ctx.restart();
     await ctx.tick();
-    expect(ctx.puts).toEqual([1, 2, 3, 4].map(partSlugOf));
+    expect(ctx.events.slice(2)).toEqual(["put " + partSlugOf(3), "put " + partSlugOf(4), "commit"]);
+    expect(ctx.pages).toEqual(uncut);
+    expect(ctx.savedMessages()).toEqual(range(1, 14));
+    ctx.say();
+    await ctx.pass();
+    expect(ctx.savedMessages()).toEqual(range(1, 15));
     expect(ctx.warnings).toEqual([]);
+  });
+
+  it("stopped while it still cleans the messages, it has written nothing and the next start saves everything", async () => {
+    const uncut = await saveAll(kLong);
+    ctx = setup(kLong);
+    await ctx.tick();
+    ctx.advance(3 * 60 * 1000);
+    ctx.onMask = () => ctx.maskedTexts.length === 5 && ctx.archive().stop();
+    await ctx.tick();
+    expect(ctx.maskedTexts.length).toBeLessThan(14);
+    expect(ctx.events).toEqual([]);
+    ctx.onMask = null;
+    ctx.restart();
+    await ctx.tick();
+    expect(ctx.pages).toEqual(uncut);
+    expect(ctx.warnings).toEqual([]);
+  });
+
+  it("messages planned onto parts it never wrote are not lost when retention removes one of them before the restart", async () => {
+    ctx = setup(kLong);
+    const resume = stopAtPut(1);
+    await ctx.pass();
+    expect(ctx.savedMessages()).toEqual(range(1, 4));
+    resume();
+    ctx.restart();
+    ctx.messages.splice(0, 5);
+    await ctx.pass();
+    expect(ctx.savedMessages()).toEqual([...range(1, 4), ...range(6, 14)]);
+    ctx.say();
+    await ctx.pass();
+    expect(ctx.savedMessages()).toEqual([...range(1, 4), ...range(6, 15)]);
+    const ids = ctx.parts().flatMap((row) => row.entryIds);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it("messages added to an open part it did not write again are not lost either", async () => {
+    ctx = setup({ count: 5, chars: 60 * 1024 });
+    await ctx.pass();
+    fs.appendFileSync(path.join(ctx.rootDir, ".env"), "ROTATED_SETTING=finished and the worker\n");
+    ctx.say();
+    ctx.say();
+    const resume = stopAtPut(1);
+    await ctx.pass();
+    expect(ctx.puts).toEqual([partSlugOf(1)]);
+    resume();
+    ctx.restart();
+    ctx.messages.splice(0, 5);
+    await ctx.pass();
+    expect(ctx.savedMessages()).toEqual(range(1, 7));
+  });
+
+  it("a first put that was busy, then a lost archive.db's page and retention: what the page holds is booked to it and only the rest is saved", async () => {
+    ctx = setup({ count: 5, chars: 60 * 1024 });
+    await ctx.pass();
+    const found = ctx.pages.get(partSlugOf(1));
+    ctx.cleanup();
+    ctx = setup({ count: 5, chars: 60 * 1024 });
+    const put = ctx.runner.putPage;
+    ctx.runner.putPage = async () => ({ exitCode: 75, json: { code: "gbrain_busy" } });
+    await ctx.pass();
+    ctx.runner.putPage = async (page) => (page.slug === partSlugOf(1) ? { exitCode: 1, json: { code: "revision_required" } } : put(page));
+    ctx.runner.getPage = async () => ({ exitCode: 0, json: { revision: "rev-found", frontmatter: { conversation_id: "conv1" }, compiled_truth: found } });
+    ctx.messages.splice(0, 1);
+    ctx.advance(60 * 60 * 1000);
+    await ctx.tick();
+    expect(ctx.parts().map((row) => [row.part, row.frozen, row.entryIds])).toEqual([
+      [1, true, ["m:2", "m:3", "m:4"]],
+      [2, false, ["m:5"]],
+    ]);
+    expect(ctx.savedMessages()).toEqual([5]);
   });
 });
