@@ -1246,6 +1246,30 @@ describe("scripts/capy-agentrun-reporter.mjs", () => {
     expect(savedRows().map((row) => row.state)).toEqual(["queued", "queued"]);
   });
 
+  it("sends an archived thread's recent held turn and leaves its older one to a replay", async () => {
+    const capy = await heldForDays(["jam_A"]);
+    const saved = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    const recent = { ...saved.rows[0], id: "recent", source_run_id: "jam_A:recent", started_at: clock - 120000, ended_at: clock - 60000 };
+    fs.writeFileSync(statePath, JSON.stringify({ ...saved, rows: [...saved.rows, recent] }));
+    const result = await run(capy, {}, { watchMinutes: 2 });
+    expect(result.code).toBe(0);
+    expect(keys()).toEqual(["alphaclaw:capy:jam_A:recent"]);
+    expect(savedRows().map((row) => row.id)).toEqual([saved.rows[0].id]);
+  });
+
+  it.each(["events", "complete"])("stops a replay at a 409 on a turn's %s and keeps the turn", async (step) => {
+    const capy = await heldForDays(["jam_A", "jam_B"]);
+    const saved = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    saved.rows[0].tools_json = JSON.stringify([{ name: "bash", ok: true }]);
+    fs.writeFileSync(statePath, JSON.stringify(saved));
+    fake.state.failNext.push({ path: new RegExp("/" + step + "$"), status: 409, body: { error: { code: "not_continuable", message: "This SDK run expired." } } });
+    const result = await run(capy, {}, { replayRows: 10 });
+    expect(result.code).toBe(1);
+    expect(result.lines.join("\n")).toContain("replay_done op=capy held=2 already=0 sent=0 private=0 gone=0 left=2 stopped=agentrun_not_continuable");
+    expect(starts()).toHaveLength(1);
+    expect(savedRows().map((row) => row.state)).toEqual(["queued", "queued"]);
+  });
+
   it("stops a replay at the first failed or slow AgentRun answer and keeps the rest", async () => {
     const capy = await heldForDays(["jam_A", "jam_B", "jam_C"]);
     fake.state.failNext.push({ path: /\/sdk-runs$/, status: 502, body: {} });

@@ -486,6 +486,7 @@ export const runCapyReporter = async ({
   const goneIds = new Set();
   let privateNow = new Set();
   let listedOpen = new Set();
+  let archivedOpen = new Set();
   let projectsById = new Map();
   let captains = new Map();
   let failed = false;
@@ -927,7 +928,7 @@ export const runCapyReporter = async ({
       try {
         const thread = await capy.get(`/threads/${encodeURIComponent(id)}`);
         const hidden = isPrivate(thread, projectsById.get(thread.projectId));
-        (hidden ? privateNow : listedOpen).add(id);
+        (hidden ? privateNow : archivedOpen).add(id);
         found[hidden ? "private" : "open"] += 1;
       } catch (error) {
         if (error?.status !== 404) {
@@ -961,7 +962,8 @@ export const runCapyReporter = async ({
   // leaves out) showed its thread as not private and its transcript read
   // succeeded. A missing thread, a failed or partial listing
   // or a failed read leaves it held in the queue for a later pass.
-  const sendable = (row) => row.class === "private" || listedOpen.has(row.session_label);
+  // checkHeld speaks only for a thread's turns of the last day.
+  const sendable = (row) => row.class === "private" || listedOpen.has(row.session_label) || (archivedOpen.has(row.session_label) && !isOld(row));
   const sender = createSender({
     outbox: createStateOutbox({ getState: () => state, touch: () => lease.renewIfDue(), persist: () => save(), now, sendable, nameOf: sendNameOf }),
     client,
@@ -1021,6 +1023,7 @@ export const runCapyReporter = async ({
     listedIds = new Set();
     privateNow = new Set();
     listedOpen = new Set();
+    archivedOpen = new Set();
     projectsById = new Map();
     captains = new Map();
     failed = false;
@@ -1169,9 +1172,7 @@ export const runCapyReporter = async ({
         done.already += 1;
         continue;
       }
-      const outcome = await sender.sendRow(sending);
-      if (outcome === "sent") done.sent += 1;
-      else if (outcome === "expired" || outcome === "ended") done.already += 1;
+      if ((await sender.sendRow(sending)) === "sent") done.sent += 1;
       else row.state = "queued";
     }
     state.rows = state.rows.filter((row) => row.state === "queued" || row.state === "live");
