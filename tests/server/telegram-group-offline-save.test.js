@@ -662,6 +662,45 @@ it("does not lift a newer block with a check that started before it", async () =
   expect(isBlockedGroupRecord(readRules().groups[kGroup])).toBe(true);
 });
 
+it("does not lift a newer block of the same bot account with a check that started before it", async () => {
+  let live = null;
+  let holdProbe = null;
+  const groups = make({
+    readGatewayRpc: async (method) => {
+      if (method !== kRuntimeStateMethod) return {};
+      const answer = {
+        ok: true,
+        reloadMode: "hybrid",
+        groupPolicy: "allowlist",
+        noopReloadPrefixes: kTelegramGroupNoopReloadPrefixes,
+        groups: { [kGroup]: { hash: hashTelegramGroupRule(live || entryOf()) } },
+      };
+      if (holdProbe) await holdProbe;
+      return answer;
+    },
+  });
+  await save(make(), { mode: "blocked" });
+  live = { groupPolicy: "open" };
+  await save(groups, { mode: "silent" });
+  expect(readRules().groups[kGroup].blockHeldForAccount).toBe("default");
+  live = null;
+  let answerNow;
+  holdProbe = new Promise((resolve) => {
+    answerNow = resolve;
+  });
+  const olderCheck = groups.listWithActivation();
+  await new Promise((resolve) => setImmediate(resolve));
+  holdProbe = null;
+  await save(groups, approved());
+  live = entryOf();
+  await save(groups, { mode: "blocked" });
+  await save(groups, { mode: "silent" });
+  answerNow();
+  await olderCheck;
+  expect(live.groupPolicy).toBe("open");
+  expect(isBlockedGroupRecord(readRules().groups[kGroup])).toBe(true);
+});
+
 it("tells the host about a person again after only the openclaw.json undo failed", async () => {
   const host = makeHost();
   await save(make({ hostConsent: host.hook }), trusted(talks(kAnn), talks(kBob)));
