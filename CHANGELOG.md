@@ -5,6 +5,20 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.428] - 2026-12-22
+
+A deploy can now add read-only health permissions that were approved in advance, before the gateway starts. It does nothing unless the deployment points it at a settings file.
+
+### Added
+- **One-time step before start (`alphaclaw apply-scheduled-health-grants`, `lib/server/deploy/scheduled-readonly-grants.js`):** With `ALPHACLAW_SCHEDULED_GRANTS_SPEC` set in the deployment environment, it writes the approved `scheduledReadOnlyGrants` list for one plugin into `openclaw.json` while no gateway is running. It writes only when the file still matches the recorded sha256 and OpenClaw's own `config validate` accepts the result with that plugin loaded. It keeps a private backup and runs once. On any failure the gateway starts without the new permissions. The start script has to call the command; this release does not add that call.
+
+## [0.10.427] - 2026-12-22
+
+The repository's agent instructions no longer show how to switch off branch protection on `main`. Nothing in the running product changes.
+
+### Changed
+- **No bypass of the merge gate (`AGENTS.md`):** the "break-glass" line gave coding agents the exact command to disable the GitHub ruleset, with no limit to a person. It now says agents never disable, edit or bypass the ruleset or a required check, and that only the repository owner changes it. `tests/server/guards/agents-md-size.guard.test.js` keeps the command from coming back.
+
 ## [0.10.426] - 2026-12-22
 
 Saving a long Agent Relay conversation to the brain no longer freezes AlphaClaw. On a conversation of 30,000 entries across 152 parts one archive pass held the main thread for 32.6 s, long enough for a host's 5 s `/health` check to fail and restart the box; it now holds it for under 0.1 s at a time.
