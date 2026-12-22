@@ -17,6 +17,10 @@ The relay brain archive no longer loses a message when a save is interrupted, an
 ### Changed
 - `relay/archive.db` gains one optional column, `page_proof`. Earlier versions ignore it, so going back and forward again is safe.
 
+### Known limits
+- An encoded copy of a secret outside the message texts (in an agent's or a tool's name, for example) is not masked; plain copies there still refuse the page.
+- A page already in the brain is masked with secrets added later only when it is rendered again. One that has lost a message to retention or a session reset stays as it was last written.
+
 ## [0.10.426] - 2026-12-22
 
 Saving a long Agent Relay conversation to the brain no longer freezes AlphaClaw. On a conversation of 30,000 entries across 152 parts one archive pass held the main thread for 32.6 s, long enough for a host's 5 s `/health` check to fail and restart the box; it now holds it for under 0.1 s at a time.
