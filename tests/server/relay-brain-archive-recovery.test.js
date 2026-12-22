@@ -425,6 +425,34 @@ describe("relay brain archive: the exact bytes are checked right before every se
     expect(ctx.state()).toEqual(idle);
   });
 
+  it.each([
+    ["starts with", "short-value-55", "short-value-55-longer-tail-77"],
+    ["ends with", "short-value-55", "longer-head-77-short-value-55"],
+    ["has in its middle", "short-value-55", "longer-head-77-short-value-55-longer-tail-77"],
+    ["has twice", "short-value-55", "head-77-short-value-55-middle-77-short-value-55-tail-77"],
+  ])("a stored page masked with a shorter secret keeps nothing of a new one that %s it", async (_where, shorter, longer) => {
+    for (const shorterIsGone of [false, true]) {
+      ctx?.cleanup();
+      ctx = setup({ texts: ["alpha", "It is " + longer + ", see."] });
+      ctx.set("SHORTER", shorter);
+      ctx.brain.next = ["busy"];
+      await ctx.pass();
+      expect(ctx.row(1).pending_markdown).toMatch(/77/);
+      ctx.set("LONGER", longer);
+      if (shorterIsGone) {
+        ctx.set("SHORTER", undefined);
+        ctx.restart();
+      }
+      ctx.evict("alpha");
+      await ctx.pass();
+      const [, sent] = ctx.brain.puts;
+      expect(sent.markdown).toMatch(/^It is (\*\*\*)+, see\.$/m);
+      expect(sent.markdown).not.toMatch(/77|head|tail|middle/);
+      expect(ctx.saved("alpha")).toBe(1);
+      expect(ctx.state()).toEqual(idle);
+    }
+  });
+
   it("a heading that matches a setting once its spaces are removed neither parks a stored page nor loses a message", async () => {
     await waitingPage(["alpha", "bravo", "charlie"]);
     ctx.set("NAME", "thisbox");
