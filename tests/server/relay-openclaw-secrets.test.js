@@ -1,0 +1,498 @@
+const crypto = require("crypto");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { execFileSync } = require("child_process");
+const { DatabaseSync } = require("node:sqlite");
+const { createRelayMasker } = require("../../lib/server/relay/mask");
+const { createRelayService } = require("../../lib/server/relay/index");
+const { createRelayBrainArchive } = require("../../lib/server/relay/brain-archive");
+const { buildRelayCards } = require("../../lib/server/relay/doctor-card");
+const { kRelayWithheldText } = require("../../lib/server/relay/constants");
+const { readOpenclawSecrets, resetOpenclawSecretsForTests, isMarker, kReportAfterMs, kStateTables, kAgentTables, kClientTables } = require("../../lib/server/relay/openclaw-secrets");
+
+// The databases are made by the installed OpenClaw, so a pin move that
+// changes their layout fails here. Every value is made up.
+const kOpenclawDist = path.join(__dirname, "..", "..", "node_modules", "openclaw", "dist");
+const kInitScript = path.join(__dirname, "..", "..", "lib", "scripts", "initialize-openclaw-auth.js");
+const kVapidPublic = "PublicVapid-3xKm82TzQpLw";
+const kValues = {
+  "main agent's API key": "MainProviderKey77QmX41abLp0",
+  "main agent's refresh token": "MainRefresh55tYq9Zx3Lm2",
+  "another agent's API key": "HelperProviderKey31VbNc84Rt",
+  "another agent's access token": "HelperAccess88sdkQ21mnZ",
+  "MCP access token": "McpAccess9dKq27TzLwPv",
+  "MCP refresh token": "McpRefresh4mXp81VbNcQe",
+  "MCP client secret": "McpClientSecret6tGh20Js",
+  "MCP registration token": "McpRegistration2wEr57Yu",
+  "MCP code verifier": "McpVerifier8iOp93AsDf",
+  "stored secret": "StoredSecret6hJf53RwQe",
+  "stored setting named like a secret": "StoredEnv1zXc64VbNm",
+  "paired device token": "PairedDevice5qWe72RtYu",
+  "device bootstrap token": "Bootstrap3aSd49FgHj",
+  "web push private key": "VapidPrivate7kLz16XcVb",
+  "web push subscription secret": "PushAuth4nMq85WeRt",
+  "this box's device token": "BoxDevice9uIo38PaSd",
+  "this box's gateway device token": "BoxGateway2fGh61JkLz",
+  "exec socket token": "ExecSocket8xCv27BnMq",
+};
+
+const openclawFiles = (openclawDir) => {
+  const state = path.join(openclawDir, "state", "openclaw.sqlite");
+  const client = path.join(openclawDir, "client", "credentials.sqlite");
+  const helper = path.join(openclawDir, "agents", "helper", "agent", "openclaw-agent.sqlite");
+  return { state, client, helper };
+};
+const write = (file, fn) => {
+  const db = new DatabaseSync(file);
+  try {
+    fn(db);
+  } finally {
+    db.close();
+  }
+};
+// Inserts a row, giving every other required column a harmless value.
+const insert = (db, table, row) => {
+  const filled = { ...row };
+  for (const column of db.prepare("PRAGMA table_info(" + table + ")").all()) {
+    if (column.name in filled || !column.notnull || column.dflt_value !== null) continue;
+    filled[column.name] = column.type === "TEXT" ? "x" : 1;
+  }
+  const names = Object.keys(filled);
+  db.prepare("INSERT OR REPLACE INTO " + table + " (" + names.join(", ") + ") VALUES (" + names.map(() => "?").join(", ") + ")").run(...Object.values(filled));
+};
+
+let templateDir;
+beforeAll(() => {
+  templateDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-openclaw-template-"));
+  const openclawDir = path.join(templateDir, ".openclaw");
+  fs.mkdirSync(openclawDir);
+  fs.writeFileSync(path.join(openclawDir, "openclaw.json"), "{}");
+  for (const agent of ["main", "helper"]) {
+    execFileSync(process.execPath, [kInitScript, agent], {
+      env: { ...process.env, HOME: templateDir, OPENCLAW_STATE_DIR: openclawDir, OPENCLAW_CONFIG_PATH: path.join(openclawDir, "openclaw.json") },
+      stdio: "pipe",
+      timeout: 60_000,
+    });
+  }
+  const { state, client, helper } = openclawFiles(openclawDir);
+  write(state, (db) => {
+    insert(db, "config_machine_state", {
+      state_key: "authProfiles.store",
+      value_json: JSON.stringify({
+        version: 1,
+        profiles: {
+          "openai:default": { type: "api_key", provider: "openai", key: kValues["main agent's API key"] },
+          "codex:me": { type: "oauth", provider: "openai-codex", access: "sk-made-up-access-0123456789", refresh: kValues["main agent's refresh token"], expires: 1 },
+          "ollama:default": { type: "api_key", provider: "ollama", key: "ollama-local" },
+          "google:default": { type: "api_key", provider: "google", key: "GEMINI_API_KEY" },
+        },
+      }),
+    });
+    insert(db, "config_machine_state", { state_key: "webPush.vapidKeys", value_json: JSON.stringify({ publicKey: kVapidPublic, privateKey: kValues["web push private key"], subject: "mailto:x@example.com" }) });
+    insert(db, "mcp_oauth_stores", {
+      store_key: "srv",
+      format_version: 1,
+      store_json: JSON.stringify({
+        tokens: { access_token: kValues["MCP access token"], refresh_token: kValues["MCP refresh token"], token_type: "Bearer" },
+        clientInformation: { client_id: "client-one", client_secret: kValues["MCP client secret"], registration_access_token: kValues["MCP registration token"] },
+        codeVerifier: kValues["MCP code verifier"],
+      }),
+    });
+    const entry = (name, value, kind) => insert(db, "secret_store_entries", { scope_kind: "team", scope_id: "", name, value, kind, created_at_ms: 0, updated_at_ms: 0 });
+    entry("NOTES", kValues["stored secret"], "secret");
+    entry("BILLING_API_TOKEN", kValues["stored setting named like a secret"], "env");
+    entry("FAVOURITE_WORD", "production", "env");
+    insert(db, "device_pairing_paired", { device_id: "device-1", tokens_json: JSON.stringify({ operator: { token: kValues["paired device token"], role: "operator" } }) });
+    insert(db, "device_bootstrap_tokens", { token: kValues["device bootstrap token"] });
+    insert(db, "web_push_subscriptions", { auth: kValues["web push subscription secret"] });
+  });
+  write(helper, (db) =>
+    insert(db, "auth_profile_store", {
+      store_key: "primary",
+      store_json: JSON.stringify({
+        version: 1,
+        profiles: {
+          "openai:default": { type: "api_key", provider: "openai", key: kValues["another agent's API key"] },
+          "codex:me": { type: "oauth", provider: "openai-codex", access: kValues["another agent's access token"], refresh: "r", expires: 1 },
+        },
+      }),
+    }),
+  );
+  write(client, (db) => {
+    insert(db, "device_auth_tokens", { token: kValues["this box's device token"] });
+    insert(db, "gateway_origin_device_tokens", { token: kValues["this box's gateway device token"] });
+    insert(db, "native_exec_socket_credentials", { socket_key: "current", socket_token: kValues["exec socket token"] });
+  });
+}, 120_000);
+afterAll(() => fs.rmSync(templateDir, { recursive: true, force: true }));
+
+let rootDir;
+let openclawDir;
+let files;
+let clock;
+beforeEach(() => {
+  rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-openclaw-"));
+  fs.cpSync(templateDir, rootDir, { recursive: true });
+  openclawDir = path.join(rootDir, ".openclaw");
+  files = openclawFiles(openclawDir);
+  clock = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => clock);
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  vi.spyOn(console, "log").mockImplementation(() => {});
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  resetOpenclawSecretsForTests();
+  fs.rmSync(rootDir, { recursive: true, force: true });
+});
+
+const masker = () => createRelayMasker({ rootDir, env: {} });
+const maskingLines = (fn) => fn.mock.calls.map(([line]) => String(line)).filter((line) => line.startsWith("[relay]"));
+
+// Holds a database so that no other connection can read it.
+const lock = (file) => {
+  const db = new DatabaseSync(file);
+  db.exec("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; CREATE TABLE IF NOT EXISTS lock_probe (id INTEGER); COMMIT;");
+  return () => db.close();
+};
+
+describe("the relay masker hides what OpenClaw keeps in its databases", () => {
+  it.each(Object.entries(kValues))("%s, in plain text and encoded", (_name, value) => {
+    const mask = masker();
+    expect(mask("it is " + value + " today")).toBe("it is *** today");
+    for (const copy of [
+      Buffer.from(value).toString("base64"),
+      Buffer.from("x" + value + "y").toString("base64url"),
+      Buffer.from(value).toString("hex"),
+      value.split("").join(" "),
+    ]) {
+      expect(mask("it is " + copy), copy).toBe(kRelayWithheldText);
+    }
+    expect(mask.unreadableStores()).toEqual([]);
+  });
+
+  it("this box's device key", () => {
+    const pem = "-----BEGIN PRIVATE " + "KEY-----\nMadeUpDeviceKeyBody52\nQwErTyUiOp71\n-----END PRIVATE " + "KEY-----\n";
+    write(files.client, (db) => insert(db, "device_identities", { identity_key: "made-up", device_id: "made-up", private_key_pem: pem }));
+    expect(masker()("key: MadeUpDeviceKeyBody52QwErTyUiOp71")).toBe("key: ***");
+    expect(masker()("key: MadeUpDeviceKeyBody52\nQwErTyUiOp71")).toBe(kRelayWithheldText);
+  });
+
+  it("leaves ordinary words alone: plain settings, key names, markers for a provider without a key, public keys", () => {
+    const text = "In production, ollama-local needs no key, GEMINI_API_KEY names the variable, and " + kVapidPublic + " is public.";
+    expect(masker()(text)).toBe(text);
+  });
+
+  it("an agent's old auth-profiles.json beside its database, and an agent kept outside agents/", () => {
+    fs.writeFileSync(path.join(path.dirname(files.helper), "auth-profiles.json"), JSON.stringify({ profiles: { old: { type: "api_key", key: "OldFileKey82HsKwPz" } } }));
+    const elsewhere = path.join(rootDir, "elsewhere");
+    fs.mkdirSync(elsewhere);
+    fs.copyFileSync(files.helper, path.join(elsewhere, "openclaw-agent.sqlite"));
+    write(path.join(elsewhere, "openclaw-agent.sqlite"), (db) =>
+      insert(db, "auth_profile_store", { store_key: "primary", store_json: JSON.stringify({ profiles: { one: { type: "api_key", key: "ElsewhereKey46VmTq" } } }) }),
+    );
+    fs.writeFileSync(path.join(openclawDir, "openclaw.json"), JSON.stringify({ agents: { entries: { far: { agentDir: elsewhere } } } }));
+    expect(masker()("OldFileKey82HsKwPz and ElsewhereKey46VmTq")).toBe("*** and ***");
+  });
+
+  it("a value written after the last read, without a restart", () => {
+    const mask = masker();
+    expect(mask("RotatedValue91LpZx")).toBe("RotatedValue91LpZx");
+    const db = new DatabaseSync(files.state);
+    try {
+      insert(db, "secret_store_entries", { scope_kind: "team", scope_id: "", name: "LATER", value: "RotatedValue91LpZx", kind: "secret", created_at_ms: 0, updated_at_ms: 0 });
+      expect(mask("RotatedValue91LpZx")).toBe("***");
+    } finally {
+      db.close();
+    }
+    expect(mask("RotatedValue91LpZx")).toBe("***");
+  });
+
+  it("changes none of OpenClaw's files and leaves none beside them", () => {
+    const list = () =>
+      fs
+        .readdirSync(openclawDir, { recursive: true })
+        .map(String)
+        .sort()
+        .filter((name) => fs.statSync(path.join(openclawDir, name)).isFile())
+        .map((name) => name + " " + crypto.createHash("sha256").update(fs.readFileSync(path.join(openclawDir, name))).digest("hex"));
+    const before = list();
+    expect(before.some((line) => line.includes("-wal"))).toBe(false);
+    expect(masker()(kValues["stored secret"])).toBe("***");
+    expect(list()).toEqual(before);
+  });
+});
+
+describe("a store that is not there holds nothing", () => {
+  it("a fresh install, an agent with no database, an empty file and a database OpenClaw has not set up", () => {
+    fs.rmSync(path.join(openclawDir, "state"), { recursive: true });
+    fs.rmSync(path.join(openclawDir, "client"), { recursive: true });
+    fs.rmSync(files.helper);
+    fs.writeFileSync(path.join(path.dirname(files.helper), "auth-profiles.json"), "");
+    fs.mkdirSync(path.join(openclawDir, "agents", "bare"));
+    fs.mkdirSync(path.join(openclawDir, "agents", "new", "agent"), { recursive: true });
+    write(path.join(openclawDir, "agents", "new", "agent", "openclaw-agent.sqlite"), (db) => db.exec("CREATE TABLE early (id INTEGER)"));
+    expect(masker().unreadableStores()).toEqual([]);
+    fs.rmSync(openclawDir, { recursive: true });
+    expect(masker().unreadableStores()).toEqual([]);
+    expect(masker()("hello")).toBe("hello");
+  });
+
+  it("a store removed later stops being reported", () => {
+    fs.writeFileSync(files.helper, "not a database, but long enough to look like a file someone damaged");
+    const mask = masker();
+    expect(mask.unreadableStores()).toHaveLength(1);
+    fs.rmSync(files.helper);
+    clock += 2000;
+    expect(mask.unreadableStores()).toEqual([]);
+  });
+});
+
+describe("a store that cannot be read is reported, and what it held stays masked", () => {
+  it("a locked database: a reply waits only briefly, keeps the last values, and picks up new ones once it is free", () => {
+    const mask = masker();
+    expect(mask(kValues["stored secret"])).toBe("***");
+    const release = lock(files.state);
+    try {
+      const startedAt = performance.now();
+      for (let i = 0; i < 50; i += 1) expect(mask("say " + kValues["stored secret"])).toBe("say ***");
+      expect(performance.now() - startedAt).toBeLessThan(1000);
+      expect(mask.unreadableStores()).toEqual([{ store: path.join("state", "openclaw.sqlite"), reason: "busy", since: new Date(clock).toISOString(), lasting: false }]);
+    } finally {
+      release();
+    }
+    write(files.state, (db) => insert(db, "device_bootstrap_tokens", { token: "AfterTheLock37KdWq" }));
+    clock += 2000;
+    expect(mask("AfterTheLock37KdWq")).toBe("***");
+    expect(mask.unreadableStores()).toEqual([]);
+  });
+
+  it("many locked databases cost one short wait, not one each", () => {
+    const releases = [];
+    for (let i = 0; i < 30; i += 1) {
+      const dir = path.join(openclawDir, "agents", "agent-" + i, "agent");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.copyFileSync(files.helper, path.join(dir, "openclaw-agent.sqlite"));
+      releases.push(lock(path.join(dir, "openclaw-agent.sqlite")));
+    }
+    try {
+      const startedAt = performance.now();
+      const { unreadable } = readOpenclawSecrets({ openclawDir });
+      expect(performance.now() - startedAt).toBeLessThan(400);
+      expect(unreadable).toHaveLength(30);
+    } finally {
+      for (const release of releases) release();
+    }
+  });
+
+  it.each([
+    ["a damaged database", () => fs.writeFileSync(files.helper, "x".repeat(8192)), "unreadable"],
+    ["a damaged old file", () => fs.writeFileSync(path.join(path.dirname(files.helper), "auth-profiles.json"), "{ cut off"), "unreadable"],
+    ["a layout this version does not know", () => write(files.helper, (db) => db.exec("ALTER TABLE auth_profile_store RENAME TO auth_profile_store_v2")), "unsupported"],
+  ])("%s", (_name, damage, reason) => {
+    const mask = masker();
+    expect(mask(kValues["another agent's API key"])).toBe("***");
+    damage();
+    clock += 2000;
+    expect(mask(kValues["another agent's API key"])).toBe("***");
+    expect(mask.unreadableStores()).toMatchObject([{ reason }]);
+    expect(mask(kValues["main agent's API key"])).toBe("***");
+  });
+
+  it("an agents folder that cannot be listed: the agents known from the last read stay masked", () => {
+    const agentsDir = path.join(openclawDir, "agents");
+    let denied = false;
+    const fsModule = {
+      ...fs,
+      readdirSync: (dir, ...args) => {
+        if (denied && dir === agentsDir) throw Object.assign(new Error("denied"), { code: "EACCES" });
+        return fs.readdirSync(dir, ...args);
+      },
+    };
+    const mask = createRelayMasker({ rootDir, env: {}, fsModule });
+    expect(mask(kValues["another agent's API key"])).toBe("***");
+    denied = true;
+    fs.mkdirSync(path.join(agentsDir, "later"));
+    expect(mask(kValues["another agent's API key"])).toBe("***");
+    expect(mask.unreadableStores()).toMatchObject([{ store: "agents", reason: "unreadable" }]);
+  });
+
+  it("one bad row or missing table does not hide the rest of a database that was never read before", () => {
+    write(files.state, (db) => {
+      insert(db, "mcp_oauth_stores", { store_key: "bad", format_version: 1, store_json: "{ cut off" });
+      db.exec("DROP TABLE web_push_subscriptions");
+    });
+    const mask = masker();
+    for (const name of ["main agent's API key", "MCP access token", "stored secret", "paired device token", "device bootstrap token"]) expect(mask(kValues[name]), name).toBe("***");
+    expect(mask.unreadableStores()).toHaveLength(1);
+  });
+
+  it("says so once in the log and on one Doctor card when it lasts, and once more when it ends", () => {
+    const service = createRelayService({ env: { ALPHACLAW_RELAY: "on" }, rootDir, logger: { log: () => {}, warn: () => {} } });
+    expect(service.getStatus().masking).toEqual({ unreadableStores: [] });
+    const release = lock(files.state);
+    try {
+      expect(service.getStatus().masking.unreadableStores).toMatchObject([{ lasting: false }]);
+      expect(buildRelayCards(service.getStatus())).toEqual([]);
+      expect(maskingLines(console.warn)).toEqual([]);
+      clock += kReportAfterMs;
+      const cards = buildRelayCards(service.getStatus());
+      expect(cards).toHaveLength(1);
+      expect(cards[0]).toMatchObject({ sourceKey: "det:relay-secrets-unreadable", priority: "P2" });
+      expect(cards[0].summary).toContain("openclaw.sqlite");
+      clock += kReportAfterMs;
+      service.getStatus();
+      expect(maskingLines(console.warn)).toHaveLength(1);
+    } finally {
+      release();
+    }
+    clock += 2000;
+    expect(buildRelayCards(service.getStatus())).toEqual([]);
+    expect(maskingLines(console.log)).toHaveLength(1);
+  });
+});
+
+describe("the brain archive waits for a store it cannot read", () => {
+  let archive;
+  let slept;
+  let onSleep;
+  let pages;
+  const makeArchive = () => {
+    slept = 0;
+    onSleep = () => {};
+    pages = [];
+    fs.mkdirSync(path.join(rootDir, "relay"), { recursive: true });
+    const message = { id: "1", from: "peer", text: "The key is " + kValues["stored secret"] + ".", createdAt: new Date(clock - 600_000).toISOString() };
+    archive = createRelayBrainArchive({
+      config: { brainMode: "auto" },
+      paths: { dir: path.join(rootDir, "relay"), archiveDb: path.join(rootDir, "relay", "archive.db") },
+      engine: { conversations: async () => [{ id: "conv1", participants: ["box", "peer"], message_count: 1, last_message: { id: "1", created_at: message.createdAt } }] },
+      getAuth: () => ({ workspaceKey: "wk", agentName: "box" }),
+      conversations: { transcript: async () => ({ messages: [message], nextBefore: null }) },
+      maskText: masker(),
+      runner: {
+        listSources: async () => ({ exitCode: 0, json: { sources: [{ id: "relay", local_path: path.join(rootDir, "src"), federated: false }] } }),
+        putPage: async ({ markdown }) => {
+          pages.push(markdown);
+          return { exitCode: 0, json: { state: "committed", revision: "r1" } };
+        },
+        commitPush: async () => ({ exitCode: 0, json: {} }),
+      },
+      sleep: async (ms) => {
+        clock += ms;
+        slept += ms;
+        onSleep();
+      },
+      logger: { log: () => {}, warn: () => {} },
+    });
+    return archive;
+  };
+  // Past the conversation's two-minute debounce.
+  const settle = async () => {
+    await archive._internal.tick();
+    clock += 180_000;
+    slept = 0;
+    await archive._internal.tick();
+  };
+  afterEach(() => archive?.stop());
+
+  it("a short lock costs seconds: the same tick saves the page, masked", async () => {
+    makeArchive();
+    const release = lock(files.state);
+    let sleeps = 0;
+    onSleep = () => {
+      sleeps += 1;
+      if (sleeps === 2) release();
+    };
+    await settle();
+    expect(pages).toHaveLength(1);
+    expect(pages[0]).toContain("The key is ***.");
+    expect(slept).toBeLessThanOrEqual(5000);
+    expect(archive.getStatus().lastError).toBe(null);
+  });
+
+  it("a long one saves nothing and says why, tries again every tick, and saves once it ends", async () => {
+    makeArchive();
+    const release = lock(files.state);
+    try {
+      await settle();
+      for (let i = 0; i < 20; i += 1) {
+        clock += 30_000;
+        await archive._internal.tick();
+      }
+      expect(pages).toEqual([]);
+      expect(archive.getStatus()).toMatchObject({ phase: "ready", lastError: { code: "secrets_unreadable" }, counts: { due: 1 } });
+      expect(archive._internal.store().getConversation("conv1").attempts).toBe(0);
+    } finally {
+      release();
+    }
+    clock += 30_000;
+    await archive._internal.tick();
+    expect(pages).toHaveLength(1);
+    expect(pages[0]).toContain("The key is ***.");
+    expect(archive.getStatus().lastError).toBe(null);
+  });
+
+  it("stores that do not exist do not hold it up", async () => {
+    fs.rmSync(openclawDir, { recursive: true });
+    makeArchive();
+    await settle();
+    expect(pages).toHaveLength(1);
+    expect(slept).toBe(0);
+  });
+});
+
+describe("the installed OpenClaw keeps its secrets where the masker looks", () => {
+  // OpenClaw's own list of what its backups must leave out. A table that is
+  // neither read nor listed here appeared with a newer OpenClaw: read it in
+  // openclaw-secrets.js, or add it here and say so in agent-relay.md.
+  const kNotMasked = [
+    "apns_registrations",
+    "audit_identity_keys",
+    "auth_profile_state",
+    "channel_ingress_events",
+    "channel_pairing_requests",
+    "clawhub_promotion_claims",
+    "config_revision_keys",
+    "device_pairing_browser_requests",
+    "device_pairing_join_codes",
+    "mcp_oauth_pending_authorizations",
+    "native_hook_relay_bridges",
+    "session_suggestions",
+    "web_push_approval_deliveries",
+    "worker_environment_credentials",
+  ];
+  const sourceWith = (needle) => {
+    for (const name of fs.readdirSync(kOpenclawDist).filter((file) => file.endsWith(".mjs"))) {
+      const source = fs.readFileSync(path.join(kOpenclawDist, name), "utf8");
+      if (source.includes(needle)) return { name, source };
+    }
+    throw new Error("OpenClaw no longer has " + needle);
+  };
+
+  it("reads or names every table OpenClaw calls secret", () => {
+    const { source } = sourceWith("STATE_SECRET_TABLE_NAMES=[");
+    const listed = ["STATE_SECRET_TABLE_NAMES", "AGENT_SECRET_TABLE_NAMES"].flatMap((name) =>
+      [...source.match(new RegExp("(?:const |,)" + name + "=\\[([^\\]]*)\\]"))[1].matchAll(/[\x60"']([a-z0-9_]+)[\x60"']/g)].map((match) => match[1]),
+    );
+    const read = [...kStateTables, ...kAgentTables, ...kClientTables].map(({ table }) => table);
+    expect(listed.length).toBeGreaterThan(15);
+    expect(listed.filter((table) => !read.includes(table)).sort()).toEqual(kNotMasked);
+  });
+
+  it("knows every word OpenClaw stores in place of a key", () => {
+    const { source } = sourceWith("function isNonSecretApiKeyMarker");
+    const constants = [...source.matchAll(/_MARKER=\x60([^\x60$]+)\x60/g)].map((match) => match[1]);
+    const variables = [...source.matchAll(/(?:AWS_SDK_ENV_MARKERS|LEGACY_ENV_API_KEY_MARKERS)=[^[]*\[([^\]]*)\]/g)].flatMap((match) => [...match[1].matchAll(/\x60([A-Z_]+)\x60/g)].map((name) => name[1]));
+    const plugins = fs
+      .readdirSync(kOpenclawDist, { recursive: true })
+      .map(String)
+      .filter((name) => path.basename(name) === "openclaw.plugin.json")
+      .flatMap((name) => JSON.parse(fs.readFileSync(path.join(kOpenclawDist, name), "utf8")).nonSecretAuthMarkers || []);
+    expect(constants).toContain("custom-local");
+    expect(variables).toContain("AWS_PROFILE");
+    expect(plugins).toContain("ollama-local");
+    expect([...constants, ...variables, ...plugins].filter((marker) => !isMarker(marker))).toEqual([]);
+  });
+});

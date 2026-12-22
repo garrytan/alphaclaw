@@ -5,6 +5,17 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.429] - 2026-12-22
+
+The relay masker now knows the credentials OpenClaw 2026.12.4 keeps in its databases. It still read only each agent's old `auth-profiles.json`, which OpenClaw no longer writes, so a model provider key, an MCP sign-in token or a stored secret was hidden in a relay reply or a saved relay conversation only when its shape gave it away.
+
+### Fixed
+- **The masker reads OpenClaw's databases (`lib/server/relay/openclaw-secrets.js`, `mask.js`):** Every agent's model auth profiles, MCP sign-in tokens, the secret store, paired-device tokens, web push keys and this box's own device keys are masked, exact copies and encoded ones alike. The old files are still read. The databases are opened read-only, nothing is left beside them, and an unchanged one is not read again. Stored settings are masked when their name or value looks like a credential, so ordinary words stay readable.
+- **A store that cannot be read is reported, not taken as empty:** Replies are still sent, masked with what the store held when it was last read. The brain archive saves nothing until every store can be read; it tries five times, 2 s apart, then again every 30 s, and shows `secrets_unreadable`. `GET /api/relay/status` names the stores in `masking.unreadableStores`, and after a minute the log and a Doctor card say so. A store that does not exist, as on a fresh install or for an agent without a database, holds nothing and delays nothing.
+
+### Known limits
+- Secrets that plugins keep in OpenClaw's plugin state, phone push tokens, pairing codes and the short-lived tokens OpenClaw uses inside the box are not masked by value.
+
 ## [0.10.426] - 2026-12-22
 
 Saving a long Agent Relay conversation to the brain no longer freezes AlphaClaw. On a conversation of 30,000 entries across 152 parts one archive pass held the main thread for 32.6 s, long enough for a host's 5 s `/health` check to fail and restart the box; it now holds it for under 0.1 s at a time.
