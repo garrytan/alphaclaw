@@ -103,6 +103,7 @@ describe("boot native maintenance runs once per OpenClaw build", () => {
     ["agents", (config) => { config.agents.defaults.model.primary = "openai/gpt-6"; }],
     ["models", (config) => { config.models = { providers: { openai: {} } }; }],
     ["plugins", (config) => { config.plugins = { allow: ["codex"] }; }],
+    ["the session store", (config) => { config.session = { store: "/data/other/{agentId}/sessions.json" }; }],
     ["a hook's model", (config) => { config.hooks.mappings[0].model = "codex-cli/gpt-6"; }],
     ["a channel's model", (config) => { config.channels = { modelByChannel: { telegram: { "-1": "codex-cli/gpt-6" } } }; }],
     ["the speech summary model", (config) => { config.tts = { summaryModel: "codex-cli/gpt-6" }; }],

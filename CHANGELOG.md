@@ -26,7 +26,7 @@ A shutdown now tells OpenClaw to stop first, so the turns it is running are pick
 
 ### Changed
 - **No `openclaw plugins list` before a launch or a restart (`lib/server/gateway.js`):** It started a whole OpenClaw process, its result stopped nothing, and OpenClaw 2026.12.4 no longer leaves the install folders it cleaned up. The restart card has one step less.
-- **The Codex check at boot is skipped more often (`lib/server/boot-native-maintenance-stamp.js`):** It runs again only when the agents, auth, models or plugins settings, or another model setting, changed, not after every config write.
+- **The Codex check at boot is skipped more often (`lib/server/boot-native-maintenance-stamp.js`):** It runs again only when the agents, auth, models, plugins or session settings, or another model setting, changed, not after every config write.
 - **Repository and workspace scans wait for the gateway (`lib/server/after-gateway-ready.js`):** Git push checks and the Doctor workspace scan start when the gateway first answers ready, or 10 minutes after boot.
 - **The check for a restarted Doctor turn runs only when there can be one (`lib/server/doctor/resumed-turns.js`):** It starts no OpenClaw command unless a Doctor run that did not finish was open within the last hour.
 - **Texts say what OpenClaw 2026.12.4 does:** A restart asks OpenClaw to pause its work and stop, not to finish it; channels its crash-loop breaker paused start again by themselves once it stays up; the agent instructions no longer name `cron/jobs.json`.
