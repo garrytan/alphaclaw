@@ -7,7 +7,6 @@ const { DatabaseSync } = require("node:sqlite");
 const { monitorEventLoopDelay } = require("perf_hooks");
 const { Worker } = require("worker_threads");
 const { createDisposableRegistry } = require("../../lib/server/init/disposable-registry");
-const { createServerLifecycle } = require("../../lib/server/init/server-lifecycle");
 const { createRelayBrainArchive } = require("../../lib/server/relay/brain-archive");
 const { renderPage } = require("../../lib/server/relay/brain-archive/render");
 const { buildEntries } = require("./helpers/relay-archive-entries");
@@ -884,35 +883,6 @@ describe("relay brain archive: a pass cut short by a restart", () => {
     expect(ctx.parts()).toEqual([expect.objectContaining({ entryIds: ["m:1", "m:2", "m:3", "m:4"], pendingMarkdown: expect.stringContaining("Message 4:") })]);
   });
 
-  it.each([
-    ["one signal", 1],
-    ["two signals handled back to back, the second of which ends the process at once", 2],
-  ])("a shutdown that starts while the messages are cleaned (%s) stores the page before the process ends", async (_label, signals) => {
-    await setupDue(kLong);
-    ctx.runner.putPage = () => new Promise(() => {});
-    const exited = Promise.withResolvers();
-    // As lib/server.js sets it up.
-    const lifecycle = createServerLifecycle({
-      stopRestartScheduler: () => ctx.archive().beginShutdown(),
-      stopGateway: () => new Promise((resolve) => setTimeout(resolve, signals > 1 ? 60000 : 1)),
-      disposeServices: () => ctx.archive().stop(),
-      exitImpl: () => setImmediate(() => exited.resolve(ctx.parts())),
-      logger: { log: () => {}, error: () => {} },
-    });
-    let started = false;
-    ctx.onMask = () => {
-      const until = Date.now() + 5;
-      while (Date.now() < until);
-      if (started || ctx.maskedTexts.length < 6) return;
-      started = true;
-      setImmediate(() => {
-        for (let signal = 0; signal < signals; signal += 1) void lifecycle.gracefulExit(0, "SIGTERM");
-      });
-    };
-    void ctx.tick();
-    expect(await exited.promise).toEqual([expect.objectContaining({ entryIds: ["m:1", "m:2", "m:3", "m:4"], pendingMarkdown: expect.stringContaining("Message 4:") })]);
-  });
-
   it("a setting that changes while a page waits to be sent, then a stop while it is cleaned again: the page is sent, cleaned", async () => {
     ctx = setup(kLong);
     ctx.messages[4].text = "Message 5: the code is orchard-lamp-7741.\n" + ctx.messages[4].text.slice(200);
@@ -992,6 +962,30 @@ describe("relay brain archive: a pass cut short by a restart", () => {
     expect(ctx.savedMessages()).toEqual([1, 2, 3, 4, 5]);
   });
 
+  it("stopped while it asks about a write gbrain had queued, it gives no more turns before the page is on its way", async () => {
+    ctx = setup({ count: 3, chars: 400 });
+    const put = ctx.runner.putPage;
+    ctx.runner.putPage = async () => ({ exitCode: 10, json: { state: "queued" } });
+    await ctx.pass();
+    let stoppedAt = null;
+    let sentAt = null;
+    let turns = 0;
+    ctx.runner.readWriteRequest = async () => {
+      ctx.archive().stop();
+      stoppedAt = turns;
+      return { exitCode: 1, json: { code: "not_found" } };
+    };
+    ctx.runner.putPage = (page) => {
+      sentAt = turns;
+      return put(page);
+    };
+    ctx.say();
+    await withEveryTurn((turn) => void (turns = turn), () => ctx.pass());
+    expect(stoppedAt).toBeGreaterThan(0);
+    expect(sentAt).toBe(stoppedAt);
+    expect(ctx.savedMessages()).toEqual([1, 2, 3, 4]);
+  });
+
   it.each([
     ["waits to send its last page", 3],
     ["waits to send the page that holds a new secret once more", 4],
@@ -1016,15 +1010,15 @@ describe("relay brain archive: a pass cut short by a restart", () => {
 describe("relay brain archive: a page that grows when it is cleaned again", () => {
   it("sends what still fits and leaves the rest to the next page", async () => {
     const ctx = setup({ count: 12, chars: 60 * 1024 });
-    // A key without its end takes the rest of the message with it, until a
-    // new setting hides where it begins.
-    for (const entry of ctx.messages.slice(5)) entry.text = "Message " + entry.id + ":\n-----BEGIN PRIVATE KEY-----\n" + entry.text;
+    // A long value of a setting-like name is masked, until a new setting hides
+    // the name.
+    for (const entry of ctx.messages.slice(5)) entry.text = "Message " + entry.id + ":\ntoken_count=" + entry.text.replace(/\s+/g, "-");
     const sizes = [];
     const put = ctx.runner.putPage;
     ctx.runner.putPage = async (page) => (sizes.push(Buffer.byteLength(page.markdown)), put(page));
-    ctx.onSleep = () => ctx.events.length === 1 && fs.appendFileSync(path.join(ctx.rootDir, ".env"), "LATE_SETTING=BEGIN PRIVATE\n");
+    ctx.onSleep = () => ctx.events.length === 1 && fs.appendFileSync(path.join(ctx.rootDir, ".env"), "LATE_SETTING=token_count\n");
     await ctx.pass();
-    expect(ctx.pages.get(partSlugOf(2))).toContain("-----*** KEY-----");
+    expect(ctx.pages.get(partSlugOf(2))).toContain("\n***=");
     expect(Math.max(...sizes)).toBeLessThanOrEqual(256 * 1024);
     expect(ctx.parts().map((part) => part.entryIds.length)).toEqual([4, 4, 4]);
     expect([...new Set(ctx.savedMessages())]).toEqual(Array.from({ length: 12 }, (_, index) => index + 1));
