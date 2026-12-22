@@ -19,8 +19,7 @@ const { createRelayMasker, collectRelaySecrets } = require("../../lib/server/rel
 // limit with that wait included.
 const kMaxBlockMs = 500;
 const kMaxHealthMs = 2500;
-// The longest conversation seen on a live box, on 2026-12-22, had 25,818
-// entries on 131 parts, about 20 MB.
+// Larger than any conversation seen so far.
 const kMinEntries = 30000;
 const kMinParts = 140;
 const kMinBytes = 20 * 1024 * 1024;
