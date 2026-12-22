@@ -256,15 +256,14 @@ try {
     assert.equal(posts().length, beforeTwoTabs + 2);
     const line = (tab = page) => tab.locator(".ac-restart-line");
     const expectLine = async (pattern) => { for (const tab of [page, secondTab]) await line(tab).getByText(pattern).waitFor(); };
-    step("preparing_plugins", "running"); await expectLine(/^Restarting: checking plugins \(gateway still running\) · \d+s$/); await shot("progress-plugins");
+    step("stopping", "running", { detail: { phase: "asking" } }); await expectLine(/^Restarting: asking OpenClaw to pause its current work and stop · \d+s$/);
     // Since v0.10.7 only the phase is a live region: the ticking " · Ns" clock
     // sits outside it so screen readers do not read every second.
     const liveRegion = line().locator('[aria-live="polite"]');
     assert.equal(await liveRegion.count(), 1);
-    assert.match(await liveRegion.innerText(), /^Restarting: checking plugins \(gateway still running\)$/);
+    assert.match(await liveRegion.innerText(), /^Restarting: asking OpenClaw to pause its current work and stop$/);
     assert.equal(await page.evaluate(() => document.activeElement?.classList.contains("ac-restart-line")), true, "focus lands on the status line");
-    step("preparing_plugins", "skipped");
-    step("stopping", "running", { detail: { phase: "asking", activeWork: 2 } }); await expectLine(/^Restarting: asking OpenClaw to finish its current work \(2 tasks\) · \d+s$/); await shot("progress-asking");
+    step("stopping", "running", { detail: { phase: "asking", activeWork: 2 } }); await expectLine(/^Restarting: asking OpenClaw to pause its current work and stop \(2 tasks\) · \d+s$/); await shot("progress-asking");
     step("stopping", "running", { detail: { phase: "terminating" } }); await expectLine(/^Restarting: stopping OpenClaw · \d+s$/);
     step("stopping", "running", { detail: { phase: "forcing", graceSeconds: 10 } }); await expectLine(/^Restarting: OpenClaw didn't stop in 10s, forcing it \(active work may be interrupted\) · \d+s$/); await shot("progress-forcing");
     step("stopping", "done", { detail: { how: "sigkill" } });

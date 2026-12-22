@@ -5328,6 +5328,27 @@ describe("server/watchdog", () => {
       },
     );
 
+    it.each([
+      ["5 min after its launch (it waited for the owner first) is still a conflict", 5 * 60_000, 0],
+      ["7 min after its launch, past the longest wait, is a crash", 7 * 60_000, 1],
+    ])("c. an exit-1 ownership refusal %s", async (_label, ageMs, crashes) => {
+      const { watchdog, insertWatchdogEvent } = createHarness({
+        autoRepair: true,
+        discoverServingIdentity: vi.fn(() => kIncumbentIdentity),
+      });
+      watchdog.onGatewayExit({
+        code: 1,
+        signal: null,
+        expectedExit: false,
+        stderrTail: ["Gateway failed to start: failed to acquire gateway state ownership"],
+        launchedAt: Date.now() - ageMs,
+      });
+      await settle();
+      expect(rowsOfType(insertWatchdogEvent, "crash")).toHaveLength(crashes);
+      expect(restartRows(insertWatchdogEvent, { source: "exit_event", status: "ok" })).toHaveLength(crashes ? 0 : 1);
+      watchdog.stop();
+    });
+
     it("c′. the same exit with NO healthy gateway on the port is an unhealthy gateway conflict: degraded + incident + one notice naming the pid (never the stderr), no crash row, no relaunch, degraded ladder armed", async () => {
       const { watchdog, insertWatchdogEvent, notifier, launchGatewayProcess } = createHarness({
         autoRepair: true,
@@ -12060,7 +12081,9 @@ describe("server/watchdog", () => {
         openclaw: { declaredPin: "2026.9.2", installedAtBoot: "2026.7.1-2" },
       });
       // A header-bearing notice (the crash notice) and a header-less one (the
-      // OOM classifier's remedy line) from the same exit.
+      // OOM advice of a later exit, which the crash notice did not carry).
+      crashOnce(watchdog, { code: 1, stderrTail: ["some ordinary crash"] });
+      await flushAll();
       crashOnce(watchdog, { code: 134, stderrTail: kHeapOomTail });
       await flushAll();
       const notices = noticesOf(notifier);

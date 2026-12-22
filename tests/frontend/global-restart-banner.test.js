@@ -287,10 +287,8 @@ describe("frontend/global-restart-banner (demoted)", () => {
     expect(
       buildGlobalBannerModel({ shell: { connectivityMode: "online", restartOperation: { ...kRunningOperation, steps: [] } } }).text,
     ).toBe("Restart in progress");
-    expect(textAfter({ name: "preparing_plugins", status: "running" })).toBe("Restarting: checking plugins (gateway still running)");
-    expect(textAfter({ name: "preparing_plugins", status: "skipped" })).toBe("Restarting: checking plugins (gateway still running)");
     expect(textAfter({ name: "stopping", status: "running", detail: { phase: "asking", activeWork: 2 } })).toBe(
-      "Restarting: asking OpenClaw to finish its current work (2 tasks)",
+      "Restarting: asking OpenClaw to pause its current work and stop (2 tasks)",
     );
     expect(textAfter({ name: "stopping", status: "running", detail: { phase: "forcing", graceSeconds: 10 } })).toBe(
       "Restarting: OpenClaw didn't stop in 10s, forcing it (active work may be interrupted)",

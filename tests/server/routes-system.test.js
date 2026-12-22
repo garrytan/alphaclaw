@@ -3264,7 +3264,7 @@ describe("server/routes/system", () => {
     };
     let resolveRestart;
     deps.restartGateway = vi.fn(({ onStep }) => {
-      onStep({ step: "preparing_plugins", status: "skipped" });
+      onStep({ step: "box_lock", status: "done" });
       onStep({ step: "stopping", status: "running" });
       return new Promise((resolve) => {
         resolveRestart = () => resolve({ durationMs: 1234 });

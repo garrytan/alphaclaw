@@ -9,7 +9,7 @@ const {
   isStreamingArchivePin,
   kOpenclawStreamedArchivesFrom,
 } = require("../../lib/server/openclaw-archive-read-cache");
-const { readInstalledOpenclawVersion } = require("../../lib/server/gateway-plugin-preflight");
+const { readInstalledOpenclawVersion } = require("../../lib/server/installed-openclaw-version");
 const { compareVersionParts } = require("../../lib/server/helpers");
 
 // LIVE tier: the pinned OpenClaw's session-archive read cache follows the

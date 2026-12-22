@@ -373,7 +373,9 @@ in the image (`apt-get install -y lsof`; the shim covers the ask until then),
 `no_respawn_pinned` → unset `OPENCLAW_NO_RESPAWN`, `no_budget` → the
 operation deadline cannot fit ask + SIGTERM + SIGKILL grace, `no_worker` →
 no gateway worker pid was identified, `caller_disabled` →
-`ALPHACLAW_GATEWAY_STOP_ASK=0` or a shutdown/replace caller.
+`ALPHACLAW_GATEWAY_STOP_ASK=0` or a shutdown/replace caller,
+`already_signalled` → AlphaClaw is shutting down and had already sent the
+gateway its SIGTERM (nothing to fix).
 
 **After the failure (v0.10.2):** when the port answers ready again the card
 line changes to what happened: "Automatic repair brought the gateway back at
@@ -685,8 +687,8 @@ holder would have launched a second gateway into the successor's restart.
 restart budget (about 20 minutes by default: the 10-minute `doctor --fix`
 ceiling plus the ~10.5-minute restart operation budget derived from
 `GATEWAY_RESTART_READY_TIMEOUT`), so expiry during a repair should be
-rare; the common cause is a very slow `doctor --fix` (plugin preflight
-against an unreachable registry) coinciding with a manual restart. The work already underway is not cancelled — a Doctor that
+rare; the common cause is a very slow `doctor --fix` (for example one that
+waits on an unreachable plugin registry) coinciding with a manual restart. The work already underway is not cancelled — a Doctor that
 outlives its lease still finishes writing `openclaw.json` (cancellation
 signals into the Doctor runner are a TODOS item).
 

@@ -134,7 +134,7 @@ describe("frontend/channel create progress panel", () => {
     ]);
     expect(view.text).toContain("Step 3 of 5");
     expect(view.text).toContain("Total 26s");
-    expect(view.text).toContain("Asking OpenClaw to finish its current work (up to 3 min).");
+    expect(view.text).toContain("Asking OpenClaw to pause its current work and stop (up to 3 min).");
     expect(view.text).toContain("A gateway restart usually takes 30 to 90 seconds");
     expect(view.text).toContain("hide this window; the add keeps going and the page shows its progress.");
     expect(view.links).toEqual([]);

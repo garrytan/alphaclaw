@@ -95,6 +95,21 @@ describe("server/model-failure-watch", () => {
     expect(watch.getState().failures[0].override).toBe(false);
   });
 
+  it.each([
+    ["providerErrorType=not_found_error next=none", "none", "not_found_error"],
+    ["next=anthropic/claude-opus-5-5", "anthropic/claude-opus-5-5", ""],
+    ["providerErrorType=not_found_error next=none (3 duplicates suppressed in last 60s)", "none", "not_found_error"],
+  ])("reads OpenClaw 2026.12.4's line, which has no detail: %s", async (rest, next, detail) => {
+    watch.observeGatewayOutput(
+      `\u001b[33mmodel fallback decision: decision=candidate_failed requested=fx/a candidate=fx/a reason=model_not_found ${rest}\u001b[39m\n`,
+    );
+    await watch.settled();
+    expect(watch.getState().failures[0]).toMatchObject({ model: "fx/a", next, detail });
+    const [message] = notify.mock.calls[0];
+    if (detail) expect(message).toContain(`OpenClaw reported: ${detail}`);
+    else expect(message).not.toContain("OpenClaw reported");
+  });
+
   it("still tells the owner when the check fails", async () => {
     checkRef.mockRejectedValueOnce(new Error("boom"));
     watch.observeGatewayOutput(`${decision("fx/a")}\n`);

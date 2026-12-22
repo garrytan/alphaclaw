@@ -290,12 +290,12 @@ means a new gateway is up and ready; every other outcome THROWS.
 
 ```mermaid
 flowchart TD
-  P[restart requested<br/>manual / env / channels / team / watchdog replace / memory mitigation] --> PREP["prepare ONCE, gateway still serving:<br/>prelaunch hook + plugin preflight"]
+  P[restart requested<br/>manual / env / channels / team / watchdog replace / memory mitigation] --> PREP["prepare ONCE, gateway still serving:<br/>prelaunch hook"]
   PREP --> ID["resolveGatewayIdentity<br/>managed tree → serving tree (/proc) → port listener<br/>pids + start ticks + listener inode + pgid"]
   ID -->|nothing on the port| L
   ID -->|foreign / ambiguous listener| REF["GatewayStopError stop_refused<br/>(nothing signalled)"]
   ID --> MARK[mark the exit EXPECTED]
-  MARK --> ASK["1. ask: openclaw gateway restart --wait 30000ms<br/>admission closes, turn compacts, drain ≤ 30 s, exit 0 + handoff row<br/>(skipped + logged: caller_disabled / no_worker / no_respawn_pinned / no_budget / no_lsof)"]
+  MARK --> ASK["1. ask: openclaw gateway restart --wait 30000ms<br/>admission closes, turn compacts, drain ≤ 30 s, exit 0 + handoff row<br/>(skipped + logged: caller_disabled / already_signalled / no_worker / no_respawn_pinned / no_budget / no_lsof)"]
   ASK -->|every pid gone| GONE
   ASK -->|alive / CLI refused| TERM["2. SIGTERM the process group (10 s)<br/>start ticks re-read before every signal"]
   TERM -->|gone| GONE
@@ -312,7 +312,7 @@ flowchart TD
 ```
 
 Streamed steps (`{ name, label, status, at, budgetMs?, detail? }`):
-`preparing_plugins` (`running | done | skipped | warning`), `stopping`
+`stopping`
 (`running` with `detail.phase ∈ asking | terminating | forcing` and
 `graceSeconds`; `done` with `detail.how ∈ graceful | sigterm | sigkill | none`),
 `launching`, `waiting_ready` (`budgetMs`; `detail.phase: lock_wait`), `ready`.
@@ -331,7 +331,8 @@ live thread), `alive`, or `unknown` (`/proc` unreadable); `unknown` never
 counts as gone and is never signalled per pid, and a ladder that ends with only
 `unknown` verdicts reports `stop_failed` as *unverified*. The ask runs only
 when it can work — preflight order `caller_disabled` (`ALPHACLAW_GATEWAY_STOP_ASK=0`,
-shutdown/replace) → `no_worker` → `no_respawn_pinned` → `no_budget` →
+shutdown/replace; `already_signalled` when a shutdown had already sent the
+managed gateway SIGTERM) → `no_worker` → `no_respawn_pinned` → `no_budget` →
 `no_lsof` — and the skip is one logged line with its fix; OpenClaw's restart
 CLI needs `lsof`, so the ask's PATH (only the ask's) gets `lib/server/lsof-shim`
 when the real binary is missing. Before signalling, the ladder inventories the
@@ -386,8 +387,11 @@ Interruption policy is one policy for every trigger: ask → term → kill. The
 automated triggers (`replace`, memory mitigation) already target an unhealthy
 or about-to-OOM gateway. Shutdown (`stopGatewayForShutdown`) runs the ladder
 by the shutdown budget's deadline (`ALPHACLAW_SHUTDOWN_GRACE_SECONDS`, default
-25 s, minus a 3 s tail reserve): an ask sized to the time left, then SIGKILL
-at the deadline; the ask's overhead grows by 6 s when the gateway's tree holds
+25 s, minus a 3 s tail reserve). A gateway this process spawned and has not
+reaped gets SIGTERM on its own process group first (`first=true` in the log),
+before the `/proc` identity scan, and the ladder only waits for it
+(`already_signalled`). Any other gateway is identified first, then gets an ask
+sized to the time left, then SIGKILL at the deadline; the ask's overhead grows by 6 s when the gateway's tree holds
 an owned child (`service-child-group-anchor.js`, a stdio MCP server), which
 OpenClaw closes only after the drain; a SIGTERM-only ladder when no drain fits;
 `killManagedGatewayChildNow` SIGKILLs the managed group synchronously for the

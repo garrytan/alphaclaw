@@ -170,6 +170,42 @@ describe("server/watchdog autotune OOM classification", () => {
     expect(message).toContain("raising the gateway heap will not help");
   });
 
+  it.each([
+    ["a heap abort", { code: 134, stderrTail: ["JavaScript heap out of memory"] }, "JavaScript heap"],
+    ["a container kill", { code: 137, stderrTail: [] }, "raising the gateway heap will not help"],
+  ])("one memory crash sends one message: %s's advice is in the went-down notice", async (_label, exit, advice) => {
+    const { watchdog, notifier } = createHarness();
+    watchdog.onGatewayExit({ expectedExit: false, ...exit });
+    await flush();
+    watchdog.onGatewayExit({ expectedExit: false, ...exit });
+    await flush();
+    const messages = notifier.notify.mock.calls.map(([message]) => message);
+    expect(messages.filter((message) => message.includes("Gateway went down"))).toHaveLength(1);
+    expect(messages.filter((message) => message.includes(advice))).toEqual([expect.stringContaining("🔴 Gateway went down")]);
+  });
+
+  it("a memory crash after another crash in the same incident still sends its advice once", async () => {
+    const { watchdog, notifier } = createHarness();
+    watchdog.onGatewayExit({ code: 1, expectedExit: false, stderrTail: ["some ordinary crash"] });
+    await flush();
+    watchdog.onGatewayExit({ code: 137, expectedExit: false, stderrTail: [] });
+    await flush();
+    const messages = notifier.notify.mock.calls.map(([message]) => message);
+    expect(messages.filter((message) => message.includes("raising the gateway heap will not help"))).toEqual([
+      expect.not.stringContaining("Gateway went down"),
+    ]);
+  });
+
+  it("memory advice whose down notice could not be delivered is sent again with the next one", async () => {
+    const { watchdog, notifier } = createHarness();
+    notifier.notify.mockResolvedValueOnce({ ok: false, error: "offline" });
+    watchdog.onGatewayExit({ code: 137, expectedExit: false, stderrTail: [] });
+    await flush();
+    watchdog.onGatewayExit({ code: 137, expectedExit: false, stderrTail: [] });
+    await flush();
+    expect(notifier.notify.mock.calls.map(([message]) => message).filter((message) => message.includes("raising the gateway heap will not help"))).toHaveLength(2);
+  });
+
   it("a SIGKILL with the cgroup oom_kill counter unchanged is an outside kill: no OOM notice, no heap advice", async () => {
     const { classifyGatewayCrash } = require("../../lib/server/gateway-crash-cause");
     const { watchdog, insertWatchdogEvent, notifier } = createHarness({
