@@ -103,7 +103,6 @@ describe("relay masker (ALPH-63)", () => {
     expect(pass.digest()).not.toBe(digest);
     expect(pass.secrets).toContain("rotated-value-5566");
     expect(pass.masker()(text)).toBe("now *** and ***");
-    expect(pass.masker(first)(text)).toBe("now *** and " + kSecrets.envFile);
     fs.rmSync(env);
     expect(pass.read()).toBe(first + 1);
     expect(pass.masker()(text)).toBe("now *** and ***");

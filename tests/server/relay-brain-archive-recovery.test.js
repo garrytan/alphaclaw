@@ -106,12 +106,17 @@ const setup = ({ texts = ["alpha", "bravo"], budget = {} } = {}) => {
       config: { brainMode: "auto", ...budget },
       paths: { dir: path.dirname(archiveDb), archiveDb },
       engine: {
-        conversations: async () => [{ id: "conv1", participants: ["box-agent", "capy-peer"], message_count: messages.length, last_message: { id: messages.at(-1)?.id, created_at: messages.at(-1)?.createdAt } }],
+        conversations: async () => [{ id: "conv1", participants: ["box-agent", "capy-peer"], message_count: lastId, last_message: { id: messages.at(-1)?.id, created_at: messages.at(-1)?.createdAt } }],
       },
       getAuth: () => ({ workspaceKey: "wk", agentName: "box-agent" }),
       conversations: { transcript: async () => ({ messages: [...messages], nextBefore: null }) },
       requestGateway: async () => ({ messages: [...session] }),
-      maskText: createRelayMasker({ rootDir, env: {} }),
+      maskText: Object.assign((text) => masker(text), {
+        forPass: () => {
+          const pass = masker.forPass();
+          return { ...pass, masker: () => (ctx.onMasker?.(), pass.masker()) };
+        },
+      }),
       collectSecrets: () => [...collectRelaySecrets({ rootDir, env: {} })],
       runner: brain.runner,
       env: {},
@@ -123,6 +128,7 @@ const setup = ({ texts = ["alpha", "bravo"], budget = {} } = {}) => {
     archives.push(archive);
     return archive;
   };
+  const masker = createRelayMasker({ rootDir, env: {} });
   let archive = createArchive();
   const sql = (fn) => {
     const db = new DatabaseSync(archiveDb);
@@ -247,6 +253,26 @@ describe("relay brain archive: a message counts as saved only when a page holds 
     ctx.restart();
     await ctx.pass();
     expect(ctx.brain.reads.length).toBe(reads);
+  });
+
+  it("that check waits for the next tick when settings keep changing, and is not forgotten", async () => {
+    ctx = setup({ texts: ["alpha", "bravo", "charlie"] });
+    await ctx.pass();
+    for (let i = 0; i < 5; i += 1) await ctx.pass();
+    ctx.asOlderRow(1);
+    const page = ctx.brain.pages.get(kSlug);
+    page.markdown = page.markdown.slice(0, page.markdown.indexOf("### " + ctx.messages[2].createdAt));
+    ctx.evict("alpha");
+    ctx.restart();
+    let changes = 0;
+    ctx.onMasker = () => queueMicrotask(() => ctx.set("CHANGING", "changing-setting-" + (changes += 1)));
+    await ctx.pass();
+    expect(changes).toBeGreaterThan(5);
+    expect(ctx.saved("charlie")).toBe(0);
+    ctx.onMasker = null;
+    await ctx.pass();
+    expect(["bravo", "charlie"].map(ctx.saved)).toEqual([1, 1]);
+    expect(ctx.state()).toEqual(idle);
   });
 
   it("a message planned while an older version's page waited for gbrain is saved after retention removes an older one", async () => {

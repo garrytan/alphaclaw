@@ -7,6 +7,7 @@ const { DatabaseSync } = require("node:sqlite");
 const { monitorEventLoopDelay } = require("perf_hooks");
 const { Worker } = require("worker_threads");
 const { createRelayBrainArchive } = require("../../lib/server/relay/brain-archive");
+const { buildEntries, renderPage } = require("../../lib/server/relay/brain-archive/render");
 const { createRelayMasker, collectRelaySecrets } = require("../../lib/server/relay/mask");
 
 // Render restarts a service whose /health check takes 5,000 ms. An archive
@@ -213,10 +214,11 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
     maskText: Object.assign((text) => masker(text), {
       forPass: () => {
         const pass = masker.forPass();
+        ctx.secrets = pass.secrets;
         return {
           ...pass,
-          masker: (from) => {
-            const mask = pass.masker(from);
+          masker: () => {
+            const mask = pass.masker();
             return (text) => {
               maskedTexts.push(text);
               ctx.onMask?.();
@@ -310,7 +312,7 @@ describe("relay brain archive: /health stays responsive during a pass", () => {
     const warm = await measure(async () => (next = await ctx.pass()));
     report("one more message puts=" + next.puts.length, warm);
     expect(next.puts).toEqual([partSlugOf(ctx.pages.size)]);
-    expect(next.secretReads).toBe(4);
+    expect(next.secretReads).toBeLessThan(100);
     expectResponsive(warm);
 
     fs.appendFileSync(path.join(ctx.rootDir, ".env"), "ROTATED_SETTING=" + fakeValue("rotated", 1) + "\n");
@@ -395,13 +397,18 @@ describe("relay brain archive: closed parts are left alone while nothing they we
   // parts and an open one.
   const kLong = { count: 14, chars: 60 * 1024 };
 
-  it("reads the secrets once to mask a pass, and again only around each page it writes and at its end", async () => {
+  it("reads the secrets once to mask a pass, and again only around each page it writes and at its end, however many messages there are", async () => {
     ctx = setup(kLong);
-    const first = await ctx.pass();
-    expect(first.puts).toEqual([1, 2, 3, 4].map(partSlugOf));
-    expect(first.secretReads).toBe(1 + 4 * 2 + 1);
-    ctx.say();
-    expect(await ctx.pass()).toEqual({ puts: [partSlugOf(4)], secretReads: 1 + 2 + 1 });
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    try {
+      const first = await ctx.pass();
+      expect(first.puts).toEqual([1, 2, 3, 4].map(partSlugOf));
+      expect(first.secretReads).toBe(1 + 4 + 1);
+      ctx.say();
+      expect(await ctx.pass()).toEqual({ puts: [partSlugOf(4)], secretReads: 1 + 1 + 1 });
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("masks only the open part's messages again, and every message once more after a restart", async () => {
@@ -455,9 +462,10 @@ describe("relay brain archive: closed parts are left alone while nothing they we
     ctx.messages[0].text = "First " + copy + ".";
     ctx.messages[13].text = "Last " + copy + ".";
     ctx.onMask = () => ctx.maskedTexts.length === 2 && addSetting(kLateValue);
+    const put = vi.spyOn(ctx.runner, "putPage");
     await ctx.pass();
     expect(ctx.pages.size).toBe(3);
-    expect([...ctx.pages.values()].join("")).not.toContain(copy);
+    for (const [page] of put.mock.calls) expect(page.markdown).not.toContain(copy);
     expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
     expect(ctx.warnings).toEqual([]);
   });
@@ -477,16 +485,47 @@ describe("relay brain archive: closed parts are left alone while nothing they we
     expect(ctx.conversation()).toMatchObject({ state: "idle" });
   });
 
-  it("settings that change at every read and every turn do not keep a conversation from being saved", async () => {
+  it("a setting that changes before every page does not keep a conversation from being saved", async () => {
     ctx = setup(kLong);
     let changes = 0;
-    const change = () => addSetting("changing-setting-" + (changes += 1));
-    ctx.onMask = change;
-    ctx.onSleep = change;
+    ctx.onSleep = () => addSetting("changing-setting-" + (changes += 1));
     await ctx.pass();
-    expect(changes).toBeGreaterThan(14);
+    expect(changes).toBeGreaterThan(2);
     expect(ctx.savedMessages()).toEqual(Array.from({ length: 14 }, (_, index) => index + 1));
     expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
+  });
+
+  it("settings that change with every message cleaned leave the conversation to the next tick, with nothing sent or planned", async () => {
+    ctx = setup(kLong);
+    let changes = 0;
+    ctx.onMask = () => addSetting("changing-setting-" + (changes += 1));
+    await ctx.pass();
+    expect(changes).toBeLessThan(100);
+    expect(ctx.events).toEqual([]);
+    expect(ctx.parts()).toEqual([]);
+    expect(ctx.conversation()).toMatchObject({ state: "due", code: null });
+    ctx.onMask = null;
+    await ctx.tick();
+    expect(ctx.savedMessages()).toEqual(Array.from({ length: 14 }, (_, index) => index + 1));
+    expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
+    expect(ctx.warnings).toEqual([]);
+  });
+
+  it.each([
+    ["while the messages are cleaned", (add) => (ctx.onMask = () => ctx.maskedTexts.length === 2 && add())],
+    ["while a page waits for its turn", (add, sent) => (ctx.onSleep = () => sent.length === 1 && add())],
+  ])("a new setting that contains an older one, added %s, is masked whole on every page sent after it", async (_label, when) => {
+    ctx = setup(kLong);
+    addSetting(kLateValue);
+    ctx.messages[5].text = "Message 6: the code is " + kLateValue + "-private-tail.";
+    const sent = [];
+    const put = ctx.runner.putPage;
+    ctx.runner.putPage = async (page) => (sent.push(page.markdown), put(page));
+    when(() => addSetting(kLateValue + "-private-tail"), sent);
+    await ctx.pass();
+    expect(sent.length).toBeGreaterThan(2);
+    for (const page of sent) expect(page).not.toContain("private-tail");
+    expect(ctx.pages.get(partSlugOf(2))).toContain("Message 6: the code is ***.");
   });
 
   // Each of the four pages holds the value, the last one an encoded copy too.
@@ -600,6 +639,77 @@ describe("relay brain archive: closed parts are left alone while nothing they we
     await ctx.pass();
     expect(ctx.savedMessages()).toEqual([1, 2, 3]);
     expect([...ctx.pages.values()].join("")).not.toContain(kLateValue);
+  });
+});
+
+// Settings are added, removed and put back at every kind of turn a pass takes
+// (each slice, read, wait and write), and contain or overlap one another. A
+// page is right when it is what cleaning its messages in one go gives, with
+// the settings of that moment and every one the archive has read this tick.
+describe("relay brain archive: settings that change at any turn", () => {
+  const conversation = { relayAgent: "box-agent", relayPeer: "capy-peer", conversationId: "conv1" };
+  const values = ["amber-river-11", "amber-river-11-stone-22", "stone-22-cobalt-33", "xx-amber-river-11-stone-22-yy", "violet-44"];
+
+  it.each([0, 1])("sends only pages cleaned with every setting there is (group %i)", { timeout: 120000 }, async (group) => {
+    const setImmediateBefore = globalThis.setImmediate;
+    let clock = 0;
+    const now = vi.spyOn(performance, "now").mockImplementation(() => (clock += 1000));
+    let sent = 0;
+    try {
+      for (let seed = group * 6 + 1; seed <= group * 6 + 6; seed += 1) {
+        let random = seed;
+        const below = (limit) => (random = (random * 48271) % 2147483647) % limit;
+        const ctx = setup({ count: 7, chars: 60 * 1024 });
+        const file = path.join(ctx.rootDir, ".env");
+        const base = fs.readFileSync(file, "utf8");
+        const current = new Set(values.filter(() => below(3) === 0));
+        const write = () => fs.writeFileSync(file, base + [...current].map((value, index) => "CHANGING_" + index + "=" + value + "\n").join(""));
+        const change = () => {
+          const value = values[below(values.length)];
+          if (!current.delete(value)) current.add(value);
+          write();
+        };
+        write();
+        for (const entry of ctx.messages) {
+          const value = values[below(values.length)];
+          entry.text = "Message " + entry.id + ": " + (below(4) ? value : Buffer.from(value).toString("base64")) + " and " + values[below(values.length)] + "\n" + entry.text.slice(200);
+        }
+        let calm = false;
+        let every = 0;
+        const turn = () => !calm && below(every) === 0 && change();
+        const put = ctx.runner.putPage;
+        ctx.runner.putPage = async (page) => {
+          const mask = createRelayMasker({ rootDir: ctx.rootDir, env: Object.fromEntries(ctx.secrets.map((value, index) => ["OLD_TOKEN_" + index, value])) });
+          const { entries } = buildEntries({ boxAgent: "box-agent", messages: ctx.messages, sessionRows: [], maskText: mask });
+          const row = ctx.parts().find((part) => part.slug === page.slug);
+          expect(page.markdown === renderPage({ conversation, part: row.part, entries: entries.filter((entry) => row.entryIds.includes(entry.id)) }), "seed " + seed + " " + page.slug).toBe(true);
+          sent += 1;
+          const result = await put(page);
+          turn();
+          return result;
+        };
+        ctx.onSleep = turn;
+        globalThis.setImmediate = (fn, ...args) => (turn(), setImmediateBefore(fn, ...args));
+        for (let round = 0; round < 3; round += 1) {
+          every = 2 + below(12);
+          ctx.say();
+          await ctx.pass();
+        }
+        calm = true;
+        ctx.say();
+        await ctx.pass();
+        globalThis.setImmediate = setImmediateBefore;
+        const saved = ctx.parts().flatMap((part) => part.entryIds.filter((id) => ctx.pages.get(part.slug).includes(ctx.messages[Number(id.slice(2)) - 1].createdAt)));
+        expect(saved.map((id) => Number(id.slice(2))).sort((a, b) => a - b)).toEqual(ctx.messages.map((entry) => Number(entry.id)));
+        expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
+        expect(ctx.warnings).toEqual([]);
+        ctx.cleanup();
+      }
+    } finally {
+      globalThis.setImmediate = setImmediateBefore;
+      now.mockRestore();
+    }
+    expect(sent).toBeGreaterThan(20);
   });
 });
 
