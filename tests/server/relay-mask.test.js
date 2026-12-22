@@ -78,9 +78,12 @@ describe("relay masker (ALPH-63)", () => {
     expect(createRelayMasker({ rootDir, env: {} })("pass custom-keyring-pass")).toBe("pass ***");
   });
 
-  it("forPass masks what a call per text masks, keeps the secrets it read, and its digest changes when a secret does", () => {
+  it("forPass masks what a call per text masks, reads the secrets only when asked, and keeps the ones it has read", () => {
     const mask = createRelayMasker({ rootDir, env: {} });
+    const env = path.join(rootDir, ".env");
     const pass = mask.forPass();
+    const first = pass.read();
+    const digest = pass.digest();
     const value = kSecrets.gatewayToken;
     const texts = [
       "nothing secret here",
@@ -91,13 +94,23 @@ describe("relay masker (ALPH-63)", () => {
       "spaced " + value.split("").join(" "),
       "zero width " + value.split("").join("\u200b"),
     ];
-    expect(texts.map(pass.maskText)).toEqual(texts.map((text) => mask(text)));
-    expect(mask.forPass().digest).toBe(pass.digest);
-    fs.appendFileSync(path.join(rootDir, ".env"), "ROTATED=rotated-value-5566\n");
-    expect(pass.maskText("now rotated-value-5566")).toBe("now rotated-value-5566");
-    expect(mask("now rotated-value-5566")).toBe("now ***");
-    expect(mask.forPass().maskText("now rotated-value-5566")).toBe("now ***");
-    expect(mask.forPass().digest).not.toBe(pass.digest);
+    expect(texts.map(pass.masker())).toEqual(texts.map((text) => mask(text)));
+    expect(pass.read()).toBe(first);
+    fs.appendFileSync(env, "ROTATED=rotated-value-5566\n");
+    const text = "now rotated-value-5566 and " + kSecrets.envFile;
+    expect(pass.masker()(text)).toBe("now rotated-value-5566 and ***");
+    expect(pass.read()).toBe(first + 1);
+    expect(pass.digest()).not.toBe(digest);
+    expect(pass.secrets).toContain("rotated-value-5566");
+    expect(pass.masker()(text)).toBe("now *** and ***");
+    expect(pass.masker(first)(text)).toBe("now *** and " + kSecrets.envFile);
+    fs.rmSync(env);
+    expect(pass.read()).toBe(first + 1);
+    expect(pass.masker()(text)).toBe("now *** and ***");
+    expect(mask(text)).toBe(text);
+    const next = mask.forPass();
+    next.read();
+    expect(next.masker()(text)).toBe(text);
   });
 
   const kDeployOnly = "f".repeat(16) + "0123456789abcdef".repeat(3);

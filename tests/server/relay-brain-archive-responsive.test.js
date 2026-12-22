@@ -10,9 +10,13 @@ const { createRelayBrainArchive } = require("../../lib/server/relay/brain-archiv
 const { createRelayMasker, collectRelaySecrets } = require("../../lib/server/relay/mask");
 
 // Render restarts a service whose /health check takes 5,000 ms. An archive
-// pass shares the thread that answers it, so its longest block has to stay
-// far below that on a slow, shared CI runner too.
+// pass shares the thread that answers it, so the longest stretch it computes
+// without a turn has to stay far below that. That is measured in the main
+// thread's CPU time: storing a page also waits for the disk, which took
+// 600 ms once on a CI runner. /health has to be answered in half of Render's
+// limit with that wait included.
 const kMaxBlockMs = 500;
+const kMaxHealthMs = 2500;
 // The longest conversation seen on a live box, on 2026-12-22, had 25,818
 // entries on 131 parts, about 20 MB.
 const kMinEntries = 30000;
@@ -107,18 +111,24 @@ const startHealthProbe = async () => {
   };
 };
 
-// The longest stretch the main thread did not run a timer while fn ran, and
-// what another thread saw asking /health at the same time.
+// The longest stretch the main thread did not run a timer while fn ran, the
+// most CPU time it used in one, and what another thread saw asking /health
+// at the same time.
 const measure = async (fn) => {
   const stopProbe = await startHealthProbe();
   const delay = monitorEventLoopDelay({ resolution: 5 });
   delay.enable();
   let last = performance.now();
+  let lastCpu = process.threadCpuUsage();
   let longestMs = 0;
+  let longestCpuMs = 0;
   const beat = () => {
     const at = performance.now();
+    const { user, system } = process.threadCpuUsage(lastCpu);
     longestMs = Math.max(longestMs, at - last);
+    longestCpuMs = Math.max(longestCpuMs, (user + system) / 1000);
     last = at;
+    lastCpu = process.threadCpuUsage();
   };
   const timer = setInterval(beat, 5);
   const startedAt = performance.now();
@@ -129,7 +139,7 @@ const measure = async (fn) => {
   clearInterval(timer);
   delay.disable();
   const health = await stopProbe();
-  return { totalMs, blockMs: Math.max(longestMs, delay.max / 1e6), health };
+  return { totalMs, blockMs: Math.max(longestMs, delay.max / 1e6), cpuMs: longestCpuMs, health };
 };
 
 const digestPages = (pages) => {
@@ -203,10 +213,13 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
         const pass = masker.forPass();
         return {
           ...pass,
-          maskText: (text) => {
-            maskedTexts.push(text);
-            ctx.onMask?.();
-            return pass.maskText(text);
+          masker: (from) => {
+            const mask = pass.masker(from);
+            return (text) => {
+              maskedTexts.push(text);
+              ctx.onMask?.();
+              return mask(text);
+            };
           },
         };
       },
@@ -266,12 +279,12 @@ describe("relay brain archive: /health stays responsive during a pass", () => {
   let ctx;
   afterEach(() => ctx?.cleanup());
 
-  const report = (label, { totalMs, blockMs, health }) =>
-    console.log("[relay-archive-responsive] " + label + " total_ms=" + Math.round(totalMs) + " longest_block_ms=" + Math.round(blockMs) + " health_max_ms=" + Math.round(health.maxMs) + " health_failed=" + health.failed + "/" + health.count);
-  const expectResponsive = ({ blockMs, health }) => {
+  const report = (label, { totalMs, blockMs, cpuMs, health }) =>
+    console.log("[relay-archive-responsive] " + label + " total_ms=" + Math.round(totalMs) + " longest_block_ms=" + Math.round(blockMs) + " longest_cpu_ms=" + Math.round(cpuMs) + " health_max_ms=" + Math.round(health.maxMs) + " health_failed=" + health.failed + "/" + health.count);
+  const expectResponsive = ({ cpuMs, health }) => {
     expect(health.failed).toBe(0);
-    expect(blockMs).toBeLessThan(kMaxBlockMs);
-    expect(health.maxMs).toBeLessThan(kMaxBlockMs);
+    expect(cpuMs).toBeLessThan(kMaxBlockMs);
+    expect(health.maxMs).toBeLessThan(kMaxHealthMs);
   };
 
   it("saves a conversation longer than any live one without holding the main thread, then a new message, then a rotated secret", { timeout: 300000 }, async () => {
@@ -294,7 +307,7 @@ describe("relay brain archive: /health stays responsive during a pass", () => {
     const warm = await measure(async () => (next = await ctx.pass()));
     report("one more message puts=" + next.puts.length, warm);
     expect(next.puts).toEqual([partSlugOf(ctx.pages.size)]);
-    expect(next.secretReads).toBe(5);
+    expect(next.secretReads).toBe(4);
     expectResponsive(warm);
 
     fs.appendFileSync(path.join(ctx.rootDir, ".env"), "ROTATED_SETTING=" + fakeValue("rotated", 1) + "\n");
@@ -315,6 +328,21 @@ describe("relay brain archive: /health stays responsive during a pass", () => {
     for (const slug of pages.keys()) if (slug !== next.puts[0]) expect(ctx.pages.get(slug)).toBe(pages.get(slug));
     expectResponsive(upgraded);
   });
+
+  // A withheld message takes about 200 bytes on a page however long it was,
+  // so one page can be made from more than a thousand of the longest ones.
+  it("saves a page of over a thousand very long withheld messages while a setting changes, without holding the main thread", { timeout: 300000 }, async () => {
+    ctx = setup({ count: 1150, chars: 59000 });
+    for (const entry of ctx.messages) entry.text += Buffer.from(fakeValue("env", 1)).toString("base64");
+    ctx.onMask = () => ctx.maskedTexts.length === 2 && fs.appendFileSync(path.join(ctx.rootDir, ".env"), "EXTRA_SETTING=" + fakeValue("extra", 1) + "\n");
+    const dense = await measure(ctx.pass);
+    report("one page of withheld messages, setting changed bytes=" + Buffer.byteLength(ctx.pages.get(kBaseSlug)) + " masked=" + ctx.maskedTexts.length, dense);
+    expect([...ctx.pages.keys()]).toEqual([kBaseSlug]);
+    expect(ctx.parts()[0].entryIds).toHaveLength(1150);
+    expect(ctx.maskedTexts.length).toBeGreaterThan(2 * 1150);
+    expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
+    expectResponsive(dense);
+  });
 });
 
 describe("relay brain archive: closed parts are left alone while nothing they were made from changed", () => {
@@ -329,9 +357,9 @@ describe("relay brain archive: closed parts are left alone while nothing they we
     ctx = setup(kLong);
     const first = await ctx.pass();
     expect(first.puts).toEqual([1, 2, 3, 4].map(partSlugOf));
-    expect(first.secretReads).toBe(1 + 4 * 3 + 1);
+    expect(first.secretReads).toBe(1 + 4 * 2 + 1);
     ctx.say();
-    expect(await ctx.pass()).toEqual({ puts: [partSlugOf(4)], secretReads: 1 + 3 + 1 });
+    expect(await ctx.pass()).toEqual({ puts: [partSlugOf(4)], secretReads: 1 + 2 + 1 });
   });
 
   it("masks only the open part's messages again, and every message once more after a restart", async () => {
@@ -419,6 +447,88 @@ describe("relay brain archive: closed parts are left alone while nothing they we
     expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
   });
 
+  // Each of the four pages holds the value, the last one an encoded copy too.
+  // sent has every page handed to gbrain, not only the ones there at the end.
+  const setupLateValueEverywhere = () => {
+    ctx = setup(kLong);
+    for (const [index, entry] of ctx.messages.entries()) {
+      if (index % 4 === 0) entry.text = "Message " + entry.id + ": the code is " + kLateValue + ".\n" + entry.text.slice(200);
+    }
+    ctx.messages[13].text += kLateEncoded;
+    const sent = [];
+    const put = ctx.runner.putPage;
+    ctx.runner.putPage = async (page) => (sent.push(page), put(page));
+    return sent;
+  };
+  const expectNeverSent = (sent) => {
+    for (const page of sent) {
+      expect(page.markdown, page.slug).not.toContain(kLateValue);
+      expect(page.markdown, page.slug).not.toContain(kLateEncoded);
+    }
+    expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
+    expect(ctx.warnings).toEqual([]);
+  };
+  const envFile = () => path.join(ctx.rootDir, ".env");
+  const removeSetting = () => fs.writeFileSync(envFile(), fs.readFileSync(envFile(), "utf8").replace("LATE_SETTING=" + kLateValue + "\n", ""));
+
+  it.each([
+    ["is removed", { 1: removeSetting }],
+    ["is removed and put back", { 1: removeSetting, 2: () => addSetting(kLateValue) }],
+    ["is removed while another one is added, so one more pass follows", { 1: () => (removeSetting(), addSetting("another-late-value-9911")) }],
+    ["cannot be read any more", { 1: () => fs.renameSync(envFile(), envFile() + ".away") }],
+    ["cannot be read for a moment", { 1: () => fs.renameSync(envFile(), envFile() + ".away"), 2: () => fs.renameSync(envFile() + ".away", envFile()) }],
+  ])("a secret that %s between two pages stays masked on every page of the tick", async (_label, changes) => {
+    const sent = setupLateValueEverywhere();
+    addSetting(kLateValue);
+    ctx.onSleep = () => {
+      changes[sent.length]?.();
+      delete changes[sent.length];
+    };
+    await ctx.pass();
+    expect(sent.map((page) => page.slug)).toEqual([1, 2, 3, 4].map(partSlugOf));
+    expectNeverSent(sent);
+  });
+
+  it("a page kept for a retry is refused when it holds a secret that appeared after the pass started", async () => {
+    ctx = setup({ count: 2, chars: 1024 });
+    ctx.messages[1].text = "Message 2: the code is " + kLateValue + ".";
+    const put = ctx.runner.putPage;
+    ctx.runner.putPage = async () => ({ exitCode: 75, json: { code: "gbrain_busy" } });
+    await ctx.pass();
+    ctx.runner.putPage = put;
+    ctx.messages.splice(0, 1);
+    ctx.say();
+    ctx.onMask = () => {
+      ctx.onMask = null;
+      addSetting(kLateValue);
+    };
+    ctx.advance(60 * 60 * 1000);
+    await ctx.tick();
+    expect(ctx.pages.size).toBe(0);
+    expect(ctx.conversation()).toMatchObject({ state: "parked", code: "masked_refused" });
+  });
+
+  it("a secret added and removed again before the last page is masked on every page after it appeared, and on the first one by the same tick's end", async () => {
+    const sent = setupLateValueEverywhere();
+    const changes = { 1: () => addSetting(kLateValue), 2: removeSetting };
+    ctx.onSleep = () => changes[sent.length]?.();
+    await ctx.pass();
+    expect(sent.map((page) => page.slug)).toEqual([1, 2, 3, 4, 1].map(partSlugOf));
+    expectNeverSent(sent.slice(1));
+  });
+
+  it("the tick after one that kept a removed secret masked starts from the settings as they are", async () => {
+    const sent = setupLateValueEverywhere();
+    addSetting(kLateValue);
+    ctx.onSleep = () => sent.length === 1 && removeSetting();
+    await ctx.pass();
+    expectNeverSent(sent);
+    ctx.onSleep = null;
+    ctx.say();
+    await ctx.pass();
+    expect(ctx.pages.get(kBaseSlug)).toContain("the code is " + kLateValue + ".");
+  });
+
   it("a setting that matches a page's heading once spaces are removed does not hold the page back", async () => {
     ctx = setup({ count: 3, chars: 1024 });
     const put = ctx.runner.putPage;
@@ -488,6 +598,23 @@ describe("relay brain archive: a pass cut short by a restart", () => {
     ctx.say();
     await ctx.pass();
     expect(ctx.savedMessages()).toEqual(range(1, 15));
+    expect(ctx.warnings).toEqual([]);
+  });
+
+  it("stopped while the extra pass for a new secret waits to write, it writes nothing more and the next start masks the page", async () => {
+    const value = "late-setting-value-7722";
+    ctx = setup(kLong);
+    ctx.messages[0].text = "Message 1: the code is " + value + ".";
+    const wait = { 1: () => fs.appendFileSync(path.join(ctx.rootDir, ".env"), "LATE_SETTING=" + value + "\n"), 3: () => ctx.archive().stop() };
+    ctx.onSleep = () => wait[ctx.events.length]?.();
+    await ctx.pass();
+    expect(ctx.events).toEqual([1, 2, 3].map((part) => "put " + partSlugOf(part)));
+    expect(ctx.archive()._internal.state.store).toBe(null);
+    ctx.onSleep = null;
+    ctx.restart();
+    await ctx.tick();
+    expect(ctx.pages.get(kBaseSlug)).toContain("the code is ***.");
+    expect(ctx.savedMessages()).toEqual(range(1, 14));
     expect(ctx.warnings).toEqual([]);
   });
 
