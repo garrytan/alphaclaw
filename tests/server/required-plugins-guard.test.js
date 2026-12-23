@@ -945,6 +945,8 @@ describe("hardening: the hold and the webhook gate under repeated failures and r
     expect(guard.getStatus().hold.missing).toEqual([{ id: "guard-a", state: "workspace_copy" }]);
     expect(world.stops).toHaveLength(1);
     expect(await guard.retry()).toMatchObject({ ok: false, reason: "probe_missing" });
+    world.probe = async () => ({ ok: true, line: kLoaded, blockedHookIds: [copy("*")] });
+    expect(await guard.retry()).toMatchObject({ ok: false, reason: "probe_missing" });
     world.probe = async () => ({ ok: true, line: kLoaded, blockedHookIds: [copy("other")] });
     expect(await guard.retry()).toMatchObject({ ok: true });
     expect(guard.isHeld()).toBe(false);

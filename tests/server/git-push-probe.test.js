@@ -453,6 +453,29 @@ describe("git push checks follow the remote the branch pushes to", () => {
     expect(fs.existsSync(own)).toBe(false);
   });
 
+  it("matches a global setting that depends on a remote's URL against the URL it pushes to", async () => {
+    const ctx = await setup({ repos: [] });
+    const roots = path.join(ctx.root, "data");
+    const { dir } = await ctx.clone("acme/private", path.join(roots, "private"), { localHelper: false });
+    const pushUrl = server.url + "/acme/private.git";
+    await run(dir, ["config", "--local", "remote.origin.url", "https://example.com/acme/private.git"], ctx.env);
+    await run(dir, ["config", "--local", "remote.origin.pushurl", pushUrl], ctx.env);
+    const ran = path.join(ctx.root, "ran");
+    for (const name of ["here", "url"]) {
+      await run(ctx.root, ["config", "--file", path.join(ctx.root, name + ".gitconfig"), "credential.helper", "!echo " + name + " >> " + ran + "; false"], ctx.env);
+    }
+    await run(ctx.root, ["config", "--global", "includeIf.gitdir:" + roots + "/.path", path.join(ctx.root, "here.gitconfig")], ctx.env);
+    const global = (await run(ctx.root, ["config", "--global", "--show-origin", "--get-regexp", "^includeif"], ctx.env)).split("\t")[0].replace(/^file:/, "");
+    const included = async (url) => {
+      fs.rmSync(ran, { force: true });
+      await run(ctx.root, ["config", "--global", "includeIf.hasconfig:remote.*.url:" + url + ".path", path.relative(path.dirname(global), path.join(ctx.root, "url.gitconfig"))], ctx.env);
+      await createChecks(ctx, { checkouts: [], discover: { roots: [roots], maxDepth: 2 } }).checks.check();
+      return [...new Set(fs.readFileSync(ran, "utf8").trim().split("\n"))].sort();
+    };
+    expect(await included("https://example.com/**")).toEqual(["here"]);
+    expect(await included(pushUrl)).toEqual(["here", "url"]);
+  });
+
   it("counts no commit as stuck from another repository's branch when a checkout fetches from one and pushes to the other", async () => {
     const ctx = await setup({ repos: [] });
     const roots = path.join(ctx.root, "data");

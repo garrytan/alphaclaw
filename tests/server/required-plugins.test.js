@@ -183,12 +183,48 @@ describe("staticPreflight says missing only when OpenClaw would certainly skip t
   });
 
   it("reads the id of a workspace manifest OpenClaw accepts as JSON5", () => {
+    for (const text of ["// note\n{ id: 'Guard-A', }\n", "{ 'id' /* the id */ : \"guard-\\u0061\", }", "{ id: 'guard-\\\na' }"]) {
+      const base = tmp();
+      write(path.join(base, "workspace/.openclaw/extensions/a/openclaw.plugin.json"), text);
+      expect(check({}, "guard-a guard-b", base)).toEqual([
+        { id: "guard-a", state: "missing", reason: "workspace_copy" },
+        { id: "guard-b", state: "unknown" },
+      ]);
+    }
+  });
+
+  it("takes a workspace bundle's id from its name, or its folder's when it has none", () => {
+    const state = (files, cfg = {}, base = tmp()) => {
+      for (const [file, text] of Object.entries(files)) write(path.join(base, file), text);
+      return check(cfg, "guard-a", base)[0].state;
+    };
+    const at = "workspace/.openclaw/extensions/";
+    for (const dir of [".claude-plugin", ".codex-plugin", ".cursor-plugin"]) {
+      expect(state({ [at + "x/" + dir + "/plugin.json"]: '{ name: "Guard A" }' })).toBe("missing");
+    }
+    expect(state({ [at + "guard-a/skills/one/SKILL.md"]: "" })).toBe("missing");
+    expect(state({ [at + "guard-a/README.md"]: "" })).toBe("unknown");
+    expect(state({ [at + "x/.claude-plugin/plugin.json"]: '{ "name": "other" }' })).toBe("unknown");
     const base = tmp();
-    write(path.join(base, "workspace/.openclaw/extensions/a/openclaw.plugin.json"), "// note\n{ id: 'Guard-A', }\n");
-    expect(check({}, "guard-a guard-b", base)).toEqual([
-      { id: "guard-a", state: "missing", reason: "workspace_copy" },
-      { id: "guard-b", state: "unknown" },
-    ]);
+    const cfg = (file) => ({ plugins: { load: { paths: [path.join(base, file)] } } });
+    const copy = { [at + "x/openclaw.plugin.json"]: '{ "id": "guard-a" }', "tools/other.js": "", "tools/guard-a.js": "" };
+    expect(state(copy, cfg("tools/other.js"), base)).toBe("missing");
+    expect(state(copy, cfg("tools/guard-a.js"), base)).toBe("unknown");
+  });
+
+  it("follows OPENCLAW_WORKSPACE_DIR and a variable in a workspace path", () => {
+    const base = tmp();
+    makePlugin(path.join(base, "elsewhere", ".openclaw", "extensions"), { id: "guard-a" });
+    const previous = process.env.OPENCLAW_WORKSPACE_DIR;
+    process.env.OPENCLAW_WORKSPACE_DIR = path.join(base, "elsewhere");
+    try {
+      expect(check({}, "guard-a", base)[0].state).toBe("missing");
+      expect(check({ agents: { defaults: { workspace: "${OPENCLAW_WORKSPACE_DIR}" } } }, "guard-a", base)[0].state).toBe("missing");
+      expect(check({ agents: { defaults: { workspace: path.join(base, "live") } } }, "guard-a", base)[0].state).toBe("unknown");
+    } finally {
+      if (previous === undefined) delete process.env.OPENCLAW_WORKSPACE_DIR;
+      else process.env.OPENCLAW_WORKSPACE_DIR = previous;
+    }
   });
 
   it("a malformed token is always missing", () => {
@@ -243,6 +279,13 @@ describe("judging what the running gateway loaded", () => {
     const problem = parsePluginProblemLine(line("workspace"));
     expect(problem).toEqual({ pluginId: "guard-a", state: "workspace_copy" });
     expect(parsePluginProblemLine(line("bundled", "workspace"))).toBeNull();
+    for (const unclear of [line("workspace").split("(/w/a")[0] + "(/w/a", line("workspace").replace("/s/a/index.js)", "/s/(plugin=b/index.js)")]) {
+      const any = parsePluginProblemLine(unclear);
+      expect(judgeLoadedIds({ loadedIds: ["guard-a", "guard-b"], blockedHookIds: [{ id: any.pluginId, state: any.state }], list: list("guard-a guard-b") }).missing).toEqual([
+        { id: "guard-a", state: "workspace_copy" },
+        { id: "guard-b", state: "workspace_copy" },
+      ]);
+    }
     expect(judgeLoadedIds({ loadedIds: ["guard-a"], blockedHookIds: [{ id: problem.pluginId, state: problem.state }], list: list("guard-a") })).toEqual({
       verdict: "missing",
       missing: [{ id: "guard-a", state: "workspace_copy" }],
