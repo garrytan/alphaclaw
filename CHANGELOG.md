@@ -5,7 +5,7 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.433] - 2026-12-23
+## [0.10.434] - 2026-12-23
 
 The relay masker now knows the credentials OpenClaw 2026.12.4 keeps in its databases. It still read only each agent's old `auth-profiles.json`, which OpenClaw no longer writes, so a model provider key, an MCP sign-in token or a stored secret was hidden in a relay reply or a saved relay conversation only when its shape gave it away.
 
@@ -23,6 +23,17 @@ The relay masker now knows the credentials OpenClaw 2026.12.4 keeps in its datab
 - After AlphaClaw restarts, only what the stores hold then is masked. A key whose store was removed, replaced or damaged can then appear in clear in a relay reply, and in a relay conversation that is saved again because it goes on or was active in the last day. Revoke a key before removing the agent or file that holds it. Earlier versions do the same or worse. Still open: the Alphaclaw Improver crew has the fix due by 30 December 2026.
 - A header or variable whose name and value do not look like a credential is not masked by value.
 - Secrets that plugins keep in OpenClaw's plugin state, login files channels keep under `credentials/`, phone push tokens, pairing codes, and the keys and tokens OpenClaw uses only inside the box are not masked by value.
+
+## [0.10.433] - 2026-12-23
+
+The relay's tailnet route reads who is connecting from `tailscaled` itself, and needs Tailscale 1.106.2 or newer.
+
+### Changed
+- **Identity-source hardening in the relay tailnet path (`lib/server/relay/tailnet.js`):** The relay's tailnet listener takes a connection's node and tags from `tailscaled`'s own record of that connection. The allowed tags and the liaison key's signature are checked as before.
+- **The tailnet route needs Tailscale 1.106.2 or newer on the box (`lib/server/relay/tailnet.js`, `lib/server/relay/doctor-card.js`):** With an older or unknown one the route stays closed, before any login, with `tailnet_version_unsupported`, and a Doctor card says what to install. The Render template image already has 1.106.5.
+
+### Tests
+- `relay-tailnet` covers where a connection's node comes from, the WhoIs request itself and the Tailscale versions the route accepts.
 
 ## [0.10.432] - 2026-12-23
 
