@@ -37,7 +37,9 @@ describeLive(`LIVE boot native maintenance once per build on the ${readDeclaredP
     });
   };
 
-  // One AlphaClaw boot to a running gateway. Every output line is kept with
+  // One AlphaClaw boot to a running gateway. It counts as ready only after this
+  // process said what it did about the maintenance step: another process can
+  // have taken the port picked for it, and answer /health instead. Every output line is kept with
   // its arrival time, which times the maintenance step from the outside.
   const boot = async () => {
     lines = [];
@@ -55,6 +57,7 @@ describeLive(`LIVE boot native maintenance once per build on the ${readDeclaredP
     try {
       await waitFor(async () => {
         if (server.exitCode !== null) throw new Error(`AlphaClaw exited ${server.exitCode}`);
+        if (!lines.some(({ text }) => text.includes(kReconciled) || text.includes(kSkipped))) return false;
         try {
           const res = await fetch(`${base}/health`);
           const body = await res.json();

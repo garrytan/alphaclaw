@@ -5,6 +5,16 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.432] - 2026-12-23
+
+A slow Codex check at boot no longer keeps OpenClaw down, and an AlphaClaw update with no new migration no longer runs it.
+
+### Fixed
+- **The Codex check at boot no longer holds the gateway when it is slow (`lib/server/boot-native-maintenance.js`):** The check had 60 seconds. On a large box starting on a new machine it could need longer, because it read every saved session from a disk with nothing cached. The gateway was then held until the watchdog had run a full `openclaw doctor --fix`. The limit is now 120 seconds, and a check that reaches it while reading sessions is stopped, the gateway starts, and the next boot tries again. The gateway is still held when this boot lost its turn or is shutting down, or when the check was stopped while it converted settings or sign-ins or installed the Codex plugin, because OpenClaw could then start without a sign-in or without the plugin. Those parts normally take seconds.
+- **An AlphaClaw update runs the check only when it brings a new migration (`lib/server/boot-native-maintenance-stamp.js`):** The record held a hash of AlphaClaw's own source files, so any edit to them, a comment included, ran it again on every box. It now holds a revision that is changed by hand. A box moving to this version from 0.10.431, or back to it, does not run the check for that reason.
+- **Saved sessions are read only when they can need it (`lib/server/openclaw-codex-migration.js`):** After a model, agent, plugin or sign-in change the check now looks at the settings and sign-ins only. It reads the sessions when it converted an old Codex name there, when the session store or an agent's folder moved, or when neither an earlier check nor a successful `openclaw doctor --fix` has covered them for the installed OpenClaw.
+- **An interrupted check is finished on the next boot, and does not get in the way of going back:** The last record stays until a new one replaces it, so 0.10.431 starts normally after an interrupted check on this version. A second small file marks a check that did not finish, and the next boot on this version runs it again.
+
 ## [0.10.431] - 2026-12-22
 
 A shutdown now tells OpenClaw to stop first, so the turns it is running are picked up again after the restart; a restart does less work before OpenClaw may start; opening the Setup UI no longer freezes AlphaClaw on a large box; and the places where AlphaClaw still expected an older OpenClaw read what 2026.12.4 writes.
