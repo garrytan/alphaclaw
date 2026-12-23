@@ -32,6 +32,15 @@ describe("classifyReadinessResponse — real 2026.9.8 / 2026.10.2 /readyz shapes
     });
   });
 
+  it.each(["agent-database-inspection", "chat-startup"])("2026.12.4: {ready:false, failing:['%s']} is the starting phase", (reason) => {
+    expect(
+      classifyReadinessResponse({ httpStatus: 503, body: { ready: false, coreReady: false, failing: [reason], uptimeMs: 900 } }),
+    ).toMatchObject({ kind: "not_ready", status: "starting", unreadyReason: "starting", failing: [reason] });
+    expect(
+      classifyReadinessResponse({ httpStatus: 503, body: { ready: false, coreReady: false, failing: [reason, "telegram"] } }),
+    ).toMatchObject({ status: null, unreadyReason: "components" });
+  });
+
   it("{ready:false, failing:['gateway-draining']} (503 during drain) is the transitional `draining` phase", () => {
     expect(
       classifyReadinessResponse({

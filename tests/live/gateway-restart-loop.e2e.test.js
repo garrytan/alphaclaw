@@ -13,7 +13,7 @@
 // saw no starting gateway signalled by anyone. Each
 // failure is printed with its evidence. Loop count:
 // ALPHACLAW_LIVE_RESTART_LOOPS (default 30). About 15-30 s per restart.
-// Requires: Node 24.22.1+/26.12.1+ first on PATH, the pinned OpenClaw in
+// Requires: Node 24.24.0+/26.12.1+ first on PATH, the pinned OpenClaw in
 // node_modules (no registry access).
 
 const fs = require("fs");

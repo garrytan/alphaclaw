@@ -271,15 +271,6 @@ const installWorld = (world) => {
   childProcess.spawn = vi.fn((file, args, options) => {
     if (args?.[0] === "gateway" && args?.[1] === "run") return world.spawnGateway(world.nextRunOptions || {});
     if (args?.[0] === "gateway" && args?.[1] === "restart") return world.spawnRestartCli(args);
-    if (args?.[0] === "plugins" && args?.[1] === "list") {
-      const child = world.makeChild(9999);
-      queueMicrotask(() => {
-        child.stdout.emit("data", Buffer.from(JSON.stringify({ plugins: [] })));
-        child.emit("exit", 0, null);
-        child.emit("close", 0, null);
-      });
-      return child;
-    }
     throw new Error(`unexpected spawn ${file} ${args?.join(" ")}`);
   });
   childProcess.execFile = vi.fn((file, args, opts, cb) => cb(null, "", ""));
@@ -406,11 +397,9 @@ describe("stop ladder + cold restart (v0.10.0)", () => {
     expect(world.listeners()).toEqual([next.workerPid]);
     // Our own stop is an EXPECTED exit (code 0), never a crash.
     expect(exitHandler).toHaveBeenCalledWith(expect.objectContaining({ pid: launcherPid, workerPid, code: 0, expectedExit: true, supervisor: true }));
-    // Step stream: prepare → stopping(asking) → stopping done {graceful} → launching → waiting_ready → (ready is the route's).
+    // Step stream: stopping(asking) → stopping done {graceful} → launching → waiting_ready → (ready is the route's).
     const steps = onStep.mock.calls.map(([s]) => s);
     expect(steps).toEqual([
-      { step: "preparing_plugins", status: "running" },
-      { step: "preparing_plugins", status: "skipped" },
       { step: "stopping", status: "running", detail: { phase: "asking", graceSeconds: 3 } },
       { step: "stopping", status: "done", detail: { how: "graceful" } },
       { step: "launching", status: "running" },
@@ -544,30 +533,22 @@ describe("stop ladder + cold restart (v0.10.0)", () => {
     expect(childProcess.spawn.mock.calls.filter(([, args]) => args[1] === "run")).toHaveLength(1);
   });
 
-  it("the plugin preflight runs exactly once per restart (prepared before the stop, never again inside the launch)", async () => {
+  it("neither a boot launch nor a restart runs `openclaw plugins list`: with channels on, the only CLI calls are the gateway and the ask (ALPH-409)", async () => {
     fs.readFileSync = vi.fn((target, ...rest) =>
       String(target).endsWith("openclaw.json")
         ? JSON.stringify({ channels: { telegram: { enabled: true } } })
         : originalReadFileSync(target, ...rest),
     );
-    fs.readdirSync = vi.fn(() => []);
-    childProcess.execFile = vi.fn((file, args, opts, cb) => cb(null, JSON.stringify({ plugins: [] }), ""));
     delete require.cache[modulePath];
     gateway = require(modulePath);
     await bootManaged(gateway, world);
-    // A changed desired plugin state defeats the preflight memo, so the
-    // restart has to run it — and must run it exactly once.
-    fs.readFileSync = vi.fn((target, ...rest) =>
-      String(target).endsWith("openclaw.json")
-        ? JSON.stringify({ channels: { telegram: { enabled: true }, discord: { enabled: true } } })
-        : originalReadFileSync(target, ...rest),
-    );
-    childProcess.spawn.mockClear();
     const { error } = await runRestart({}, 5000);
     expect(error).toBeNull();
-    const preflights = childProcess.spawn.mock.calls.filter(([, args]) => args?.[0] === "plugins");
-    expect(preflights).toHaveLength(1);
-    fs.readdirSync = require("fs").readdirSync;
+    expect(childProcess.spawn.mock.calls.map(([, args]) => args.slice(0, 2))).toEqual([
+      ["gateway", "run"],
+      ["gateway", "restart"],
+      ["gateway", "run"],
+    ]);
   });
 
   describe("a pinned OpenClaw package something edited (GST-3061)", () => {
@@ -610,10 +591,6 @@ describe("stop ladder + cold restart (v0.10.0)", () => {
       expect(error).toBeNull();
       expect(value).toMatchObject({ ok: true });
       expect(events).toEqual([["verify", true], ["reapply", false, 1]]);
-      const steps = onStep.mock.calls.map(([step]) => step);
-      const afterPackage = steps.findIndex((step) => step.step === "preparing_plugins" && step.detail?.phase === "after_package");
-      expect(afterPackage).toBeGreaterThan(steps.findIndex((step) => step.step === "stopping" && step.status === "done"));
-      expect(afterPackage).toBeLessThan(steps.findIndex((step) => step.step === "launching"));
       expect(runs()).toBe(2);
       expect(outcomes).toEqual([
         expect.objectContaining({ step: "openclaw_package", status: "ran", site: "restart", packageFile: "p.tgz", reappliedFiles: ["dist/entry.js (modified)"], reappliedFileCount: 1 }),
@@ -1300,7 +1277,54 @@ describe("stop ladder + cold restart (v0.10.0)", () => {
     }
   });
 
+  it("shutdown sends the managed gateway SIGTERM before it reads the process table, once, and never asks (ALPH-409)", async () => {
+    const { launcherPid, workerPid } = await bootManaged(gateway, world);
+    let signalsAtFirstScan = null;
+    gatewayIdentity.findPortListenerPids.mockImplementation(() => {
+      signalsAtFirstScan ??= world.signals.filter(([, sig]) => sig === "SIGTERM").length;
+      return world.listeners();
+    });
+    world.procs.get(workerPid).ignoreSigterm = true;
+    world.procs.get(launcherPid).ignoreSigterm = true;
+    setTimeout(() => world.exit(launcherPid, 0), 4000);
+    const { error } = await drive(gateway.stopGatewayForShutdown({ deadlineAt: Date.now() + 22_000 }), 23_000);
+    expect(error).toBeNull();
+    expect(signalsAtFirstScan).toBe(1);
+    expect(world.restartArgs).toEqual([]);
+    expect(world.signals.filter(([, sig]) => sig === "SIGTERM" || sig === "SIGKILL")).toEqual([[-launcherPid, "SIGTERM"]]);
+    expect(console.log.mock.calls.some(([line]) => /stopped how=sigterm /.test(String(line)))).toBe(true);
+  });
+
+  it.each([
+    ["an exited child whose pid may be someone else's by now", (child) => { child.signalCode = "SIGKILL"; }, null],
+    ["a child that does not lead its own process group", () => {}, 4242],
+  ])("shutdown sends no first signal to %s", async (_label, change, pgid) => {
+    const { child, launcherPid, workerPid } = await bootManaged(gateway, world);
+    change(child);
+    if (pgid) for (const pid of [launcherPid, workerPid]) world.procs.get(pid).pgid = pgid;
+    let signalsAtFirstScan = null;
+    gatewayIdentity.findPortListenerPids.mockImplementation(() => {
+      signalsAtFirstScan ??= world.signals.filter(([, sig]) => sig === "SIGTERM").length;
+      return world.listeners();
+    });
+    await drive(gateway.stopGatewayForShutdown({ budgetMs: 2000 }), 3000);
+    expect(signalsAtFirstScan).toBe(0);
+  });
+
   describe("a deploy shutdown uses the time it has (ALPH-45)", () => {
+    // A gateway AlphaClaw did not spawn (a previous AlphaClaw's, adopted): it
+    // is identified first and asked. The managed one is signalled at once.
+    const bootAdopted = async () => {
+      const booted = await bootManaged(gateway, world);
+      world.procs.get(booted.launcherPid).ppid = 1;
+      lockContention.listLiveOpenclawProcesses.mockReturnValue([
+        { pid: booted.launcherPid, cmdline: "openclaw gateway run" },
+        { pid: booted.workerPid, cmdline: "node /app/node_modules/openclaw/dist/entry.js gateway run" },
+      ]);
+      delete require.cache[modulePath];
+      gateway = require(modulePath);
+      return booted;
+    };
     const logLines = () => console.log.mock.calls.map(([line]) => String(line));
     const signalsTo = (pgid) => world.signalLog.filter((entry) => entry.pid === -pgid && (entry.sig === "SIGTERM" || entry.sig === "SIGKILL"));
     afterEach(() => {
@@ -1308,7 +1332,7 @@ describe("stop ladder + cold restart (v0.10.0)", () => {
     });
 
     it("a deadline that fits asks OpenClaw for a restart drain sized to the time left; the gateway exits inside it and nothing is signalled", async () => {
-      const { launcherPid } = await bootManaged(gateway, world);
+      const { launcherPid } = await bootAdopted();
       world.restartCli = "graceful";
       world.gracefulDelayMs = 9000;
       const startedAt = Date.now();
@@ -1322,7 +1346,7 @@ describe("stop ladder + cold restart (v0.10.0)", () => {
     });
 
     it("a gateway running owned child trees (stdio MCP servers) gets their close reserved: a drain 6 s shorter, and an ask that waits as much longer for the close (ALPH-48)", async () => {
-      const { launcherPid, workerPid } = await bootManaged(gateway, world);
+      const { launcherPid, workerPid } = await bootAdopted();
       world.add(nextPid++, { ppid: workerPid, pgid: launcherPid, openclaw: false, cmd: "node service-child-group-anchor.js" });
       world.restartCli = "graceful";
       const overheadMs = gateway.kGatewayShutdownAskOverheadMs + gateway.kGatewayShutdownOwnedChildCloseMs;
@@ -1340,7 +1364,7 @@ describe("stop ladder + cold restart (v0.10.0)", () => {
 
     it("a drain that outlasts the deadline is SIGKILLed at the deadline minus the kill grace (OpenClaw ignores SIGTERM while it drains), and the stop ends inside the budget", async () => {
       world.nextRunOptions = { ignoreSigterm: true };
-      const { launcherPid, workerPid } = await bootManaged(gateway, world);
+      const { launcherPid, workerPid } = await bootAdopted();
       world.nextRunOptions = {};
       world.restartCli = "ignored";
       const startedAt = Date.now();
@@ -1387,7 +1411,7 @@ describe("stop ladder + cold restart (v0.10.0)", () => {
     const { launcherPid, workerPid } = await bootManaged(gateway, world);
     await drive(gateway.stopGatewayForShutdown({ budgetMs: 2000 }), 3000);
     expect(childProcess.spawn.mock.calls.some(([, args]) => args[1] === "restart")).toBe(false);
-    expect(console.log.mock.calls.some(([line]) => /asking status=skipped reason=no_budget/.test(String(line)))).toBe(true);
+    expect(console.log.mock.calls.some(([line]) => /asking status=skipped reason=already_signalled/.test(String(line)))).toBe(true);
     expect(world.signals).toEqual(expect.arrayContaining([[-launcherPid, "SIGTERM"], [-launcherPid, "SIGKILL"]]));
     expect(world.alive(workerPid)).toBe(false);
 

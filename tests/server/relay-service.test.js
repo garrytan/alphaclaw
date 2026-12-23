@@ -25,7 +25,7 @@ const createEngineFetch = () => {
   };
 };
 
-const setup = ({ env = {}, ensureBinary = async () => ({ downloaded: false }), fetchImpl = createEngineFetch(), now = Date.now, setTimer = null } = {}) => {
+const setup = ({ env = {}, ensureBinary = async () => ({ downloaded: false }), fetchImpl = createEngineFetch(), now = Date.now, setTimer = null, notifyOwner = () => {} } = {}) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-svc-"));
   const timers = [];
   const supervisor = { start: vi.fn(), getStatus: () => ({ status: "running", pid: 42, starts: 1 }) };
@@ -37,6 +37,7 @@ const setup = ({ env = {}, ensureBinary = async () => ({ downloaded: false }), f
     fetchImpl,
     ensureBinary,
     listAddresses: () => [],
+    notifyOwner,
     now,
     setTimer: setTimer || ((fn, ms) => {
       timers.push({ fn, ms });
@@ -70,6 +71,47 @@ describe("relay service", () => {
     expect(status.bridge).toMatchObject({ running: true, maxConcurrent: 2, hourlyCap: 30 });
     expect(JSON.stringify(status)).not.toMatch(/rk_live|at_live/);
     expect(fs.statSync(path.join(ctx.root, "relay", "internal.secret")).mode & 0o777).toBe(0o600);
+  });
+
+  it("tells the owner once when a secret store stays unreadable, and once when it can be read again", async () => {
+    let clock = Date.now();
+    const time = vi.spyOn(Date, "now").mockImplementation(() => clock);
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const logged = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const notices = [];
+      ctx = setup({ now: () => clock, notifyOwner: async (text, opts) => notices.push({ text, ...opts }) });
+      const damaged = path.join(ctx.root, ".openclaw", "state", "openclaw.sqlite");
+      fs.mkdirSync(path.dirname(damaged), { recursive: true });
+      fs.writeFileSync(damaged, "x".repeat(8192));
+      await ctx.service._internal.run();
+      const minutes = async (count) => {
+        for (let i = 0; i < count; i += 1) {
+          clock += 60_000;
+          for (const timer of ctx.timers.splice(0)) await timer.fn();
+        }
+      };
+      await minutes(15);
+      expect(notices.filter((notice) => notice.id.startsWith("relay-secret-stores-"))).toHaveLength(1);
+      expect(notices[0].text).toContain("OpenClaw's main database");
+      expect(notices[0].text).not.toContain("No relay conversation is saved");
+      fs.rmSync(damaged);
+      await minutes(5);
+      expect(notices.map((notice) => notice.id)).toEqual([notices[0].id, notices[0].id + "-ok"]);
+    } finally {
+      for (const spy of [time, warned, logged]) spy.mockRestore();
+    }
+  });
+
+  it("reads OpenClaw's secret stores when it starts, so a store locked by the first reply is already known", async () => {
+    ctx = setup();
+    const agentDir = path.join(ctx.root, ".openclaw", "agents", "helper", "agent");
+    fs.mkdirSync(agentDir, { recursive: true });
+    const file = path.join(agentDir, "auth-profiles.json");
+    fs.writeFileSync(file, JSON.stringify({ profiles: { one: { type: "api_key", key: "KnownAtStart52HnYt" } } }));
+    await ctx.service._internal.run();
+    fs.writeFileSync(file, "{ cut off");
+    expect(ctx.service.maskText("KnownAtStart52HnYt")).toBe("***");
   });
 
   it("a download failure is retried with backoff; platform_unsupported and secrets_missing wait for a person", async () => {

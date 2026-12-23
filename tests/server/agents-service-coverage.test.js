@@ -9,9 +9,8 @@ const {
   hasImplicitWhatsAppSelfPairing,
   withNormalizedAgentsConfig,
   resolveRequestedWorkspacePath,
-  getSafeStat,
-  calculatePathSizeBytes,
 } = require("../../lib/server/agents/shared");
+const { calculatePathSizeBytes, getSafeStat } = require("../../lib/server/agents/path-size");
 
 const OPENCLAW_DIR = "/tmp/openclaw";
 
@@ -93,6 +92,7 @@ const buildService = ({
     reloadEnv,
     restartGateway,
     clawCmd,
+    readPathSize: async ({ targetPath }) => calculatePathSizeBytes({ fsImpl: fsMock, targetPath }),
   });
   return { fsMock, service, writeEnvFile, reloadEnv, restartGateway, clawCmd };
 };
@@ -173,7 +173,7 @@ describe("server/agents/service coverage", () => {
       expect(written.agents.ownership).toBe("explicit");
     });
 
-    it("reports empty workspace paths for blank workspace values", () => {
+    it("reports empty workspace paths for blank workspace values", async () => {
       const { service } = buildService({
         initialConfig: {
           agents: {
@@ -185,28 +185,28 @@ describe("server/agents/service coverage", () => {
         },
       });
 
-      expect(service.getAgentWorkspaceSize("blank")).toEqual({
+      expect(await service.getAgentWorkspaceSize("blank")).toEqual({
         workspacePath: "",
         exists: false,
         sizeBytes: 0,
       });
     });
 
-    it("reports missing workspaces when the fs offers no stat functions", () => {
+    it("reports missing workspaces when the fs offers no stat functions", async () => {
       const { service } = buildService({
         initialConfig: {
           agents: { list: [{ id: "main", default: true }, { id: "nows" }] },
         },
       });
 
-      expect(service.getAgentWorkspaceSize("nows")).toEqual({
+      expect(await service.getAgentWorkspaceSize("nows")).toEqual({
         workspacePath: "/tmp/openclaw/workspace-nows",
         exists: false,
         sizeBytes: 0,
       });
     });
 
-    it("computes workspace sizes through lstat when available", () => {
+    it("computes workspace sizes through lstat when available", async () => {
       const { fsMock, service } = buildService({
         initialConfig: {
           agents: { list: [{ id: "main", default: true }, { id: "sized" }] },
@@ -219,7 +219,7 @@ describe("server/agents/service coverage", () => {
         size: 2048,
       }));
 
-      expect(service.getAgentWorkspaceSize("sized")).toEqual({
+      expect(await service.getAgentWorkspaceSize("sized")).toEqual({
         workspacePath: "/tmp/openclaw/workspace-sized",
         exists: true,
         sizeBytes: 2048,

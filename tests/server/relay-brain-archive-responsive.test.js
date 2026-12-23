@@ -166,7 +166,6 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
   const session = Array.from({ length: sessionCount }, (_, index) => sessionStep(index + 1));
   const pages = new Map();
   const events = [];
-  const reads = [];
   const puts = [];
   const warnings = [];
   const maskedTexts = [];
@@ -180,7 +179,6 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
       return { exitCode: 0, json: { state: "committed", revision: "rev-" + slug } };
     },
     getPage: async (slug) => {
-      reads.push(slug);
       const page = pages.get(slug);
       if (!page) return { exitCode: 1, json: { code: "page_not_found" } };
       return { exitCode: 0, json: JSON.parse(JSON.stringify({ revision: "rev-" + slug, frontmatter: { conversation_id: "conv1" }, compiled_truth: page.replace(/^---\n[\s\S]*?\n---\n/, "") })) };
@@ -207,8 +205,10 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
         return { messages: messages.slice(start, end), nextBefore: start > 0 ? String(start) : null };
       },
     },
-    requestGateway: async (_method, { limit, cursor }) => {
-      ctx.onHistory?.();
+    getBridgeStore: () => ctx.bridge,
+    requestGateway: async (_method, { limit, cursor, sessionKey }) => {
+      ctx.onHistory?.(sessionKey);
+      if (sessionKey.includes(":lane-")) return { messages: ctx.laneSession };
       const end = cursor ? Number(cursor) : session.length;
       const start = Math.max(0, end - limit);
       return { messages: session.slice(start, end), ...(start > 0 ? { olderCursor: String(start) } : {}) };
@@ -223,12 +223,12 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
             ctx.onSecretsRead?.();
             return pass.read();
           },
-          masker: () => {
-            const mask = pass.masker();
+          masker: (...args) => {
+            const mask = pass.masker(...args);
             return (text) => {
               maskedTexts.push(text);
               ctx.onMask?.();
-              return mask(text);
+              return ctx.onMasked ? ctx.onMasked(mask(text)) : mask(text);
             };
           },
         };
@@ -248,10 +248,11 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
     pages,
     puts,
     events,
-    reads,
     maskedTexts,
     runner,
     warnings,
+    bridge: null,
+    laneSession: [],
     advance: (ms) => (t += ms),
     archive: () => archive,
     tick: () => archive._internal.tick(),
@@ -331,10 +332,6 @@ describe("relay brain archive: /health stays responsive during a pass", () => {
     // What closed pages were made from is kept in memory, so the first pass
     // after a start or an update renders every part again and writes none.
     const pages = new Map(ctx.pages);
-    const forgetProofs = () => {
-      for (const { part } of ctx.parts()) ctx.archive()._internal.store().updatePart("conv1", part, { pageProof: null });
-    };
-    forgetProofs();
     ctx.restart();
     ctx.say();
     const upgraded = await measure(async () => (next = await ctx.pass()));
@@ -342,41 +339,6 @@ describe("relay brain archive: /health stays responsive during a pass", () => {
     expect(next.puts).toEqual([partSlugOf(ctx.pages.size)]);
     for (const slug of pages.keys()) if (slug !== next.puts[0]) expect(ctx.pages.get(slug)).toBe(pages.get(slug));
     expectResponsive(upgraded);
-
-    // An update from before 0.10.427 at its slowest: every closed part has
-    // lost a message and no row says what its page holds, so each is read.
-    const closed = ctx.parts().filter((row) => row.closed);
-    const lost = new Set(closed.map((row) => row.entryIds.filter((id) => id.startsWith("m:"))[1]));
-    ctx.messages.splice(0, ctx.messages.length, ...ctx.messages.filter((entry) => !lost.has("m:" + entry.id)));
-    forgetProofs();
-    ctx.restart();
-    ctx.say();
-    const checked = await measure(async () => (next = await ctx.pass()));
-    report("first pass after an update pages_read=" + ctx.reads.length + " puts=" + next.puts.length, checked);
-    expect(ctx.reads).toEqual(closed.map((row) => row.slug));
-    expect(next.puts).toEqual([partSlugOf(ctx.pages.size)]);
-    expect(ctx.parts().slice(0, closed.length).map((row) => row.entryIds)).toEqual(closed.map((row) => row.entryIds));
-    expectResponsive(checked);
-  });
-
-  it("masks a full stored page again before it is sent without holding the main thread", { timeout: 60000 }, async () => {
-    ctx = setup({ count: 860, chars: 220 });
-    const value = "late-setting-value-7722";
-    const encoded = Buffer.from(value).toString("base64");
-    ctx.messages[1].text = "It is " + encoded + ".";
-    const put = ctx.runner.putPage;
-    ctx.runner.putPage = async () => ({ exitCode: 75, json: { code: "gbrain_busy" } });
-    await ctx.pass();
-    expect(Buffer.byteLength(ctx.parts()[0].pendingMarkdown)).toBeGreaterThan(200 * 1024);
-    ctx.runner.putPage = put;
-    fs.appendFileSync(path.join(ctx.rootDir, ".env"), "LATE_SETTING=" + value + "\n");
-    ctx.messages.splice(0, 1);
-    ctx.advance(60 * 60 * 1000);
-    const sent = await measure(ctx.tick);
-    report("stored page masked again", sent);
-    expect(ctx.pages.size).toBeGreaterThan(0);
-    expect([...ctx.pages.values()].join("")).not.toContain(encoded);
-    expectResponsive(sent);
   });
 
   // A withheld message takes about 200 bytes on a page however long it was,
@@ -476,6 +438,27 @@ describe("relay brain archive: closed parts are left alone while nothing they we
     expect(ctx.warnings).toEqual([]);
   });
 
+  it.each([
+    ["password", "password=orchard8501lamp"],
+    ["Bearer", "Authorization: Bearer orchard8501lamp"],
+  ])("a value stays masked when a new setting is the word %s that marks it, in the same pass and in the next", async (word, text) => {
+    for (const during of [true, false]) {
+      ctx = setup(kLong);
+      ctx.messages[0].text = "Message 1:\n" + text;
+      ctx.messages[5].text = "Message 6:\n" + text;
+      const put = vi.spyOn(ctx.runner, "putPage");
+      ctx.onSleep = () => during && put.mock.calls.length === 1 && addSetting(word);
+      await ctx.pass();
+      if (!during) addSetting(word);
+      ctx.say();
+      await ctx.pass();
+      expect([...new Set(ctx.savedMessages())]).toEqual(Array.from({ length: 15 }, (_, index) => index + 1));
+      for (const [page] of put.mock.calls) expect(page.markdown).not.toContain("orchard8501lamp");
+      expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
+      ctx.cleanup();
+    }
+  });
+
   it("a secret that appears while a page waits for its turn is masked on it, and on the page already sent by the same tick's end", async () => {
     ctx = setup(kLong);
     ctx.messages[0].text = "First " + kLateEncoded + ".";
@@ -514,7 +497,7 @@ describe("relay brain archive: closed parts are left alone while nothing they we
     await ctx.tick();
     expect(ctx.savedMessages()).toEqual(Array.from({ length: 14 }, (_, index) => index + 1));
     expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
-    expect(ctx.warnings).toEqual(["[relay-archive] page " + kBaseSlug + " waits for the next tick: the settings changed again each of the 5 times it was cleaned"]);
+    expect(ctx.warnings).toEqual([]);
   });
 
   it.each([
@@ -576,14 +559,18 @@ describe("relay brain archive: closed parts are left alone while nothing they we
     expectNeverSent(sent);
   });
 
-  it("a page kept for a retry is masked again when it holds a secret that appeared after the pass started", async () => {
-    ctx = setup({ count: 2, chars: 1024 });
-    ctx.messages[1].text = "Message 2: the code is " + kLateValue + ".";
+  it.each([
+    ["a plain copy", kLateValue],
+    ["an encoded copy", kLateEncoded],
+  ])("a page kept for a retry with %s of a secret that appeared after the pass started is masked before it is sent", async (_label, copy) => {
+    ctx = setup({ count: 3, chars: 1024 });
+    ctx.messages[1].text = "Message 2: the code is " + copy + ".";
     const put = ctx.runner.putPage;
     ctx.runner.putPage = async () => ({ exitCode: 75, json: { code: "gbrain_busy" } });
     await ctx.pass();
-    ctx.runner.putPage = put;
-    ctx.messages.splice(0, 1);
+    const sent = [];
+    ctx.runner.putPage = async (page) => (sent.push(page.markdown), put(page));
+    ctx.messages.splice(0, 2);
     ctx.say();
     ctx.onMask = () => {
       ctx.onMask = null;
@@ -591,8 +578,35 @@ describe("relay brain archive: closed parts are left alone while nothing they we
     };
     ctx.advance(60 * 60 * 1000);
     await ctx.tick();
-    expect([...ctx.pages.values()].join("")).toContain("Message 2: the code is ***.");
-    expect([...ctx.pages.values()].join("")).not.toContain(kLateValue);
+    expect(sent.length).toBeGreaterThan(0);
+    for (const page of sent) expect(page).not.toContain(copy);
+    expect(ctx.savedMessages()).toEqual(expect.arrayContaining([1, 3]));
+    expect(ctx.pages.get(kBaseSlug).match(/^### /gm)).toHaveLength(3);
+    expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
+  });
+
+  it("a page kept for a retry is masked when a secret on it appears while gbrain is asked about the earlier write", async () => {
+    ctx = setup({ count: 2, chars: 1024 });
+    ctx.messages[0].text = "Message 1: the code is " + kLateValue + ".";
+    const { putPage: put, readWriteRequest: read } = ctx.runner;
+    ctx.runner.putPage = async () => ({ exitCode: null, timedOut: true, json: null });
+    await ctx.pass();
+    ctx.messages.splice(0, 1);
+    const sent = [];
+    ctx.runner.putPage = async (page) => (sent.push(page.markdown), put(page));
+    const asked = [];
+    ctx.runner.readWriteRequest = async (id) => {
+      asked.push(id);
+      addSetting(kLateValue);
+      return { exitCode: 1, json: { code: "not_found" } };
+    };
+    ctx.advance(60 * 60 * 1000);
+    await ctx.tick();
+    ctx.runner.readWriteRequest = read;
+    expect(asked).toHaveLength(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain("Message 1: the code is ***.");
+    expect(sent[0]).toContain("Message 2");
     expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
   });
 
@@ -788,6 +802,34 @@ describe("relay brain archive: a pass cut short by a restart", () => {
   };
   const addSetting = (value) => fs.appendFileSync(path.join(ctx.rootDir, ".env"), "LATE_SETTING=" + value + "\n");
 
+  it("stopped right after it read the default session, it leaves the conversation due, and the next start saves what a lane's session holds", async () => {
+    const lanes = { latestPerConversation: () => [], lanesForSender: () => ["a"] };
+    await setupDue({ count: 2, chars: 100 });
+    ctx.bridge = lanes;
+    await ctx.tick();
+    ctx.laneSession.push({ role: "assistant", id: "lane-1", timestamp: kT0, content: "Said on the lane." });
+    ctx.advance(23 * 60 * 60 * 1000);
+    let read = false;
+    ctx.onHistory = () => (read = true);
+    await withEveryTurn(
+      () => {
+        if (!read || !ctx.bridge) return;
+        // What the relay service's stop does.
+        ctx.archive().stop();
+        ctx.bridge = null;
+      },
+      () => ctx.tick(),
+    );
+    expect(ctx.bridge).toBe(null);
+    ctx.onHistory = null;
+    ctx.bridge = lanes;
+    ctx.restart();
+    ctx.advance(2 * 60 * 60 * 1000);
+    await ctx.tick();
+    expect([...ctx.pages.values()].join("")).toContain("Said on the lane.");
+    expect(ctx.conversation()).toMatchObject({ state: "idle", code: null });
+  });
+
   it.each([1, 2, 3])("stopped while it waits to send the page after put %i, it still sends that page and no other", async (sent) => {
     ctx = setup(kLong);
     ctx.onSleep = () => ctx.events.length === sent && ctx.archive().stop();
@@ -962,30 +1004,6 @@ describe("relay brain archive: a pass cut short by a restart", () => {
     expect(ctx.savedMessages()).toEqual([1, 2, 3, 4, 5]);
   });
 
-  it("stopped while it asks about a write gbrain had queued, it gives no more turns before the page is on its way", async () => {
-    ctx = setup({ count: 3, chars: 400 });
-    const put = ctx.runner.putPage;
-    ctx.runner.putPage = async () => ({ exitCode: 10, json: { state: "queued" } });
-    await ctx.pass();
-    let stoppedAt = null;
-    let sentAt = null;
-    let turns = 0;
-    ctx.runner.readWriteRequest = async () => {
-      ctx.archive().stop();
-      stoppedAt = turns;
-      return { exitCode: 1, json: { code: "not_found" } };
-    };
-    ctx.runner.putPage = (page) => {
-      sentAt = turns;
-      return put(page);
-    };
-    ctx.say();
-    await withEveryTurn((turn) => void (turns = turn), () => ctx.pass());
-    expect(stoppedAt).toBeGreaterThan(0);
-    expect(sentAt).toBe(stoppedAt);
-    expect(ctx.savedMessages()).toEqual([1, 2, 3, 4]);
-  });
-
   it.each([
     ["waits to send its last page", 3],
     ["waits to send the page that holds a new secret once more", 4],
@@ -1010,15 +1028,19 @@ describe("relay brain archive: a pass cut short by a restart", () => {
 describe("relay brain archive: a page that grows when it is cleaned again", () => {
   it("sends what still fits and leaves the rest to the next page", async () => {
     const ctx = setup({ count: 12, chars: 60 * 1024 });
-    // A long value of a setting-like name is masked, until a new setting hides
-    // the name.
-    for (const entry of ctx.messages.slice(5)) entry.text = "Message " + entry.id + ":\ntoken_count=" + entry.text.replace(/\s+/g, "-");
+    // Stands in for a masker that hides less of messages 6 to 12 once a new
+    // setting is there.
+    let added = false;
+    ctx.onMasked = (text) => (added || Number(/^Message (\d+):/.exec(text)?.[1]) < 6 ? text : text.slice(0, 40));
     const sizes = [];
     const put = ctx.runner.putPage;
     ctx.runner.putPage = async (page) => (sizes.push(Buffer.byteLength(page.markdown)), put(page));
-    ctx.onSleep = () => ctx.events.length === 1 && fs.appendFileSync(path.join(ctx.rootDir, ".env"), "LATE_SETTING=token_count\n");
+    ctx.onSleep = () => {
+      if (ctx.events.length !== 1) return;
+      added = true;
+      fs.appendFileSync(path.join(ctx.rootDir, ".env"), "LATE_SETTING=orchard-lamp-7741\n");
+    };
     await ctx.pass();
-    expect(ctx.pages.get(partSlugOf(2))).toContain("\n***=");
     expect(Math.max(...sizes)).toBeLessThanOrEqual(256 * 1024);
     expect(ctx.parts().map((part) => part.entryIds.length)).toEqual([4, 4, 4]);
     expect([...new Set(ctx.savedMessages())]).toEqual(Array.from({ length: 12 }, (_, index) => index + 1));

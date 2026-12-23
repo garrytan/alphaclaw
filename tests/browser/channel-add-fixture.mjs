@@ -95,8 +95,6 @@ export const createChannelAddFixture = async ({ scenario = "success", port = 0 }
   const restartGateway = async ({ onStep } = {}) => {
     const startedAt = Date.now();
     const slowStop = state.scenario === "slow-stop";
-    onStep?.({ step: "preparing_plugins", status: "running" });
-    onStep?.({ step: "preparing_plugins", status: "done" });
     const stopStartedAt = Date.now();
     onStep?.({ step: "stopping", status: "running", detail: { phase: "asking", graceSeconds: 180 } });
     await pause("stopping");

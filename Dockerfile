@@ -15,7 +15,7 @@
 # to what production runs: tini as PID 1, ALPHACLAW_ROOT_DIR on the /data
 # volume, port 3000, and `alphaclaw start` (restartProcess() exits the
 # process inside a container and relies on the orchestrator restart policy).
-FROM node:24-slim
+FROM node:24.24.0-slim
 # tmux hosts the local Claude Code rescue session in a detached session that
 # survives AlphaClaw process restarts (a human can also attach over SSH).
 # lsof: the pinned OpenClaw CLI discovers the gateway listener through it, so
@@ -33,9 +33,8 @@ WORKDIR /app
 ARG ALPHACLAW_PKG=alphaclaw.tgz
 COPY ${ALPHACLAW_PKG} /tmp/alphaclaw.tgz
 RUN npm install --omit=dev /tmp/alphaclaw.tgz && rm /tmp/alphaclaw.tgz
-# The base tag floats within its major line. Fail the BUILD, not the first
-# boot, if the resolved Node is below the floor AlphaClaw and the pinned
-# OpenClaw require (lib/node-runtime.js kAlphaclawNodeEngines).
+# Fail the BUILD, not the first boot, if the base image's Node is below the
+# floor AlphaClaw requires (lib/node-runtime.js kAlphaclawNodeEngines).
 RUN node -e "require('/app/node_modules/alphaclaw/lib/node-runtime').assertSupportedNodeVersion()"
 ENV PATH="/app/node_modules/.bin:$PATH"
 ENV ALPHACLAW_ROOT_DIR=/data

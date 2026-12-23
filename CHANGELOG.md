@@ -5,22 +5,170 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.427] - 2026-12-22
+## [0.10.442] - 2026-12-23
 
-The relay brain archive no longer loses a message when a save is interrupted, and no longer saves an encoded copy of a value that became a secret while its page waited. It now counts a message as saved only when a page holds it, not when a page was planned to.
+The relay brain archive no longer loses messages when a save is interrupted, refused or over budget, and repairs pages that earlier versions left cut short. It counts a message as saved only when a page holds it.
 
 ### Fixed
-- **A message planned onto a page but never written is saved (`lib/server/relay/brain-archive/held.js`, `index.js`):** The archive stored which messages go on a page before it had the page, and took that list as proof. If retention or a session reset then removed another message of that page, the unwritten ones stayed out of the brain. A page's messages and its bytes are now stored together, with a proof that ties the two. A row without a fitting proof, from an older version or changed by one after a rollback, is checked against the page itself. Conversations nobody has written in since are checked too, once; their saved pages are left as they are unless a message is missing, also when that check has to be tried again.
-- **An open write is settled before its page changes:** Refusing a page forgot the request id of an earlier write gbrain could still be working on. An open write is now read back first. A write is also marked open before it starts, so a restart during it no longer loses track of it.
-- **A page is masked with the current secrets right before every send:** A page kept for a retry was checked only for plain copies of a secret. Its messages are now masked again, encoded copies and the rest of a value that contains an already masked one included, and the byte budget counts the result. A page that is refused or over budget is kept instead of erased, because it can be the only copy left of a message.
+- **A message planned onto a page but never written is saved (`lib/server/relay/brain-archive/held.js`, `index.js`):** Versions before 0.10.426 stored which messages go on a page before they had the page, and took that list as proof. If retention or a session reset then removed another message of that page, the unwritten ones stayed out of the brain. A page's messages and its bytes are now stored with a proof that ties the two, and a row without one is checked against the page itself, also in conversations nobody has written in since.
+- **A page that was refused or over budget is kept:** Refusing a page erased it and the id of an earlier write gbrain could still be working on. It can be the only copy left of a message, so it now stays in `relay/archive.db` until it can be saved.
+- **A save that a restart cut off is settled before anything else is written:** A write is marked as open before it starts and read back first after a restart, and the page itself is read before its stored copy is let go. A conversation whose earlier write reached gbrain late, or without AlphaClaw hearing back, goes on by itself instead of waiting for Retry as `revision_conflict`.
+- **Pages that versions before 0.10.426 left cut short are repaired:** gbrain could get only the start of a page when AlphaClaw exited while sending it. Such a page is sent again whole when nobody changed it since: at the next start when its conversation waits for Retry, and otherwise when its conversation is next looked at.
+- **A stop between two conversations no longer leaves out the second one,** whose messages can be gone at the next start.
 
 ### Changed
-- A page that waits for the next tick because the settings kept changing while it was cleaned is logged with its name.
-- `relay/archive.db` gains one optional column, `page_proof`. Earlier versions ignore it, so going back and forward again is safe.
+- `relay/archive.db` gains two optional columns, `page_proof` and `earlier_requests`. Earlier versions ignore them.
 
 ### Known limits
-- An encoded copy of a secret outside the message texts (in an agent's or a tool's name, for example) is not masked; plain copies there still refuse the page.
-- A page already in the brain is masked with secrets added later only when it is rendered again. One that has lost a message to retention or a session reset stays as it was last written.
+- A message that leaves the relay before its page was first stored is lost, as before. If `relay/archive.db` itself is lost, so are the pages it was keeping.
+- Going back to 0.10.417 can still lose messages there. Going back and forward again can save a message twice.
+- A stored page whose messages are gone from the relay is masked again before it is sent. When a value on it was already masked in part, because a shorter secret inside it was known first, the rest of the longer value stays visible, as before.
+- An encoded copy of a secret outside the message texts (in an agent's or a tool's name, for example) is not masked. Plain copies there still refuse the page.
+
+## [0.10.441] - 2026-12-23
+
+The relay masker now knows the credentials OpenClaw 2026.12.4 keeps in its databases. It still read only each agent's old `auth-profiles.json`, which OpenClaw no longer writes, so a model provider key, an MCP sign-in token or a stored secret was hidden in a relay reply or a saved relay conversation only when its shape gave it away.
+
+### Fixed
+- **The masker reads OpenClaw's databases (`lib/server/relay/openclaw-secrets.js`, `mask.js`):** Every agent's model auth profiles, MCP sign-in tokens, the secret store, paired-device tokens, web push keys and addresses, the node host's access secret and this box's own device keys are masked, exact copies and encoded ones alike. So are keys in an agent's `models.json` and its plugins' model catalogs, and sign-ins OpenClaw stores as JSON inside another value, such as personal model accounts and GitHub connections. The old files are still read, and an agent whose `agentDir` starts with `~` is found where OpenClaw keeps it. The databases are opened read-only, nothing is left beside them, and an unchanged one is not read again. Stored settings are masked when their name or value looks like a credential, so ordinary words stay readable.
+- **More of `openclaw.json` is recognized:** Every credential field OpenClaw's documentation lists for it, however deep, a token without the `Bearer` before it, and the files it takes in through `$include`.
+- **A value stays masked after its store is gone:** Everything read since AlphaClaw started stays masked when an agent is removed, its database is moved away or its key is replaced.
+- **A store that cannot be read is reported, not taken as empty:** Replies are still sent, masked with what the store held when it was last read. The brain archive saves nothing until every store can be read, checked before each conversation and again right before each page is sent; it tries five times, 2 s apart, then again every 30 s, and shows `secrets_unreadable`. `GET /api/relay/status` names the stores in `masking.unreadableStores`, the log says so after a minute, and the next Drift Doctor run adds a card. After ten minutes the owner gets one message naming the agent or file and the fix, and one more when it can be read again (`lib/server/relay/secret-store-alerts.js`); a restart repeats neither. `openclaw.json` counts as a store too: while it is not plain JSON, its last inline credentials stay masked. So does what a database held before it was emptied. A store that does not exist, as on a fresh install or for an agent without a database, holds nothing and delays nothing.
+- **A key taken out of its file later stays masked (`lib/server/relay/brain-archive/copies.js`):** The archive keeps masked copies of a conversation's messages in its own database when the conversation waits for a store or holds a secret from one. No later page of that conversation shows more than the copies do. A copy goes once its message is gone from the relay; one of the box's own session text stays.
+- **A stored secret that is an ordinary word, or the start of another key, no longer uncovers what follows it (`lib/server/relay/mask.js`):** Masking it hid the label or the beginning a credential is recognized by. What that gives away is now hidden in replies as well.
+- **Keys and passphrases with line breaks or spaces (`lib/server/relay/mask.js`):** An encoded copy of one, a copy inside a JSON string, and a private key without its header are now recognized, wherever the value is stored.
+
+### Known limits
+- Relay conversations saved before this version are not rewritten.
+- While a store cannot be read, no relay conversation is saved. If that lasts longer than the relay keeps messages (90 days by default), the messages it drops meanwhile are never saved.
+- After AlphaClaw restarts, only what the stores hold then is masked. A key whose store was removed, replaced or damaged can then appear in clear in a relay reply, and in a message that is saved to the brain for the first time after that. A message this version saved masked because of a key in one of these stores stays masked. Revoke a key before removing the agent or file that holds it. Earlier versions do the same or worse. Still open: the Alphaclaw Improver crew has the fix due by 30 December 2026.
+- A header or variable whose name and value do not look like a credential is not masked by value.
+- Secrets that plugins keep in OpenClaw's plugin state, login files channels keep under `credentials/`, phone push tokens, pairing codes, and the keys and tokens OpenClaw uses only inside the box are not masked by value.
+
+## [0.10.440] - 2026-12-23
+
+AlphaClaw needs Node 24.24.0 or newer on the Node 24 line, the release with the December 2026 Node.js security fixes.
+
+### Changed
+- **Node floor `>=24.22.1 <25 || >=26.12.1` → `>=24.24.0 <25 || >=26.12.1` (`package.json`, `lib/node-runtime.js`):** `npm install` and `alphaclaw start` refuse an older Node, as before. Move the image or host to Node 24.24.0 first. An AlphaClaw self-update on an older Node stops at the install and needs a new image. The Node 26 floor does not change.
+- **The reference `Dockerfile` names its Node version (`node:24.24.0-slim`)** instead of the floating `node:24-slim`, so a cached base image can no longer hold an older Node.
+- **`.nvmrc` names the same version**, so `nvm install` and the shells of a Capy workspace pick it when their own Node is older.
+
+### Tests
+- `node-runtime.test.js` checks the exact Node version of the `Dockerfile` base against the floor. The container and autotune tests run in the same image.
+
+## [0.10.438] - 2026-12-23
+
+Replaying old held Capy turns by hand no longer stops at the first turn AgentRun already has.
+
+### Fixed
+- **`--replay` goes on past a turn AgentRun already has with another body (`scripts/capy-agentrun-reporter.mjs`):** turns rebuilt after the reporter's state file was lost can differ from what was sent, so AgentRun answers their start with `idempotency_mismatch`, and the oldest one stopped every replay. Such a turn now leaves the queue and is counted as `has_run`: AgentRun has a run for it, whose completeness is not checked. Every other 409, failed answer or 5-second answer still stops the replay.
+
+## [0.10.437] - 2026-12-23
+
+The hourly Capy reporter for AgentRun no longer fails every run, or keeps a turn forever, because the turn's thread was archived before it was sent.
+
+### Fixed
+- **Turns of archived threads are sent instead of held forever (`scripts/capy-agentrun-reporter.mjs`):** Capy's thread list leaves archived threads out, so their queued turns were never proven not private. Once the listed threads' turns are sent, the reporter now reads each such thread and its project again right before each of its turns, for at most 20 threads a pass: both open sends, either private drops, anything else keeps the turn. Turns held for over a day are left alone.
+- **Held turns no longer fail every run:** a turn that failed 6 times and is now held is not counted in `rows_waiting`, and a watch run no longer exits 1 for a failed read a later pass cleared.
+- **A renamed Captain or cron job no longer loses its turns (`lib/server/agentrun-reporter/sender.js`):** AgentRun 0.1.0-beta.41 keeps an agent's name from its creation and refuses an edit that changes it. The reporters dropped every later turn of that agent, and a Captain turned private failed every hourly run. They now keep the old name, log `agent_name_kept` and send the turns.
+- **Private names and threads stay out of AgentRun in four more cases:** a project that turned private is no longer named by a turn queued before that; a listed Captain's crew threads go to the shared private agent instead of the crew's; a turn sent again after a wait has its thread read again first; and a Capy answer that is cut short counts as a failed read, not as an empty one.
+- **A state file caught half written is read again** up to three times, 10 seconds apart, before the reporter starts empty and queues the last 24 hours again.
+
+### Added
+- **`--replay <rows>` for turns held for over a day:** run by hand, it sends them one at a time under their old keys, completes only runs AgentRun did not have, and stops at the first slow or failed answer.
+- **One alert after three failed watch runs in a row:** the script counts failed, unconfigured and killed runs beside its state file and prints `alert_due` once until a run succeeds; the documented automation prompt sends that line to the owning Captain.
+
+## [0.10.436] - 2026-12-23
+
+Shorter instructions for coding agents. Nothing AlphaClaw runs changes.
+
+### Changed
+- **`CLAUDE.md` and `AGENTS.md` say each rule once:** Text that repeated another section or what CI already runs is gone. After a merge conflict with `main`, CI's run on the pushed merge is the full test run; a second one by hand is no longer asked for. Every structural guard, the merge gate and the test-removal declaration are as before.
+
+## [0.10.434] - 2026-12-23
+
+The push checks sign in only with the credential helpers AlphaClaw has, and a required plugin has to come from where it was installed.
+
+### Changed
+- **Push checks read a checkout through a git directory AlphaClaw makes (`lib/server/git-push-checks.js`, `lib/server/git-folder-view.js`):** Listed and discovered checkouts are read for their remotes, branch settings and commits, and nothing else in their `.git/config` applies. The checks sign in with the credential helpers the system and global git config name.
+- **A checkout that pushes with a helper of its own is checked in part:** Its log line says `own_helper=not_run`. Stuck pushes and ignored files are still checked; reaching the remote and the push path are not. To check those too, give its repository a `gitCredentials` route with `manageGlobalConfig` on and take the helper out of its `.git/config`. The alert about an outside helper answering ahead of a checkout's own one is gone; a push that would fail is still announced, and an alert that is open stays open until a check passes.
+- **A required plugin has to come from where it was installed (`lib/server/required-plugins.js`):** When the `.openclaw/extensions` of a workspace a configured agent runs in holds a plugin with a required plugin's id, and `plugins.load.paths` does not name the installed one, or when OpenClaw logs at start that it took a workspace plugin in its place, AlphaClaw reports `workspace_copy` and holds the gateway, as it does for a missing one. A plugin named in `plugins.load.paths` is not affected.
+- **The file browser's git summary and git sync look at a nested checkout's commit only (`lib/server/routes/browse/index.js`, `lib/cli/git-sync.js`):** Uncommitted edits inside a nested checkout no longer show in the file browser's list of changes; a moved commit still does.
+- **Git sync and the config restore fetch and push the managed repository only (`lib/cli/git-sync.js`, `lib/cli/openclaw-config-restore.js`):** A nested checkout is no longer fetched along with it when its commit moved on the remote.
+
+### Tests
+- The push check, write probe and credential tests put helpers in the global config. New cases cover a checkout's own helper, a workspace plugin with a required id, nested checkouts, and global settings that apply to some folders only.
+
+## [0.10.433] - 2026-12-23
+
+The relay's tailnet route reads who is connecting from `tailscaled` itself, and needs Tailscale 1.106.2 or newer.
+
+### Changed
+- **Identity-source hardening in the relay tailnet path (`lib/server/relay/tailnet.js`):** The relay's tailnet listener takes a connection's node and tags from `tailscaled`'s own record of that connection. The allowed tags and the liaison key's signature are checked as before.
+- **The tailnet route needs Tailscale 1.106.2 or newer on the box (`lib/server/relay/tailnet.js`, `lib/server/relay/doctor-card.js`):** With an older or unknown one the route stays closed, before any login, with `tailnet_version_unsupported`, and a Doctor card says what to install. The Render template image already has 1.106.5.
+
+### Tests
+- `relay-tailnet` covers where a connection's node comes from, the WhoIs request itself and the Tailscale versions the route accepts.
+
+## [0.10.432] - 2026-12-23
+
+A slow Codex check at boot no longer keeps OpenClaw down, and an AlphaClaw update with no new migration no longer runs it.
+
+### Fixed
+- **The Codex check at boot no longer holds the gateway when it is slow (`lib/server/boot-native-maintenance.js`):** The check had 60 seconds. On a large box starting on a new machine it could need longer, because it read every saved session from a disk with nothing cached. The gateway was then held until the watchdog had run a full `openclaw doctor --fix`. The limit is now 120 seconds, and a check that reaches it while reading sessions is stopped, the gateway starts, and the next boot tries again. The gateway is still held when this boot lost its turn or is shutting down, or when the check was stopped while it converted settings or sign-ins or installed the Codex plugin, because OpenClaw could then start without a sign-in or without the plugin. Those parts normally take seconds.
+- **An AlphaClaw update runs the check only when it brings a new migration (`lib/server/boot-native-maintenance-stamp.js`):** The record held a hash of AlphaClaw's own source files, so any edit to them, a comment included, ran it again on every box. It now holds a revision that is changed by hand. A box moving to this version from 0.10.431, or back to it, does not run the check for that reason.
+- **Saved sessions are read only when they can need it (`lib/server/openclaw-codex-migration.js`):** After a model, agent, plugin or sign-in change the check now looks at the settings and sign-ins only. It reads the sessions when it converted an old Codex name there, when the session store or an agent's folder moved, or when neither an earlier check nor a successful `openclaw doctor --fix` has covered them for the installed OpenClaw.
+- **An interrupted check is finished on the next boot, and does not get in the way of going back:** The last record stays until a new one replaces it, so 0.10.431 starts normally after an interrupted check on this version. A second small file marks a check that did not finish, and the next boot on this version runs it again.
+
+## [0.10.431] - 2026-12-22
+
+A shutdown now tells OpenClaw to stop first, so the turns it is running are picked up again after the restart; a restart does less work before OpenClaw may start; opening the Setup UI no longer freezes AlphaClaw on a large box; and the places where AlphaClaw still expected an older OpenClaw read what 2026.12.4 writes.
+
+### Fixed
+- **Opening the Setup UI no longer stops AlphaClaw from answering (`lib/server/agents/path-size.js`, `lib/server/db/usage/`, `lib/server/routes/browse/index.js`, `lib/server/utils/worker-jobs.js`):** Three requests of the page did all their work on the thread that answers everything else, `/health` included: the size of an agent's workspace, the 30-day usage summary and the file tree. The first two now run in a worker thread, one job at a time, and the file tree reads one folder at a time without blocking. A workspace's size is kept for 10 minutes. A folder deleted while the tree is read is left out instead of failing the request.
+- **The gateway is told to stop at once on a shutdown (`lib/server/gateway.js`, `lib/server/init/server-lifecycle.js`, `lib/server/gateway-identity.js`):** AlphaClaw first closed its own HTTP connections and read the whole process table, and a host that ended the container meanwhile killed OpenClaw before it was told anything, so no running turn was marked for resume. The gateway AlphaClaw started now gets SIGTERM before anything else, while HTTP closes at the same time. OpenClaw cuts its turns short on it, marks them and exits, and the next gateway resumes them. A gateway AlphaClaw did not start is still identified before any signal. A turn that would have ended within the old 7 to 10 s drain is now cut short and resumed too.
+- **The lost-turn notice waits for OpenClaw's own resume pass (`lib/server/session-wedge-sweep.js`):** It could name turns that OpenClaw resumed a minute later. It now waits for each agent's resume summary, at most an hour, reads the sessions again and names only what is still lost. It asks for "continue", not for the message to be sent again.
+- **OpenClaw 2026.12.4's startup checks read as starting (`lib/server/gateway-readiness.js`):** `agent-database-inspection` and `chat-startup` in `/readyz` counted as a fault.
+- **A gateway that waited for another owner and then gave up is not a crash (`lib/server/openclaw-lock-contention.js`, `lib/server/watchdog.js`):** The new refusal wording is recognized, the retry time is worked out from the heartbeat age it names, its process id is never taken for one on this host, and the refusal counts as one up to 6 minutes after the launch, because OpenClaw waits up to 5 minutes for the owner.
+- **The model-not-found notice works again (`lib/server/model-failure-watch.js`):** OpenClaw 2026.12.4 changed the log line. The notice shows the provider's error type when there is no message.
+- **An unknown model price is not free (`lib/server/cost-utils.js`):** A model OpenClaw lists with all prices at zero is priced from another source, or shown as having no price.
+- **Telegram topic names are found again (`lib/server/topic-name-cache.js`):** They are read under the agent that owns the Telegram account, then under the older place.
+- **A memory crash sends one message (`lib/server/watchdog.js`):** The memory advice is part of the went-down or crash-loop notice of the same exit instead of a second message.
+- **Saving a cron job keeps what the Cron tab does not show (`lib/public/js/components/cron-tab/use-cron-tab.js`, `lib/server/cron-service.js`):** Only changed fields are sent, and the targets `current` and `session:<id>` are accepted.
+
+### Added
+- **One log line after a freeze (`lib/server/main-thread-stall.js`):** When AlphaClaw's main thread stood still for more than a second, the log says when, for how long, whether it was computing or waiting, and which requests and repeating tasks had started. Requests are named by method and route pattern, never by their full address.
+
+### Changed
+- **No `openclaw plugins list` before a launch or a restart (`lib/server/gateway.js`):** It started a whole OpenClaw process, its result stopped nothing, and OpenClaw 2026.12.4 no longer leaves the install folders it cleaned up. The restart card has one step less.
+- **The Codex check at boot is skipped more often (`lib/server/boot-native-maintenance-stamp.js`):** It runs again only when the agents, auth, models, plugins or session settings, or another model setting, changed, not after every config write.
+- **Repository and workspace scans wait for the gateway (`lib/server/after-gateway-ready.js`):** Git push checks and the Doctor workspace scan start when the gateway first answers ready, or 10 minutes after boot.
+- **The check for a restarted Doctor turn runs only when there can be one (`lib/server/doctor/resumed-turns.js`):** It starts no OpenClaw command unless a Doctor run that did not finish was open within the last hour.
+- **Texts say what OpenClaw 2026.12.4 does:** A restart asks OpenClaw to pause its work and stop, not to finish it; channels its crash-loop breaker paused start again by themselves once it stays up; the agent instructions no longer name `cron/jobs.json`.
+
+## [0.10.429] - 2026-12-22
+
+Taking access away on the Telegram Groups page is saved even when the gateway is offline. Since 0.10.424 such a save was undone, so a person removed from Trusted people, or moved from Actions to Conversation, kept their old access.
+
+### Fixed
+- **Removals survive a failed activation (`lib/server/telegram-groups.js`, `lib/server/telegram-group-access.js`):** When OpenClaw cannot activate an approved or trusted save, AlphaClaw now compares who had which access before and after. A save that adds no access is kept, and the page says it is not confirmed active and takes effect the next time the gateway starts. A save that only adds access is still rolled back (`502 activation_failed`). A save that does both leaves everyone with the lower of their old and new access and answers `502 activation_partly_saved`: removed people stay removed and nobody gets new access. Host consent follows the same rule, so a person taken off the host's list is never granted again by an undo. The old access is read the way OpenClaw reads it, wherever it comes from: the group's own entry (AlphaClaw's or Custom), `groups["*"]`, topics and `topics["*"]`, groups shared with a bot account, and the account's sender list. Before, a group covered only by `groups["*"]` kept its old access when such a save failed. If AlphaClaw's own rules file fails to save, the host is told to forget people it was just given and no record names. The same holds when a later disk write fails after `openclaw.json` was written: access the save took away is not put back.
+- **A block stays until OpenClaw runs the new rule (`lib/server/telegram-groups.js`, `lib/server/telegram-join-watch.js`):** Saving Approved, Trusted people or Silent on a group the group guard was blocking lifted the block at once, even when the running gateway still held an older, looser rule. The guard now keeps ignoring the group until OpenClaw is seen running the saved rule; the Groups page and the join watcher then lift the block on their own. With several bots, it waits until OpenClaw runs the saved rules of all of them (`lib/plugin/group-guard/index.js`). A check never lifts it if a group rule or `openclaw.json` was touched after the check started, whoever touched it and even if the change was undone.
+- **A block that was not fully saved is no longer lifted by another save (`lib/server/telegram-groups.js`):** When a block reached the group guard but not `openclaw.json`, a save from a page opened before the block lifted it. Such a save now answers `412 revision_mismatch`; retrying the block itself still works. With several bot accounts, a save through one bot no longer lifts a block that another bot still has to finish, and the row says which bot that is. When a failed save cannot be undone on disk, the block stays until a rule is saved again.
+
+## [0.10.428] - 2026-12-22
+
+A deploy can now add read-only health permissions that were approved in advance, before the gateway starts. It does nothing unless the deployment points it at a settings file.
+
+### Added
+- **One-time step before start (`alphaclaw apply-scheduled-health-grants`, `lib/server/deploy/scheduled-readonly-grants.js`):** With `ALPHACLAW_SCHEDULED_GRANTS_SPEC` set in the deployment environment, it writes the approved `scheduledReadOnlyGrants` list for one plugin into `openclaw.json` while no gateway is running. It writes only when the file still matches the recorded sha256 and OpenClaw's own `config validate` accepts the result with that plugin loaded. It keeps a private backup and runs once. On any failure the gateway starts without the new permissions. The start script has to call the command; this release does not add that call.
+
+## [0.10.427] - 2026-12-22
+
+The repository's agent instructions no longer show how to switch off branch protection on `main`. Nothing in the running product changes.
+
+### Changed
+- **No bypass of the merge gate (`AGENTS.md`):** the "break-glass" line gave coding agents the exact command to disable the GitHub ruleset, with no limit to a person. It now says agents never disable, edit or bypass the ruleset or a required check, and that only the repository owner changes it. `tests/server/guards/agents-md-size.guard.test.js` keeps the command from coming back.
 
 ## [0.10.426] - 2026-12-22
 
@@ -30,12 +178,14 @@ Saving a long Agent Relay conversation to the brain no longer freezes AlphaClaw.
 - **The brain archive gives the event loop a turn every 25 ms (`lib/server/relay/brain-archive/index.js`):** Reading, cleaning, rendering and checking a conversation run in slices, so `/health` and every other request are answered while a pass runs, the first save of a long conversation included. Which messages a page holds is stored together with the page itself, right before it is sent, so a pass that ends early leaves the messages it did not get to for the next one to plan again. When AlphaClaw shuts down in the middle of a pass, the pass gives no more turns until the page it is making is on its way, then ends.
 - **Secrets are read once per archive pass, not once per message (`lib/server/relay/mask.js`):** The relay masker re-read every secret file and rebuilt each secret's encoded forms for every text. `maskText.forPass()` does that once at the start of a pass. The secrets are read again right before every write; when there are new ones, the page's messages are cleaned again from the start with all of them, in slices, and the page is sent only once it is up to date. A value read once stays masked until that timer tick ends, so a setting removed meanwhile, or a secret file that cannot be read for a moment, never puts it back on a page. Relay replies and sends, which mask one text at a time, read them on every call as before.
 - **Closed parts are left alone (`lib/server/relay/brain-archive/index.js`, `render.js`):** Each pass cleaned and rendered every part of the conversation again to find that nothing had changed. AlphaClaw now remembers, in memory, what a closed part's page was made from and renders it again only when that changes. The first pass after a start renders every part once. `archive.db` and the pages themselves are unchanged.
+- **A new setting can no longer uncover a password on a saved page (`lib/server/relay/brain-archive/privacy.js`):** With a setting whose value is a word like `password`, masking that word also hid the label that `password=<value>` is recognized by, and the value was saved readable. What the pattern hides in the original message now stays hidden.
+- **An exit no longer cuts a page short (`lib/server/relay/brain-archive/gbrain.js`):** AlphaClaw gave gbrain the page through a pipe, so exiting right after starting gbrain could leave only the first 146 KB of it in the brain. gbrain now gets the page as an open file and reads all of it. The file is private to AlphaClaw, has no name on disk while it holds text, and is gone when gbrain ends. Pages an earlier version cut short stay as they are.
+- **A page kept for a retry is masked with the settings of the moment it is sent (`lib/server/relay/brain-archive/index.js`, `render.js`):** A page whose messages the engine no longer has is sent as it was made. A value that became a secret after that was only looked for as a plain copy, and a page with one was refused, which lost its messages; an encoded copy was saved readable. The messages on the page are now masked again right before it is sent.
 
 ### Known issues
 Unchanged from earlier versions, to be fixed separately:
 - A message is lost to the brain when the engine's retention or a session reset removes it before its page was written. A page an earlier version planned and did not write can also lose its other messages that way.
 - Refusing a page that still holds a secret after masking forgets an earlier write of it that gbrain may still be working on, so a message can stay out of the brain.
-- A page kept for a retry is checked only for plain copies of the current secrets, so an encoded copy of a value that became a secret after the page was made can be saved.
 
 ## [0.10.425] - 2026-12-21
 

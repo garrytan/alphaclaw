@@ -96,10 +96,10 @@ describe("lib/cli/git-sync performGitSync", () => {
     expect(commit.opts).toMatchObject({ input: "openclaw.json\0", literalPathspecs: true });
     expect(commit.config).toEqual(["user.name=AlphaClaw Agent", "user.email=agent@alphaclaw.md"]);
     expect(calls.find((c) => c.args[0] === "fetch").args).toEqual([
-      "fetch", "origin", "--", "+refs/heads/main:refs/remotes/origin/main",
+      "fetch", "--no-recurse-submodules", "origin", "--", "+refs/heads/main:refs/remotes/origin/main",
     ]);
     const push = calls.find((c) => c.args[0] === "push");
-    expect(push.args).toEqual(["push", "origin", "--", "local-sha:refs/heads/main"]);
+    expect(push.args).toEqual(["push", "--recurse-submodules=no", "origin", "--", "local-sha:refs/heads/main"]);
     expect(push.opts.withAuth).toBe(true);
     for (const forbidden of ["pull", "rebase", "stash", "add", "reset", "checkout", "restore"]) {
       expect(subcommands(calls)).not.toContain(forbidden);
@@ -190,7 +190,7 @@ describe("lib/cli/git-sync performGitSync", () => {
     const result = performGitSync({ git, ...baseInput() });
     expect(result).toMatchObject({ code: "ok", pushed: true });
     expect(subcommands(calls)).not.toContain("fetch");
-    expect(calls.find((c) => c.args[0] === "push").args).toEqual(["push", "origin", "--", "local-sha:refs/heads/main"]);
+    expect(calls.find((c) => c.args[0] === "push").args).toEqual(["push", "--recurse-submodules=no", "origin", "--", "local-sha:refs/heads/main"]);
   });
 
   it("an ls-remote auth or network failure is remote_unreachable, never 'branch absent'", () => {
@@ -229,7 +229,7 @@ describe("lib/cli/git-sync performGitSync", () => {
     const release = createRunner({ outputs: happyOutputs({ "symbolic-ref": "release\n" }) });
     performGitSync({ git: release.git, ...baseInput() });
     expect(release.calls.find((c) => c.args[0] === "push").args).toEqual([
-      "push", "origin", "--", "local-sha:refs/heads/release",
+      "push", "--recurse-submodules=no", "origin", "--", "local-sha:refs/heads/release",
     ]);
 
     const detached = createRunner({ outputs: happyOutputs(), fail: { "symbolic-ref": true } });
@@ -283,7 +283,7 @@ describe("lib/cli/git-sync performGitSync", () => {
     expect(calls.find((c) => c.args[0] === "commit-tree").args).toEqual([
       "commit-tree", "tree-sha", "-p", "local-sha", "-p", "remote-sha", "-m", "sync: merge origin/main (AlphaClaw)",
     ]);
-    expect(calls.find((c) => c.args[0] === "push").args).toEqual(["push", "origin", "--", "merge-sha:refs/heads/main"]);
+    expect(calls.find((c) => c.args[0] === "push").args).toEqual(["push", "--recurse-submodules=no", "origin", "--", "merge-sha:refs/heads/main"]);
     expect(calls.find((c) => c.args[0] === "merge").args).toEqual(["merge", "--ff-only", "--no-edit", "merge-sha"]);
   });
 

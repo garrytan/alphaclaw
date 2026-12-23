@@ -19,7 +19,7 @@ const kRepoHelper = "!f() { test \"$1\" = get && echo username=agents && echo pa
 const kRemoteUrl = "https://github.com/acme/private.git";
 
 const baseGitEnv = () => {
-  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "T", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "T", GIT_COMMITTER_EMAIL: "t@example.com" };
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_ALLOW_PROTOCOL: "file:http:https:ssh", GIT_AUTHOR_NAME: "T", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "T", GIT_COMMITTER_EMAIL: "t@example.com" };
   delete env.GIT_CONFIG_GLOBAL;
   delete env.GIT_ASKPASS;
   delete env.GITHUB_TOKEN;
@@ -68,6 +68,7 @@ const makeExecFile = (bare, { lsRemote = null, calls = [] } = {}) => (file, args
 const createChecks = (ctx, { config = {}, lsRemote = null, calls = [], nowFn = Date.now } = {}) => {
   const notify = vi.fn(async () => ({ ok: true }));
   const recordEvent = vi.fn();
+  const logged = [];
   const checks = createGitPushChecks({
     openclawDir: ctx.openclawDir,
     readConfig: () => ({ checkouts: [{ path: ctx.work, name: "workspace" }], ...config }),
@@ -76,69 +77,116 @@ const createChecks = (ctx, { config = {}, lsRemote = null, calls = [], nowFn = D
     recordEvent,
     execFileImpl: makeExecFile(ctx.bare, { lsRemote, calls }),
     nowFn,
-    logger: { log() {}, warn() {} },
+    logger: { log: (line) => logged.push(line), warn: (line) => logged.push(line) },
   });
-  return { checks, notify, recordEvent };
+  return { checks, notify, recordEvent, logged };
 };
 
 const statePath = (ctx) => path.join(ctx.openclawDir, ".alphaclaw", "git-push-checks.json");
 
 describe("git push checks", () => {
-  it("alerts once when a global helper answers ahead of the checkout's own one, and once when the fix lands", async () => {
+  it("asks only the helpers outside the checkout, and leaves out reach and push when the checkout pushes with its own", async () => {
+    for (const { options, ownHelper } of [
+      { options: { pin: false } },
+      { options: {} },
+      { options: { reset: true }, ownHelper: "not_run" },
+    ]) {
+      const ctx = setup(options);
+      const ran = path.join(ctx.root, "own-helper-ran");
+      if (options.pin !== false) ctx.git(ctx.work, ["config", "--local", "--add", "credential.helper", "!touch " + ran + "; false"]);
+      const calls = [];
+      const { checks, notify, logged } = createChecks(ctx, { calls });
+      const { results } = await checks.check();
+      expect(results[0]).toMatchObject({ routing: null, write: null, writeProbe: ownHelper ? "skipped" : "ok", stuck: null, branch: "main", url: kRemoteUrl });
+      expect(results[0].ownHelper).toBe(ownHelper);
+      expect(calls.some((args) => args.includes("ls-remote"))).toBe(!ownHelper);
+      expect(logged.some((line) => line.includes("own_helper=not_run"))).toBe(Boolean(ownHelper));
+      expect(notify).not.toHaveBeenCalled();
+      expect(fs.existsSync(ran)).toBe(false);
+    }
+  });
+
+  it("uses the login AlphaClaw's git wrapper adds for a checkout in the OpenClaw folder, and for no other", async () => {
+    const ctx = setup({ pin: false });
+    const inside = path.join(ctx.openclawDir, "workspace", "notes");
+    ctx.git(ctx.root, ["clone", "-q", ctx.work, inside]);
+    ctx.git(inside, ["remote", "set-url", "origin", kRemoteUrl]);
+    ctx.git(ctx.root, ["config", "--global", "--unset-all", "credential.https://github.com.helper"]);
+    for (const dir of [ctx.work, inside]) ctx.git(dir, ["config", "--local", "credential.helper", "!false"]);
+    const scripts = path.join(__dirname, "..", "..", "lib", "scripts");
+    const bin = path.join(ctx.root, "bin");
+    const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    fs.mkdirSync(bin);
+    fs.copyFileSync(path.join(scripts, "git-askpass"), path.join(bin, "askpass"));
+    const wrapper = fs.readFileSync(path.join(scripts, "git"), "utf8")
+      .replace("@@REAL_GIT@@", realGit)
+      .replace("@@OPENCLAW_REPO_ROOT@@", ctx.openclawDir)
+      .replace("@@ASKPASS_PATH@@", path.join(bin, "askpass"));
+    fs.writeFileSync(path.join(bin, "git"), wrapper);
+    for (const file of ["git", "askpass"]) fs.chmodSync(path.join(bin, file), 0o755);
+    Object.assign(ctx.env, { PATH: bin + path.delimiter + ctx.env.PATH, GITHUB_TOKEN: kGlobalToken });
+    const { checks } = createChecks(ctx, { config: { checkouts: [{ path: ctx.work, name: "out" }, { path: inside, name: "in" }] } });
+    const { results } = await checks.check();
+    expect(results[0]).toMatchObject({ ownHelper: "not_run", writeProbe: "skipped" });
+    expect(results[1]).toMatchObject({ routing: null, writeProbe: "ok" });
+    expect(results[1].ownHelper).toBeUndefined();
+  });
+
+  it("alerts once when a remote stops answering, once when it is back, and never shows a credential", async () => {
     const ctx = setup();
-    const { checks, notify, recordEvent } = createChecks(ctx);
-    const first = await checks.check();
-    expect(first.results[0].routing).toMatchObject({ code: "wrong_identity", answered: true, sameUser: false });
-    expect(notify).toHaveBeenCalledTimes(1);
-    const [message, options] = notify.mock.calls[0];
+    const down = createChecks(ctx, { lsRemote: "remote: Repository not found." });
+    const first = await down.checks.check();
+    await down.checks.check();
+    expect(down.notify).toHaveBeenCalledTimes(1);
+    const [message, options] = down.notify.mock.calls[0];
     expect(message).toContain(ctx.work);
-    expect(message).toContain("answers as a different user");
-    expect(message).toContain("global config (" + path.join(ctx.home, ".gitconfig") + ")");
-    expect(message).toContain("add an empty \"helper =\" line");
     expect(options).toMatchObject({ eventType: "health" });
-    expect(recordEvent).toHaveBeenCalledWith(expect.objectContaining({ eventType: "git_push_check", status: "warning", details: expect.objectContaining({ code: "wrong_identity" }) }));
+    expect(down.recordEvent).toHaveBeenCalledWith(expect.objectContaining({ eventType: "git_push_check", status: "warning", details: expect.objectContaining({ code: "repo_not_found" }) }));
     const stored = fs.readFileSync(statePath(ctx), "utf8");
     for (const text of [message, stored, JSON.stringify(first)]) {
       expect(text).not.toContain(kGlobalToken);
-      expect(text).not.toContain(kRepoToken);
       // A username can carry a token (username=<token>, password=x-oauth-basic).
-      expect(text).not.toContain("\"agents\"");
       expect(text).not.toContain("\"garry\"");
     }
-
-    await checks.check();
-    expect(notify).toHaveBeenCalledTimes(1);
-
-    // Wintermute's hand fix: an empty reset before the checkout's helper.
-    ctx.git(ctx.work, ["config", "--local", "--unset-all", "credential.helper"]);
-    ctx.git(ctx.work, ["config", "--local", "--add", "credential.helper", ""]);
-    ctx.git(ctx.work, ["config", "--local", "--add", "credential.helper", kRepoHelper]);
-    const fixed = await checks.check();
-    expect(fixed.results[0].routing).toBeNull();
-    expect(notify).toHaveBeenCalledTimes(2);
-    expect(notify.mock.calls[1][0]).toContain("pushes with its own credential");
-    await checks.check();
-    expect(notify).toHaveBeenCalledTimes(2);
+    const back = createChecks(ctx);
+    await back.checks.check();
+    await back.checks.check();
+    expect(back.notify).toHaveBeenCalledTimes(1);
+    expect(back.notify.mock.calls[0][0]).toContain("reaches its remote again");
   });
 
-  it("is quiet for a checkout whose own helper comes first, and for one that pins no helper", async () => {
-    for (const options of [{ reset: true }, { pin: false }]) {
-      const ctx = setup(options);
-      const { checks, notify } = createChecks(ctx);
-      const { results } = await checks.check();
-      expect(results[0]).toMatchObject({ routing: null, stuck: null, branch: "main", url: kRemoteUrl });
-      expect(notify).not.toHaveBeenCalled();
-    }
+  it("reads no push URL with a control character in it, and leaves no view behind", async () => {
+    const ctx = setup({ pin: false });
+    const views = path.join(ctx.openclawDir, ".alphaclaw", "git-push-checks", "views");
+    fs.mkdirSync(path.join(views, "view-old"), { recursive: true });
+    const { checks } = createChecks(ctx);
+    expect((await checks.check()).results[0].routing).toBeNull();
+    expect(fs.readdirSync(views)).toEqual([]);
+    ctx.git(ctx.work, ["remote", "set-url", "origin", kRemoteUrl + "\nhost=example.com"]);
+    expect((await checks.check()).results[0]).toMatchObject({ routing: { code: "not_a_checkout" }, url: "" });
+  });
+
+  it("keeps an open alert while the check that raised it is skipped", async () => {
+    const ctx = setup({ pin: false });
+    await createChecks(ctx, { lsRemote: "remote: Repository not found." }).checks.check();
+    const before = JSON.parse(fs.readFileSync(statePath(ctx), "utf8")).checkouts;
+    expect(before[ctx.work].routing).toMatchObject({ code: "repo_not_found" });
+    ctx.git(ctx.work, ["config", "--local", "--add", "credential.helper", ""]);
+    ctx.git(ctx.work, ["config", "--local", "--add", "credential.helper", kRepoHelper]);
+    const skipped = createChecks(ctx);
+    expect((await skipped.checks.check()).results[0].ownHelper).toBe("not_run");
+    expect(JSON.parse(fs.readFileSync(statePath(ctx), "utf8")).checkouts).toEqual(before);
+    expect(skipped.notify).not.toHaveBeenCalled();
   });
 
   it("alerts at once on Repository not found, and only on the second check for another ls-remote failure", async () => {
-    const notFound = setup({ reset: true });
+    const notFound = setup();
     const a = createChecks(notFound, { lsRemote: "remote: Repository not found.\nfatal: repository '" + kRemoteUrl + "/' not found" });
     expect((await a.checks.check()).results[0].routing).toMatchObject({ code: "repo_not_found" });
     expect(a.notify).toHaveBeenCalledTimes(1);
     expect(a.notify.mock.calls[0][0]).toContain("Repository not found");
 
-    const flaky = setup({ reset: true });
+    const flaky = setup();
     const b = createChecks(flaky, { lsRemote: "fatal: unable to access: Could not resolve host: github.com" });
     await b.checks.check();
     expect(b.notify).not.toHaveBeenCalled();
@@ -148,7 +196,7 @@ describe("git push checks", () => {
   });
 
   it("alerts when commits have waited on the branch longer than the limit", async () => {
-    const ctx = setup({ reset: true });
+    const ctx = setup();
     const fresh = createChecks(ctx);
     ctx.git(ctx.work, ["commit", "-q", "--allow-empty", "-m", "new"]);
     expect((await fresh.checks.check()).results[0].stuck).toBeNull();
@@ -164,7 +212,7 @@ describe("git push checks", () => {
   });
 
   it("alerts once on tracked files that match an ignore rule, with paths only and the full list in a private file", async () => {
-    const ctx = setup({ reset: true });
+    const ctx = setup();
     const logged = [];
     const notify = vi.fn(async () => ({ ok: true }));
     const checks = createGitPushChecks({
@@ -220,7 +268,7 @@ describe("git push checks", () => {
       const store = path.join(ctx.root, "stored-credentials");
       const saved = "http://agents:" + kRepoToken + "@127.0.0.1:" + server.address().port + "\n";
       fs.writeFileSync(store, saved);
-      ctx.git(ctx.work, ["config", "--local", "--add", "credential.helper", "store --file=" + store]);
+      ctx.git(ctx.work, ["config", "--global", "--add", "credential.helper", "store --file=" + store]);
       ctx.git(ctx.work, ["remote", "set-url", "origin", origin + "/acme/private.git"]);
       const checks = createGitPushChecks({
         openclawDir: ctx.openclawDir,
@@ -239,7 +287,7 @@ describe("git push checks", () => {
   });
 
   it("writes a counts-only summary for fix probes: probes run and passed, and problems the owner was never told about", async () => {
-    const healthy = setup({ reset: true });
+    const healthy = setup();
     await createChecks(healthy).checks.check();
     const summary = JSON.parse(fs.readFileSync(statePath(healthy), "utf8")).summary;
     expect(summary).toMatchObject({ listed: 1, listedProbed: 1, listedWriteOk: 1, discovered: 0, problems: 0, untold: 0 });
@@ -248,11 +296,11 @@ describe("git push checks", () => {
     // A routing problem skips the write probe; once the owner is told it is
     // not "untold". When the notice keeps failing, the second check counts it.
     const broken = setup();
-    const told = createChecks(broken);
+    const told = createChecks(broken, { lsRemote: "remote: Repository not found." });
     await told.checks.check();
     expect(JSON.parse(fs.readFileSync(statePath(broken), "utf8")).summary).toMatchObject({ listed: 1, listedProbed: 0, problems: 1, untold: 0 });
     const silent = setup();
-    const failing = createChecks(silent);
+    const failing = createChecks(silent, { lsRemote: "remote: Repository not found." });
     failing.notify.mockImplementation(async () => ({ ok: false, reason: "telegram down" }));
     await failing.checks.check();
     expect(JSON.parse(fs.readFileSync(statePath(silent), "utf8")).summary).toMatchObject({ problems: 1, untold: 0 });

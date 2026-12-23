@@ -48,9 +48,8 @@ describe("ci/merge-gate workflow contract", () => {
     }
   });
 
-  it("every live/container workflow runs the Node the pinned OpenClaw requires (>=24.22.1)", () => {
-    // OpenClaw 2026.10.6 declares `>=24.22.1 <25 || >=26.12.1`; a lane below
-    // it spawns a CLI whose `gateway run` exits 1 and fails every real install.
+  it("every live/container workflow runs the Node line AlphaClaw requires", () => {
+    // A lane below the floor (lib/node-runtime.js) fails at `npm ci`.
     for (const name of ["container-e2e.yml", "live-e2e.yml"]) {
       const text = wf(name);
       expect(text, name).not.toMatch(/node-version:\s*22\b/);

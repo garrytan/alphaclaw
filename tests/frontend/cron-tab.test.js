@@ -414,6 +414,27 @@ describe("frontend/cron-tab isRoutingDirty", () => {
   });
 });
 
+describe("frontend/cron-tab saving routing", () => {
+  const save = async (job, draft) => {
+    polls.ensureSlot(kJobsPoll).data = { ok: true, jobs: [job] };
+    let hook = await settleHook({ jobId: job.id });
+    hook.actions.setRoutingDraft((current) => ({ ...current, ...draft }));
+    hook = await settleHook({ jobId: job.id });
+    await hook.actions.saveChanges();
+    return api.updateCronJobRouting.mock.calls;
+  };
+
+  it("sends only what changed, so a job with a session target or webhook delivery this tab does not offer still saves", async () => {
+    const job = makeJob({ sessionTarget: "session:Weekly-Report", wakeMode: "now", delivery: { mode: "webhook", to: "https://example.com/hook" } });
+    expect(await save(job, { wakeMode: "next-heartbeat" })).toEqual([[job.id, { wakeMode: "next-heartbeat" }]]);
+  });
+
+  it("sends the whole destination when any part of it changed", async () => {
+    const job = makeJob({ sessionTarget: "current", wakeMode: "now", delivery: { mode: "announce", channel: "telegram", to: "111" } });
+    expect(await save(job, { deliveryTo: "222" })).toEqual([[job.id, { deliveryMode: "announce", deliveryChannel: "telegram", deliveryTo: "222" }]]);
+  });
+});
+
 describe("frontend/cron-tab optimistic enable toggle", () => {
   it("flips instantly, survives stale poll snapshots, and holds until the poll confirms", async () => {
     polls.ensureSlot(kJobsPoll).data = { ok: true, jobs: [makeJob()] };
