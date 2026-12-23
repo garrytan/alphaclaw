@@ -223,8 +223,8 @@ const setup = ({ count, chars, sessionCount = 0 }) => {
             ctx.onSecretsRead?.();
             return pass.read();
           },
-          masker: () => {
-            const mask = pass.masker();
+          masker: (...args) => {
+            const mask = pass.masker(...args);
             return (text) => {
               maskedTexts.push(text);
               ctx.onMask?.();

@@ -657,6 +657,7 @@ describe("the brain archive waits for a store it cannot read", () => {
           return { messages: listMessages(), nextBefore: null };
         },
       },
+      getBridgeStore: () => ({ lanesForSender: () => [] }),
       requestGateway: async () => ({ messages: structuredClone(sessionRows) }),
       maskText: masker(),
       runner: {
@@ -813,17 +814,76 @@ describe("the brain archive waits for a store it cannot read", () => {
       expect(pages.filter((page) => page.includes(kTaken))).toEqual([]);
     });
 
-    it("the copies go when the engine no longer keeps their messages", async () => {
+    it("the copies go when the engine no longer keeps their messages, and not before", async () => {
+      setKey(kTaken);
+      talk.sessionRows.push({ role: "assistant", id: "a", timestamp: clock, content: [{ type: "text", text: "Working." }], __openclaw: { id: "a" } });
       open();
       const repair = breakStore();
       await settle();
-      expect(copies()).toHaveLength(1);
+      expect(copies()).toEqual(["The key is ***.", "Working."]);
       repair();
       await hours(24);
-      expect(copies()).toHaveLength(1);
       clock += 100 * 24 * 3_600_000;
-      await archive._internal.tick();
-      expect(copies()).toEqual([]);
+      say("2", "Later.");
+      await hours(3);
+      expect(copies()).toEqual(["The key is ***.", "Later.", "Working."]);
+      setKey("");
+      restart();
+      await hours(3);
+      expect(pages.filter((page) => page.includes(kTaken))).toEqual([]);
+      talk.expired.add("1");
+      talk.sessionRows.pop();
+      await hours(3);
+      expect(copies()).toEqual(["Later."]);
+    });
+
+    it("a conversation that holds a stored secret keeps its other keys masked without a wait", async () => {
+      setKey(kTaken);
+      say("2", "Stored: " + kValues["stored secret"]);
+      open();
+      await settle();
+      expect(copies()).toEqual(["The key is ***.", "Stored: ***"]);
+      setKey("");
+      restart();
+      say("3", "Later.");
+      await hours(1);
+      expect(pages.at(-1)).toContain("Later.");
+      expect(pages.at(-1)).toContain("The key is ***.");
+    });
+
+    it("a page refused for a stored word keeps its keys masked when it is saved after Retry", async () => {
+      const file = path.join(agentDir(), "auth-profiles.json");
+      fs.writeFileSync(file, JSON.stringify({ profiles: { old: { type: "api_key", key: "external" } } }));
+      setKey(kTaken);
+      open();
+      await settle();
+      expect(pages).toEqual([]);
+      expect(archive._internal.store().getConversation("conv1")).toMatchObject({ state: "parked", code: "masked_refused" });
+      say("2", "Again: " + kTaken);
+      await hours(1);
+      expect(copies()).toEqual(["The key is ***.", "Again: ***"]);
+      fs.rmSync(file);
+      setKey("");
+      restart();
+      await hours(1);
+      archive.retry();
+      await hours(1);
+      expect(pages.at(-1)).toContain("Again: ***");
+      expect(pages.filter((page) => page.includes(kTaken))).toEqual([]);
+    });
+
+    it("a longer key that contains the older one, added during the wait, is masked whole", async () => {
+      setKey(kTaken);
+      say("2", "Longer: " + kTaken + "-tail58Xy");
+      open();
+      const repair = breakStore();
+      await settle();
+      expect(copies()).toEqual(["The key is ***.", "Longer: ***-tail58Xy"]);
+      setKey(kTaken + "-tail58Xy");
+      repair();
+      await hours(1);
+      expect(pages).toHaveLength(1);
+      expect(pages[0]).toContain("Longer: ***\n");
     });
 
     it("a message saved on another page than it would have been without the wait", async () => {
