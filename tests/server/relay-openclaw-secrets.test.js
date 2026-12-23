@@ -834,7 +834,7 @@ describe("the brain archive waits for a store it cannot read", () => {
       talk.expired.add("1");
       talk.sessionRows.pop();
       await hours(3);
-      expect(copies()).toEqual(["Later."]);
+      expect(copies()).toEqual(["Later.", "Working."]);
     });
 
     it("a conversation that holds a stored secret keeps its other keys masked without a wait", async () => {
@@ -993,11 +993,17 @@ describe("the brain archive waits for a store it cannot read", () => {
     });
   });
 
-  it.each(["external", "AlphaClaw", "conversation", "withheld"])("a stored word that is in the page's own wording (%s) does not hold the page back, and one that is also in openclaw.json or .env does", async (word) => {
+  it.each(["external", "AlphaClaw", "conversation", "withheld", "removed", "no text"])("a stored word that is in the page's own wording (%s) does not hold the page back, and one that is also in openclaw.json or .env does", async (word) => {
     const hidden = "The key is " + Buffer.from(kValues["stored secret"]).toString("base64");
+    const empty = { id: "4", from: "box", text: "", createdAt: "2026-12-01T00:03:00.000Z" };
     const file = path.join(path.dirname(files.helper), "models.json");
     fs.writeFileSync(file, JSON.stringify({ providers: { made_up: { apiKey: word } } }));
-    makeArchive(undefined, { moreMessages: [{ id: "2", from: "box", text: hidden, createdAt: "2026-12-01T00:01:00.000Z" }, { id: "3", from: "box", text: "The word is " + word + ".", createdAt: "2026-12-01T00:02:00.000Z" }] });
+    makeArchive(undefined, { moreMessages: [
+      { id: "2", from: "box", text: hidden, createdAt: "2026-12-01T00:01:00.000Z" },
+      { id: "3", from: "box", text: "The word is " + word + ".", createdAt: "2026-12-01T00:02:00.000Z" },
+      empty,
+      { id: "5", from: "box", text: "-----BEGIN PRIVATE " + "KEY-----\nMadeUp\n-----END PRIVATE " + "KEY-----", createdAt: "2026-12-01T00:04:00.000Z" },
+    ] });
     await settle();
     expect(pages).toHaveLength(1);
     expect(pages[0]).toContain("The word is ***.");
@@ -1007,14 +1013,14 @@ describe("the brain archive waits for a store it cannot read", () => {
     const config = path.join(openclawDir, "openclaw.json");
     const before = fs.readFileSync(config);
     fs.writeFileSync(config, JSON.stringify({ gateway: { auth: { token: word } } }));
-    makeArchive();
+    makeArchive(undefined, { moreMessages: [empty] });
     await settle();
     expect(pages).toEqual([]);
     archive.stop();
     fs.rmSync(path.join(rootDir, "relay"), { recursive: true });
     fs.writeFileSync(config, before);
     fs.writeFileSync(path.join(rootDir, ".env"), "MADE_UP=" + word);
-    makeArchive();
+    makeArchive(undefined, { moreMessages: [empty] });
     await settle();
     expect(pages).toEqual([]);
   });
