@@ -106,6 +106,32 @@ describe("git push checks", () => {
     }
   });
 
+  it("uses the login AlphaClaw's git wrapper adds for a checkout in the OpenClaw folder, and for no other", async () => {
+    const ctx = setup({ pin: false });
+    const inside = path.join(ctx.openclawDir, "workspace", "notes");
+    ctx.git(ctx.root, ["clone", "-q", ctx.work, inside]);
+    ctx.git(inside, ["remote", "set-url", "origin", kRemoteUrl]);
+    ctx.git(ctx.root, ["config", "--global", "--unset-all", "credential.https://github.com.helper"]);
+    for (const dir of [ctx.work, inside]) ctx.git(dir, ["config", "--local", "credential.helper", "!false"]);
+    const scripts = path.join(__dirname, "..", "..", "lib", "scripts");
+    const bin = path.join(ctx.root, "bin");
+    const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    fs.mkdirSync(bin);
+    fs.copyFileSync(path.join(scripts, "git-askpass"), path.join(bin, "askpass"));
+    const wrapper = fs.readFileSync(path.join(scripts, "git"), "utf8")
+      .replace("@@REAL_GIT@@", realGit)
+      .replace("@@OPENCLAW_REPO_ROOT@@", ctx.openclawDir)
+      .replace("@@ASKPASS_PATH@@", path.join(bin, "askpass"));
+    fs.writeFileSync(path.join(bin, "git"), wrapper);
+    for (const file of ["git", "askpass"]) fs.chmodSync(path.join(bin, file), 0o755);
+    Object.assign(ctx.env, { PATH: bin + path.delimiter + ctx.env.PATH, GITHUB_TOKEN: kGlobalToken });
+    const { checks } = createChecks(ctx, { config: { checkouts: [{ path: ctx.work, name: "out" }, { path: inside, name: "in" }] } });
+    const { results } = await checks.check();
+    expect(results[0]).toMatchObject({ ownHelper: "not_run", writeProbe: "skipped" });
+    expect(results[1]).toMatchObject({ routing: null, writeProbe: "ok" });
+    expect(results[1].ownHelper).toBeUndefined();
+  });
+
   it("alerts once when a remote stops answering, once when it is back, and never shows a credential", async () => {
     const ctx = setup();
     const down = createChecks(ctx, { lsRemote: "remote: Repository not found." });
