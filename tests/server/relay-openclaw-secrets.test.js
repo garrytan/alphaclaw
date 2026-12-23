@@ -993,7 +993,7 @@ describe("the brain archive waits for a store it cannot read", () => {
     });
   });
 
-  it.each(["external", "AlphaClaw", "conversation", "withheld"])("a stored word that is in the page's own wording (%s) does not hold the page back, and one in openclaw.json does", async (word) => {
+  it.each(["external", "AlphaClaw", "conversation", "withheld"])("a stored word that is in the page's own wording (%s) does not hold the page back, and one that is also in openclaw.json or .env does", async (word) => {
     const hidden = "The key is " + Buffer.from(kValues["stored secret"]).toString("base64");
     const file = path.join(path.dirname(files.helper), "models.json");
     fs.writeFileSync(file, JSON.stringify({ providers: { made_up: { apiKey: word } } }));
@@ -1004,7 +1004,16 @@ describe("the brain archive waits for a store it cannot read", () => {
     expect(pages[0]).not.toContain(hidden);
     archive.stop();
     fs.rmSync(path.join(rootDir, "relay"), { recursive: true });
-    fs.writeFileSync(path.join(openclawDir, "openclaw.json"), JSON.stringify({ gateway: { auth: { token: word } } }));
+    const config = path.join(openclawDir, "openclaw.json");
+    const before = fs.readFileSync(config);
+    fs.writeFileSync(config, JSON.stringify({ gateway: { auth: { token: word } } }));
+    makeArchive();
+    await settle();
+    expect(pages).toEqual([]);
+    archive.stop();
+    fs.rmSync(path.join(rootDir, "relay"), { recursive: true });
+    fs.writeFileSync(config, before);
+    fs.writeFileSync(path.join(rootDir, ".env"), "MADE_UP=" + word);
     makeArchive();
     await settle();
     expect(pages).toEqual([]);
