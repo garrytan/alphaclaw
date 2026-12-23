@@ -5,6 +5,26 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.441] - 2026-12-23
+
+The relay masker now knows the credentials OpenClaw 2026.12.4 keeps in its databases. It still read only each agent's old `auth-profiles.json`, which OpenClaw no longer writes, so a model provider key, an MCP sign-in token or a stored secret was hidden in a relay reply or a saved relay conversation only when its shape gave it away.
+
+### Fixed
+- **The masker reads OpenClaw's databases (`lib/server/relay/openclaw-secrets.js`, `mask.js`):** Every agent's model auth profiles, MCP sign-in tokens, the secret store, paired-device tokens, web push keys and addresses, the node host's access secret and this box's own device keys are masked, exact copies and encoded ones alike. So are keys in an agent's `models.json` and its plugins' model catalogs, and sign-ins OpenClaw stores as JSON inside another value, such as personal model accounts and GitHub connections. The old files are still read, and an agent whose `agentDir` starts with `~` is found where OpenClaw keeps it. The databases are opened read-only, nothing is left beside them, and an unchanged one is not read again. Stored settings are masked when their name or value looks like a credential, so ordinary words stay readable.
+- **More of `openclaw.json` is recognized:** Every credential field OpenClaw's documentation lists for it, however deep, a token without the `Bearer` before it, and the files it takes in through `$include`.
+- **A value stays masked after its store is gone:** Everything read since AlphaClaw started stays masked when an agent is removed, its database is moved away or its key is replaced.
+- **A store that cannot be read is reported, not taken as empty:** Replies are still sent, masked with what the store held when it was last read. The brain archive saves nothing until every store can be read, checked before each conversation and again right before each page is sent; it tries five times, 2 s apart, then again every 30 s, and shows `secrets_unreadable`. `GET /api/relay/status` names the stores in `masking.unreadableStores`, the log says so after a minute, and the next Drift Doctor run adds a card. After ten minutes the owner gets one message naming the agent or file and the fix, and one more when it can be read again (`lib/server/relay/secret-store-alerts.js`); a restart repeats neither. `openclaw.json` counts as a store too: while it is not plain JSON, its last inline credentials stay masked. So does what a database held before it was emptied. A store that does not exist, as on a fresh install or for an agent without a database, holds nothing and delays nothing.
+- **A key taken out of its file later stays masked (`lib/server/relay/brain-archive/copies.js`):** The archive keeps masked copies of a conversation's messages in its own database when the conversation waits for a store or holds a secret from one. No later page of that conversation shows more than the copies do. A copy goes once its message is gone from the relay; one of the box's own session text stays.
+- **A stored secret that is an ordinary word, or the start of another key, no longer uncovers what follows it (`lib/server/relay/mask.js`):** Masking it hid the label or the beginning a credential is recognized by. What that gives away is now hidden in replies as well.
+- **Keys and passphrases with line breaks or spaces (`lib/server/relay/mask.js`):** An encoded copy of one, a copy inside a JSON string, and a private key without its header are now recognized, wherever the value is stored.
+
+### Known limits
+- Relay conversations saved before this version are not rewritten.
+- While a store cannot be read, no relay conversation is saved. If that lasts longer than the relay keeps messages (90 days by default), the messages it drops meanwhile are never saved.
+- After AlphaClaw restarts, only what the stores hold then is masked. A key whose store was removed, replaced or damaged can then appear in clear in a relay reply, and in a message that is saved to the brain for the first time after that. A message this version saved masked because of a key in one of these stores stays masked. Revoke a key before removing the agent or file that holds it. Earlier versions do the same or worse. Still open: the Alphaclaw Improver crew has the fix due by 30 December 2026.
+- A header or variable whose name and value do not look like a credential is not masked by value.
+- Secrets that plugins keep in OpenClaw's plugin state, login files channels keep under `credentials/`, phone push tokens, pairing codes, and the keys and tokens OpenClaw uses only inside the box are not masked by value.
+
 ## [0.10.440] - 2026-12-23
 
 AlphaClaw needs Node 24.24.0 or newer on the Node 24 line, the release with the December 2026 Node.js security fixes.

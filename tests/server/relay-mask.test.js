@@ -298,6 +298,13 @@ describe("relay masker: disguised copies and the remote side's values (ALPH-71 H
     expect(mask("key " + kSecrets.envFile)).toBe("key ***");
   });
 
+  it.each(["at_live", "Zm9vYmFy", "MC1kdW1t"])("a setting that is part of another key (%s) does not uncover the rest of that key", (part) => {
+    fs.appendFileSync(path.join(rootDir, ".env"), "PART_OF_A_KEY=" + part + "\n");
+    const mask = createRelayMasker({ rootDir, env: {} });
+    expect(mask("key at_live_Zm9vYmFyYmF6cXV4MC1kdW1teXRva2Vu_0123 ends")).toBe("key *** ends");
+    expect(mask("an ordinary " + part + "-word stays")).toBe("an ordinary ***-word stays");
+  });
+
   it("masks the relay's own token shapes and capability URLs carried in the path", () => {
     const shaped = ["at_live_", "arcap_", "arat_", "arrt_", "arc_"].map((prefix) => prefix + "Zm9vYmFyYmF6cXV4LWR1bW15LXRva2Vu_0123");
     const text = redactSecretText(shaped.join(" "));
