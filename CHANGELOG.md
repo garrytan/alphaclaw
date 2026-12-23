@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.436] - 2026-12-23
+
+Shorter instructions for coding agents. Nothing AlphaClaw runs changes.
+
+### Changed
+- **`CLAUDE.md` and `AGENTS.md` say each rule once:** Text that repeated another section or what CI already runs is gone. After a merge conflict with `main`, CI's run on the pushed merge is the full test run; a second one by hand is no longer asked for. Every structural guard, the merge gate and the test-removal declaration are as before.
+
 ## [0.10.434] - 2026-12-23
 
 The push checks sign in only with the credential helpers AlphaClaw has, and a required plugin has to come from where it was installed.
