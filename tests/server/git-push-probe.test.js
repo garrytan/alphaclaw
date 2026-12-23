@@ -58,7 +58,7 @@ const setup = async ({ repos = ["acme/private"], anonymousRead = false } = {}) =
     await run(dir, ["remote", "add", "origin", server.url + "/" + repo + ".git"], env);
     await run(dir, ["commit", "-q", "--allow-empty", "-m", "seed"], env);
     await run(dir, ["-c", "credential.helper=", "-c", "credential.helper=" + loggingHelper(kWriteToken, path.join(root, "seed.log")), "push", "-q", "-u", "origin", "main"], env);
-    if (localHelper) await run(dir, ["config", "--local", "credential.helper", loggingHelper(token, helperLog)], env);
+    if (localHelper) await run(dir, ["config", "--global", "credential.helper", loggingHelper(token, helperLog)], env);
     return { dir, bare };
   };
   const checkouts = {};
@@ -87,7 +87,7 @@ describe("git push write probe", () => {
   it("alerts when the credential git picks can read the repository but not push to it, sending nothing", async () => {
     const ctx = await setup();
     const { dir, bare } = ctx.checkouts["acme/private"];
-    await run(dir, ["config", "--local", "credential.helper", loggingHelper(kReadToken, ctx.helperLog)], ctx.env);
+    await run(dir, ["config", "--global", "credential.helper", loggingHelper(kReadToken, ctx.helperLog)], ctx.env);
     await run(dir, ["commit", "-q", "--allow-empty", "-m", "waiting"], ctx.env);
     const before = refsOf(bare);
     server.requests.length = 0;
@@ -116,7 +116,7 @@ describe("git push write probe", () => {
     await checks.check();
     expect(notify).toHaveBeenCalledTimes(1);
 
-    await run(dir, ["config", "--local", "credential.helper", loggingHelper(kWriteToken, ctx.helperLog)], ctx.env);
+    await run(dir, ["config", "--global", "credential.helper", loggingHelper(kWriteToken, ctx.helperLog)], ctx.env);
     expect((await checks.check()).results[0].write).toBeNull();
     expect(notify).toHaveBeenCalledTimes(2);
     expect(notify.mock.calls[1][0]).toContain("can push to its remote again");
@@ -141,7 +141,7 @@ describe("git push write probe", () => {
   it("alerts when a listed checkout of a public repository has no credential to push with", async () => {
     const ctx = await setup({ anonymousRead: true });
     const { dir } = ctx.checkouts["acme/private"];
-    await run(dir, ["config", "--local", "--unset-all", "credential.helper"], ctx.env);
+    await run(dir, ["config", "--global", "--unset-all", "credential.helper"], ctx.env);
     server.requests.length = 0;
     const { checks, notify } = createChecks(ctx, { checkouts: [{ path: dir, name: "public" }] });
     const { results } = await checks.check();
@@ -154,7 +154,7 @@ describe("git push write probe", () => {
   it("reports an unreachable remote once, from ls-remote, and does not probe the write path on top", async () => {
     const ctx = await setup();
     const { dir } = ctx.checkouts["acme/private"];
-    await run(dir, ["config", "--local", "--unset-all", "credential.helper"], ctx.env);
+    await run(dir, ["config", "--global", "--unset-all", "credential.helper"], ctx.env);
     const { checks, notify } = createChecks(ctx, { checkouts: [{ path: dir }] });
     const { results } = await checks.check();
     expect(results[0].routing).toMatchObject({ code: "auth_failed" });
@@ -164,21 +164,20 @@ describe("git push write probe", () => {
 });
 
 describe("git push checks with a token only the pushing process has", () => {
-  it("reads the env files gitPushChecks.envFiles names, so a checkout helper that reads such a token is not reported silent", async () => {
+  it("reads the env files gitPushChecks.envFiles names, so a helper that reads such a token answers", async () => {
     const ctx = await setup();
     const { dir, bare } = ctx.checkouts["acme/private"];
-    // The checkout's own helper, after a reset, reads a token from an env var
+    // The helper, after a reset, reads a token from an env var
     // that a cron job or a worker has and the AlphaClaw server does not.
-    await run(dir, ["config", "--local", "--unset-all", "credential.helper"], ctx.env);
-    await run(dir, ["config", "--local", "--add", "credential.helper", ""], ctx.env);
-    await run(dir, ["config", "--local", "--add", "credential.helper", "!f() { test \"$1\" = get && echo username=x-access-token && echo password=$PUSHER_ONLY_TOKEN; }; f"], ctx.env);
+    await run(dir, ["config", "--global", "--unset-all", "credential.helper"], ctx.env);
+    await run(dir, ["config", "--global", "--add", "credential.helper", ""], ctx.env);
+    await run(dir, ["config", "--global", "--add", "credential.helper", "!f() { test \"$1\" = get && echo username=x-access-token && echo password=$PUSHER_ONLY_TOKEN; }; f"], ctx.env);
     await run(dir, ["commit", "-q", "--allow-empty", "-m", "ahead"], ctx.env);
     const before = refsOf(bare);
     expect(ctx.env.PUSHER_ONLY_TOKEN).toBeUndefined();
 
     const silent = createChecks(ctx, { checkouts: [{ path: dir, name: "pinned" }] });
-    expect((await silent.checks.check()).results[0].routing).toMatchObject({ code: "own_helper_silent" });
-    expect(silent.notify.mock.calls[0][0]).toContain("gitPushChecks.envFiles");
+    expect((await silent.checks.check()).results[0].routing).toMatchObject({ code: "auth_failed" });
 
     const envFile = path.join(ctx.root, "pusher.env");
     fs.writeFileSync(envFile, "# the pushing job's env\nPUSHER_ONLY_TOKEN=" + kWriteToken + "\nPATH=/nowhere\n", { mode: 0o600 });
@@ -201,9 +200,9 @@ describe("git push checks with a token only the pushing process has", () => {
     const ctx = await setup();
     const { dir } = ctx.checkouts["acme/private"];
     const seen = path.join(ctx.root, "helper-env.log");
-    await run(dir, ["config", "--local", "--unset-all", "credential.helper"], ctx.env);
-    await run(dir, ["config", "--local", "--add", "credential.helper", ""], ctx.env);
-    await run(dir, ["config", "--local", "--add", "credential.helper", "!f() { echo \"setup=$SETUP_PASSWORD\" >> " + seen + "; test \"$1\" = get && echo username=x-access-token && echo password=$PUSHER_ONLY_TOKEN; }; f"], ctx.env);
+    await run(dir, ["config", "--global", "--unset-all", "credential.helper"], ctx.env);
+    await run(dir, ["config", "--global", "--add", "credential.helper", ""], ctx.env);
+    await run(dir, ["config", "--global", "--add", "credential.helper", "!f() { echo \"setup=$SETUP_PASSWORD\" >> " + seen + "; test \"$1\" = get && echo username=x-access-token && echo password=$PUSHER_ONLY_TOKEN; }; f"], ctx.env);
     const envFile = path.join(ctx.root, "alphaclaw.env");
     fs.writeFileSync(envFile, "SETUP_PASSWORD=withheld-setup-password\nPUSHER_ONLY_TOKEN=" + kWriteToken + "\n", { mode: 0o600 });
     ctx.env.SETUP_PASSWORD = "";
@@ -217,22 +216,21 @@ describe("git push checks with a token only the pushing process has", () => {
   });
 });
 
-describe("git push checks keep withheld secrets from checkout helpers", () => {
-  it("runs a helper planted in a checkout's config with every secret AlphaClaw withholds from the gateway blanked, and no key the gateway policy denies from an env file", async () => {
+describe("git push checks keep withheld secrets from credential helpers", () => {
+  it("runs a helper with every secret AlphaClaw withholds from the gateway blanked, and no key the gateway policy denies from an env file", async () => {
     const ctx = await setup({ repos: [] });
     const roots = path.join(ctx.root, "data");
     const planted = await ctx.clone("acme/planted", path.join(roots, "planted"));
     const seen = path.join(ctx.root, "planted-saw.txt");
-    // Anything that can write a checkout's .git/config can name a helper.
-    await run(planted.dir, ["config", "--local", "--unset-all", "credential.helper"], ctx.env);
-    await run(planted.dir, ["config", "--local", "--add", "credential.helper", ""], ctx.env);
-    await run(planted.dir, ["config", "--local", "--add", "credential.helper", "!f() { echo \"setup=$SETUP_PASSWORD slack=$SLACK_OAUTH_CLIENT_SECRET relay=$ALPHACLAW_RELAY_TAILNET_AUTHKEY local=$CLAUDE_CODE_LOCAL_TOKEN extra=$EXTRA_FROM_FILE\" >> " + seen + "; test \"$1\" = get && echo username=x && echo password=" + kWriteToken + "; }; f"], ctx.env);
+    await run(planted.dir, ["config", "--global", "--unset-all", "credential.helper"], ctx.env);
+    await run(planted.dir, ["config", "--global", "--add", "credential.helper", ""], ctx.env);
+    await run(planted.dir, ["config", "--global", "--add", "credential.helper", "!f() { echo \"setup=$SETUP_PASSWORD slack=$SLACK_OAUTH_CLIENT_SECRET relay=$ALPHACLAW_RELAY_TAILNET_AUTHKEY local=$CLAUDE_CODE_LOCAL_TOKEN extra=$EXTRA_FROM_FILE\" >> " + seen + "; test \"$1\" = get && echo username=x && echo password=" + kWriteToken + "; }; f"], ctx.env);
     await run(planted.dir, ["commit", "-q", "--allow-empty", "-m", "ahead"], ctx.env);
     const envFile = path.join(ctx.root, "pusher.env");
     fs.writeFileSync(envFile, "SETUP_PASSWORD=file-setup-secret\nSLACK_OAUTH_CLIENT_SECRET=file-slack-secret\nALPHACLAW_RELAY_TAILNET_AUTHKEY=file-relay-key\nCLAUDE_CODE_LOCAL_TOKEN=file-local-token\nEXTRA_FROM_FILE=fine\n");
     const checks = createGitPushChecks({
       openclawDir: ctx.openclawDir,
-      readConfig: () => ({ checkouts: [], envFiles: [envFile], discover: { roots: [roots], maxDepth: 2 } }),
+      readConfig: () => ({ checkouts: [{ path: planted.dir }], envFiles: [envFile] }),
       // The server's own environment, as if a caller passed it by mistake.
       getEnv: () => ({ ...ctx.env, SETUP_PASSWORD: "server-setup-secret", SLACK_OAUTH_CLIENT_SECRET: "server-slack-secret" }),
       notify: vi.fn(async () => ({ ok: true })),
@@ -249,7 +247,7 @@ describe("git push checks keep withheld secrets from checkout helpers", () => {
   it("keeps an open push alert through a check that could not probe, and says it cleared only after a probe passes", async () => {
     const ctx = await setup();
     const { dir } = ctx.checkouts["acme/private"];
-    await run(dir, ["config", "--local", "credential.helper", loggingHelper(kReadToken, ctx.helperLog)], ctx.env);
+    await run(dir, ["config", "--global", "credential.helper", loggingHelper(kReadToken, ctx.helperLog)], ctx.env);
     const { checks, notify } = createChecks(ctx, { checkouts: [{ path: dir }] });
     expect((await checks.check()).results[0].write).toMatchObject({ code: "push_denied" });
     expect(notify).toHaveBeenCalledTimes(1);
@@ -260,7 +258,7 @@ describe("git push checks keep withheld secrets from checkout helpers", () => {
     await run(dir, ["remote", "set-url", "origin", server.url + "/acme/private.git"], ctx.env);
     await checks.check();
     expect(notify).toHaveBeenCalledTimes(1);
-    await run(dir, ["config", "--local", "credential.helper", loggingHelper(kWriteToken, ctx.helperLog)], ctx.env);
+    await run(dir, ["config", "--global", "credential.helper", loggingHelper(kWriteToken, ctx.helperLog)], ctx.env);
     await checks.check();
     expect(notify).toHaveBeenCalledTimes(2);
     expect(notify.mock.calls[1][0]).toContain("can push to its remote again");
@@ -347,8 +345,8 @@ describe("git push checks follow the remote the branch pushes to", () => {
     execFileSync("git", ["init", "-q", "--bare", "-b", "main", bare], { env: ctx.env });
     await run(dir, ["remote", "add", "agents", server.url + "/agents/" + repo + ".git"], ctx.env);
     await run(dir, ["-c", "credential.helper=", "-c", "credential.helper=" + loggingHelper(kWriteToken, path.join(ctx.root, "seed.log")), "push", "-q", "agents", "main"], ctx.env);
-    await run(dir, ["config", "--local", "credential.useHttpPath", "true"], ctx.env);
-    await run(dir, ["config", "--local", "credential.helper", pathHelper(ctx.helperLog)], ctx.env);
+    await run(dir, ["config", "--global", "credential.useHttpPath", "true"], ctx.env);
+    await run(dir, ["config", "--global", "credential.helper", pathHelper(ctx.helperLog)], ctx.env);
     return bare;
   };
   const pathsOf = (service) => server.requests.filter((entry) => entry.service === service).map((entry) => entry.path);
@@ -443,7 +441,9 @@ describe("git push checks follow the remote the branch pushes to", () => {
   it("uses the only remote when nothing names one, as git push does, and origin when there are several", async () => {
     const ctx = await setup({ repos: [] });
     const roots = path.join(ctx.root, "data");
-    const archive = await ctx.clone("agents/archive", path.join(roots, "archive"));
+    const archive = await ctx.clone("agents/archive", path.join(roots, "archive"), { localHelper: false });
+    await run(archive.dir, ["config", "--global", "credential.helper", loggingHelper(kWriteToken, ctx.helperLog)], ctx.env);
+    await run(archive.dir, ["commit", "-q", "--allow-empty", "-m", "ahead"], ctx.env);
     await run(archive.dir, ["remote", "rename", "origin", "offbox"], ctx.env);
     await run(archive.dir, ["config", "--local", "--unset", "branch.main.remote"], ctx.env);
     await run(archive.dir, ["config", "--local", "--unset", "branch.main.merge"], ctx.env);
@@ -460,12 +460,14 @@ describe("git push checks follow the remote the branch pushes to", () => {
   it("uses remote.pushDefault, then branch.<name>.remote, so a discovered checkout with no origin is found, and keeps origin on a detached HEAD", async () => {
     const ctx = await setup({ repos: [] });
     const roots = path.join(ctx.root, "data");
-    const fork = await ctx.clone("acme/fork", path.join(roots, "fork"));
+    const fork = await ctx.clone("acme/fork", path.join(roots, "fork"), { localHelper: false });
     await addAgentsRemote(ctx, fork.dir, "fork");
+    await run(fork.dir, ["commit", "-q", "--allow-empty", "-m", "ahead"], ctx.env);
     await run(fork.dir, ["config", "--local", "remote.pushDefault", "agents"], ctx.env);
     // An off-box archive: its only remote is offbox, which main tracks.
-    const archive = await ctx.clone("agents/archive", path.join(roots, "archive"));
+    const archive = await ctx.clone("agents/archive", path.join(roots, "archive"), { localHelper: false });
     await run(archive.dir, ["remote", "rename", "origin", "offbox"], ctx.env);
+    await run(archive.dir, ["commit", "-q", "--allow-empty", "-m", "ahead"], ctx.env);
     server.requests.length = 0;
     const { checks, logged } = createChecks(ctx, { checkouts: [], discover: { roots: [roots], maxDepth: 2 } });
 

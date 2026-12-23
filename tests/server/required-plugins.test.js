@@ -138,6 +138,23 @@ describe("staticPreflight says missing only when OpenClaw would certainly skip t
     expect(check({ plugins: { load: { paths: ["built", "broken"] } } }, "guard-a", base)).toEqual([{ id: "guard-a", state: "unknown" }]);
   });
 
+  it("a workspace plugin with the id is not the required one, unless plugins.load.paths names it", () => {
+    const base = tmp();
+    const cfg = { agents: { defaults: { workspace: path.join(base, "team") }, entries: { ops: { workspace: path.join(base, "ops") } } } };
+    for (const workspace of ["workspace", "team", "ops"]) {
+      const before = computeInputHash({ cfg, list: list("guard-a"), baseDir: base });
+      const root = makePlugin(path.join(base, workspace, ".openclaw", "extensions"), { id: "guard-a", dir: "any-name" });
+      expect(check(cfg, "guard-a guard-b", base)).toEqual([
+        { id: "guard-a", state: "missing", reason: "workspace_copy" },
+        { id: "guard-b", state: "unknown" },
+      ]);
+      expect(computeInputHash({ cfg, list: list("guard-a"), baseDir: base })).not.toBe(before);
+      makePlugin(base, { id: "guard-a", dir: "own" });
+      expect(check({ ...cfg, plugins: { load: { paths: ["own"] } } }, "guard-a", base)).toEqual([{ id: "guard-a", state: "ok" }]);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("a malformed token is always missing", () => {
     const { missing } = staticPreflight({ cfg: {}, list: list("guard-a bad!id"), baseDir: tmp() });
     expect(missing).toEqual([{ id: "bad!id", state: "missing", reason: "malformed_id" }]);
@@ -182,6 +199,12 @@ describe("judging what the running gateway loaded", () => {
     expect(judgePluginsList({ body: { plugins: [{ id: "guard-a", runtime: { state: "active" } }] }, list: list("guard-a") }).verdict).toBe("active");
     expect(judgePluginsList({ body: null, list: required })).toEqual({ verdict: "unverified", missing: [] });
     expect(judgePluginsList({ body: { error: "nope" }, list: required })).toEqual({ verdict: "unverified", missing: [] });
+  });
+
+  it("judgePluginsList: an active plugin that came from an agent workspace is not the required one", () => {
+    const from = (origin) => judgePluginsList({ body: { plugins: [{ id: "guard-a", origin, runtime: { state: "active" } }] }, list: list("guard-a") });
+    expect(from("workspace")).toEqual({ verdict: "missing", missing: [{ id: "guard-a", state: "workspace_copy" }] });
+    for (const origin of ["config", "global", "bundled"]) expect(from(origin).verdict).toBe("active");
   });
 
   it("judgePluginsList: fails closed when an active plugin has blocked hooks (OpenClaw 2026.12 diagnostic or structured field)", () => {
