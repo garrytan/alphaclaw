@@ -302,6 +302,12 @@ describe("the relay masker hides what OpenClaw keeps in its databases", () => {
     expect(mask.unreadableStores()).toEqual([]);
   });
 
+  it("a stored secret that is an ordinary word does not uncover what follows it", () => {
+    write(files.state, (db) => insert(db, "secret_store_entries", { scope_kind: "team", scope_id: "", name: "SITE", value: "cookie", kind: "secret", created_at_ms: 0, updated_at_ms: 0 }));
+    const text = masker()("cookie: sid=MadeUpSession42xYz");
+    expect(text).not.toContain("MadeUpSession42xYz");
+  });
+
   it("a header kept as text inside a sign-in, and a token without its Bearer", () => {
     const configJson = JSON.stringify({ models: { providers: { x: { headers: { "X-Api-Key": "MadeUpSetupHeader19Pl" } } } } });
     write(files.helper, (db) => insert(db, "auth_profile_store", { store_key: "primary", store_json: JSON.stringify({ profiles: { a: { type: "api_key", key: "MadeUpHelperKey31VbNc84", setup: { configJson } } } }) }));
@@ -632,16 +638,16 @@ describe("the brain archive waits for a store it cannot read", () => {
   let onSleep;
   let onRead;
   let pages;
-  const makeArchive = (secret = kValues["stored secret"], { moreMessages = [] } = {}) => {
+  const makeArchive = (secret = kValues["stored secret"], { moreMessages = [], sessionRows = [], expired = new Set() } = {}) => {
     slept = 0;
     onSleep = () => {};
     onRead = () => {};
     pages = [];
     fs.mkdirSync(path.join(rootDir, "relay"), { recursive: true });
     const message = { id: "1", from: "peer", text: "The key is " + secret + ".", createdAt: "2026-12-01T00:00:00.000Z" };
-    const listMessages = () => [message, ...moreMessages];
+    const listMessages = () => [message, ...moreMessages].filter((entry) => !expired.has(entry.id));
     archive = createRelayBrainArchive({
-      config: { brainMode: "auto" },
+      config: { brainMode: "auto", retentionDays: 90 },
       paths: { dir: path.join(rootDir, "relay"), archiveDb: path.join(rootDir, "relay", "archive.db") },
       engine: { conversations: async () => [{ id: "conv1", participants: ["box", "peer"], message_count: listMessages().length, last_message: { id: listMessages().at(-1).id, created_at: listMessages().at(-1).createdAt } }] },
       getAuth: () => ({ workspaceKey: "wk", agentName: "box" }),
@@ -651,6 +657,7 @@ describe("the brain archive waits for a store it cannot read", () => {
           return { messages: listMessages(), nextBefore: null };
         },
       },
+      requestGateway: async () => ({ messages: structuredClone(sessionRows) }),
       maskText: masker(),
       runner: {
         listSources: async () => ({ exitCode: 0, json: { sources: [{ id: "relay", local_path: path.join(rootDir, "src"), federated: false }] } }),
@@ -739,16 +746,30 @@ describe("the brain archive waits for a store it cannot read", () => {
         await archive._internal.tick();
       }
     };
+    const open = () => makeArchive(kTaken, talk);
     const restart = () => {
       archive.stop();
       resetOpenclawSecretsForTests();
       const before = pages;
-      makeArchive(kTaken, { moreMessages });
+      open();
       pages = before;
     };
-    let moreMessages;
+    const setKey = (value) => fs.writeFileSync(path.join(rootDir, ".env"), value ? "MADE_UP=" + value : "");
+    const breakStore = () => {
+      const good = fs.readFileSync(files.client);
+      fs.writeFileSync(files.client, "x".repeat(8192));
+      return () => fs.writeFileSync(files.client, good);
+    };
+    const say = (id, text) => talk.moreMessages.push({ id, from: "box", text, createdAt: new Date(clock).toISOString() });
+    const copies = () => {
+      const db = new DatabaseSync(path.join(rootDir, "relay", "archive.db"), { readOnly: true });
+      const rows = db.prepare("SELECT text FROM archive_copies ORDER BY source_id").all();
+      db.close();
+      return rows.map((row) => row.text);
+    };
+    let talk;
     beforeEach(() => {
-      moreMessages = [];
+      talk = { moreMessages: [], sessionRows: [], expired: new Set() };
     });
 
     it.each([
@@ -758,45 +779,141 @@ describe("the brain archive waits for a store it cannot read", () => {
       [".env, without a restart", () => fs.writeFileSync(path.join(rootDir, ".env"), "MADE_UP=" + kTaken), () => fs.writeFileSync(path.join(rootDir, ".env"), ""), false],
     ])("%s: the page saved after a day is masked", async (_name, put, take, restarts) => {
       put();
-      makeArchive(kTaken, { moreMessages });
-      const good = fs.readFileSync(files.client);
-      fs.writeFileSync(files.client, "x".repeat(8192));
+      open();
+      const repair = breakStore();
       await settle();
       await hours(25);
       expect(pages).toEqual([]);
       take();
-      fs.writeFileSync(files.client, good);
+      repair();
       if (restarts) restart();
       await hours(2);
       expect(pages).toHaveLength(1);
       expect(pages[0]).toContain("The key is ***.");
     });
 
-    it("a message that came during the wait is masked too, and the copies are dropped once the conversation is quiet", async () => {
-      fs.writeFileSync(path.join(rootDir, ".env"), "MADE_UP=" + kTaken);
-      makeArchive(kTaken, { moreMessages });
-      const good = fs.readFileSync(files.client);
-      fs.writeFileSync(files.client, "x".repeat(8192));
+    it("a message that came during the wait is masked too, and so is every later version of its page", async () => {
+      setKey(kTaken);
+      open();
+      const repair = breakStore();
       await settle();
       await hours(3);
-      moreMessages.push({ id: "2", from: "box", text: "Again: " + kTaken, createdAt: new Date(clock).toISOString() });
+      say("2", "Again: " + kTaken);
       await hours(1);
-      const copies = () => {
-        const db = new DatabaseSync(path.join(rootDir, "relay", "archive.db"), { readOnly: true });
-        const rows = db.prepare("SELECT text FROM archive_copies ORDER BY source_id").all();
-        db.close();
-        return rows.map((row) => row.text);
-      };
       expect(copies()).toEqual(["The key is ***.", "Again: ***"]);
-      fs.writeFileSync(path.join(rootDir, ".env"), "");
-      fs.writeFileSync(files.client, good);
+      repair();
+      await hours(1);
+      setKey("");
       restart();
-      await hours(5);
-      expect(pages.length).toBeGreaterThan(0);
+      await hours(30);
+      say("3", "Later.");
+      await hours(1);
+      expect(pages.at(-1)).toContain("Later.");
       expect(pages.at(-1)).toContain("Again: ***");
       expect(pages.filter((page) => page.includes(kTaken))).toEqual([]);
-      await hours(25);
+    });
+
+    it("the copies go when the engine no longer keeps their messages", async () => {
+      open();
+      const repair = breakStore();
+      await settle();
+      expect(copies()).toHaveLength(1);
+      repair();
+      await hours(24);
+      expect(copies()).toHaveLength(1);
+      clock += 100 * 24 * 3_600_000;
+      await archive._internal.tick();
       expect(copies()).toEqual([]);
+    });
+
+    it("a message saved on another page than it would have been without the wait", async () => {
+      talk.moreMessages.push({ id: "2", from: "box", text: "Second.", createdAt: "2026-12-01T00:01:00.000Z" });
+      makeArchive("nothing", talk);
+      setKey(kTaken);
+      await settle();
+      expect(pages).toHaveLength(1);
+      const repair = breakStore();
+      say("3", "The key is " + kTaken + ".");
+      await hours(20);
+      talk.expired.add("1");
+      await hours(30);
+      repair();
+      await hours(1);
+      setKey("");
+      archive.stop();
+      resetOpenclawSecretsForTests();
+      const before = pages;
+      makeArchive("nothing", talk);
+      pages = before;
+      await hours(30);
+      say("4", "Later.");
+      await hours(1);
+      expect(pages.at(-1)).toContain("Later.");
+      expect(pages.at(-1)).toContain("The key is ***.");
+      expect(pages.filter((page) => page.includes(kTaken))).toEqual([]);
+    });
+
+    it("a key that can only be read later in the wait", async () => {
+      open();
+      const repair = breakStore();
+      await settle();
+      expect(copies()).toEqual(["The key is " + kTaken + "."]);
+      setKey(kTaken);
+      await hours(2);
+      expect(copies()).toEqual(["The key is ***."]);
+      await hours(24);
+      setKey("");
+      repair();
+      await hours(2);
+      expect(pages).toHaveLength(1);
+      expect(pages[0]).toContain("The key is ***.");
+    });
+
+    it("AlphaClaw stopped in the first seconds of the wait", async () => {
+      setKey(kTaken);
+      open();
+      const repair = breakStore();
+      onSleep = () => archive.stop();
+      await settle();
+      expect(pages).toEqual([]);
+      clock += 26 * 3_600_000;
+      setKey("");
+      repair();
+      restart();
+      await hours(2);
+      expect(pages).toHaveLength(1);
+      expect(pages[0]).toContain("The key is ***.");
+    });
+
+    it("two rows of the session with one id: the one that is left keeps its own text", async () => {
+      const row = (text) => ({ role: "assistant", id: "same", timestamp: clock, content: [{ type: "text", text }], __openclaw: { id: "same" } });
+      talk.sessionRows.push(row("The first text."), row("The other text."));
+      open();
+      const repair = breakStore();
+      await settle();
+      await hours(30);
+      talk.sessionRows.shift();
+      repair();
+      await hours(1);
+      expect(pages).toHaveLength(1);
+      expect(pages[0]).toContain("The other text.");
+      expect(pages[0]).not.toContain("The first text.");
+    });
+
+    it("a page made after a wait is the page made without one, a long message included", async () => {
+      const long = "note token: abcdefghijkl\n\n" + "z".repeat(70_000);
+      say("2", long);
+      open();
+      await settle();
+      const direct = pages[0];
+      archive.stop();
+      fs.rmSync(path.join(rootDir, "relay"), { recursive: true });
+      open();
+      const repair = breakStore();
+      await settle();
+      repair();
+      await hours(1);
+      expect(pages).toEqual([direct]);
     });
   });
 
@@ -817,7 +934,7 @@ describe("the brain archive waits for a store it cannot read", () => {
       release = null;
     };
     await settle();
-    expect(reads).toBe(2);
+    expect(reads).toBe(3);
     expect(pages).toHaveLength(1);
     expect(pages[0]).toContain("The key is ***.");
     expect(archive.getStatus().lastError).toBe(null);
