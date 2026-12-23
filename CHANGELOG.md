@@ -5,6 +5,21 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.437] - 2026-12-23
+
+The hourly Capy reporter for AgentRun no longer fails every run, or keeps a turn forever, because the turn's thread was archived before it was sent.
+
+### Fixed
+- **Turns of archived threads are sent instead of held forever (`scripts/capy-agentrun-reporter.mjs`):** Capy's thread list leaves archived threads out, so their queued turns were never proven not private. Once the listed threads' turns are sent, the reporter now reads each such thread and its project again right before each of its turns, for at most 20 threads a pass: both open sends, either private drops, anything else keeps the turn. Turns held for over a day are left alone.
+- **Held turns no longer fail every run:** a turn that failed 6 times and is now held is not counted in `rows_waiting`, and a watch run no longer exits 1 for a failed read a later pass cleared.
+- **A renamed Captain or cron job no longer loses its turns (`lib/server/agentrun-reporter/sender.js`):** AgentRun 0.1.0-beta.41 keeps an agent's name from its creation and refuses an edit that changes it. The reporters dropped every later turn of that agent, and a Captain turned private failed every hourly run. They now keep the old name, log `agent_name_kept` and send the turns.
+- **Private names and threads stay out of AgentRun in four more cases:** a project that turned private is no longer named by a turn queued before that; a listed Captain's crew threads go to the shared private agent instead of the crew's; a turn sent again after a wait has its thread read again first; and a Capy answer that is cut short counts as a failed read, not as an empty one.
+- **A state file caught half written is read again** up to three times, 10 seconds apart, before the reporter starts empty and queues the last 24 hours again.
+
+### Added
+- **`--replay <rows>` for turns held for over a day:** run by hand, it sends them one at a time under their old keys, completes only runs AgentRun did not have, and stops at the first slow or failed answer.
+- **One alert after three failed watch runs in a row:** the script counts failed, unconfigured and killed runs beside its state file and prints `alert_due` once until a run succeeds; the documented automation prompt sends that line to the owning Captain.
+
 ## [0.10.436] - 2026-12-23
 
 Shorter instructions for coding agents. Nothing AlphaClaw runs changes.
