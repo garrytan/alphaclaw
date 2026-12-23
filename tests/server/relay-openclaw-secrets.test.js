@@ -236,6 +236,8 @@ describe("the relay masker hides what OpenClaw keeps in its databases", () => {
       insert(db, "auth_profile_store", { store_key: "primary", store_json: JSON.stringify({ profiles: { one: { type: "api_key", key: "ElsewhereKey46VmTq" } } }) }),
     );
     fs.writeFileSync(path.join(openclawDir, "openclaw.json"), JSON.stringify({ agents: { entries: { far: { agentDir: elsewhere } } } }));
+    fs.writeFileSync(path.join(path.dirname(files.helper), "auth-profiles.json"), JSON.stringify({ profiles: { old: { type: "api_key", key: "OldFileKey82HsKwPz" }, odd: { type: "api_key", key: "oauth:made-up-61KmNb" }, named: { type: "api_key", key: "MADEUP_TOKEN_31VBNC84" } } }));
+    expect(masker()("oauth:made-up-61KmNb MADEUP_TOKEN_31VBNC84")).toBe("*** ***");
     expect(masker()("OldFileKey82HsKwPz and ElsewhereKey46VmTq")).toBe("*** and ***");
   });
 
@@ -305,6 +307,15 @@ describe("the relay masker hides what OpenClaw keeps in its databases", () => {
     write(files.helper, (db) => insert(db, "auth_profile_store", { store_key: "primary", store_json: JSON.stringify({ profiles: { a: { type: "api_key", key: "MadeUpHelperKey31VbNc84", setup: { configJson } } } }) }));
     fs.writeFileSync(path.join(openclawDir, "openclaw.json"), JSON.stringify({ mcp: { servers: { s: { headers: { Authorization: "Bearer MadeUpMcpHeader25PoIu", Accept: "application/json" } } } } }));
     expect(masker()("MadeUpSetupHeader19Pl MadeUpMcpHeader25PoIu application/json")).toBe("*** *** application/json");
+  });
+
+  it("a key in a plain file that was just repaired, at once", () => {
+    const file = path.join(path.dirname(files.helper), "auth-profiles.json");
+    fs.writeFileSync(file, "{ cut off");
+    const mask = masker();
+    expect(mask.unreadableStores()).toHaveLength(1);
+    fs.writeFileSync(file, JSON.stringify({ profiles: { one: { type: "api_key", key: "RepairedKey46VmTq" } } }));
+    expect(mask("RepairedKey46VmTq")).toBe("***");
   });
 
   it("a value written after the last read, without a restart", () => {
@@ -621,22 +632,23 @@ describe("the brain archive waits for a store it cannot read", () => {
   let onSleep;
   let onRead;
   let pages;
-  const makeArchive = (secret = kValues["stored secret"]) => {
+  const makeArchive = (secret = kValues["stored secret"], { moreMessages = [] } = {}) => {
     slept = 0;
     onSleep = () => {};
     onRead = () => {};
     pages = [];
     fs.mkdirSync(path.join(rootDir, "relay"), { recursive: true });
-    const message = { id: "1", from: "peer", text: "The key is " + secret + ".", createdAt: new Date(clock - 600_000).toISOString() };
+    const message = { id: "1", from: "peer", text: "The key is " + secret + ".", createdAt: "2026-12-01T00:00:00.000Z" };
+    const listMessages = () => [message, ...moreMessages];
     archive = createRelayBrainArchive({
       config: { brainMode: "auto" },
       paths: { dir: path.join(rootDir, "relay"), archiveDb: path.join(rootDir, "relay", "archive.db") },
-      engine: { conversations: async () => [{ id: "conv1", participants: ["box", "peer"], message_count: 1, last_message: { id: "1", created_at: message.createdAt } }] },
+      engine: { conversations: async () => [{ id: "conv1", participants: ["box", "peer"], message_count: listMessages().length, last_message: { id: listMessages().at(-1).id, created_at: listMessages().at(-1).createdAt } }] },
       getAuth: () => ({ workspaceKey: "wk", agentName: "box" }),
       conversations: {
         transcript: async () => {
           onRead();
-          return { messages: [message], nextBefore: null };
+          return { messages: listMessages(), nextBefore: null };
         },
       },
       maskText: masker(),
@@ -713,6 +725,79 @@ describe("the brain archive waits for a store it cannot read", () => {
       await archive._internal.tick();
     }
     expect(pages.filter((page) => page.includes(kValues["another agent's API key"]))).toEqual([]);
+  });
+
+  // main saves such a page masked at once. This archive waits, so the key has to
+  // stay out of the page it saves later as well.
+  describe("a key taken out of its file while the archive waits", () => {
+    const kTaken = "TakenOutKey58PlOkM";
+    const profiles = JSON.stringify({ profiles: { old: { type: "api_key", key: kTaken } } });
+    const agentDir = () => path.dirname(files.helper);
+    const hours = async (count) => {
+      for (let i = 0; i < count * 2; i += 1) {
+        clock += 1_800_000;
+        await archive._internal.tick();
+      }
+    };
+    const restart = () => {
+      archive.stop();
+      resetOpenclawSecretsForTests();
+      const before = pages;
+      makeArchive(kTaken, { moreMessages });
+      pages = before;
+    };
+    let moreMessages;
+    beforeEach(() => {
+      moreMessages = [];
+    });
+
+    it.each([
+      ["an agent's old key file", () => fs.writeFileSync(path.join(agentDir(), "auth-profiles.json"), profiles), () => fs.rmSync(path.join(agentDir(), "auth-profiles.json")), true],
+      ["openclaw.json", () => fs.writeFileSync(path.join(openclawDir, "openclaw.json"), JSON.stringify({ gateway: { auth: { token: kTaken } } })), () => fs.writeFileSync(path.join(openclawDir, "openclaw.json"), "{}"), true],
+      [".env", () => fs.writeFileSync(path.join(rootDir, ".env"), "MADE_UP=" + kTaken), () => fs.writeFileSync(path.join(rootDir, ".env"), ""), true],
+      [".env, without a restart", () => fs.writeFileSync(path.join(rootDir, ".env"), "MADE_UP=" + kTaken), () => fs.writeFileSync(path.join(rootDir, ".env"), ""), false],
+    ])("%s: the page saved after a day is masked", async (_name, put, take, restarts) => {
+      put();
+      makeArchive(kTaken, { moreMessages });
+      const good = fs.readFileSync(files.client);
+      fs.writeFileSync(files.client, "x".repeat(8192));
+      await settle();
+      await hours(25);
+      expect(pages).toEqual([]);
+      take();
+      fs.writeFileSync(files.client, good);
+      if (restarts) restart();
+      await hours(2);
+      expect(pages).toHaveLength(1);
+      expect(pages[0]).toContain("The key is ***.");
+    });
+
+    it("a message that came during the wait is masked too, and the copies are dropped once the conversation is quiet", async () => {
+      fs.writeFileSync(path.join(rootDir, ".env"), "MADE_UP=" + kTaken);
+      makeArchive(kTaken, { moreMessages });
+      const good = fs.readFileSync(files.client);
+      fs.writeFileSync(files.client, "x".repeat(8192));
+      await settle();
+      await hours(3);
+      moreMessages.push({ id: "2", from: "box", text: "Again: " + kTaken, createdAt: new Date(clock).toISOString() });
+      await hours(1);
+      const copies = () => {
+        const db = new DatabaseSync(path.join(rootDir, "relay", "archive.db"), { readOnly: true });
+        const rows = db.prepare("SELECT text FROM archive_copies ORDER BY source_id").all();
+        db.close();
+        return rows.map((row) => row.text);
+      };
+      expect(copies()).toEqual(["The key is ***.", "Again: ***"]);
+      fs.writeFileSync(path.join(rootDir, ".env"), "");
+      fs.writeFileSync(files.client, good);
+      restart();
+      await hours(5);
+      expect(pages.length).toBeGreaterThan(0);
+      expect(pages.at(-1)).toContain("Again: ***");
+      expect(pages.filter((page) => page.includes(kTaken))).toEqual([]);
+      await hours(25);
+      expect(copies()).toEqual([]);
+    });
   });
 
   it("a store that fails after the pass began: its page is not sent, and is once the store can be read", async () => {
