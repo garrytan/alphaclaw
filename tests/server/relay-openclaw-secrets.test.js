@@ -851,25 +851,41 @@ describe("the brain archive waits for a store it cannot read", () => {
       expect(pages.at(-1)).toContain("The key is ***.");
     });
 
-    it("a page refused for a stored word keeps its keys masked when it is saved after Retry", async () => {
-      const file = path.join(agentDir(), "auth-profiles.json");
-      fs.writeFileSync(file, JSON.stringify({ profiles: { old: { type: "api_key", key: "external" } } }));
+    it("a reply of the box that is also in its session keeps its copy when only the session still has it", async () => {
+      const text = "The code is " + kTaken + ".";
+      say("2", text);
+      talk.sessionRows.push({ role: "assistant", id: "a", timestamp: clock, content: [{ type: "text", text }], __openclaw: { id: "a" } });
+      setKey(kTaken);
+      makeArchive("nothing", talk);
+      const repair = breakStore();
+      await settle();
+      expect(copies()).toEqual(["The key is nothing.", "The code is ***.", "The code is ***."]);
+      talk.expired.add("2");
+      setKey("");
+      archive.stop();
+      resetOpenclawSecretsForTests();
+      makeArchive("nothing", talk);
+      repair();
+      await hours(2);
+      expect(pages).toHaveLength(1);
+      expect(pages[0]).toContain("The code is ***.");
+    });
+
+    it("an empty answer for a conversation the engine still lists drops no copy", async () => {
       setKey(kTaken);
       open();
+      const repair = breakStore();
       await settle();
-      expect(pages).toEqual([]);
-      expect(archive._internal.store().getConversation("conv1")).toMatchObject({ state: "parked", code: "masked_refused" });
-      say("2", "Again: " + kTaken);
-      await hours(1);
-      expect(copies()).toEqual(["The key is ***.", "Again: ***"]);
-      fs.rmSync(file);
-      setKey("");
-      restart();
-      await hours(1);
-      archive.retry();
-      await hours(1);
-      expect(pages.at(-1)).toContain("Again: ***");
-      expect(pages.filter((page) => page.includes(kTaken))).toEqual([]);
+      repair();
+      await hours(2);
+      clock += 100 * 24 * 3_600_000;
+      onRead = () => {
+        talk.expired.add("1");
+        queueMicrotask(() => talk.expired.delete("1"));
+      };
+      await hours(3);
+      onRead = () => {};
+      expect(copies()).toEqual(["The key is ***."]);
     });
 
     it("a longer key that contains the older one, added during the wait, is masked whole", async () => {
@@ -975,6 +991,23 @@ describe("the brain archive waits for a store it cannot read", () => {
       await hours(1);
       expect(pages).toEqual([direct]);
     });
+  });
+
+  it.each(["external", "AlphaClaw", "conversation", "withheld"])("a stored word that is in the page's own wording (%s) does not hold the page back, and one in openclaw.json does", async (word) => {
+    const hidden = "The key is " + Buffer.from(kValues["stored secret"]).toString("base64");
+    const file = path.join(path.dirname(files.helper), "models.json");
+    fs.writeFileSync(file, JSON.stringify({ providers: { made_up: { apiKey: word } } }));
+    makeArchive(undefined, { moreMessages: [{ id: "2", from: "box", text: hidden, createdAt: "2026-12-01T00:01:00.000Z" }, { id: "3", from: "box", text: "The word is " + word + ".", createdAt: "2026-12-01T00:02:00.000Z" }] });
+    await settle();
+    expect(pages).toHaveLength(1);
+    expect(pages[0]).toContain("The word is ***.");
+    expect(pages[0]).not.toContain(hidden);
+    archive.stop();
+    fs.rmSync(path.join(rootDir, "relay"), { recursive: true });
+    fs.writeFileSync(path.join(openclawDir, "openclaw.json"), JSON.stringify({ gateway: { auth: { token: word } } }));
+    makeArchive();
+    await settle();
+    expect(pages).toEqual([]);
   });
 
   it("a store that fails after the pass began: its page is not sent, and is once the store can be read", async () => {
