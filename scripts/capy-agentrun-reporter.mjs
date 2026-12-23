@@ -63,6 +63,7 @@ const kMaxRetryAfterMs = 120000;
 const kMaxUnsentRows = 20000;
 const kStuckAttempts = 6;
 const kHeldThreadsPerPass = 20;
+const kStandingReads = 3;
 const kHeldMaxAgeMs = 24 * 60 * 60 * 1000;
 const kReplayMaxRows = 25;
 const kReplaySlowMs = 5000;
@@ -89,6 +90,7 @@ const kHeartbeatMs = 10 * 60 * 1000;
 const kNewestCursor = "7ZZZZZZZZZZZZZZZZZZZZZZZZZ";
 const kFirstReadLimit = 50;
 const kCrewPrefix = "capy-captain-";
+const kProjectPrefix = "capy-project-";
 const kCrewDescription = "A Capy Captain crew's thread turns, reported by AlphaClaw's Capy reporter.";
 const kPrivateAgent = { id: "capy-private-threads", name: "Capy private threads", description: "Private Capy threads' turns, metadata only, reported by AlphaClaw's Capy reporter." };
 const hashOf = (value) => crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 16);
@@ -122,7 +124,10 @@ const createCapyClient = ({ apiKey, fetchImpl, sleep, baseUrl = kCapyBaseUrl }) 
         continue;
       }
       const body = await response.json().catch(() => null);
-      if (response.status >= 200 && response.status < 300) return body;
+      if (response.status >= 200 && response.status < 300) {
+        if (body && typeof body === "object") return body;
+        throw new Error(`capy answered ${pathname.split("/").slice(0, 2).join("/")} with no readable body`);
+      }
       throw Object.assign(new Error(`capy ${response.status} ${body?._tag || ""} on ${pathname.split("/").slice(0, 2).join("/")}`), { status: response.status, tag: String(body?._tag || "") });
     }
   };
@@ -195,8 +200,6 @@ const splitTurns = (entries) => {
 
 // The state file is the queue: rows wait in it until sent, and the sender
 // sees it through the same small interface as the SQLite outbox.
-// nameOf gives the agent name a row goes out with; it lives only on the copy
-// the sender gets, so a resolved crew name never reaches the state file.
 // A change only updates the state in memory (touch renews the lease when
 // due); the pass writes the file once after sending, so a long send phase
 // never rewrites the whole file per row. A row whose send was not yet
@@ -205,12 +208,12 @@ const splitTurns = (entries) => {
 // built and before it is posted, once per live turn, so a pass that ends
 // before its write never leaves the turn to be started again under the same
 // key with a finished turn's start, which AgentRun refuses.
-const createStateOutbox = ({ getState, touch, persist, now, sendable = () => true, nameOf = (row) => row.agent_name }) => ({
+const createStateOutbox = ({ getState, touch, persist, now, sendable = () => true }) => ({
   due: (limit = 50) =>
     getState().rows
       .filter((row) => row.state === "queued" && row.next_attempt_at <= now() && sendable(row))
       .slice(0, limit)
-      .map((row) => ({ ...row, agent_name: nameOf(row) })),
+      .map((row) => ({ ...row })),
   update: (id, fields) => {
     const row = getState().rows.find((entry) => entry.id === id);
     if (row) Object.assign(row, fields);
@@ -487,7 +490,10 @@ export const runCapyReporter = async ({
   const nameKept = new Set();
   let privateNow = new Set();
   let listedOpen = new Set();
-  let archivedOpen = new Set();
+  let heldBatch = new Set();
+  let heldOpen = new Set();
+  let checkingHeld = false;
+  let retrying = false;
   let projectsById = new Map();
   let captains = new Map();
   let failed = false;
@@ -495,17 +501,17 @@ export const runCapyReporter = async ({
   let listedAll = false;
   let passStartedAt = 0;
 
-  // Agent ids are stable. A private thread (it or its project not org, or the
-  // thread listed) goes under one shared agent with no crew in its name. A
-  // crew row stores only the id-based name; the readable one is resolved at
-  // send from this pass's live Captain (crewNameOf) and never stored.
+  // Agent ids are stable. A private thread (it or its project not org, or it
+  // or its Captain listed) goes under one shared agent with no crew in its
+  // name. A crew row stores only the id-based name; the readable one is
+  // resolved at send from this pass's live Captain (crewNameOf), never stored.
   const agentOf = (thread, project) => {
-    if (thread.visibility !== "org" || project?.visibility !== "org" || privateIds.has(thread.id)) return kPrivateAgent;
-    const captainId = String((typeof thread.captain === "string" ? thread.captain : thread.captain?.jamId) || "");
+    if (isPrivate(thread, project)) return kPrivateAgent;
+    const captainId = captainOf(thread);
     if (captainId) return { id: `${kCrewPrefix}${captainId}`, name: `Capy crew ${captainId}`, description: kCrewDescription };
     const projectId = String(thread.projectId || project.id || "none");
     const name = project.visibility === "org" && project.name ? `Capy project: ${project.name}` : `Capy project ${projectId}`;
-    return { id: `capy-project-${projectId}`, name, description: "A Capy project's thread turns outside any crew, reported by AlphaClaw's Capy reporter." };
+    return { id: `${kProjectPrefix}${projectId}`, name, description: "A Capy project's thread turns outside any crew, reported by AlphaClaw's Capy reporter." };
   };
 
   // A private project limits everything in it (docs.capy.ai/admin/security),
@@ -518,13 +524,22 @@ export const runCapyReporter = async ({
     const shared = captain && !privateIds.has(captainId) && captain.visibility === "org" && projectsById.get(captain.projectId)?.visibility === "org";
     return shared && name ? `Capy crew: ${name}` : `Capy crew ${captainId}`;
   };
-  const sendNameOf = (row) =>
-    row.agent_key.startsWith(kCrewPrefix) && (row.class === "thread" || row.class === "automation" || row.class === "subagent")
+  // The name a row's agent goes out with, resolved as its agent is looked up.
+  // A project's name, like a crew's, goes only while the project reads as org.
+  const sendNameOf = (row) => {
+    if (row.agent_key.startsWith(kProjectPrefix)) {
+      const projectId = row.agent_key.slice(kProjectPrefix.length);
+      const project = projectsById.get(projectId);
+      return project?.visibility === "org" && project.name ? `Capy project: ${project.name}` : `Capy project ${projectId}`;
+    }
+    return row.agent_key.startsWith(kCrewPrefix) && (row.class === "thread" || row.class === "automation" || row.class === "subagent")
       ? crewNameOf(row.agent_key.slice(kCrewPrefix.length))
       : row.agent_name;
+  };
 
+  const captainOf = (thread) => String((typeof thread.captain === "string" ? thread.captain : thread.captain?.jamId) || "");
   const isPrivate = (thread, project) => {
-    const captainId = typeof thread.captain === "string" ? thread.captain : thread.captain?.jamId;
+    const captainId = captainOf(thread);
     return thread.visibility !== "org" || project?.visibility !== "org" || privateIds.has(thread.id) || (captainId && privateIds.has(captainId));
   };
 
@@ -861,7 +876,7 @@ export const runCapyReporter = async ({
     for (const thread of threads) {
       seenIds.add(thread.id);
       listedIds.add(thread.id);
-      const captainId = typeof thread.captain === "string" ? thread.captain : thread.captain?.jamId;
+      const captainId = captainOf(thread);
       if (captainId) seenIds.add(captainId);
       if (isPrivate(thread, project)) privateNow.add(thread.id);
     }
@@ -911,36 +926,98 @@ export const runCapyReporter = async ({
     return threads.length;
   };
 
+  const readProject = async (id) => {
+    projectsById.delete(id);
+    try {
+      const project = await capy.get(`/projects/${encodeURIComponent(id)}`);
+      if (project.id === id) projectsById.set(id, project);
+    } catch (error) {
+      if (error?.status !== 404) throw error;
+    }
+  };
+
+  // Whether a turn the listing cannot speak for may go now: "open" only when
+  // its thread and that thread's project both read as org, "private" only when
+  // one of them says so or it is listed, and "unclear" for anything else. A
+  // read that had to wait out a 429 is done again, so an answer is never older
+  // than the reads themselves. The projects its agent's name comes from are
+  // read too. A thread Capy no longer finds throws its 404.
+  const standingOf = async (row) => {
+    const id = row.session_label;
+    const crewId = row.agent_key.startsWith(kCrewPrefix) ? row.agent_key.slice(kCrewPrefix.length) : "";
+    if (privateIds.has(id) || privateIds.has(crewId)) return "private";
+    const namedAfter = row.agent_key.startsWith(kProjectPrefix) ? row.agent_key.slice(kProjectPrefix.length) : captains.get(crewId)?.projectId;
+    for (let reads = 0; reads < kStandingReads; reads += 1) {
+      lease.renewIfDue();
+      const waited = capy.stats.rateLimited;
+      const thread = await capy.get(`/threads/${encodeURIComponent(id)}`);
+      for (const projectId of new Set([namedAfter, thread.projectId])) if (projectId) await readProject(projectId);
+      const project = projectsById.get(thread.projectId);
+      if (thread.visibility === "private" || project?.visibility === "private" || privateIds.has(captainOf(thread))) return "private";
+      if (thread.id !== id || thread.visibility !== "org" || project?.visibility !== "org") return "unclear";
+      if (capy.stats.rateLimited === waited) return "open";
+    }
+    return "unclear";
+  };
+
   // Capy's thread list leaves archived threads out, so a turn whose thread was
   // archived before it was sent is never proven by a listing. After a complete
-  // listing each such thread is read by itself, at most kHeldThreadsPerPass a
-  // pass, and judged by the same rule as a listed one: open sends its turns,
-  // private drops them (runPass). A thread Capy no longer finds is read once a
-  // run and its turns stay held. A turn over a day old is left to --replay.
+  // listing, and once the listed threads' turns are sent, the turns of at most
+  // kHeldThreadsPerPass such threads go through allow, each read on its own
+  // right before it is sent. A thread Capy no longer finds is read once a run
+  // and its turns stay held. A turn over a day old is left to --replay.
   const isOld = (row) => Number(row.ended_at || row.started_at || 0) < now() - kHeldMaxAgeMs;
-  const checkHeld = async () => {
-    if (!listedAll) return;
-    const held = state.rows.filter((row) => row.state === "queued" && row.class !== "private" && !isOld(row) && !listedIds.has(row.session_label));
-    const waiting = [...new Set(held.map((row) => row.session_label))].filter((id) => !goneIds.has(id));
-    if (!waiting.length) return;
-    const found = { open: 0, private: 0, gone: 0 };
-    const batch = waiting.slice(0, kHeldThreadsPerPass);
-    for (const id of batch) {
-      try {
-        const thread = await capy.get(`/threads/${encodeURIComponent(id)}`);
-        const hidden = isPrivate(thread, projectsById.get(thread.projectId));
-        (hidden ? privateNow : archivedOpen).add(id);
-        found[hidden ? "private" : "open"] += 1;
-      } catch (error) {
-        if (error?.status !== 404) {
-          readFailed("held", id, error);
-          continue;
-        }
-        goneIds.add(id);
-        found.gone += 1;
-      }
+  const sendHeld = async (retryRounds) => {
+    const none = { sent: 0, retry: 0, dropped: 0, expired: 0 };
+    if (!listedAll) return none;
+    const waiting = new Set(
+      state.rows
+        .filter((row) => row.state === "queued" && row.class !== "private" && row.next_attempt_at <= now() && !isOld(row) && !listedIds.has(row.session_label) && !goneIds.has(row.session_label))
+        .map((row) => row.session_label),
+    );
+    if (!waiting.size) return none;
+    heldBatch = new Set([...waiting].slice(0, kHeldThreadsPerPass));
+    const checked = heldBatch.size;
+    const gone = goneIds.size;
+    const unclear = new Set(heldBatch);
+    const priv = privateNow.size;
+    checkingHeld = true;
+    try {
+      return await sendRounds(retryRounds);
+    } finally {
+      checkingHeld = false;
+      for (const id of [...heldOpen, ...privateNow, ...goneIds]) unclear.delete(id);
+      log(
+        `held_checked op=capy threads=${checked} open=${heldOpen.size} private=${privateNow.size - priv} gone=${goneIds.size - gone} left=${waiting.size - checked} unclear=${unclear.size} (threads the listing left out, read again before each of their turns)`,
+      );
     }
-    log(`held_checked op=capy threads=${batch.length} open=${found.open} private=${found.private} gone=${found.gone} left=${waiting.length - batch.length} (threads the listing left out, read one by one)`);
+  };
+  // Asked right before each turn. A listed thread's first send goes on this
+  // pass's listing; a held turn, and any turn sent again after a wait, is read
+  // again first.
+  const allow = async (row) => {
+    if (row.class === "private" || !(checkingHeld || retrying)) return true;
+    const id = row.session_label;
+    const open = checkingHeld ? heldBatch : listedOpen;
+    if (!open.has(id)) return false;
+    let standing = "unclear";
+    try {
+      standing = await standingOf(row);
+    } catch (error) {
+      if (error?.status === 404) goneIds.add(id);
+      else readFailed("held", id, error);
+    }
+    if (standing === "open") {
+      if (checkingHeld) heldOpen.add(id);
+      return true;
+    }
+    open.delete(id);
+    heldOpen.delete(id);
+    if (standing === "private") {
+      privateNow.add(id);
+      dropRevoked();
+    }
+    return false;
   };
 
   // Live turns need AgentRun's sdk_runs capability (started_at, title and
@@ -959,18 +1036,21 @@ export const runCapyReporter = async ({
   };
 
   // A turn that carries a title or contents is sent only when this pass's
-  // complete listing of its project (or checkHeld, for a thread the listing
-  // leaves out) showed its thread as not private and its transcript read
-  // succeeded. A missing thread, a failed or partial listing
-  // or a failed read leaves it held in the queue for a later pass.
-  // checkHeld speaks only for a thread's turns of the last day.
-  const sendable = (row) => row.class === "private" || listedOpen.has(row.session_label) || (archivedOpen.has(row.session_label) && !isOld(row));
+  // complete listing of its project showed its thread as not private and its
+  // transcript read succeeded, or, for a thread the listing leaves out, when
+  // allow has just read it as open. A missing thread, a failed or partial
+  // listing or a failed read leaves it held in the queue for a later pass.
+  const listedNow = (row) => row.class === "private" || listedOpen.has(row.session_label);
+  const sendable = (row) => listedNow(row) || (heldOpen.has(row.session_label) && !isOld(row));
+  const dueNow = (row) => (checkingHeld ? row.class !== "private" && heldBatch.has(row.session_label) && !isOld(row) : listedNow(row));
   const sender = createSender({
-    outbox: createStateOutbox({ getState: () => state, touch: () => lease.renewIfDue(), persist: () => save(), now, sendable, nameOf: sendNameOf }),
+    outbox: createStateOutbox({ getState: () => state, touch: () => lease.renewIfDue(), persist: () => save(), now, sendable: dueNow }),
     client,
     token,
     getRuntime: () => runtime,
     contentAllowed: (row) => row.class === "automation",
+    agentNameOf: sendNameOf,
+    allow,
     now,
     logger,
     source: "capy",
@@ -983,8 +1063,8 @@ export const runCapyReporter = async ({
   // write after sending. A write merges the file and may replace a row's
   // object, so the row is looked up again after its start.
   const sendLive = async () => {
-    for (const listed of state.rows.filter((entry) => entry.state === "live" && Number(entry.next_attempt_at || 0) <= now() && sendable(entry))) {
-      const started = await sender.startOnly({ ...listed, agent_name: sendNameOf(listed) });
+    for (const listed of state.rows.filter((entry) => entry.state === "live" && Number(entry.next_attempt_at || 0) <= now() && listedNow(entry))) {
+      const started = await sender.startOnly({ ...listed });
       if (started.outcome !== "started") continue;
       const row = state.rows.find((entry) => entry.id === listed.id);
       if (!row) continue;
@@ -1012,6 +1092,39 @@ export const runCapyReporter = async ({
     }
   };
 
+  // Private wins at send too: a queued turn whose thread is now private, or
+  // whose thread or crew is now listed, is dropped, never rebuilt (a rebuilt
+  // start under the same key would not match one AgentRun may already hold).
+  const dropRevoked = () => {
+    const revoked = state.rows.filter(
+      (row) =>
+        row.class !== "private" &&
+        (privateNow.has(row.session_label) || privateIds.has(row.session_label) || privateIds.has(row.agent_key.replace(/^capy-captain-/, ""))),
+    );
+    if (!revoked.length) return;
+    state.rows = state.rows.filter((row) => !revoked.includes(row));
+    log(`content_revoked op=capy count=${revoked.length} (the thread became private before these turns were sent; not sent)`);
+  };
+
+  // Sends what is due. The one-shot pass runs hourly, past AgentRun's one-hour
+  // window, so a turn that met a passing failure is retried here while a
+  // started or failed turn falls due within the wait limit, at most
+  // retryRounds rounds.
+  const sendRounds = async (retryRounds) => {
+    const sent = await sender.sendDue({ limit: state.rows.length || 1 });
+    for (let round = 0; round < retryRounds && !sent.paused; round += 1) {
+      const waiting = state.rows.filter((row) => row.state === "queued" && row.attempts > 0 && dueNow(row)).map((row) => row.next_attempt_at);
+      const waitMs = Math.max(0, Math.min(...waiting) - now());
+      if (!waiting.length || waitMs > kMaxRetryWaitMs) break;
+      await sleep(waitMs);
+      retrying = true;
+      const again = await sender.sendDue({ limit: state.rows.length || 1 });
+      retrying = false;
+      for (const key of Object.keys(sent)) sent[key] = key === "retry" ? again.retry : sent[key] + again[key];
+    }
+    return sent;
+  };
+
   // One pass: read, then send. Watch mode runs it every loop with in-pass
   // retries off, since the next loop retries within a minute.
   const runPass = async (retryRounds) => {
@@ -1024,7 +1137,8 @@ export const runCapyReporter = async ({
     listedIds = new Set();
     privateNow = new Set();
     listedOpen = new Set();
-    archivedOpen = new Set();
+    heldBatch = new Set();
+    heldOpen = new Set();
     projectsById = new Map();
     captains = new Map();
     failed = false;
@@ -1033,25 +1147,18 @@ export const runCapyReporter = async ({
 
     try {
       await collect();
-      await checkHeld();
     } catch (error) {
       failed = true;
       if (error?.status === 401 || error?.status === 403) log(`capy_rejected op=read status=${error.status} fix=check CAPY_REPORTER_API_KEY and the service user's project access (queued metadata-only turns are still sent)`);
       else log(`capy_error op=read ${String(error?.message || error).slice(0, 200)} (the next pass reads again from the saved cursors)`);
     }
 
-    // Private wins at send too: a queued turn whose thread is now private, or
-    // whose thread or crew is now listed, is dropped, never rebuilt (a rebuilt
-    // start under the same key would not match one AgentRun may already hold).
-    const revoked = state.rows.filter(
-      (row) =>
-        row.class !== "private" &&
-        (privateNow.has(row.session_label) || privateIds.has(row.session_label) || privateIds.has(row.agent_key.replace(/^capy-captain-/, ""))),
-    );
-    if (revoked.length) {
-      state.rows = state.rows.filter((row) => !revoked.includes(row));
-      log(`content_revoked op=capy count=${revoked.length} (the thread became private before these turns were sent; not sent)`);
-    }
+    dropRevoked();
+    // A private turn queued under its crew's agent goes to the shared private
+    // one, unless its run was already made there.
+    for (const row of state.rows)
+      if (row.class === "private" && row.agent_key.startsWith(kCrewPrefix) && !row.agentrun_run_id)
+        Object.assign(row, { agent_key: kPrivateAgent.id, agent_name: kPrivateAgent.name, agent_description: kPrivateAgent.description });
     // A live turn whose thread a complete listing no longer shows is dropped
     // rather than kept beating forever.
     const stale = state.rows.filter((row) => row.state === "live" && listedAll && !seenIds.has(row.session_label));
@@ -1066,19 +1173,9 @@ export const runCapyReporter = async ({
       log(`queue_overflow op=capy count=${drop.size} (oldest unsent turns gone; check that AgentRun is reachable)`);
     }
     logger.log?.(`[alphaclaw] agentrun-reporter capy_progress op=send waiting=${state.rows.length}`);
-    const sent = await sender.sendDue({ limit: state.rows.length || 1 });
-    // The one-shot pass runs hourly, past AgentRun's one-hour window, so a
-    // turn that met a passing failure is retried here while a started or
-    // failed turn falls due within the wait limit, at most retryRounds rounds.
-    for (let round = 0; round < retryRounds && !sent.paused; round += 1) {
-      const waiting = state.rows.filter((row) => row.state === "queued" && row.attempts > 0 && sendable(row)).map((row) => row.next_attempt_at);
-      const waitMs = Math.max(0, Math.min(...waiting) - now());
-      if (!waiting.length || waitMs > kMaxRetryWaitMs) break;
-      await sleep(waitMs);
-      const again = await sender.sendDue({ limit: state.rows.length || 1 });
-      for (const key of Object.keys(sent)) sent[key] = key === "retry" ? again.retry : sent[key] + again[key];
-    }
+    const sent = await sendRounds(retryRounds);
     if (live && !sent.paused) await sendLive();
+    if (!sent.paused) for (const [key, count] of Object.entries(await sendHeld(retryRounds))) sent[key] += count;
     const held = state.rows.filter((row) => row.state === "queued" && !sendable(row)).length;
     if (held) log(`row_held op=send count=${held} (their threads were not listed as not private this pass; kept for a later pass)`);
     // Every pass, each known crew agent whose name must be its id is read back
@@ -1121,11 +1218,12 @@ export const runCapyReporter = async ({
     return { readFailed: failed, sendFailed: Boolean(sent.paused || stuck) };
   };
 
-  // Turns held for over a day, oldest first, one at a time. Each one's thread
-  // is read by itself and judged as in checkHeld. AgentRun has no read by
-  // start key, so its start is sent under its old key: AgentRun answers with
-  // the run it already has, or makes the one that was missing. That run is
-  // then read by its id, and only one still open gets events and a completion.
+  // Turns held for over a day, oldest first, one at a time, each judged by
+  // standingOf right before it goes. AgentRun has no read by start key, so its
+  // start is sent under its old key: AgentRun answers with the run it already
+  // has, or makes the one that was missing. That run is then read by its id,
+  // and only one still open gets events and a completion. An unclear turn is
+  // kept and does not count towards the limit.
   const replayHeld = async (limit) => {
     if (!(await settleState(statePath, sleep))) {
       log("state_unreadable op=replay (nothing read or sent, the file is left as it is)");
@@ -1133,34 +1231,38 @@ export const runCapyReporter = async ({
     }
     ({ state, text: baseText } = loadState(statePath, log));
     const done = { already: 0, sent: 0, private: 0, gone: 0 };
-    const threads = new Map();
+    let handled = 0;
+    let unclear = 0;
     const old = () => state.rows.filter((row) => row.state === "queued" && row.class !== "private" && isOld(row));
-    const held = old().length;
-    const capyGet = async (read) => {
+    const waiting = old().sort((a, b) => Number(a.started_at || 0) - Number(b.started_at || 0));
+    const held = waiting.length;
+    try {
+      for (const captain of await capy.all("/captains")) captains.set(captain.id, captain);
+    } catch (error) {
+      replayStop = `capy_${error?.status || "network"}`;
+    }
+    for (const row of waiting) {
+      if (replayStop || handled === limit || unclear === limit) break;
+      let standing = "gone";
       try {
-        return await read();
+        standing = await standingOf(row);
       } catch (error) {
-        if (error?.status === 404) return null;
-        replayStop = `capy_${error?.status || "network"}`;
-        return null;
+        if (error?.status !== 404) {
+          replayStop = `capy_${error?.status || "network"}`;
+          break;
+        }
       }
-    };
-    for (const project of (await capyGet(() => capy.get("/projects")))?.items || []) projectsById.set(project.id, project);
-    if (!replayStop) for (const captain of (await capyGet(() => capy.all("/captains"))) || []) captains.set(captain.id, captain);
-    const batch = old().sort((a, b) => Number(a.started_at || 0) - Number(b.started_at || 0)).slice(0, limit);
-    for (const row of batch) {
-      if (replayStop) break;
-      const id = row.session_label;
-      if (!threads.has(id)) threads.set(id, await capyGet(() => capy.get(`/threads/${encodeURIComponent(id)}`)));
-      if (replayStop) break;
-      const thread = threads.get(id);
-      const revoked = thread && (isPrivate(thread, projectsById.get(thread.projectId)) || privateIds.has(row.agent_key.replace(/^capy-captain-/, "")));
-      if (!thread || revoked) {
-        row.state = "dropped";
-        done[thread ? "private" : "gone"] += 1;
+      if (standing === "unclear") {
+        unclear += 1;
         continue;
       }
-      const sending = { ...row, agent_name: sendNameOf(row) };
+      handled += 1;
+      if (standing !== "open") {
+        row.state = "dropped";
+        done[standing] += 1;
+        continue;
+      }
+      const sending = { ...row };
       const started = await sender.startOnly(sending);
       if (started.outcome !== "started") {
         row.state = "queued";
@@ -1179,7 +1281,7 @@ export const runCapyReporter = async ({
     }
     state.rows = state.rows.filter((row) => row.state === "queued" || row.state === "live");
     save();
-    log(`replay_done op=capy held=${held} already=${done.already} sent=${done.sent} private=${done.private} gone=${done.gone} left=${old().length} stopped=${replayStop || "no"}`);
+    log(`replay_done op=capy held=${held} already=${done.already} sent=${done.sent} private=${done.private} gone=${done.gone} left=${old().length} stopped=${replayStop || "no"} unclear=${unclear}`);
     return { readFailed: Boolean(replayStop), sendFailed: false };
   };
 

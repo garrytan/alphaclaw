@@ -10,9 +10,10 @@ Versions follow this repository's `package.json` release counter.
 The hourly Capy reporter for AgentRun no longer fails every run, or keeps a turn forever, because the turn's thread was archived before it was sent.
 
 ### Fixed
-- **Turns of archived threads are sent instead of held forever (`scripts/capy-agentrun-reporter.mjs`):** Capy's thread list leaves archived threads out, so their queued turns were never proven not private. After a complete listing the reporter now reads each such thread by itself, at most 20 a pass, under the same privacy rule: not private sends, private drops. Turns held for over a day are left alone.
+- **Turns of archived threads are sent instead of held forever (`scripts/capy-agentrun-reporter.mjs`):** Capy's thread list leaves archived threads out, so their queued turns were never proven not private. Once the listed threads' turns are sent, the reporter now reads each such thread and its project again right before each of its turns, for at most 20 threads a pass: both open sends, either private drops, anything else keeps the turn. Turns held for over a day are left alone.
 - **Held turns no longer fail every run:** a turn that failed 6 times and is now held is not counted in `rows_waiting`, and a watch run no longer exits 1 for a failed read a later pass cleared.
 - **A renamed Captain or cron job no longer loses its turns (`lib/server/agentrun-reporter/sender.js`):** AgentRun 0.1.0-beta.41 keeps an agent's name from its creation and refuses an edit that changes it. The reporters dropped every later turn of that agent, and a Captain turned private failed every hourly run. They now keep the old name, log `agent_name_kept` and send the turns.
+- **Private names and threads stay out of AgentRun in four more cases:** a project that turned private is no longer named by a turn queued before that; a listed Captain's crew threads go to the shared private agent instead of the crew's; a turn sent again after a wait has its thread read again first; and a Capy answer that is cut short counts as a failed read, not as an empty one.
 - **A state file caught half written is read again** up to three times, 10 seconds apart, before the reporter starts empty and queues the last 24 hours again.
 
 ### Added
