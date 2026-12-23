@@ -75,6 +75,10 @@ const createFakeCapy = ({
       const found = projects.find((item) => item.id === match[1]);
       return found ? answer(200, found) : answer(404, { _tag: "capy/ProjectNotFound" });
     }
+    if ((match = /^\/captains\/([^/]+)$/.exec(route))) {
+      const found = captains.find((item) => item.id === match[1]);
+      return found ? answer(200, found) : answer(404, { _tag: "capy/CaptainNotFound" });
+    }
     if ((match = /^\/automations\/([^/]+)\/runs$/.exec(route))) return answer(200, { items: runs[match[1]] || [] });
     if ((match = /^\/threads\/([^/]+)$/.exec(route))) {
       const found = [...threads, ...unlisted].find((item) => item.id === match[1]);
@@ -1523,6 +1527,46 @@ describe("scripts/capy-agentrun-reporter.mjs", () => {
     const result = await run(capy, {}, { replayRows: 25, fetchImpl });
     expect(result.lines.join("\n")).toContain("replay_done op=capy held=3 already=0 sent=1 private=2 gone=0 left=0 stopped=no unclear=0");
     expect(starts()).toHaveLength(1);
+  });
+
+  it.each([
+    ["held", "the Captain"],
+    ["held", "its project"],
+    ["replayed", "the Captain"],
+    ["replayed", "its project"],
+  ])("never names a Captain for a %s turn whose thread left the crew once %s turned private", async (how, what) => {
+    const projects = [...twoProjects(), { id: "p3", name: "Gamma", visibility: "org" }];
+    const capy = createFakeCapy({ projects, captains: [captain("jam_crewR", "SECRET-CREW", { projectId: "p3" })], threads: [inCrew("jam_R", "jam_crewR")], messages: { jam_R: turnOf("jam_R") } });
+    await heldNow(capy, []);
+    archive(capy, "jam_R", { captain: null });
+    if (how === "replayed") clock += 2 * 24 * 60 * 60 * 1000;
+    capy.state.fail = (route) => {
+      if (route === "/threads/jam_R") Object.assign(what === "the Captain" ? capy.captains[0] : projects[2], { visibility: "private" });
+      return null;
+    };
+    const result = await run(capy, {}, how === "replayed" ? { replayRows: 5 } : {});
+    expect(result.code).toBe(0);
+    expect(fake.runs.size).toBe(1);
+    expect(fake.agents.get("capy-captain-jam_crewR").definition.name).toBe("Capy crew jam_crewR");
+    expect(allBodies()).not.toContain("SECRET-CREW");
+  });
+
+  it("never lets turns it cannot judge block the ones behind them, in a watch or a replay", async () => {
+    const ids = Array.from({ length: 30 }, (_, index) => "jam_U" + index);
+    const capy = createFakeCapy({ threads: [...ids, "jam_Z"].map((id) => thread(id)), messages: oneTurn(...ids, "jam_Z"), pageSize: 50 });
+    await heldNow(capy, []);
+    for (const id of ids) archive(capy, id, { projectId: null });
+    archive(capy, "jam_Z");
+    const saved = fs.readFileSync(statePath, "utf8");
+    const watched = await run(capy, {}, { watchMinutes: 3 });
+    expect(watched.code).toBe(0);
+    expect(fake.runs.size).toBe(1);
+    expect(savedRows()).toHaveLength(30);
+    fs.writeFileSync(statePath, saved);
+    fake = createFakeAgentrun({ now: () => clock });
+    clock += 2 * 24 * 60 * 60 * 1000;
+    const replayed = await run(capy, {}, { replayRows: 1 });
+    expect(replayed.lines.join("\n")).toContain("replay_done op=capy held=31 already=0 sent=1 private=0 gone=0 left=30 stopped=no unclear=30");
   });
 
   it("drops a replayed turn whose thread was put on the private list, whatever Capy answers for it", async () => {

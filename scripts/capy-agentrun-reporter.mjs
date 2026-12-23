@@ -67,6 +67,7 @@ const kStandingReads = 3;
 const kHeldMaxAgeMs = 24 * 60 * 60 * 1000;
 const kReplayMaxRows = 25;
 const kReplaySlowMs = 5000;
+const kReplayMaxUnclear = 200;
 const kStateReads = 4;
 const kStateReadWaitMs = 10000;
 const kRunsFile = "capy-reporter.runs.json";
@@ -487,6 +488,7 @@ export const runCapyReporter = async ({
   let seenIds = new Set();
   let listedIds = new Set();
   const goneIds = new Set();
+  const unclearIds = new Set();
   const nameKept = new Set();
   let privateNow = new Set();
   let listedOpen = new Set();
@@ -926,11 +928,11 @@ export const runCapyReporter = async ({
     return threads.length;
   };
 
-  const readProject = async (id) => {
-    projectsById.delete(id);
+  const refresh = async (known, kind, id) => {
+    known.delete(id);
     try {
-      const project = await capy.get(`/projects/${encodeURIComponent(id)}`);
-      if (project.id === id) projectsById.set(id, project);
+      const found = await capy.get(`/${kind}/${encodeURIComponent(id)}`);
+      if (found.id === id) known.set(id, found);
     } catch (error) {
       if (error?.status !== 404) throw error;
     }
@@ -940,18 +942,19 @@ export const runCapyReporter = async ({
   // its thread and that thread's project both read as org, "private" only when
   // one of them says so or it is listed, and "unclear" for anything else. A
   // read that had to wait out a 429 is done again, so an answer is never older
-  // than the reads themselves. The projects its agent's name comes from are
-  // read too. A thread Capy no longer finds throws its 404.
+  // than the reads themselves. The Captain and the project its agent's name
+  // comes from are read too. A thread Capy no longer finds throws its 404.
   const standingOf = async (row) => {
     const id = row.session_label;
     const crewId = row.agent_key.startsWith(kCrewPrefix) ? row.agent_key.slice(kCrewPrefix.length) : "";
     if (privateIds.has(id) || privateIds.has(crewId)) return "private";
-    const namedAfter = row.agent_key.startsWith(kProjectPrefix) ? row.agent_key.slice(kProjectPrefix.length) : captains.get(crewId)?.projectId;
     for (let reads = 0; reads < kStandingReads; reads += 1) {
       lease.renewIfDue();
       const waited = capy.stats.rateLimited;
       const thread = await capy.get(`/threads/${encodeURIComponent(id)}`);
-      for (const projectId of new Set([namedAfter, thread.projectId])) if (projectId) await readProject(projectId);
+      if (crewId) await refresh(captains, "captains", crewId);
+      const namedAfter = row.agent_key.startsWith(kProjectPrefix) ? row.agent_key.slice(kProjectPrefix.length) : captains.get(crewId)?.projectId;
+      for (const projectId of new Set([namedAfter, thread.projectId])) if (projectId) await refresh(projectsById, "projects", projectId);
       const project = projectsById.get(thread.projectId);
       if (thread.visibility === "private" || project?.visibility === "private" || privateIds.has(captainOf(thread))) return "private";
       if (thread.id !== id || thread.visibility !== "org" || project?.visibility !== "org") return "unclear";
@@ -964,15 +967,15 @@ export const runCapyReporter = async ({
   // archived before it was sent is never proven by a listing. After a complete
   // listing, and once the listed threads' turns are sent, the turns of at most
   // kHeldThreadsPerPass such threads go through allow, each read on its own
-  // right before it is sent. A thread Capy no longer finds is read once a run
-  // and its turns stay held. A turn over a day old is left to --replay.
+  // right before it is sent. A thread Capy no longer finds, or answers
+  // unclearly for, is read once a run and its turns stay held. A turn over a day old is left to --replay.
   const isOld = (row) => Number(row.ended_at || row.started_at || 0) < now() - kHeldMaxAgeMs;
   const sendHeld = async (retryRounds) => {
     const none = { sent: 0, retry: 0, dropped: 0, expired: 0 };
     if (!listedAll) return none;
     const waiting = new Set(
       state.rows
-        .filter((row) => row.state === "queued" && row.class !== "private" && row.next_attempt_at <= now() && !isOld(row) && !listedIds.has(row.session_label) && !goneIds.has(row.session_label))
+        .filter((row) => row.state === "queued" && row.class !== "private" && row.next_attempt_at <= now() && !isOld(row) && !listedIds.has(row.session_label) && !goneIds.has(row.session_label) && !unclearIds.has(row.session_label))
         .map((row) => row.session_label),
     );
     if (!waiting.size) return none;
@@ -1000,9 +1003,10 @@ export const runCapyReporter = async ({
     const id = row.session_label;
     const open = checkingHeld ? heldBatch : listedOpen;
     if (!open.has(id)) return false;
-    let standing = "unclear";
+    let standing = "";
     try {
       standing = await standingOf(row);
+      if (standing === "unclear") unclearIds.add(id);
     } catch (error) {
       if (error?.status === 404) goneIds.add(id);
       else readFailed("held", id, error);
@@ -1223,7 +1227,8 @@ export const runCapyReporter = async ({
   // start is sent under its old key: AgentRun answers with the run it already
   // has, or makes the one that was missing. That run is then read by its id,
   // and only one still open gets events and a completion. An unclear turn is
-  // kept and does not count towards the limit.
+  // kept and does not count towards the limit, so it never blocks those behind
+  // it; past kReplayMaxUnclear of them the replay ends.
   const replayHeld = async (limit) => {
     if (!(await settleState(statePath, sleep))) {
       log("state_unreadable op=replay (nothing read or sent, the file is left as it is)");
@@ -1236,13 +1241,8 @@ export const runCapyReporter = async ({
     const old = () => state.rows.filter((row) => row.state === "queued" && row.class !== "private" && isOld(row));
     const waiting = old().sort((a, b) => Number(a.started_at || 0) - Number(b.started_at || 0));
     const held = waiting.length;
-    try {
-      for (const captain of await capy.all("/captains")) captains.set(captain.id, captain);
-    } catch (error) {
-      replayStop = `capy_${error?.status || "network"}`;
-    }
     for (const row of waiting) {
-      if (replayStop || handled === limit || unclear === limit) break;
+      if (replayStop || handled === limit || unclear === kReplayMaxUnclear) break;
       let standing = "gone";
       try {
         standing = await standingOf(row);
