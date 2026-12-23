@@ -10,7 +10,7 @@
 // ALPHACLAW_SHUTDOWN_GRACE_SECONDS) and the next AlphaClaw on the same root
 // (the next container) resumes the turn. The shutdown record and the deploy
 // history are written. The floor budget (10 s) works the same way.
-// Requires: Node 24.22.1+/26.12.1+ first on PATH and the pinned OpenClaw in
+// Requires: Node 24.24.0+/26.12.1+ first on PATH and the pinned OpenClaw in
 // node_modules.
 
 const fs = require("fs");

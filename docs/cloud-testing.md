@@ -8,11 +8,11 @@ kernel; the autotune tests execute real Node processes inside containers.
 ## Use the prepared workspace
 
 Run these commands from the checkout. Use supported Node from `.context/node24`
-or `/opt/alphaclaw-node` for the application and tests. Since v0.10.48,
-AlphaClaw's `engines.node` is
-`>=24.22.1 <25 || >=26.12.1` (the OpenClaw 2026.10.6 pin requires the October
-2026 Node.js security releases), so an older Node runs neither the server nor
-the pinned CLI's `gateway run`; the Capy cloud image's Node 24.21.0 is below it too. Put the supported runtime first
+or `/opt/alphaclaw-node` for the application and tests. AlphaClaw's
+`engines.node` is `>=24.24.0 <25 || >=26.12.1` (24.24.0 is the December 2026
+Node.js security release), so an older Node neither installs AlphaClaw nor runs
+the server. The Capy cloud image's own Node 24.22.3 is below it too; its shells
+install and use the version in `.nvmrc` instead. Elsewhere, put the supported runtime first
 on `PATH` so child processes and the pinned OpenClaw CLI use it too. A fresh
 workspace has no `.context/node24`: download the newest 24.x tarball from
 nodejs.org into it (the previous sessions' `.context/` directories are not
@@ -54,7 +54,7 @@ completed both Chromium and headless-shell installation in the September 9 VM.
 Check actual resource enforcement before running the container suites:
 
 ```bash
-docker run --rm --memory=512m --memory-swap=512m node:24-slim node -e '
+docker run --rm --memory=512m --memory-swap=512m node:24.24.0-slim node -e '
   const fs = require("node:fs");
   const memoryMax = fs.readFileSync("/sys/fs/cgroup/memory.max", "utf8").trim();
   const swapMax = fs.readFileSync("/sys/fs/cgroup/memory.swap.max", "utf8").trim();
@@ -68,8 +68,7 @@ docker run --rm --memory=512m --memory-swap=512m node:24-slim node -e '
 
 The September 9 probe reported Node **24.20.0**, `memoryMax: "536870912"`,
 `swapMax: "0"`, and a successful npm HTTPS response. `docker info` alone does
-not prove that a limited container can start. Pull `node:24-slim` again if a
-cached image contains a Node version below the supported range.
+not prove that a limited container can start.
 
 ## The cgroup obstacle and the working topology
 

@@ -29,7 +29,7 @@ Core layout and load-bearing invariants (do not regress):
 
 ### Key Technologies
 
-- Node.js `>=24.22.1 <25 || >=26.12.1` (Node 22/25 unsupported); `package.json` `engines.node`, `lib/node-runtime.js` (`kAlphaclawNodeEngines`), `node:24-slim`, and CI `check-latest` setup-node lanes move together.
+- Node.js `>=24.24.0 <25 || >=26.12.1` (Node 22/25 unsupported); `package.json` `engines.node`, `lib/node-runtime.js` (`kAlphaclawNodeEngines`), the `Dockerfile` base (`node:24.24.0-slim`), `.nvmrc`, and CI `check-latest` setup-node lanes move together.
 - Express 4, pinned `http-proxy-3`, `lil-http-terminator`, OpenClaw CLI/gateway, Preact + `htm`, Vitest + Supertest.
 
 ## Coding Conventions
@@ -57,7 +57,7 @@ Core layout and load-bearing invariants (do not regress):
 
 ### Cloud container tests
 
-Follow [docs/cloud-testing.md](docs/cloud-testing.md) before declaring the container tier unavailable (`docker info` alone is insufficient under `domain threaded` cgroupv2). Use [scripts/dev/prepare-cloud-cgroups.py](scripts/dev/prepare-cloud-cgroups.py) for separate `/alphaclaw-host` and `/alphaclaw-docker` domains without dropping memory limits, verify `--memory=512m --memory-swap=512m`, keep Node `24.22.1+`/`26.12.1+` first on `PATH`, and run `autotune-container.e2e.test.js` then `npm run test:container` serially.
+Follow [docs/cloud-testing.md](docs/cloud-testing.md) before declaring the container tier unavailable (`docker info` alone is insufficient under `domain threaded` cgroupv2). Use [scripts/dev/prepare-cloud-cgroups.py](scripts/dev/prepare-cloud-cgroups.py) for separate `/alphaclaw-host` and `/alphaclaw-docker` domains without dropping memory limits, verify `--memory=512m --memory-swap=512m`, keep Node `24.24.0+`/`26.12.1+` first on `PATH`, and run `autotune-container.e2e.test.js` then `npm run test:container` serially.
 
 ### Code Structure
 
@@ -107,7 +107,7 @@ GitHub ruleset on `main`: PRs required (no direct pushes), squash-only, required
 Versions bump in-PR and `tag-release.yml` tags on merge — never run `npm version`:
 1. Ensure `main` is clean, synced, and tests pass.
 2. Beta: `npm publish --tag beta`, then pin exact beta version in `~/Projects/openclaw-railway-template` (`beta` branch) so Docker cache never reuses an older install.
-3. Production: `npm publish` (`latest`), then pin `@chrysb/alphaclaw` in `openclaw-railway-template`, `openclaw-render-template` (must track `render-examples/openclaw-render-template` with push access verified), and `openclaw-apex-template` on `main`. Never add `openclaw` `overrides` in templates; run `npm install`, verify `npm ls openclaw` matches AlphaClaw's pin, commit lockfiles, and keep every template Dockerfile on `node:24-slim`.
+3. Production: `npm publish` (`latest`), then pin `@chrysb/alphaclaw` in `openclaw-railway-template`, `openclaw-render-template` (must track `render-examples/openclaw-render-template` with push access verified), and `openclaw-apex-template` on `main`. Never add `openclaw` `overrides` in templates; run `npm install`, verify `npm ls openclaw` matches AlphaClaw's pin, commit lockfiles, and keep every template Dockerfile on a pinned Node at or above the floor.
 4. Return templates to `@chrysb/alphaclaw: "latest"`.
 
 ### OpenClaw Version (pinned in code)

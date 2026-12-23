@@ -5,6 +5,18 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.440] - 2026-12-23
+
+AlphaClaw needs Node 24.24.0 or newer on the Node 24 line, the release with the December 2026 Node.js security fixes.
+
+### Changed
+- **Node floor `>=24.22.1 <25 || >=26.12.1` → `>=24.24.0 <25 || >=26.12.1` (`package.json`, `lib/node-runtime.js`):** `npm install` and `alphaclaw start` refuse an older Node, as before. Move the image or host to Node 24.24.0 first. An AlphaClaw self-update on an older Node stops at the install and needs a new image. The Node 26 floor does not change.
+- **The reference `Dockerfile` names its Node version (`node:24.24.0-slim`)** instead of the floating `node:24-slim`, so a cached base image can no longer hold an older Node.
+- **`.nvmrc` names the same version**, so `nvm` and Capy workspaces whose own Node is older install the right one before `npm ci`.
+
+### Tests
+- `node-runtime.test.js` checks the exact Node version of the `Dockerfile` base against the floor. The container and autotune tests run in the same image.
+
 ## [0.10.438] - 2026-12-23
 
 Replaying old held Capy turns by hand no longer stops at the first turn AgentRun already has.
