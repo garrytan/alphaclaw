@@ -438,6 +438,35 @@ describe("git push checks follow the remote the branch pushes to", () => {
     for (const text of [logged.join("\n"), JSON.stringify(results)]) expect(text).not.toContain(kWriteToken);
   });
 
+  it("keeps settings the global config holds for the checkout's folder only", async () => {
+    const ctx = await setup({ repos: [] });
+    const checkout = await ctx.clone("acme/private", path.join(ctx.root, "work", "private"), { localHelper: false });
+    const file = path.join(ctx.root, "work.gitconfig");
+    await run(ctx.root, ["config", "--file", file, "credential.helper", loggingHelper(kWriteToken, ctx.helperLog)], ctx.env);
+    const own = path.join(ctx.root, "own-ran");
+    await run(checkout.dir, ["config", "--local", "credential.helper", "!touch " + own + "; false"], ctx.env);
+    const inspect = async () => (await createChecks(ctx, { checkouts: [{ path: checkout.dir, name: "private" }] }).checks.check()).results[0];
+    await run(ctx.root, ["config", "--global", "includeIf.gitdir:" + path.join(ctx.root, "elsewhere") + "/.path", file], ctx.env);
+    expect(await inspect()).toMatchObject({ ownHelper: "not_run" });
+    await run(ctx.root, ["config", "--global", "includeIf.gitdir:" + path.join(ctx.root, "work") + "/.path", file], ctx.env);
+    expect(await inspect()).toMatchObject({ routing: null, write: null, writeProbe: "ok" });
+    expect(fs.existsSync(own)).toBe(false);
+  });
+
+  it("counts no commit as stuck from another repository's branch when a checkout fetches from one and pushes to the other", async () => {
+    const ctx = await setup({ repos: [] });
+    const roots = path.join(ctx.root, "data");
+    const { dir } = await ctx.clone("acme/upstream", path.join(roots, "split"));
+    const fork = await ctx.clone("acme/fork", path.join(ctx.root, "fork"));
+    await run(fork.dir, ["commit", "-q", "--allow-empty", "-m", "only on the fork"], ctx.env);
+    await run(fork.dir, ["push", "-q", "origin", "main"], ctx.env);
+    await run(dir, ["config", "--local", "remote.origin.pushurl", server.url + "/acme/fork.git"], ctx.env);
+    const old = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    await run(dir, ["commit", "-q", "--allow-empty", "-m", "old"], { ...ctx.env, GIT_COMMITTER_DATE: old });
+    const { checks } = createChecks(ctx, { checkouts: [], discover: { roots: [roots], maxDepth: 2 } });
+    expect((await checks.check()).results).toEqual([expect.objectContaining({ url: server.url + "/acme/fork.git", routing: null, stuck: null })]);
+  });
+
   it("uses the only remote when nothing names one, as git push does, and origin when there are several", async () => {
     const ctx = await setup({ repos: [] });
     const roots = path.join(ctx.root, "data");

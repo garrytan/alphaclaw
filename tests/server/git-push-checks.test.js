@@ -129,6 +129,30 @@ describe("git push checks", () => {
     expect(back.notify.mock.calls[0][0]).toContain("reaches its remote again");
   });
 
+  it("reads no push URL with a control character in it, and leaves no view behind", async () => {
+    const ctx = setup({ pin: false });
+    const views = path.join(ctx.openclawDir, ".alphaclaw", "git-push-checks", "views");
+    fs.mkdirSync(path.join(views, "view-old"), { recursive: true });
+    const { checks } = createChecks(ctx);
+    expect((await checks.check()).results[0].routing).toBeNull();
+    expect(fs.readdirSync(views)).toEqual([]);
+    ctx.git(ctx.work, ["remote", "set-url", "origin", kRemoteUrl + "\nhost=example.com"]);
+    expect((await checks.check()).results[0]).toMatchObject({ routing: { code: "not_a_checkout" }, url: "" });
+  });
+
+  it("keeps an open alert while the check that raised it is skipped", async () => {
+    const ctx = setup({ pin: false });
+    await createChecks(ctx, { lsRemote: "remote: Repository not found." }).checks.check();
+    const before = JSON.parse(fs.readFileSync(statePath(ctx), "utf8")).checkouts;
+    expect(before[ctx.work].routing).toMatchObject({ code: "repo_not_found" });
+    ctx.git(ctx.work, ["config", "--local", "--add", "credential.helper", ""]);
+    ctx.git(ctx.work, ["config", "--local", "--add", "credential.helper", kRepoHelper]);
+    const skipped = createChecks(ctx);
+    expect((await skipped.checks.check()).results[0].ownHelper).toBe("not_run");
+    expect(JSON.parse(fs.readFileSync(statePath(ctx), "utf8")).checkouts).toEqual(before);
+    expect(skipped.notify).not.toHaveBeenCalled();
+  });
+
   it("alerts at once on Repository not found, and only on the second check for another ls-remote failure", async () => {
     const notFound = setup();
     const a = createChecks(notFound, { lsRemote: "remote: Repository not found.\nfatal: repository '" + kRemoteUrl + "/' not found" });
