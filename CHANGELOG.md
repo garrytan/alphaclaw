@@ -5,6 +5,17 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.433] - 2026-12-23
+
+The relay's tailnet route reads who is connecting from `tailscaled` itself, and needs Tailscale 1.106.2 or newer.
+
+### Changed
+- **Identity-source hardening in the relay tailnet path (`lib/server/relay/tailnet.js`):** The relay's tailnet listener takes a connection's node and tags from `tailscaled`'s own record of that connection. The allowed tags and the liaison key's signature are checked as before.
+- **The tailnet route needs Tailscale 1.106.2 or newer on the box (`lib/server/relay/tailnet.js`, `lib/server/relay/doctor-card.js`):** With an older or unknown one the route stays closed, before any login, with `tailnet_version_unsupported`, and a Doctor card says what to install. The Render template image already has 1.106.5.
+
+### Tests
+- `relay-tailnet` covers where a connection's node comes from, the WhoIs request itself and the Tailscale versions the route accepts.
+
 ## [0.10.432] - 2026-12-23
 
 A slow Codex check at boot no longer keeps OpenClaw down, and an AlphaClaw update with no new migration no longer runs it.
