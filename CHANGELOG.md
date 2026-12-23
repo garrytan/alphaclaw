@@ -20,7 +20,7 @@ The relay masker now knows the credentials OpenClaw 2026.12.4 keeps in its datab
 
 ### Known limits
 - Relay conversations saved before this version are not rewritten.
-- After AlphaClaw restarts, only what the stores hold then is masked. A key whose store was removed, replaced or damaged can then appear in clear in a relay reply, and in a relay conversation that is saved again because it goes on or was active in the last day. Revoke a key before removing the agent or file that holds it. Earlier versions do the same or worse. Still open: the Alphaclaw Improver crew has the fix due by 30 December 2026.
+- After AlphaClaw restarts, only what the stores hold then is masked. A key whose store was removed, replaced or damaged can then appear in clear in a relay reply, and in a message that is saved to the brain for the first time after that. A message this version saved masked stays masked. Revoke a key before removing the agent or file that holds it. Earlier versions do the same or worse. Still open: the Alphaclaw Improver crew has the fix due by 30 December 2026.
 - A header or variable whose name and value do not look like a credential is not masked by value.
 - Secrets that plugins keep in OpenClaw's plugin state, login files channels keep under `credentials/`, phone push tokens, pairing codes, and the keys and tokens OpenClaw uses only inside the box are not masked by value.
 
