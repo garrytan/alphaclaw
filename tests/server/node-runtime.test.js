@@ -13,9 +13,9 @@ const {
 // The engines requirement OpenClaw 2026.9.3 publishes on npm (verified
 // 2026-09-08): Node 22 and 25 are gone, 24 needs 24.16.0+, 26 needs 26.1.0+.
 const kOpenclaw2026_9_3Engines = ">=24.16.0 <25 || >=26.1.0";
-// OpenClaw 2026.10.6 (the v0.10.48 pin, verified 2026-10-22): the October 2026
-// Node.js security releases, 24.22.1+ on the 24 line and 26.12.1+ on 26.
-const kOpenclaw2026_10_6Engines = ">=24.22.1 <25 || >=26.12.1";
+// AlphaClaw's own floor: the December 2026 Node.js security release on the 24
+// line (24.24.0), the October 2026 one on 26 (26.12.1).
+const kExpectedEngines = ">=24.24.0 <25 || >=26.12.1";
 
 describe("node-runtime", () => {
   it("parses semantic Node versions", () => {
@@ -24,23 +24,24 @@ describe("node-runtime", () => {
   });
 
   it("shares ONE engines string with package.json", () => {
-    // The boot floor, the npm engines field and the node:24-slim image move
+    // The boot floor, the npm engines field and the Dockerfile image move
     // together (v0.9.80). A drift here means `npm install` and boot disagree.
     expect(kAlphaclawNodeEngines).toBe(
       require("../../package.json").engines.node,
     );
-    expect(kAlphaclawNodeEngines).toBe(kOpenclaw2026_10_6Engines);
+    expect(kAlphaclawNodeEngines).toBe(kExpectedEngines);
   });
 
-  it("enforces the OpenClaw 2026.10.6 Node floors (24.22.1+, 26.12.1+; 22 and 25 dropped)", () => {
+  it("enforces the Node floors (24.24.0+, 26.12.1+; 22 and 25 dropped)", () => {
     expect(isSupportedNodeVersion("22.22.3")).toBe(false);
     expect(isSupportedNodeVersion("22.99.0")).toBe(false);
     expect(isSupportedNodeVersion("23.9.0")).toBe(false);
     expect(isSupportedNodeVersion("24.14.1")).toBe(false);
     expect(isSupportedNodeVersion("24.16.0")).toBe(false);
     expect(isSupportedNodeVersion("24.21.0")).toBe(false);
-    expect(isSupportedNodeVersion("24.22.0")).toBe(false);
-    expect(isSupportedNodeVersion("24.22.1")).toBe(true);
+    expect(isSupportedNodeVersion("24.22.3")).toBe(false);
+    expect(isSupportedNodeVersion("24.23.0")).toBe(false);
+    expect(isSupportedNodeVersion("24.24.0")).toBe(true);
     expect(isSupportedNodeVersion("24.30.0")).toBe(true);
     expect(isSupportedNodeVersion("25.9.0")).toBe(false);
     expect(isSupportedNodeVersion("26.0.0")).toBe(false);
@@ -53,11 +54,11 @@ describe("node-runtime", () => {
 
   it("throws an actionable error for unsupported runtimes", () => {
     expect(() => assertSupportedNodeVersion("22.22.3")).toThrow(
-      "requires Node.js >=24.22.1 <25 || >=26.12.1",
+      "requires Node.js >=24.24.0 <25 || >=26.12.1",
     );
-    expect(() => assertSupportedNodeVersion("24.21.0")).toThrow(/October 2026 Node\.js security releases/);
+    expect(() => assertSupportedNodeVersion("24.22.3")).toThrow(/December 2026 security release/);
     expect(() => assertSupportedNodeVersion("24.14.1")).toThrow(/SQLite text/);
-    expect(() => assertSupportedNodeVersion("24.22.1")).not.toThrow();
+    expect(() => assertSupportedNodeVersion("24.24.0")).not.toThrow();
   });
 });
 
@@ -211,8 +212,8 @@ describe("node-runtime — the floor, the pin and the image move together (v0.9.
   it("stays inside the pinned OpenClaw's own engines.node", () => {
     // AlphaClaw cannot run a gateway its own runtime cannot, so every Node it
     // accepts must satisfy the pin. The floor may sit above the pin's:
-    // 2026.10.10 relaxed to 24.16 / 26.1 and AlphaClaw keeps the October 2026
-    // security releases (24.22.1 / 26.12.1).
+    // 2026.10.10 relaxed to 24.16 / 26.1 and AlphaClaw keeps to Node.js
+    // security releases (24.24.0 / 26.12.1).
     const openclawEngines = require(path.join(repoRoot, "node_modules", "openclaw", "package.json")).engines.node;
     let accepted = 0;
     for (let major = 18; major <= 32; major += 1) {
@@ -231,19 +232,18 @@ describe("node-runtime — the floor, the pin and the image move together (v0.9.
   it("the Dockerfile base image (and README's copy of it) runs a Node line inside the range", () => {
     const fromLine = (file) => {
       const text = fs.readFileSync(path.join(repoRoot, file), "utf8");
-      const match = text.match(/^FROM node:(\d+)-slim$/m);
-      expect(match, `${file} FROM node:<major>-slim`).not.toBeNull();
+      const match = text.match(/^FROM node:(\d+\.\d+\.\d+)-slim$/m);
+      expect(match, `${file} FROM node:<version>-slim`).not.toBeNull();
       return match;
     };
     const dockerfile = fromLine("Dockerfile");
     const setupDoc = fromLine("docs/setup-and-deployment.md");
     expect(setupDoc[0]).toBe(dockerfile[0]);
-    const major = Number(dockerfile[1]);
-    // The tag floats within its major line: its newest patch must be inside
-    // the range, and the line must be one the range names at all.
-    expect(satisfiesEngines(kAlphaclawNodeEngines, `${major}.999.0`)).toBe(true);
-    expect(parseEngineRange(kAlphaclawNodeEngines).some((alt) =>
-      alt.some((c) => c.version[0] === major))).toBe(true);
+    // The tag names an exact Node. Below the floor, the image cannot install
+    // or boot AlphaClaw.
+    expect(satisfiesEngines(kAlphaclawNodeEngines, dockerfile[1]), dockerfile[1]).toBe(true);
+    // Dev machines whose own Node is older pick theirs up from .nvmrc.
+    expect(fs.readFileSync(path.join(repoRoot, ".nvmrc"), "utf8").trim()).toBe(dockerfile[1]);
   });
 
   it("CI's required lane runs a Node line inside the range", () => {
