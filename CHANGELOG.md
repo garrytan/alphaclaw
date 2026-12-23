@@ -5,6 +5,20 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.434] - 2026-12-23
+
+The push checks sign in only with the credential helpers AlphaClaw has, and a required plugin has to come from where it was installed.
+
+### Changed
+- **Push checks read a checkout through a git directory AlphaClaw makes (`lib/server/git-push-checks.js`, `lib/server/git-folder-view.js`):** Listed and discovered checkouts are read for their remotes, branch settings and commits, and nothing else in their `.git/config` applies. The checks sign in with the credential helpers the system and global git config name.
+- **A checkout that pushes with a helper of its own is checked in part:** Its log line says `own_helper=not_run`. Stuck pushes and ignored files are still checked; reaching the remote and the push path are not. To check those too, give its repository a `gitCredentials` route with `manageGlobalConfig` on and take the helper out of its `.git/config`. The alert about an outside helper answering ahead of a checkout's own one is gone; a push that would fail is still announced, and an alert that is open stays open until a check passes.
+- **A required plugin has to come from where it was installed (`lib/server/required-plugins.js`):** When the `.openclaw/extensions` of a workspace a configured agent runs in holds a plugin with a required plugin's id, and `plugins.load.paths` does not name the installed one, or when OpenClaw logs at start that it took a workspace plugin in its place, AlphaClaw reports `workspace_copy` and holds the gateway, as it does for a missing one. A plugin named in `plugins.load.paths` is not affected.
+- **The file browser's git summary and git sync look at a nested checkout's commit only (`lib/server/routes/browse/index.js`, `lib/cli/git-sync.js`):** Uncommitted edits inside a nested checkout no longer show in the file browser's list of changes; a moved commit still does.
+- **Git sync and the config restore fetch and push the managed repository only (`lib/cli/git-sync.js`, `lib/cli/openclaw-config-restore.js`):** A nested checkout is no longer fetched along with it when its commit moved on the remote.
+
+### Tests
+- The push check, write probe and credential tests put helpers in the global config. New cases cover a checkout's own helper, a workspace plugin with a required id, nested checkouts, and global settings that apply to some folders only.
+
 ## [0.10.433] - 2026-12-23
 
 The relay's tailnet route reads who is connecting from `tailscaled` itself, and needs Tailscale 1.106.2 or newer.
