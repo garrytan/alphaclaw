@@ -193,6 +193,39 @@ describe("server/topic-name-cache", () => {
       expect(result.entries.get("-100123:43").name).toBe("Standups");
     });
 
+    it.each([
+      ["the default agent", {}, "main"],
+      ["the sole agent", { agents: { entries: { ops: {} } } }, "ops"],
+      [
+        "the agent bound to the account, before a channel-wide binding",
+        {
+          agents: { entries: { main: {}, wide: {}, ops: {} } },
+          bindings: [
+            { agentId: "wide", match: { channel: "telegram", accountId: "*" } },
+            { agentId: "main", match: { channel: "telegram", accountId: "alerts", peer: { kind: "group", id: "-1" } } },
+            { agentId: "main", match: { channel: "slack", accountId: "alerts" } },
+            { agentId: "ops", match: { channel: "telegram", accountId: "alerts" } },
+          ],
+        },
+        "ops",
+      ],
+      [
+        "a channel-wide binding",
+        { agents: { entries: { main: {}, wide: {} } }, bindings: [{ agentId: "wide", match: { channel: "telegram", accountId: "*" } }] },
+        "wide",
+      ],
+    ])("reads the names OpenClaw 2026.12.4 keeps under %s", (_label, cfg, agentId) => {
+      const storePath = resolveOpenclawStorePath({ agentId, openclawDir, env: kEmptyEnv });
+      const legacyPath = resolveOpenclawStorePath({ agentId: "alerts", openclawDir, env: kEmptyEnv });
+      createStateDb([
+        [resolveTopicNameCacheNamespace(storePath), "-100123:42", { name: "Deploys", updatedAt: 2 }],
+        [resolveTopicNameCacheNamespace(legacyPath), "-100123:42", { name: "Old name", updatedAt: 1 }],
+      ]);
+      const result = readTopicNameCache({ openclawDir, cfg, accountId: "alerts", env: kEmptyEnv });
+      expect(result.storePath).toBe(storePath);
+      expect(result.entries.get("-100123:42").name).toBe("Deploys");
+    });
+
     it("diagnoses namespace_mismatch when entries live under other scopes", () => {
       createStateDb([
         [

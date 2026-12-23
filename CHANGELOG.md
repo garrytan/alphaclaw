@@ -5,7 +5,7 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.430] - 2026-12-22
+## [0.10.435] - 2026-12-23
 
 The hourly Capy reporter for AgentRun no longer fails every run, or keeps a turn forever, because the turn's thread was archived before it was sent.
 
@@ -19,6 +19,90 @@ The hourly Capy reporter for AgentRun no longer fails every run, or keeps a turn
 ### Added
 - **`--replay <rows>` for turns held for over a day:** run by hand, it sends them one at a time under their old keys, completes only runs AgentRun did not have, and stops at the first slow or failed answer.
 - **One alert after three failed watch runs in a row:** the script counts failed, unconfigured and killed runs beside its state file and prints `alert_due` once until a run succeeds; the documented automation prompt sends that line to the owning Captain.
+
+## [0.10.434] - 2026-12-23
+
+The push checks sign in only with the credential helpers AlphaClaw has, and a required plugin has to come from where it was installed.
+
+### Changed
+- **Push checks read a checkout through a git directory AlphaClaw makes (`lib/server/git-push-checks.js`, `lib/server/git-folder-view.js`):** Listed and discovered checkouts are read for their remotes, branch settings and commits, and nothing else in their `.git/config` applies. The checks sign in with the credential helpers the system and global git config name.
+- **A checkout that pushes with a helper of its own is checked in part:** Its log line says `own_helper=not_run`. Stuck pushes and ignored files are still checked; reaching the remote and the push path are not. To check those too, give its repository a `gitCredentials` route with `manageGlobalConfig` on and take the helper out of its `.git/config`. The alert about an outside helper answering ahead of a checkout's own one is gone; a push that would fail is still announced, and an alert that is open stays open until a check passes.
+- **A required plugin has to come from where it was installed (`lib/server/required-plugins.js`):** When the `.openclaw/extensions` of a workspace a configured agent runs in holds a plugin with a required plugin's id, and `plugins.load.paths` does not name the installed one, or when OpenClaw logs at start that it took a workspace plugin in its place, AlphaClaw reports `workspace_copy` and holds the gateway, as it does for a missing one. A plugin named in `plugins.load.paths` is not affected.
+- **The file browser's git summary and git sync look at a nested checkout's commit only (`lib/server/routes/browse/index.js`, `lib/cli/git-sync.js`):** Uncommitted edits inside a nested checkout no longer show in the file browser's list of changes; a moved commit still does.
+- **Git sync and the config restore fetch and push the managed repository only (`lib/cli/git-sync.js`, `lib/cli/openclaw-config-restore.js`):** A nested checkout is no longer fetched along with it when its commit moved on the remote.
+
+### Tests
+- The push check, write probe and credential tests put helpers in the global config. New cases cover a checkout's own helper, a workspace plugin with a required id, nested checkouts, and global settings that apply to some folders only.
+
+## [0.10.433] - 2026-12-23
+
+The relay's tailnet route reads who is connecting from `tailscaled` itself, and needs Tailscale 1.106.2 or newer.
+
+### Changed
+- **Identity-source hardening in the relay tailnet path (`lib/server/relay/tailnet.js`):** The relay's tailnet listener takes a connection's node and tags from `tailscaled`'s own record of that connection. The allowed tags and the liaison key's signature are checked as before.
+- **The tailnet route needs Tailscale 1.106.2 or newer on the box (`lib/server/relay/tailnet.js`, `lib/server/relay/doctor-card.js`):** With an older or unknown one the route stays closed, before any login, with `tailnet_version_unsupported`, and a Doctor card says what to install. The Render template image already has 1.106.5.
+
+### Tests
+- `relay-tailnet` covers where a connection's node comes from, the WhoIs request itself and the Tailscale versions the route accepts.
+
+## [0.10.432] - 2026-12-23
+
+A slow Codex check at boot no longer keeps OpenClaw down, and an AlphaClaw update with no new migration no longer runs it.
+
+### Fixed
+- **The Codex check at boot no longer holds the gateway when it is slow (`lib/server/boot-native-maintenance.js`):** The check had 60 seconds. On a large box starting on a new machine it could need longer, because it read every saved session from a disk with nothing cached. The gateway was then held until the watchdog had run a full `openclaw doctor --fix`. The limit is now 120 seconds, and a check that reaches it while reading sessions is stopped, the gateway starts, and the next boot tries again. The gateway is still held when this boot lost its turn or is shutting down, or when the check was stopped while it converted settings or sign-ins or installed the Codex plugin, because OpenClaw could then start without a sign-in or without the plugin. Those parts normally take seconds.
+- **An AlphaClaw update runs the check only when it brings a new migration (`lib/server/boot-native-maintenance-stamp.js`):** The record held a hash of AlphaClaw's own source files, so any edit to them, a comment included, ran it again on every box. It now holds a revision that is changed by hand. A box moving to this version from 0.10.431, or back to it, does not run the check for that reason.
+- **Saved sessions are read only when they can need it (`lib/server/openclaw-codex-migration.js`):** After a model, agent, plugin or sign-in change the check now looks at the settings and sign-ins only. It reads the sessions when it converted an old Codex name there, when the session store or an agent's folder moved, or when neither an earlier check nor a successful `openclaw doctor --fix` has covered them for the installed OpenClaw.
+- **An interrupted check is finished on the next boot, and does not get in the way of going back:** The last record stays until a new one replaces it, so 0.10.431 starts normally after an interrupted check on this version. A second small file marks a check that did not finish, and the next boot on this version runs it again.
+
+## [0.10.431] - 2026-12-22
+
+A shutdown now tells OpenClaw to stop first, so the turns it is running are picked up again after the restart; a restart does less work before OpenClaw may start; opening the Setup UI no longer freezes AlphaClaw on a large box; and the places where AlphaClaw still expected an older OpenClaw read what 2026.12.4 writes.
+
+### Fixed
+- **Opening the Setup UI no longer stops AlphaClaw from answering (`lib/server/agents/path-size.js`, `lib/server/db/usage/`, `lib/server/routes/browse/index.js`, `lib/server/utils/worker-jobs.js`):** Three requests of the page did all their work on the thread that answers everything else, `/health` included: the size of an agent's workspace, the 30-day usage summary and the file tree. The first two now run in a worker thread, one job at a time, and the file tree reads one folder at a time without blocking. A workspace's size is kept for 10 minutes. A folder deleted while the tree is read is left out instead of failing the request.
+- **The gateway is told to stop at once on a shutdown (`lib/server/gateway.js`, `lib/server/init/server-lifecycle.js`, `lib/server/gateway-identity.js`):** AlphaClaw first closed its own HTTP connections and read the whole process table, and a host that ended the container meanwhile killed OpenClaw before it was told anything, so no running turn was marked for resume. The gateway AlphaClaw started now gets SIGTERM before anything else, while HTTP closes at the same time. OpenClaw cuts its turns short on it, marks them and exits, and the next gateway resumes them. A gateway AlphaClaw did not start is still identified before any signal. A turn that would have ended within the old 7 to 10 s drain is now cut short and resumed too.
+- **The lost-turn notice waits for OpenClaw's own resume pass (`lib/server/session-wedge-sweep.js`):** It could name turns that OpenClaw resumed a minute later. It now waits for each agent's resume summary, at most an hour, reads the sessions again and names only what is still lost. It asks for "continue", not for the message to be sent again.
+- **OpenClaw 2026.12.4's startup checks read as starting (`lib/server/gateway-readiness.js`):** `agent-database-inspection` and `chat-startup` in `/readyz` counted as a fault.
+- **A gateway that waited for another owner and then gave up is not a crash (`lib/server/openclaw-lock-contention.js`, `lib/server/watchdog.js`):** The new refusal wording is recognized, the retry time is worked out from the heartbeat age it names, its process id is never taken for one on this host, and the refusal counts as one up to 6 minutes after the launch, because OpenClaw waits up to 5 minutes for the owner.
+- **The model-not-found notice works again (`lib/server/model-failure-watch.js`):** OpenClaw 2026.12.4 changed the log line. The notice shows the provider's error type when there is no message.
+- **An unknown model price is not free (`lib/server/cost-utils.js`):** A model OpenClaw lists with all prices at zero is priced from another source, or shown as having no price.
+- **Telegram topic names are found again (`lib/server/topic-name-cache.js`):** They are read under the agent that owns the Telegram account, then under the older place.
+- **A memory crash sends one message (`lib/server/watchdog.js`):** The memory advice is part of the went-down or crash-loop notice of the same exit instead of a second message.
+- **Saving a cron job keeps what the Cron tab does not show (`lib/public/js/components/cron-tab/use-cron-tab.js`, `lib/server/cron-service.js`):** Only changed fields are sent, and the targets `current` and `session:<id>` are accepted.
+
+### Added
+- **One log line after a freeze (`lib/server/main-thread-stall.js`):** When AlphaClaw's main thread stood still for more than a second, the log says when, for how long, whether it was computing or waiting, and which requests and repeating tasks had started. Requests are named by method and route pattern, never by their full address.
+
+### Changed
+- **No `openclaw plugins list` before a launch or a restart (`lib/server/gateway.js`):** It started a whole OpenClaw process, its result stopped nothing, and OpenClaw 2026.12.4 no longer leaves the install folders it cleaned up. The restart card has one step less.
+- **The Codex check at boot is skipped more often (`lib/server/boot-native-maintenance-stamp.js`):** It runs again only when the agents, auth, models, plugins or session settings, or another model setting, changed, not after every config write.
+- **Repository and workspace scans wait for the gateway (`lib/server/after-gateway-ready.js`):** Git push checks and the Doctor workspace scan start when the gateway first answers ready, or 10 minutes after boot.
+- **The check for a restarted Doctor turn runs only when there can be one (`lib/server/doctor/resumed-turns.js`):** It starts no OpenClaw command unless a Doctor run that did not finish was open within the last hour.
+- **Texts say what OpenClaw 2026.12.4 does:** A restart asks OpenClaw to pause its work and stop, not to finish it; channels its crash-loop breaker paused start again by themselves once it stays up; the agent instructions no longer name `cron/jobs.json`.
+
+## [0.10.429] - 2026-12-22
+
+Taking access away on the Telegram Groups page is saved even when the gateway is offline. Since 0.10.424 such a save was undone, so a person removed from Trusted people, or moved from Actions to Conversation, kept their old access.
+
+### Fixed
+- **Removals survive a failed activation (`lib/server/telegram-groups.js`, `lib/server/telegram-group-access.js`):** When OpenClaw cannot activate an approved or trusted save, AlphaClaw now compares who had which access before and after. A save that adds no access is kept, and the page says it is not confirmed active and takes effect the next time the gateway starts. A save that only adds access is still rolled back (`502 activation_failed`). A save that does both leaves everyone with the lower of their old and new access and answers `502 activation_partly_saved`: removed people stay removed and nobody gets new access. Host consent follows the same rule, so a person taken off the host's list is never granted again by an undo. The old access is read the way OpenClaw reads it, wherever it comes from: the group's own entry (AlphaClaw's or Custom), `groups["*"]`, topics and `topics["*"]`, groups shared with a bot account, and the account's sender list. Before, a group covered only by `groups["*"]` kept its old access when such a save failed. If AlphaClaw's own rules file fails to save, the host is told to forget people it was just given and no record names. The same holds when a later disk write fails after `openclaw.json` was written: access the save took away is not put back.
+- **A block stays until OpenClaw runs the new rule (`lib/server/telegram-groups.js`, `lib/server/telegram-join-watch.js`):** Saving Approved, Trusted people or Silent on a group the group guard was blocking lifted the block at once, even when the running gateway still held an older, looser rule. The guard now keeps ignoring the group until OpenClaw is seen running the saved rule; the Groups page and the join watcher then lift the block on their own. With several bots, it waits until OpenClaw runs the saved rules of all of them (`lib/plugin/group-guard/index.js`). A check never lifts it if a group rule or `openclaw.json` was touched after the check started, whoever touched it and even if the change was undone.
+- **A block that was not fully saved is no longer lifted by another save (`lib/server/telegram-groups.js`):** When a block reached the group guard but not `openclaw.json`, a save from a page opened before the block lifted it. Such a save now answers `412 revision_mismatch`; retrying the block itself still works. With several bot accounts, a save through one bot no longer lifts a block that another bot still has to finish, and the row says which bot that is. When a failed save cannot be undone on disk, the block stays until a rule is saved again.
+
+## [0.10.428] - 2026-12-22
+
+A deploy can now add read-only health permissions that were approved in advance, before the gateway starts. It does nothing unless the deployment points it at a settings file.
+
+### Added
+- **One-time step before start (`alphaclaw apply-scheduled-health-grants`, `lib/server/deploy/scheduled-readonly-grants.js`):** With `ALPHACLAW_SCHEDULED_GRANTS_SPEC` set in the deployment environment, it writes the approved `scheduledReadOnlyGrants` list for one plugin into `openclaw.json` while no gateway is running. It writes only when the file still matches the recorded sha256 and OpenClaw's own `config validate` accepts the result with that plugin loaded. It keeps a private backup and runs once. On any failure the gateway starts without the new permissions. The start script has to call the command; this release does not add that call.
+
+## [0.10.427] - 2026-12-22
+
+The repository's agent instructions no longer show how to switch off branch protection on `main`. Nothing in the running product changes.
+
+### Changed
+- **No bypass of the merge gate (`AGENTS.md`):** the "break-glass" line gave coding agents the exact command to disable the GitHub ruleset, with no limit to a person. It now says agents never disable, edit or bypass the ruleset or a required check, and that only the repository owner changes it. `tests/server/guards/agents-md-size.guard.test.js` keeps the command from coming back.
 
 ## [0.10.426] - 2026-12-22
 

@@ -437,6 +437,37 @@ describe("classifyOwnershipConflict (exit-1 wording of a losing gateway contende
     },
   ];
 
+  it.each([
+    [
+      "with a fresh heartbeat",
+      "Gateway failed to start: cannot verify Gateway ownership from this process at /data/.openclaw/tmp/openclaw-0/state.0a1b.lock. holder 41 at old-container/pid-ns 4026532201, last renewed 12 s ago. Run this command inside the Gateway container or with a shared PID namespace.",
+      79_000,
+    ],
+    [
+      "wrapped in the generic ownership failure",
+      "[gateway] Gateway failed to start: failed to acquire gateway state ownership | cannot verify Gateway ownership from this process. holder 41 at old-container/pid-ns 4026532201, last renewed 0 s ago. Run this command inside the Gateway container or with a shared PID namespace.",
+      91_000,
+    ],
+    [
+      "past the heartbeat window",
+      "cannot verify Gateway ownership from this process. holder 41 at old-container/pid-ns 4026532201, last renewed 240 s ago. Run this command inside the Gateway container or with a shared PID namespace.",
+      null,
+    ],
+    [
+      "with an unknown holder",
+      "cannot verify Gateway ownership from this process at /data/lock. holder unknown at unknown host, last renewed at an unknown time. Run this command inside the Gateway container or with a shared PID namespace.",
+      null,
+    ],
+  ])("2026.12.4 namespace refusal %s is the lease family and never names a local holder pid", (_case, text, retryAfterMs) => {
+    expect(kGatewayOwnershipConflictPattern.test(text)).toBe(true);
+    expect(classifyOwnershipConflict(text)).toEqual({
+      kind: "owner_lease_held",
+      holderPid: null,
+      holderRole: null,
+      ...(retryAfterMs != null ? { retryAfterMs } : {}),
+    });
+  });
+
   it("names the transient kinds the watchdog gives backoff relaunches only (frozen set)", () => {
     const { kTransientConflictKinds, kOwnerLeaseHeldPattern } = require("../../lib/server/openclaw-lock-contention");
     expect([...kTransientConflictKinds]).toEqual(["state_writer_conflict", "owner_lease_held"]);

@@ -85,6 +85,38 @@ describe("boot native maintenance runs once per OpenClaw build", () => {
     await expect(boot()).resolves.toEqual({ status: "skipped", reason: "current" });
   });
 
+  it("a config write outside the settings the helpers read does not run it again", async () => {
+    const config = {
+      agents: { defaults: { model: { primary: "openai/gpt-6-astra" } } },
+      channels: { telegram: { enabled: true, groups: {} } },
+      hooks: { mappings: [{ id: "a", model: "openai/gpt-6-astra" }] },
+    };
+    const write = (next) => fs.writeFileSync(env.OPENCLAW_CONFIG_PATH, JSON.stringify(next));
+    write(config);
+    await boot();
+    write({ ...config, meta: { lastTouchedAt: "later" }, gateway: { port: 1 }, channels: { telegram: { enabled: false, groups: { "-1": {} } } } });
+    await expect(boot()).resolves.toEqual({ status: "skipped", reason: "current" });
+    expect(ranHelpers()).toBe(2);
+  });
+
+  it.each([
+    ["agents", (config) => { config.agents.defaults.model.primary = "openai/gpt-6"; }],
+    ["models", (config) => { config.models = { providers: { openai: {} } }; }],
+    ["plugins", (config) => { config.plugins = { allow: ["codex"] }; }],
+    ["the session store", (config) => { config.session = { store: "/data/other/{agentId}/sessions.json" }; }],
+    ["a hook's model", (config) => { config.hooks.mappings[0].model = "codex-cli/gpt-6"; }],
+    ["a channel's model", (config) => { config.channels = { modelByChannel: { telegram: { "-1": "codex-cli/gpt-6" } } }; }],
+    ["the speech summary model", (config) => { config.tts = { summaryModel: "codex-cli/gpt-6" }; }],
+  ])("a change to %s runs it again", async (_label, change) => {
+    const config = { agents: { defaults: { model: { primary: "openai/gpt-6-astra" } } }, hooks: { mappings: [{ id: "a", model: "openai/gpt-6-astra" }] } };
+    fs.writeFileSync(env.OPENCLAW_CONFIG_PATH, JSON.stringify(config));
+    await boot();
+    change(config);
+    fs.writeFileSync(env.OPENCLAW_CONFIG_PATH, JSON.stringify(config));
+    await expect(boot()).resolves.toEqual({ status: "ok" });
+    expect(ranHelpers()).toBe(4);
+  });
+
   it("records the config the migration left, so its own write does not run it again", async () => {
     deps.execFileCmd.mockImplementationOnce(async () => {
       fs.writeFileSync(env.OPENCLAW_CONFIG_PATH, JSON.stringify({ migrated: true }));
@@ -102,12 +134,250 @@ describe("boot native maintenance runs once per OpenClaw build", () => {
     expect(fs.existsSync(stampFile())).toBe(true);
   });
 
-  it("drops the record before running, so an interrupted run is retried", async () => {
+  const kConfigDone = "[alphaclaw] Codex config and sign-ins are migrated";
+  const kIfRepaired = ["--sessions-if-repaired"];
+  const readStamp = () => JSON.parse(fs.readFileSync(stampFile(), "utf8"));
+  const runFile = () => path.join(managedDir, "codex-maintenance-run.json");
+  const migrationArgs = () => deps.execFileCmd.mock.calls.filter(([, args]) => args[0].endsWith("migrate-openclaw-codex.js")).map(([, args]) => args.slice(1));
+  const stopped = (stdout = "") => Object.assign(new Error("timed out"), { timedOut: true, killed: true, stdout });
+  const doctorAt = (at, openclawVersion = "2026.10.7") => {
+    fs.writeFileSync(path.join(packageDir, "package.json"), JSON.stringify({ version: "2026.10.7" }));
+    fs.writeFileSync(path.join(managedDir, "openclaw-boot-migration.json"), JSON.stringify({ lastSuccess: { openclawVersion, at } }));
+  };
+  const changeModel = (primary) => fs.writeFileSync(env.OPENCLAW_CONFIG_PATH, JSON.stringify({ agents: { defaults: { model: { primary } } } }));
+
+  it("starts the gateway when only the saved sessions ran out of time, and reads them on the next boot", async () => {
+    deps.execFileCmd.mockRejectedValueOnce(stopped(kConfigDone));
+    await expect(boot()).resolves.toEqual({ status: "ok" });
+    expect(ranHelpers()).toBe(2);
+    expect(deps.logger.warn).toHaveBeenCalledWith("[alphaclaw] Codex migration stopped at its 120 s limit");
+    await expect(boot()).resolves.toEqual({ status: "ok" });
+    expect(logged()).toContain("[alphaclaw] Codex migration and plugin reconciliation running: the last run did not finish");
+    expect(migrationArgs()).toEqual([[], []]);
+    await expect(boot()).resolves.toEqual({ status: "skipped", reason: "current" });
+  });
+
+  it("holds when it was stopped before the config and sign-ins were done", async () => {
     await boot();
+    changeModel("openai/gpt-6");
+    deps.execFileCmd.mockRejectedValueOnce(stopped());
+    await expect(boot()).rejects.toMatchObject({ code: "boot_native_config_unfinished" });
+    expect(ranHelpers()).toBe(3);
+  });
+
+  it.each([
+    ["stopped while reading sessions", () => stopped(kConfigDone), false],
+    ["stopped in the config part", () => stopped(), true],
+    ["killed with the container", () => Object.assign(new Error("gone"), { name: "AbortError" }), true],
+  ])("a run %s leaves the last completed record as it was until it is replaced", async (_label, failure, holds) => {
+    await boot();
+    const before = fs.readFileSync(stampFile(), "utf8");
     writeBuild("2026.10.8-release-bbbb");
-    deps.execFileCmd.mockRejectedValueOnce(Object.assign(new Error("timed out"), { timedOut: true }));
-    await expect(boot()).rejects.toMatchObject({ code: "boot_native_timeout" });
+    deps.execFileCmd.mockImplementationOnce(async () => {
+      expect(fs.readFileSync(stampFile(), "utf8")).toBe(before);
+      throw failure();
+    });
+    await boot().catch(() => {});
+    if (holds) expect(fs.readFileSync(stampFile(), "utf8")).toBe(before);
+    else expect(readStamp().inputs.openclawBuild).toBe("2026.10.8-release-bbbb");
+    expect(fs.existsSync(runFile())).toBe(true);
+  });
+
+  it.each([
+    ["is recorded before the saved sessions are read", () => {}, true],
+    ["is not recorded early on a new OpenClaw build, whose plugin is unchecked", () => writeBuild("2026.10.8-release-bbbb"), false],
+  ])("a finished config part %s", async (_label, change, recorded) => {
+    await boot();
+    const before = fs.readFileSync(stampFile(), "utf8");
+    changeModel("openai/gpt-6");
+    change();
+    deps.execFileCmd.mockImplementationOnce(async (_file, _args, { onOutput }) => {
+      onOutput(kConfigDone.slice(0, 20), "stdout");
+      expect(fs.readFileSync(stampFile(), "utf8")).toBe(before);
+      onOutput(`${kConfigDone.slice(20)}\n`, "stdout");
+      expect(fs.readFileSync(stampFile(), "utf8") !== before).toBe(recorded);
+      throw Object.assign(new Error("gone"), { name: "AbortError" });
+    });
+    await expect(boot()).rejects.toMatchObject({ code: "boot_native_cancelled" });
+    expect(fs.existsSync(runFile())).toBe(true);
+    await expect(boot()).resolves.toEqual({ status: "ok" });
+    expect(migrationArgs().at(-1)).toEqual([]);
+  });
+
+  const configDoneEarly = (then) => async (_file, _args, { onOutput }) => {
+    onOutput(`${kConfigDone}\n`, "stdout");
+    return then();
+  };
+
+  it("a plugin reconciliation that was stopped is tried again, without reading the sessions again", async () => {
+    await boot();
+    changeModel("openai/gpt-6");
+    deps.execFileCmd.mockImplementationOnce(configDoneEarly(() => kConfigDone)).mockRejectedValueOnce(stopped());
+    await expect(boot()).rejects.toMatchObject({ code: "boot_native_plugin_unfinished" });
+    await expect(boot()).resolves.toEqual({ status: "ok" });
+    expect(migrationArgs()).toEqual([[], kIfRepaired, kIfRepaired]);
+    await expect(boot()).resolves.toEqual({ status: "skipped", reason: "current" });
+  });
+
+  it("drops the record when a run cannot be noted, so a stopped one is still tried again", async () => {
+    await boot();
+    changeModel("openai/gpt-6");
+    fs.mkdirSync(path.join(runFile(), "in-the-way"), { recursive: true });
+    deps.execFileCmd.mockImplementationOnce(configDoneEarly(() => { throw stopped(kConfigDone); }));
+    await expect(boot()).resolves.toEqual({ status: "ok" });
     expect(fs.existsSync(stampFile())).toBe(false);
+    fs.rmSync(runFile(), { recursive: true });
+    await boot();
+    expect(migrationArgs().at(-1)).toEqual([]);
+    await expect(boot()).resolves.toEqual({ status: "skipped", reason: "current" });
+  });
+
+  describe("when a run can be neither noted nor its last record dropped", () => {
+    const denied = () => { throw Object.assign(new Error("denied"), { code: "EACCES" }); };
+    const deny = (names) => {
+      const real = { openSync: fs.openSync, writeFileSync: fs.writeFileSync, renameSync: fs.renameSync, rmSync: fs.rmSync, readFileSync: fs.readFileSync };
+      for (const name of names) {
+        vi.spyOn(fs, name).mockImplementation((file, ...rest) => (String(file).startsWith(managedDir) ? denied() : real[name](file, ...rest)));
+      }
+    };
+    beforeEach(async () => {
+      await boot();
+      changeModel("openai/gpt-6");
+    });
+    afterEach(() => vi.restoreAllMocks());
+
+    it("changes nothing and starts the gateway", async () => {
+      deny(["openSync", "writeFileSync", "renameSync", "rmSync"]);
+      await expect(boot()).resolves.toEqual({ status: "skipped", reason: "unrecordable" });
+      vi.restoreAllMocks();
+      expect(ranHelpers()).toBe(2);
+      await expect(boot()).resolves.toEqual({ status: "ok" });
+    });
+
+    it.each([
+      ["the run before it did not finish", () => fs.writeFileSync(runFile(), JSON.stringify({ startedAt: 1 })), []],
+      ["it cannot tell whether the run before it finished", () => {}, ["readFileSync"]],
+    ])("holds when %s", async (_label, setup, alsoDenied) => {
+      setup();
+      deny(["openSync", "writeFileSync", "renameSync", "rmSync", ...alsoDenied]);
+      await expect(boot()).rejects.toMatchObject({ code: "boot_native_config_unfinished" });
+      vi.restoreAllMocks();
+      expect(ranHelpers()).toBe(2);
+    });
+  });
+
+  it("records nothing early once another owner holds the lease", async () => {
+    await boot();
+    const before = fs.readFileSync(stampFile(), "utf8");
+    changeModel("openai/gpt-6");
+    deps.execFileCmd.mockImplementationOnce(async (...args) => {
+      deps.hold.isValid = () => false;
+      return configDoneEarly(() => kConfigDone)(...args);
+    });
+    await expect(boot()).rejects.toMatchObject({ code: "boot_lease_expired" });
+    expect(fs.readFileSync(stampFile(), "utf8")).toBe(before);
+  });
+
+  it("holds when the plugin reconciliation was stopped, and does not record it as done", async () => {
+    deps.execFileCmd.mockResolvedValueOnce(kConfigDone).mockRejectedValueOnce(stopped());
+    await expect(boot()).rejects.toMatchObject({ code: "boot_native_plugin_unfinished" });
+    expect(fs.existsSync(stampFile())).toBe(false);
+  });
+
+  describe("reading the saved sessions", () => {
+    beforeEach(boot);
+
+    it("is left out after a config change, once a completed run covered them", async () => {
+      changeModel("openai/gpt-6");
+      await boot();
+      expect(migrationArgs()).toEqual([[], kIfRepaired]);
+    });
+
+    const kElsewhere = { agents: { defaults: { model: { primary: "openai/gpt-6-astra" } } }, session: { store: "/data/other/{agentId}/sessions.json" } };
+
+    it.each([
+      ["the config points at another session store", kElsewhere],
+      ["an agent moved to another folder", { agents: { ...kElsewhere.agents, entries: { main: { agentDir: "/data/other/main" } } } }],
+      ["an agent in the older roster list moved", { agents: { ...kElsewhere.agents, list: [{ id: "main", agentDir: "/data/other/main" }] } }],
+    ])("is done when %s", async (_label, config) => {
+      fs.writeFileSync(env.OPENCLAW_CONFIG_PATH, JSON.stringify(config));
+      await boot();
+      expect(migrationArgs()).toEqual([[], []]);
+    });
+
+    it.each([
+      ["left out after a model change", {}, () => changeModel("openai/gpt-6"), kIfRepaired],
+      ["left out after an agent was added in the Setup UI", {}, () => fs.writeFileSync(env.OPENCLAW_CONFIG_PATH, JSON.stringify({ agents: { ...kElsewhere.agents, entries: { ops: { agentDir: path.join(stateDir, "agents", "ops", "agent") } } } })), kIfRepaired],
+      ["done when the session store moved", {}, () => fs.writeFileSync(env.OPENCLAW_CONFIG_PATH, JSON.stringify(kElsewhere)), []],
+      ["done for a new revision", { scripts: "earlier" }, () => {}, []],
+    ])("with a record from v0.10.431, is %s", async (_label, recorded, change, args) => {
+      const { sessions, ...inputs } = readStamp().inputs;
+      fs.writeFileSync(stampFile(), JSON.stringify({ ...readStamp(), inputs: { ...inputs, ...recorded } }));
+      change();
+      await boot();
+      expect(migrationArgs()).toEqual([[], args]);
+    });
+
+    it.each([
+      ["left out when openclaw doctor --fix succeeded on its version", "2026.10.7", kIfRepaired],
+      ["done when the last successful Doctor was for another version", "2026.10.6", []],
+      ["done when no Doctor succeeded", null, []],
+    ])("on a new build, is %s", async (_label, version, args) => {
+      writeBuild("2026.10.7-release-bbbb");
+      if (version) doctorAt(1_000, version);
+      await boot();
+      expect(migrationArgs()).toEqual([[], args]);
+    });
+
+    it("is done again when a completed run had another revision", async () => {
+      const stamp = readStamp();
+      fs.writeFileSync(stampFile(), JSON.stringify({ ...stamp, inputs: { ...stamp.inputs, scripts: "earlier", sessions: "earlier" } }));
+      await boot();
+      expect(migrationArgs()).toEqual([[], []]);
+    });
+
+    it("is done without a record, even when a Doctor succeeded before", async () => {
+      fs.rmSync(stampFile());
+      doctorAt(1_000);
+      await boot();
+      expect(migrationArgs()).toEqual([[], []]);
+    });
+
+    it.each([
+      ["the plugin reconciliation failed too", true],
+      ["the plugin reconciliation completed", false],
+    ])("after a run that converted the config and was stopped, only a later Doctor stands in for it (%s)", async (_label, pluginFails) => {
+      doctorAt(1_000);
+      for (const attempt of [1, 2]) {
+        changeModel(`openai/gpt-6-${attempt}`);
+        deps.execFileCmd.mockRejectedValueOnce(stopped(kConfigDone));
+        if (pluginFails) deps.execFileCmd.mockRejectedValueOnce(Object.assign(new Error("exit"), { code: 1 }));
+        await boot();
+        doctorAt(attempt === 1 ? Date.now() + 1 : 1_000);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      await boot();
+      expect(migrationArgs()).toEqual([[], kIfRepaired, kIfRepaired, []]);
+      expect(fs.existsSync(runFile())).toBe(false);
+      await expect(boot()).resolves.toEqual({ status: "skipped", reason: "current" });
+    });
+
+    it("is left out after the Doctor that followed a stopped run", async () => {
+      changeModel("openai/gpt-6");
+      deps.execFileCmd.mockRejectedValueOnce(stopped(kConfigDone));
+      await boot();
+      doctorAt(Date.now() + 1_000);
+      await boot();
+      expect(migrationArgs()).toEqual([[], kIfRepaired, kIfRepaired]);
+      await expect(boot()).resolves.toEqual({ status: "skipped", reason: "current" });
+    });
+
+    it("counts a run note it cannot read as a stopped run", async () => {
+      doctorAt(Date.now());
+      fs.writeFileSync(runFile(), "{");
+      await boot();
+      expect(migrationArgs()).toEqual([[], []]);
+    });
   });
 
   it.each([
@@ -123,11 +393,36 @@ describe("boot native maintenance runs once per OpenClaw build", () => {
     expect(logged()).toContain("[alphaclaw] Codex migration and plugin reconciliation running: inputs unreadable");
   });
 
-  it("runs when the maintenance sources changed since the record", () => {
+  it("runs when the maintenance revision changed since the record", () => {
     const { decideCodexMaintenance } = require("../../lib/server/boot-native-maintenance-stamp");
     const inputs = { openclawBuild: "b", scripts: "s2", config: "c", authProfiles: "a", legacyAuthFiles: "l", codexPlugin: "p" };
-    expect(decideCodexMaintenance({ stamp: { inputs: { ...inputs, scripts: "s1" } }, inputs })).toBe("maintenance scripts changed");
+    expect(decideCodexMaintenance({ stamp: { inputs: { ...inputs, scripts: "s1" } }, inputs })).toBe("new Codex migration");
     expect(decideCodexMaintenance({ stamp: { inputs }, inputs })).toBe(null);
+  });
+
+  // An upgrade must not run the helpers again unless there is a new migration,
+  // so the record holds a revision set by hand. A change to a helper's source
+  // fails here. If boxes that already ran it must run it again, change
+  // kMaintenanceRevision in boot-native-maintenance-stamp.js to a new value;
+  // either way, put the new source hash below.
+  it("a change to a helper's source asks whether it is a new migration", () => {
+    const { kMaintenanceRevision } = require("../../lib/server/boot-native-maintenance-stamp");
+    const sources = ["scripts/migrate-openclaw-codex.js", "scripts/reconcile-codex-plugin.js", "server/openclaw-codex-migration.js", "server/openclaw-codex-migration-runtime.js"]
+      .map((file) => fs.readFileSync(path.resolve(__dirname, "../../lib", file)));
+    expect({
+      revision: kMaintenanceRevision,
+      sources: require("node:crypto").createHash("sha256").update(sources.join("\0")).digest("hex"),
+    }).toEqual({
+      revision: "00d98c21698eddd85f1aa03a7feefc2d03f8c7dee3ddaa5eb6e7f2fc130dcd87",
+      sources: "2f736b6072b6c68ee577a9769ff9512229b72690c97480b4bf830f983aca2eb5",
+    });
+  });
+
+  it("a record written by v0.10.431 is still current", async () => {
+    await boot();
+    const { inputs } = readStamp();
+    fs.writeFileSync(stampFile(), JSON.stringify({ schema: "alphaclaw.codex-maintenance.v1", completedAt: "2026-12-23T00:00:00.000Z", inputs: { ...inputs, sessions: undefined, scripts: "00d98c21698eddd85f1aa03a7feefc2d03f8c7dee3ddaa5eb6e7f2fc130dcd87" } }));
+    await expect(boot()).resolves.toEqual({ status: "skipped", reason: "current" });
   });
 
   it("ignores a stamp with another schema", async () => {
@@ -172,7 +467,7 @@ describe("admitted boot native maintenance", () => {
   it("runs each original script once in order, retaining bounded timeouts and the logical state identity", async () => {
     await expect(runBootNativeMaintenance(deps)).resolves.toEqual({ status: "ok" });
     expect(deps.execFileCmd).toHaveBeenCalledTimes(2);
-    for (const [index, script, timeoutMs] of [[0, "migrate-openclaw-codex.js", 60_000], [1, "reconcile-codex-plugin.js", 150_000]]) {
+    for (const [index, script, timeoutMs] of [[0, "migrate-openclaw-codex.js", 120_000], [1, "reconcile-codex-plugin.js", 180_000]]) {
       const [file, args, options] = deps.execFileCmd.mock.calls[index];
       expect(file).toBe(process.execPath);
       expect(args).toEqual([path.resolve(__dirname, "../../lib/scripts", script)]);
@@ -236,9 +531,21 @@ describe("admitted boot native maintenance", () => {
     expect(deps.logger.warn).toHaveBeenCalledWith("[alphaclaw] Codex migration process failed (exit 1); continuing admitted boot; diagnostics, 1 line: [alphaclaw] Codex migration failed: refresh=***");
   });
 
+  it("goes on to the next helper after the saved sessions ran out of time", async () => {
+    deps.execFileCmd.mockRejectedValueOnce(Object.assign(new Error("timed out"), { timedOut: true, stdout: "[alphaclaw] Codex config and sign-ins are migrated" }));
+    await expect(runBootNativeMaintenance(deps)).resolves.toEqual({ status: "ok" });
+    expect(deps.execFileCmd).toHaveBeenCalledTimes(2);
+  });
+
   it("cancels a timed-out helper and never starts the next helper", async () => {
     deps.execFileCmd.mockRejectedValueOnce(Object.assign(new Error("timed out"), { timedOut: true }));
-    await expect(runBootNativeMaintenance(deps)).rejects.toMatchObject({ code: "boot_native_timeout" });
+    await expect(runBootNativeMaintenance(deps)).rejects.toMatchObject({ code: "boot_native_config_unfinished" });
+    expect(deps.execFileCmd).toHaveBeenCalledTimes(1);
+  });
+
+  it("holds when a helper was cancelled, and never starts the next one", async () => {
+    deps.execFileCmd.mockRejectedValueOnce(Object.assign(new Error("cancelled"), { cancelled: true, killed: true }));
+    await expect(runBootNativeMaintenance(deps)).rejects.toMatchObject({ code: "boot_native_cancelled" });
     expect(deps.execFileCmd).toHaveBeenCalledTimes(1);
   });
 
@@ -458,6 +765,14 @@ describe("startup native maintenance admission", () => {
     expect(execFileCmd).toHaveBeenCalledTimes(1);
     expect(deps.startGateway).not.toHaveBeenCalled();
     expect(lock.getActiveOperation()).toBe(null);
+  });
+
+  it("saved sessions that run out of time do not keep the gateway down", async () => {
+    execFileCmd.mockRejectedValueOnce(Object.assign(new Error("timed out"), { killed: true, timedOut: true, signal: "SIGKILL", stdout: "[alphaclaw] Codex config and sign-ins are migrated" }));
+    await runOnboardedBootSequence(deps);
+    expect(execFileCmd).toHaveBeenCalledTimes(2);
+    expect(deps.startGateway).toHaveBeenCalledTimes(1);
+    expect(deps.finalizeBootReport).toHaveBeenCalledWith(expect.objectContaining({ gatewayHeld: false }));
   });
 
   it("a helper timeout holds the gateway rather than falling through to launch", async () => {

@@ -96,11 +96,38 @@ describe("server/init/server-lifecycle", () => {
     // watchdog stop (before gateway stop, so probes don't react to the
     // expected exit) → gateway stop → gmail watch stop → terminal dispose →
     // service dispose → log flush, then exit with the requested code. The
-    // http terminator ran between watchdog and gateway and closed the server.
+    // http terminator ran beside the gateway stop and closed the server.
     expect(order).toEqual(["watchdog", "gateway", "gmail", "terminal", "dispose", "flush"]);
     expect(exitCalls).toEqual([0]);
     expect(server.listening).toBe(false);
   });
+
+  it("tells the gateway to stop at once, not after open HTTP requests have drained", async () => {
+    const server = trackServer(http.createServer(() => {}));
+    let gatewayStoppedAt = null;
+    const lifecycle = createServerLifecycle({
+      server,
+      PORT: 0,
+      isOnboarded: () => false,
+      stopGateway: async () => {
+        gatewayStoppedAt = Date.now();
+      },
+      exitImpl: () => {},
+      logger: createSilentLogger(),
+    });
+    lifecycle.startListening();
+    await new Promise((resolve) => server.on("listening", resolve));
+    const request = http.get({ port: server.address().port, path: "/hangs" });
+    request.on("error", () => {});
+    await new Promise((resolve) => server.once("request", resolve));
+
+    const signalledAt = Date.now();
+    await lifecycle.gracefulExit(0, "SIGTERM");
+
+    expect(Date.now() - signalledAt).toBeGreaterThan(2000);
+    expect(gatewayStoppedAt - signalledAt).toBeLessThan(500);
+    expect(server.listening).toBe(false);
+  }, 15000);
 
   it("pins keep-alive, headers, and request timeouts on the server", () => {
     const server = trackServer(http.createServer(() => {}));

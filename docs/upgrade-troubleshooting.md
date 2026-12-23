@@ -373,7 +373,9 @@ in the image (`apt-get install -y lsof`; the shim covers the ask until then),
 `no_respawn_pinned` → unset `OPENCLAW_NO_RESPAWN`, `no_budget` → the
 operation deadline cannot fit ask + SIGTERM + SIGKILL grace, `no_worker` →
 no gateway worker pid was identified, `caller_disabled` →
-`ALPHACLAW_GATEWAY_STOP_ASK=0` or a shutdown/replace caller.
+`ALPHACLAW_GATEWAY_STOP_ASK=0` or a shutdown/replace caller,
+`already_signalled` → AlphaClaw is shutting down and had already sent the
+gateway its SIGTERM (nothing to fix).
 
 **After the failure (v0.10.2):** when the port answers ready again the card
 line changes to what happened: "Automatic repair brought the gateway back at
@@ -397,10 +399,22 @@ View logs for the `stop_failed survivors=` line — a survivor with
 `verdict=unknown` means `/proc` could not be read for that pid, a
 `verdict=alive` survivor after SIGKILL is a kernel-stuck process.
 
+## The log says "main thread stopped for N s"
+
+**What it means:** AlphaClaw itself (not OpenClaw) answered nothing for that
+long, `/health` included. The line gives the start, whether the thread was
+computing or waiting (for a disk, a lock or a free CPU), and the requests and
+repeating tasks that had started, with their offset from the last sign of life.
+The step right before the longest gap is the likely cause.
+
+**What to do:** one short stop needs nothing. When the same step keeps coming
+back, report the line: that step has to move off the main thread. "Waiting"
+with changing steps points at a slow disk or a busy host.
+
 ## A turn was lost when the gateway stopped without a clean shutdown
 
-**What it means:** after a gateway relaunch the watchdog sent "⚠️ The gateway
-stopped without a clean shutdown, so a turn it was running was lost:" with the
+**What it means:** after a gateway relaunch the watchdog sent "⚠️ The last restart
+cut off work in this conversation, and OpenClaw has not picked it up again:" with the
 session names, and the Health page has a `session_wedge` event with status
 `alerted` and reason `lost` (v0.10.348). The log line is
 `[alphaclaw] wedge-sweep alerted session=<key> reason=lost generation=<n>`.
@@ -427,12 +441,21 @@ an AlphaClaw boot), so one loss is reported once, in at most one notice per
 launch. A Doctor session whose restarted Doctor turn AlphaClaw stopped is
 skipped.
 
+OpenClaw resumes an agent's turns only once that agent's database is ready,
+which after an unclean stop can take minutes past ready. While OpenClaw's log
+shows an agent waiting (`resume deferred`, `agent database startup preparation
+still running`), AlphaClaw holds the notice (`wedge-sweep waiting`). It reads
+the sessions again after the agent's `startup restart resume:` summary, 5
+minutes later when that pass resumed something, and names only what is still
+lost. With no summary it waits until 5 minutes after ready, and never longer
+than an hour.
+
 AlphaClaw never resets or resumes a session, never reads OpenClaw's SQLite files
 and never posts into the session's own chat; the notice goes to the watchdog's
 admin targets.
 
-**What to do:** open the session and send a message (for example "continue")
-to pick the work up again. If SIGKILLs are frequent, look at why the gateway
+**What to do:** open the session and send "continue" to pick the work up
+again; the original message does not need to be sent again. If SIGKILLs are frequent, look at why the gateway
 did not stop cleanly: an out-of-memory kill (see Pre-OOM auto-restart) or a
 restart's drain that ran past its kill step.
 
@@ -676,8 +699,8 @@ holder would have launched a second gateway into the successor's restart.
 restart budget (about 20 minutes by default: the 10-minute `doctor --fix`
 ceiling plus the ~10.5-minute restart operation budget derived from
 `GATEWAY_RESTART_READY_TIMEOUT`), so expiry during a repair should be
-rare; the common cause is a very slow `doctor --fix` (plugin preflight
-against an unreachable registry) coinciding with a manual restart. The work already underway is not cancelled — a Doctor that
+rare; the common cause is a very slow `doctor --fix` (for example one that
+waits on an unreachable plugin registry) coinciding with a manual restart. The work already underway is not cancelled — a Doctor that
 outlives its lease still finishes writing `openclaw.json` (cancellation
 signals into the Doctor runner are a TODOS item).
 

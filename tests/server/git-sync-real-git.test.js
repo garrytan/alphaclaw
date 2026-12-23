@@ -753,6 +753,30 @@ describe("git-sync against real git (issue #140)", () => {
       expect(remoteTree().filter((entry) => entry.mode === "160000")).toEqual([]);
     });
 
+    it("fetches only the managed repository when a nested one's pointer moves upstream", () => {
+      const pointed = path.join(live, "workspace/scripts/xmcp");
+      const source = path.join(root, "xmcp-source");
+      initRepo(source, { commit: true });
+      fs.mkdirSync(path.dirname(pointed), { recursive: true });
+      sh(path.dirname(pointed), ["clone", "-q", source, pointed]);
+      write(live, ".gitmodules", `[submodule "xmcp"]\n\tpath = workspace/scripts/xmcp\n\turl = ${source}\n`);
+      sh(live, ["add", ".gitmodules", "workspace/scripts/xmcp"]);
+      sh(live, ["commit", "-qm", "gitlink"]);
+      sh(live, ["push", "-q", "origin", "main"]);
+      write(source, "README.md", "moved\n");
+      sh(source, ["commit", "-qam", "moved"]);
+      sh(other, ["pull", "-q", "--ff-only", "origin", "main"]);
+      sh(other, ["update-index", "--cacheinfo", `160000,${sh(source, ["rev-parse", "HEAD"]).trim()},workspace/scripts/xmcp`]);
+      sh(other, ["commit", "-qm", "pointer"]);
+      sh(other, ["push", "-q", "origin", "main"]);
+      write(live, "workspace/notes.md", "b\n");
+
+      sync();
+
+      expect(sh(live, ["rev-parse", "origin/main"])).toBe(sh(remote, ["rev-parse", "main"]));
+      expect(fs.existsSync(path.join(pointed, ".git/FETCH_HEAD"))).toBe(false);
+    });
+
     it("never stages a changed gitlink pointer inside a tracked workspace, warns about it, and pushes the rest", () => {
       const pointed = path.join(live, "workspace/scripts/xmcp");
       initRepo(pointed, { commit: true });

@@ -1,7 +1,7 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { createResumedDoctorTurnStop, createEventStopReader, findResumedDoctorTurn } = require("../../lib/server/doctor/resumed-turns");
+const { createResumedDoctorTurnStop, createCutOffRunCheck, createEventStopReader, findResumedDoctorTurn } = require("../../lib/server/doctor/resumed-turns");
 
 // Message shapes as sessions.get returns them on the pinned OpenClaw 2026.10.9
 // (recorded against the real gateway: a SIGKILLed Doctor turn, its restart
@@ -58,6 +58,29 @@ const harness = ({ lists, transcripts = {}, abortBody = (params) => ({ ok: true,
 const active = (key) => ({ key, hasActiveRun: true });
 
 describe("resumed Doctor turns after a gateway restart", () => {
+  it("starts no OpenClaw CLI when no Doctor run was cut off lately", async () => {
+    const clawCmd = vi.fn();
+    const probeReadiness = vi.fn();
+    const stop = createResumedDoctorTurnStop({ clawCmd, probeReadiness, mayHaveCutOffRun: () => false, resolveReadyzUrl: () => "http://127.0.0.1:1/readyz" });
+    await expect(stop.onGatewayLaunch({ generation: 1 })).resolves.toEqual({ skipped: "no_cut_off_run" });
+    expect(clawCmd).not.toHaveBeenCalled();
+    expect(probeReadiness).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a run a restart cut off ten minutes ago", [{ status: "failed", startedAt: "2026-12-22T09:00:00.000Z", completedAt: "2026-12-22T11:50:00.000Z" }], true],
+    ["a run still open", [{ status: "running", startedAt: "2026-12-22T11:55:00.000Z", completedAt: null }], true],
+    ["a run that failed yesterday", [{ status: "failed", startedAt: "2026-12-21T11:00:00.000Z", completedAt: "2026-12-21T11:10:00.000Z" }], false],
+    ["only completed runs", [{ status: "completed", startedAt: "2026-12-22T11:55:00.000Z", completedAt: "2026-12-22T11:58:00.000Z" }], false],
+    ["no runs", [], false],
+  ])("%s: looks for a resumed turn = %s", (_label, runs, expected) => {
+    expect(createCutOffRunCheck({ listRuns: () => runs, now: () => Date.parse("2026-12-22T12:00:00.000Z") })()).toBe(expected);
+  });
+
+  it("looks when the run list cannot be read", () => {
+    expect(createCutOffRunCheck({ listRuns: () => { throw new Error("locked"); } })()).toBe(true);
+  });
+
   it("stops the exact run the gateway restarted for a Doctor run, whenever over five minutes it shows up", async () => {
     const h = harness({
       lists: [[active("agent:main:main")], [active("agent:main:doctor:12")], [], [], [], [], [], [active("agent:main:doctor:13")]],

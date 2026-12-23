@@ -4,19 +4,12 @@
 // whose agent is inside an exec tool call (a mock model, the way
 // restart-exec-turn.e2e drives one). The platform's SIGTERM goes to AlphaClaw.
 //
-// With the default shutdown budget (ALPHACLAW_SHUTDOWN_GRACE_SECONDS unset,
-// 25 s) AlphaClaw asks OpenClaw for a restart drain sized to the time left:
-// OpenClaw cuts the turn short at the drain's end, marks the session for its
-// restart recovery and exits 0 on its own, so AlphaClaw exits 0 inside the
-// budget and the next AlphaClaw on the same root (the next container) resumes
-// the turn. The shutdown record and the deploy history are written.
-//
-// With the floor budget (10 s, about the old fixed 6 s slice for the gateway)
-// there is no room for the ask, so AlphaClaw signals the gateway directly.
-// Through 2026.10.x a plain stop drained for a fixed 20 s and the same load
-// was SIGKILLed (what every deploy with a running turn got before v0.10.140);
-// 2026.11.5+ cuts the turn short for restart resume and exits within a second
-// or two of SIGTERM.
+// AlphaClaw sends the gateway it started SIGTERM before anything else
+// (ALPH-409). 2026.11.5+ cuts the turn short for restart resume and exits on
+// its own, so AlphaClaw exits 0 inside the budget (25 s by default,
+// ALPHACLAW_SHUTDOWN_GRACE_SECONDS) and the next AlphaClaw on the same root
+// (the next container) resumes the turn. The shutdown record and the deploy
+// history are written. The floor budget (10 s) works the same way.
 // Requires: Node 24.22.1+/26.12.1+ first on PATH and the pinned OpenClaw in
 // node_modules.
 
@@ -41,6 +34,8 @@ const kCaseTimeoutMs = 15 * 60 * 1000;
 const kSetupPassword = "live-shutdown-drain-pw-1";
 const kGatewayToken = "live-shutdown-drain-token-000000000000";
 const kExecSleepSeconds = 300;
+// The gateway's process group gets SIGTERM first; the ladder then sends no ask.
+const kSignalledFirst = /restart op=\S+ stopping signal=SIGTERM target=pgid:\d+ first=true[\s\S]*restart op=\S+ asking status=skipped reason=already_signalled/;
 
 // The model fixture runs in its own process so the synchronous CLI reads
 // below never stall it. On OpenClaw's restart-recovery note it re-issues the
@@ -313,7 +308,7 @@ describeLive(`LIVE deploy SIGTERM with a running turn against the ${readDeclared
     await killHard(alphaclaw);
   }, 90_000);
 
-  it("the floor budget (10 s) has no room for the ask: AlphaClaw signals the gateway directly and still exits inside the budget", async () => {
+  it("the floor budget (10 s): AlphaClaw signals the gateway first and still exits inside the budget", async () => {
     const log = [];
     await boot({ ALPHACLAW_SHUTDOWN_GRACE_SECONDS: "10" }, log);
     await startTurn("floor");
@@ -321,39 +316,31 @@ describeLive(`LIVE deploy SIGTERM with a running turn against the ${readDeclared
     const text = log.join("");
     console.log(`[live] floor budget: exit ${JSON.stringify(exit)}; ${text.match(/restart op=\S+ stopped how=\S+ ms=\d+/)?.[0]}`);
     expect(text).toContain("[alphaclaw] Shutting down: SIGTERM (budget 10 s)");
-    expect(text).toMatch(/restart op=\S+ asking status=skipped reason=no_budget/);
-    // 2026.10.x drained a plain SIGTERM for a fixed 20 s, so the floor ended
-    // in SIGKILL; 2026.11.5+ cuts the turn short for restart resume and exits
-    // within a second or two of SIGTERM.
+    expect(text).toMatch(kSignalledFirst);
     expect(text).toMatch(/restart op=\S+ stopped how=(sigterm|sigkill) /);
     expect(exit.ms).toBeLessThan(10_000 + 2_000);
   }, kCaseTimeoutMs);
 
-  it("the default budget (25 s): OpenClaw drains, cuts the turn short for restart recovery and exits on its own; AlphaClaw exits 0 inside the budget, records the shutdown, and the next AlphaClaw resumes the turn", async () => {
+  it("the default budget (25 s): OpenClaw cuts the turn short for restart resume and exits on its own; AlphaClaw exits 0 inside the budget, records the shutdown, and the next AlphaClaw resumes the turn", async () => {
     const log = [];
     await boot({}, log);
     const { tag, sessionKey } = await startTurn("default");
     const exit = await sigterm();
     const text = log.join("");
     const tail = text.slice(-3_000);
-    console.log(`[live] default budget: exit ${JSON.stringify(exit)}; ${text.match(/restart op=\S+ asking status=running graceMs=\d+/)?.[0]}; ${text.match(/restart op=\S+ stopped how=\S+ ms=\d+/)?.[0]}`);
+    console.log(`[live] default budget: exit ${JSON.stringify(exit)}; ${text.match(/restart op=\S+ stopped how=\S+ ms=\d+/)?.[0]}`);
 
     expect(exit, tail).toMatchObject({ code: 0, signal: null });
     expect(exit.ms, tail).toBeLessThan(25_000);
     expect(text).toContain("[alphaclaw] Shutting down: SIGTERM (budget 25 s)");
-    expect(text, tail).toMatch(/restart op=\S+ asking status=running graceMs=\d+ graceReason=shutdown_budget/);
-    expect(text, tail).toMatch(/restart op=\S+ stopped how=graceful /);
+    expect(text, tail).toMatch(kSignalledFirst);
+    expect(text, tail).toMatch(/restart op=\S+ stopped how=sigterm /);
     expect(text).not.toMatch(/restart op=\S+ forcing signal=SIGKILL/);
     expect(text).not.toContain("Shutdown deadline exceeded");
     // 2026.11.5+ marks the running session for restart resume without a log
     // line of its own; the cut-short turn shows as aborted for restart.
     expect(text, tail).toMatch(/agent run aborted for restart/);
-    const drain = Number(text.match(/restart op=\S+ asking status=running graceMs=(\d+)/)[1]);
-    // The drain is what the budget leaves after the kill grace and the ask's
-    // overhead. 2026.11.6 owns a child tree here, so the overhead also holds
-    // its close time and the drain comes to about 4 s of the 25 s budget.
-    expect(drain).toBeGreaterThanOrEqual(3_000);
-    // The shutdown record and the deploy history survive the drain.
+    // The shutdown record and the deploy history survive the stop.
     const record = JSON.parse(fs.readFileSync(path.join(rootDir, ".openclaw", ".alphaclaw", "last-shutdown.json"), "utf8"));
     expect(record).toMatchObject({ kind: "shutdown", reason: "SIGTERM", code: 0 });
     const history = JSON.parse(fs.readFileSync(path.join(rootDir, "deploy-history.json"), "utf8"));
@@ -373,7 +360,7 @@ describeLive(`LIVE deploy SIGTERM with a running turn against the ${readDeclared
     // longer writes it into chat.history as a user message.
   }, kCaseTimeoutMs);
 
-  it("the default budget with a stdio MCP server that takes 3 s to exit: the ask reserves the child's close, so the gateway still exits on its own inside the budget (ALPH-48)", async () => {
+  it("the default budget with a stdio MCP server that takes 3 s to exit: the gateway still closes it and exits on its own inside the budget (ALPH-48)", async () => {
     if (alphaclaw && alphaclaw.exitCode === null && alphaclaw.signalCode === null) await sigterm();
     const mcpPath = path.join(rootDir, "slow-exit-mcp.js");
     const mcpLog = path.join(rootDir, "slow-exit-mcp.log");
@@ -393,12 +380,12 @@ describeLive(`LIVE deploy SIGTERM with a running turn against the ${readDeclared
     const exit = await sigterm();
     const text = log.join("");
     const tail = text.slice(-3_000);
-    console.log(`[live] slow MCP child: exit ${JSON.stringify(exit)}; ${text.match(/restart op=\S+ asking status=running graceMs=\d+ \S+ overheadMs=\d+/)?.[0]}; ${text.match(/restart op=\S+ stopped how=\S+ ms=\d+/)?.[0]}`);
+    console.log(`[live] slow MCP child: exit ${JSON.stringify(exit)}; ${text.match(/restart op=\S+ stopped how=\S+ ms=\d+/)?.[0]}`);
 
     expect(exit, tail).toMatchObject({ code: 0, signal: null });
     expect(exit.ms, tail).toBeLessThan(25_000);
-    expect(text, tail).toMatch(/restart op=\S+ asking status=running graceMs=\d+ graceReason=shutdown_budget overheadMs=14000/);
-    expect(text, tail).toMatch(/restart op=\S+ stopped how=graceful /);
+    expect(text, tail).toMatch(kSignalledFirst);
+    expect(text, tail).toMatch(/restart op=\S+ stopped how=sigterm /);
     expect(text).not.toMatch(/restart op=\S+ forcing signal=SIGKILL/);
     expect(text).not.toContain("Shutdown deadline exceeded");
     // 2026.11.5+ marks the running session for restart resume without a log

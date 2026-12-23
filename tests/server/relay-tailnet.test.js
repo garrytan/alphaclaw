@@ -14,6 +14,7 @@ const {
   createTailnetIngress,
   createTailnetGate,
   createTailnetService,
+  whoisOverSocket,
 } = require("../../lib/server/relay/tailnet");
 const { buildRelayCards } = require("../../lib/server/relay/doctor-card");
 const { classifyAnchor, classifyKeyRead } = require("../../lib/plugin/relay-guard/confirm");
@@ -22,8 +23,10 @@ const { setup } = require("./helpers/relay-attested-harness");
 // GST-2368: the relay's client paths over the operator's tailnet. tailscaled
 // (userspace) serves a tailnet port with a PROXY v2 header to a loopback
 // ingress; the ingress asks tailscaled who the caller is and marks the
-// socket. Here a small TCP forwarder plays tailscaled's serve (it writes the
-// header a tailnet peer at kPeer would get) and a stub plays WhoIs.
+// socket. Here a small TCP forwarder plays tailscaled's serve (it registers
+// its loopback connection for the peer, then writes the header that peer would
+// get) and a stub plays WhoIs, which like the real one also answers for a
+// bare tailnet address.
 const kScript = path.resolve(__dirname, "../../scripts/relay-client.mjs");
 const kAgent = "capy-25cf4e98b5b6";
 const kPeer = "100.64.0.2";
@@ -58,10 +61,21 @@ const proxyHeaderV6 = () => {
 
 // tailscale serve --tcp --proxy-protocol=2, played locally: every
 // connection gets a PROXY header naming source, then the bytes as sent.
+const forwarded = new Map();
+const connectAs = (port, source, onConnect) => {
+  const socket = net.connect(port, "127.0.0.1", () => {
+    const local = socket.localAddress + ":" + socket.localPort;
+    forwarded.set(local, source);
+    socket.once("close", () => forwarded.delete(local));
+    onConnect(socket);
+  });
+  return socket;
+};
+
 const startServe = (ingressPort, source = kPeer) =>
   new Promise((resolve) => {
     const server = net.createServer((client) => {
-      const upstream = net.connect(ingressPort, "127.0.0.1", () => {
+      const upstream = connectAs(ingressPort, source, () => {
         upstream.write(proxyHeaderV4(source));
         client.pipe(upstream);
         upstream.pipe(client);
@@ -87,8 +101,8 @@ const runClient = (args, env = {}) =>
     );
   });
 
-const whoisStub = (known = { [kPeer]: { node: "liaison.tailnet.ts.net", nodeId: "n1", tags: ["tag:relay-liaison"], user: null } }) => async (address) =>
-  known[address] ? { ...known[address], address } : null;
+const whoisStub = (known = { [kPeer]: { node: "liaison.tailnet.ts.net", nodeId: "n1", tags: ["tag:relay-liaison"], user: null } }) => async (address, port) =>
+  known[address] || known[forwarded.get(address + ":" + port)] || null;
 
 describe("PROXY v2 header", () => {
   it("reads an IPv4 and an IPv6 source, waits for a partial header and refuses anything else", () => {
@@ -104,6 +118,38 @@ describe("PROXY v2 header", () => {
     const unix = proxyHeaderV4(kPeer);
     unix[13] = 0x31;
     expect(parseProxyV2(unix)).toEqual({ error: "unsupported_family" });
+  });
+});
+
+describe("WhoIs over tailscaled's socket", () => {
+  it("asks about the TCP connection and answers null or an error when there is no usable record", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tailnet-whois-"));
+    const socketPath = path.join(dir, "s.sock");
+    const asked = [];
+    let answer = [200, JSON.stringify({ Node: { Name: "liaison.tailnet.ts.net.", StableID: "n1", Tags: ["tag:relay-liaison"] } })];
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url, "http://local-tailscaled.sock");
+      asked.push([url.pathname, url.searchParams.get("proto"), url.searchParams.get("addr")]);
+      res.writeHead(answer[0]);
+      res.end(answer[1]);
+    });
+    await new Promise((resolve) => server.listen(socketPath, resolve));
+    try {
+      const whois = whoisOverSocket(socketPath);
+      expect(await whois("127.0.0.1", 40001)).toEqual({ node: "liaison.tailnet.ts.net", nodeId: "n1", tags: ["tag:relay-liaison"], user: null });
+      expect(asked).toEqual([["/localapi/v0/whois", "tcp", "127.0.0.1:40001"]]);
+      answer = [404, "no match for IP:port"];
+      expect(await whois("127.0.0.1", 40001)).toBeNull();
+      answer = [200, "{}"];
+      expect(await whois("127.0.0.1", 40001)).toBeNull();
+      answer = [500, ""];
+      await expect(whois("127.0.0.1", 40001)).rejects.toThrow("HTTP 500");
+      answer = [200, "not json"];
+      await expect(whois("127.0.0.1", 40001)).rejects.toThrow();
+    } finally {
+      await close(server);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -206,9 +252,9 @@ describe("relay over the tailnet route (GST-2368)", () => {
 
   it("drops a connection with no PROXY header, an unknown tailnet peer, a tag that is not allowed, or any peer when no tag is allowed", async () => {
     const { ingressPort } = await start();
-    const raw = (port, payload) =>
+    const raw = (port, payload, source = kPeer) =>
       new Promise((resolve) => {
-        const socket = net.connect(port, "127.0.0.1", () => socket.write(payload));
+        const socket = connectAs(port, source, () => socket.write(payload));
         let data = "";
         socket.on("data", (chunk) => (data += chunk));
         socket.on("close", () => resolve(data));
@@ -216,7 +262,7 @@ describe("relay over the tailnet route (GST-2368)", () => {
       });
     const get = Buffer.from("POST /relay/key/call HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n");
     expect(await raw(ingressPort, get)).toBe("");
-    expect(await raw(ingressPort, Buffer.concat([proxyHeaderV4("100.64.0.9"), get]))).toBe("");
+    expect(await raw(ingressPort, Buffer.concat([proxyHeaderV4("100.64.0.9"), get]), "100.64.0.9")).toBe("");
     await ingress.close();
     ingress = createTailnetIngress({
       handler: ctx.app,
@@ -231,6 +277,46 @@ describe("relay over the tailnet route (GST-2368)", () => {
     const open = await ingress.listen();
     expect(await raw(open, Buffer.concat([proxyHeaderV4(kPeer), get]))).toBe("");
     expect(ctx.remoteSends).toHaveLength(0);
+  });
+
+  it("names a connection's node from tailscaled's own record of that connection", async () => {
+    const other = "100.64.0.3";
+    const asked = [];
+    const seen = [];
+    const lookup = whoisStub({
+      [kPeer]: { node: "liaison.tailnet.ts.net", nodeId: "n1", tags: ["tag:relay-liaison"], user: null },
+      [other]: { node: "phone", nodeId: "n3", tags: [], user: "someone@example.com" },
+    });
+    const lines = [];
+    ingress = createTailnetIngress({
+      handler: (req, res) => {
+        seen.push(ingress.identityOf(req)?.node);
+        res.end("in");
+      },
+      whois: async (address, port) => {
+        asked.push(address);
+        return lookup(address, port);
+      },
+      allowedTags: ["tag:relay-liaison"],
+      logger: { ...quiet, warn: (line) => lines.push(line) },
+    });
+    const port = await ingress.listen();
+    const get = Buffer.from("GET /relay/key/call HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    const call = (open, header) =>
+      new Promise((resolve) => {
+        const socket = open(() => socket.write(Buffer.concat([header, get])));
+        let data = "";
+        socket.on("data", (chunk) => (data += chunk));
+        socket.on("close", () => resolve(data));
+        socket.on("error", () => resolve(data));
+      });
+    expect(await call((ready) => connectAs(port, other, ready), proxyHeaderV4(kPeer))).toBe("");
+    expect(await call((ready) => net.connect(port, "127.0.0.1", ready), proxyHeaderV4(kPeer))).toBe("");
+    expect(seen).toEqual([]);
+    expect(await call((ready) => connectAs(port, kPeer, ready), proxyHeaderV4(other))).toContain("200 OK");
+    expect(seen).toEqual(["liaison.tailnet.ts.net"]);
+    expect(new Set(asked)).toEqual(new Set(["127.0.0.1"]));
+    expect(lines).toEqual(["[relay] tailnet ingress refused tag_not_allowed node=phone tags=-", "[relay] tailnet ingress refused unknown_peer"]);
   });
 
   it("logs the first refusal of each kind and peer and counts the repeats, so a local port prober cannot flood the log", async () => {
@@ -248,16 +334,16 @@ describe("relay over the tailnet route (GST-2368)", () => {
       probeLogWindowMs: 1000,
     });
     const port = await ingress.listen();
-    const raw = (payload) =>
+    const raw = (payload, source = kPeer) =>
       new Promise((resolve) => {
-        const socket = net.connect(port, "127.0.0.1", () => socket.write(payload));
+        const socket = connectAs(port, source, () => socket.write(payload));
         socket.on("close", resolve);
         socket.on("error", resolve);
       });
     const get = Buffer.from("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
     for (let i = 0; i < 5; i += 1) await raw(get);
     await raw(Buffer.concat([proxyHeaderV4(kPeer), get]));
-    await raw(Buffer.concat([proxyHeaderV4(other), get]));
+    await raw(Buffer.concat([proxyHeaderV4(other), get]), other);
     await raw(Buffer.concat([proxyHeaderV4(kPeer), get]));
     expect(lines).toEqual([
       "[relay] tailnet ingress refused not_proxy_v2 (no PROXY v2 header from tailscaled's serve, usually a local port probe; repeats are counted for an hour)",
@@ -317,7 +403,7 @@ describe("relay client --via and --proxy", () => {
 
 describe("tailnet service", () => {
   const kKey = "tskey-auth-kTEST1234-0123456789abcdef";
-  const make = ({ backend = "NeedsLogin", authKey = kKey, upFails = false, binaries = true, startingReads = 0, tags = "tag:relay-liaison" } = {}) => {
+  const make = ({ backend = "NeedsLogin", authKey = kKey, upFails = false, binaries = true, startingReads = 0, tags = "tag:relay-liaison", version = "1.106.5-tabcdef" } = {}) => {
     const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "tailnet-svc-"));
     const calls = [];
     let state = backend;
@@ -331,7 +417,7 @@ describe("tailnet service", () => {
           startingReads -= 1;
           return JSON.stringify({ BackendState: "NoState" });
         }
-        return JSON.stringify({ BackendState: state, Self: { DNSName: "alphaclaw-relay.tail1234.ts.net.", TailscaleIPs: ["100.64.0.1", "fd7a:115c:a1e0::1"], Tags: ["tag:wintermute"] } });
+        return JSON.stringify({ Version: version, BackendState: state, Self: { DNSName: "alphaclaw-relay.tail1234.ts.net.", TailscaleIPs: ["100.64.0.1", "fd7a:115c:a1e0::1"], Tags: ["tag:wintermute"] } });
       }
       if (args[0] === "up") {
         if (upFails) throw new Error("tailscale up exited 1: invalid key " + fs.readFileSync(args.find((arg) => arg.startsWith("--auth-key=file:")).slice(16), "utf8"));
@@ -391,6 +477,33 @@ describe("tailnet service", () => {
     t.cleanup();
   });
 
+  it("keeps the route closed, with no retry, on a tailscaled that cannot name a served connection", async () => {
+    for (const version of ["1.106.1-tabcdef", "1.98.10", "0.200.300", "v1.104.4", "dev", "", null]) {
+      const t = make({ backend: "Running", version });
+      t.service.start();
+      for (let i = 0; i < 10 && t.service.getStatus().phase !== "failed"; i += 1) await settle();
+      expect(t.service.getStatus().error.code, version).toBe("tailnet_version_unsupported");
+      expect(t.calls.filter((call) => call.args[0] !== "status").map((call) => call.args.join(" ")), version).toEqual(["serve reset"]);
+      expect(t.timers, version).toEqual([]);
+      const [card] = buildRelayCards({ enabled: true, phase: "ready", settings: {}, tailnet: t.service.getStatus() });
+      expect(card.recommendation).toContain("1.106.2");
+      t.cleanup();
+    }
+    const fresh = make({ backend: "NeedsLogin", version: "1.104.4-tabcdef" });
+    fresh.service.start();
+    for (let i = 0; i < 10 && fresh.service.getStatus().phase !== "failed"; i += 1) await settle();
+    expect(fresh.service.getStatus().error.code).toBe("tailnet_version_unsupported");
+    expect(fresh.calls.map((call) => call.args[0])).toEqual(["status"]);
+    fresh.cleanup();
+    for (const version of ["1.106.2", "v1.106.5", "1.107.0-pre", "2.0.0"]) {
+      const t = make({ backend: "Running", version });
+      t.service.start();
+      for (let i = 0; i < 10 && t.service.getStatus().phase !== "ready"; i += 1) await settle();
+      expect(t.service.getStatus().phase, version).toBe("ready");
+      t.cleanup();
+    }
+  });
+
   it("notices a node that stops after it was ready and starts it again, and resets serve on stop", async () => {
     const t = make({ backend: "Running" });
     t.service.start();
@@ -429,6 +542,7 @@ describe("tailnet service", () => {
         calls.push(args.join(" "));
         if (args[0] === "status") {
           return JSON.stringify({
+            Version: "1.106.5-tabcdef",
             BackendState: "Running",
             Self: { DNSName: "alphaclaw-relay.tail1234.ts.net.", TailscaleIPs: ["100.64.0.1"], Tags: ["tag:relay-liaison"] },
           });

@@ -38,7 +38,6 @@ const kThroughStop = [
   ...kThroughInstall,
   phase("configuring", kT0 + 25_100, { pluginInstalled: true }),
   phase("restarting", kT0 + 25_300),
-  step("preparing_plugins", "done", kT0 + 25_400),
   step("stopping", "running", kT0 + 25_500, { detail: { phase: "asking", graceSeconds: 180 } }),
 ];
 const kThroughReady = [
@@ -105,7 +104,7 @@ describe("frontend/channel create progress model", () => {
     expect(states(view)).toEqual(["done", "done", "active", "pending", "pending"]);
     expect(row(view, "register").detail).toBe("WhatsApp plugin installed.");
     expect(row(view, "register").elapsedMs).toBe(24_200);
-    expect(row(view, "stop").detail).toBe("Asking OpenClaw to finish its current work (up to 3 min).");
+    expect(row(view, "stop").detail).toBe("Asking OpenClaw to pause its current work and stop (up to 3 min).");
     expect(row(view, "stop").elapsedMs).toBe(5200);
     expect(view.statusLine).toBe("Step 3 of 5");
     expect(view.activeTitle).toBe("Stop gateway");

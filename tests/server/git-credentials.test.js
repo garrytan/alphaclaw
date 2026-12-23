@@ -241,14 +241,12 @@ describe("managed GitHub credential helper", () => {
     const preview = ctx.makeManaged(server.url);
     const app = await makeRepo(ctx, "acme/app");
     const docs = await makeRepo(ctx, "acme/docs");
-    for (const dir of [app.dir, docs.dir]) {
-      await git(dir, ["config", "--local", "credential.helper", "!f() { test \"$1\" = get && echo username=x && echo password=" + kWriteToken + "; }; f"], ctx.env);
-    }
+    const helper = "!f() { test \"$1\" = get && echo username=x && echo password=" + kWriteToken + "; }; f";
     const logged = [];
     const checks = createGitPushChecks({
       openclawDir: ctx.openclawDir,
       readConfig: () => ({ checkouts: [{ path: app.dir, name: "app" }, { path: docs.dir, name: "docs" }] }),
-      getEnv: () => ({ ...ctx.env, PUSH_TOKEN: kReadToken }),
+      getEnv: () => ({ ...ctx.env, PUSH_TOKEN: kReadToken, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "credential.helper", GIT_CONFIG_VALUE_0: helper }),
       notify: ctx.notify,
       managedCredentials: preview,
       githubUrl: server.url,
