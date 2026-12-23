@@ -5,7 +5,7 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.435] - 2026-12-23
+## [0.10.437] - 2026-12-23
 
 The hourly Capy reporter for AgentRun no longer fails every run, or keeps a turn forever, because the turn's thread was archived before it was sent.
 
@@ -19,6 +19,13 @@ The hourly Capy reporter for AgentRun no longer fails every run, or keeps a turn
 ### Added
 - **`--replay <rows>` for turns held for over a day:** run by hand, it sends them one at a time under their old keys, completes only runs AgentRun did not have, and stops at the first slow or failed answer.
 - **One alert after three failed watch runs in a row:** the script counts failed, unconfigured and killed runs beside its state file and prints `alert_due` once until a run succeeds; the documented automation prompt sends that line to the owning Captain.
+
+## [0.10.436] - 2026-12-23
+
+Shorter instructions for coding agents. Nothing AlphaClaw runs changes.
+
+### Changed
+- **`CLAUDE.md` and `AGENTS.md` say each rule once:** Text that repeated another section or what CI already runs is gone. After a merge conflict with `main`, CI's run on the pushed merge is the full test run; a second one by hand is no longer asked for. Every structural guard, the merge gate and the test-removal declaration are as before.
 
 ## [0.10.434] - 2026-12-23
 
