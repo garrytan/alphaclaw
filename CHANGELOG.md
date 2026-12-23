@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.438] - 2026-12-23
+
+Replaying old held Capy turns by hand no longer stops at the first turn AgentRun already has.
+
+### Fixed
+- **`--replay` goes on past a turn AgentRun already has with another body (`scripts/capy-agentrun-reporter.mjs`):** turns rebuilt after the reporter's state file was lost can differ from what was sent, so AgentRun answers their start with `idempotency_mismatch`, and the oldest one stopped every replay. Such a turn now leaves the queue and is counted as `has_run`: AgentRun has a run for it, whose completeness is not checked. Every other 409, failed answer or 5-second answer still stops the replay.
+
 ## [0.10.437] - 2026-12-23
 
 The hourly Capy reporter for AgentRun no longer fails every run, or keeps a turn forever, because the turn's thread was archived before it was sent.

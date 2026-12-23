@@ -9,7 +9,9 @@
 //
 // Turns held for over a day are left alone until someone runs it by hand with
 // --replay <rows>, which works through that many of them, oldest first, and
-// stops at AgentRun's first slow or failed answer.
+// stops at AgentRun's first slow or failed answer. The one refusal it goes on
+// after is a start whose key AgentRun already holds with another body: that
+// turn has a run there.
 //
 // One run at a time holds a lease beside the state file; a run that finds
 // another's live lease exits 0 (watch_skipped). The state file is merged on
@@ -469,8 +471,11 @@ export const runCapyReporter = async ({
   });
   const agentrun = createAgentrunClient({ baseUrl: String(env.AGENTRUN_BASE_URL).trim().replace(/\/+$/, ""), fetchImpl, ...(replay ? { timeoutMs: kReplaySlowMs } : {}) });
   // A replay asks AgentRun nothing more after its first slow or failed
-  // answer, a 409 included. An agent it does not have yet is made.
+  // answer, a 409 included. An agent it does not have yet is made. A start's
+  // idempotency_mismatch is no failure: AgentRun gives it only when a run
+  // exists under that key, and before it makes one.
   let replayStop = "";
+  let startKnown = false;
   const client = {
     call: async (request) => {
       if (!replay) return agentrun.call(request);
@@ -478,7 +483,8 @@ export const runCapyReporter = async ({
       const askedAt = now();
       const result = await agentrun.call(request);
       const newAgent = result.kind === "not_found" && request.path.startsWith("/agents/") && request.method === "GET";
-      if (result.kind !== "ok" && !newAgent) replayStop = `agentrun_${result.code || result.status}`;
+      startKnown = request.method === "POST" && /^\/agents\/[^/]+\/sdk-runs$/.test(request.path) && result.status === 409 && result.code === "idempotency_mismatch";
+      if (result.kind !== "ok" && !newAgent && !startKnown) replayStop = `agentrun_${result.code || result.status}`;
       else if (now() - askedAt >= kReplaySlowMs) replayStop = "agentrun_slow";
       return result;
     },
@@ -1235,7 +1241,7 @@ export const runCapyReporter = async ({
       return { readFailed: true, sendFailed: false };
     }
     ({ state, text: baseText } = loadState(statePath, log));
-    const done = { already: 0, sent: 0, private: 0, gone: 0 };
+    const done = { already: 0, hasRun: 0, sent: 0, private: 0, gone: 0 };
     let handled = 0;
     let unclear = 0;
     const old = () => state.rows.filter((row) => row.state === "queued" && row.class !== "private" && isOld(row));
@@ -1263,7 +1269,13 @@ export const runCapyReporter = async ({
         continue;
       }
       const sending = { ...row };
+      startKnown = false;
       const started = await sender.startOnly(sending);
+      if (startKnown) {
+        row.state = "sent";
+        done.hasRun += 1;
+        continue;
+      }
       if (started.outcome !== "started") {
         row.state = "queued";
         break;
@@ -1281,7 +1293,7 @@ export const runCapyReporter = async ({
     }
     state.rows = state.rows.filter((row) => row.state === "queued" || row.state === "live");
     save();
-    log(`replay_done op=capy held=${held} already=${done.already} sent=${done.sent} private=${done.private} gone=${done.gone} left=${old().length} stopped=${replayStop || "no"} unclear=${unclear}`);
+    log(`replay_done op=capy held=${held} already=${done.already} has_run=${done.hasRun} sent=${done.sent} private=${done.private} gone=${done.gone} left=${old().length} stopped=${replayStop || "no"} unclear=${unclear}`);
     return { readFailed: Boolean(replayStop), sendFailed: false };
   };
 

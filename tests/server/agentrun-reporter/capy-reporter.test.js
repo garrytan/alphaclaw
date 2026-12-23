@@ -1267,12 +1267,12 @@ describe("scripts/capy-agentrun-reporter.mjs", () => {
     capy.unlisted.splice(3, 1);
     const first = await run(capy, {}, { replayRows: 2 });
     expect(first.code).toBe(0);
-    expect(first.lines.join("\n")).toContain("replay_done op=capy held=5 already=2 sent=0 private=0 gone=0 left=3 stopped=no");
+    expect(first.lines.join("\n")).toContain("replay_done op=capy held=5 already=2 has_run=0 sent=0 private=0 gone=0 left=3 stopped=no");
     expect(fake.runs.size).toBe(2);
     expect(first.lines.filter((line) => line.includes("replay_row")).map((line) => line.split("replay_row ")[1])).toEqual([...fake.runs.keys()].map((id) => "op=capy run=" + id + " found=completed"));
     expect(fake.requests.filter((request) => /\/(events|complete)$/.test(request.path))).toEqual([]);
     const second = await run(capy, {}, { replayRows: "25" });
-    expect(second.lines.join("\n")).toContain("replay_done op=capy held=3 already=0 sent=1 private=1 gone=1 left=0 stopped=no");
+    expect(second.lines.join("\n")).toContain("replay_done op=capy held=3 already=0 has_run=0 sent=1 private=1 gone=1 left=0 stopped=no");
     expect(fake.runs.size).toBe(3);
     expect([...fake.runs.values()].every((item) => item.completion?.status === "completed")).toBe(true);
     expect(savedRows()).toEqual([]);
@@ -1281,16 +1281,49 @@ describe("scripts/capy-agentrun-reporter.mjs", () => {
   });
 
   it("stops a replay at a 409 and keeps the turn it was about", async () => {
+    const capy = await heldForDays(["jam_A", "jam_B"]);
+    fake.state.failNext.push({ path: /\/sdk-runs$/, status: 409, body: { error: { code: "agent_archived", message: "This SDK agent is archived." } } });
+    const result = await run(capy, {}, { replayRows: 10 });
+    expect(result.code).toBe(1);
+    expect(result.lines.join("\n")).toContain("replay_done op=capy held=2 already=0 has_run=0 sent=0 private=0 gone=0 left=2 stopped=agentrun_agent_archived");
+    expect(starts()).toHaveLength(1);
+    expect(fake.runs.size).toBe(0);
+    expect(savedRows().map((row) => row.state)).toEqual(["queued", "queued"]);
+  });
+
+  // A turn rebuilt after the saved state was lost can differ from the one
+  // AgentRun holds under its key.
+  const changedSinceSent = async () => {
     const capy = await heldForDays(["jam_A", "jam_B"], ["jam_A"]);
     const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
     Object.assign(state.rows.find((row) => row.session_label === "jam_A"), { start_body: null, input_text: "changed since" });
     fs.writeFileSync(statePath, JSON.stringify(state));
+    return capy;
+  };
+
+  it("counts a held turn AgentRun has with another body as has_run and goes on", async () => {
+    const capy = await changedSinceSent();
+    const before = JSON.stringify([...fake.runs.values()][0]);
+    const result = await run(capy, {}, { replayRows: 10 });
+    expect(result.code).toBe(0);
+    expect(result.lines.join("\n")).toContain("replay_done op=capy held=2 already=0 has_run=1 sent=1 private=0 gone=0 left=0 stopped=no");
+    expect(starts()).toHaveLength(2);
+    expect(fake.runs.size).toBe(2);
+    expect(JSON.stringify([...fake.runs.values()][0])).toBe(before);
+    expect(savedRows()).toEqual([]);
+  });
+
+  it.each(["events", "complete"])("stops a replay at an idempotency_mismatch on a turn's %s", async (step) => {
+    const capy = await heldForDays(["jam_A", "jam_B"]);
+    const saved = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    saved.rows[0].tools_json = JSON.stringify([{ name: "bash", ok: true }]);
+    fs.writeFileSync(statePath, JSON.stringify(saved));
+    fake.state.failNext.push({ path: new RegExp("/" + step + "$"), status: 409, body: { error: { code: "idempotency_mismatch", message: "This sequence already has different events." } } });
     const result = await run(capy, {}, { replayRows: 10 });
     expect(result.code).toBe(1);
-    expect(result.lines.join("\n")).toContain("replay_done op=capy held=2 already=0 sent=0 private=0 gone=0 left=2 stopped=agentrun_idempotency_mismatch");
+    expect(result.lines.join("\n")).toContain("has_run=0 sent=0 private=0 gone=0 left=2 stopped=agentrun_idempotency_mismatch");
     expect(starts()).toHaveLength(1);
-    expect(fake.runs.size).toBe(1);
-    expect(savedRows().map((row) => row.state)).toEqual(["queued", "queued"]);
+    expect(savedRows()).toHaveLength(2);
   });
 
   it("sends an archived thread's recent held turn and leaves its older one to a replay", async () => {
@@ -1312,7 +1345,7 @@ describe("scripts/capy-agentrun-reporter.mjs", () => {
     fake.state.failNext.push({ path: new RegExp("/" + step + "$"), status: 409, body: { error: { code: "not_continuable", message: "This SDK run expired." } } });
     const result = await run(capy, {}, { replayRows: 10 });
     expect(result.code).toBe(1);
-    expect(result.lines.join("\n")).toContain("replay_done op=capy held=2 already=0 sent=0 private=0 gone=0 left=2 stopped=agentrun_not_continuable");
+    expect(result.lines.join("\n")).toContain("replay_done op=capy held=2 already=0 has_run=0 sent=0 private=0 gone=0 left=2 stopped=agentrun_not_continuable");
     expect(starts()).toHaveLength(1);
     expect(savedRows().map((row) => row.state)).toEqual(["queued", "queued"]);
   });
@@ -1322,7 +1355,7 @@ describe("scripts/capy-agentrun-reporter.mjs", () => {
     fake.state.failNext.push({ path: /\/sdk-runs$/, status: 502, body: {} });
     const failed = await run(capy, {}, { replayRows: 10 });
     expect(failed.code).toBe(1);
-    expect(failed.lines.join("\n")).toContain("held=3 already=0 sent=0 private=0 gone=0 left=3 stopped=agentrun_502");
+    expect(failed.lines.join("\n")).toContain("held=3 already=0 has_run=0 sent=0 private=0 gone=0 left=3 stopped=agentrun_502");
     expect(starts()).toHaveLength(1);
     expect(fake.requests[fake.requests.length - 1].path).toMatch(/\/sdk-runs$/);
 
@@ -1525,7 +1558,7 @@ describe("scripts/capy-agentrun-reporter.mjs", () => {
       return answer;
     };
     const result = await run(capy, {}, { replayRows: 25, fetchImpl });
-    expect(result.lines.join("\n")).toContain("replay_done op=capy held=3 already=0 sent=1 private=2 gone=0 left=0 stopped=no unclear=0");
+    expect(result.lines.join("\n")).toContain("replay_done op=capy held=3 already=0 has_run=0 sent=1 private=2 gone=0 left=0 stopped=no unclear=0");
     expect(starts()).toHaveLength(1);
   });
 
@@ -1566,7 +1599,7 @@ describe("scripts/capy-agentrun-reporter.mjs", () => {
     fake = createFakeAgentrun({ now: () => clock });
     clock += 2 * 24 * 60 * 60 * 1000;
     const replayed = await run(capy, {}, { replayRows: 1 });
-    expect(replayed.lines.join("\n")).toContain("replay_done op=capy held=31 already=0 sent=1 private=0 gone=0 left=30 stopped=no unclear=30");
+    expect(replayed.lines.join("\n")).toContain("replay_done op=capy held=31 already=0 has_run=0 sent=1 private=0 gone=0 left=30 stopped=no unclear=30");
   });
 
   it("drops a replayed turn whose thread was put on the private list, whatever Capy answers for it", async () => {
