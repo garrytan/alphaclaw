@@ -136,7 +136,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          # The pinned OpenClaw requires Node >=24.22.1 (the runtime floor since v0.10.48; hermetic CI runs 24 and 26).
+          # AlphaClaw requires Node >=24.24.0 (lib/node-runtime.js; hermetic CI runs 24 and 26).
           # check-latest resolves the newest 24.x instead of the runner's cached copy.
           node-version: 24
           check-latest: true

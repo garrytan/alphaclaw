@@ -25,7 +25,7 @@ const dockerAvailable = (() => {
   }
 })();
 
-const kImage = "node:24-slim";
+const kImage = "node:24.24.0-slim";
 const kMb = 1024 * 1024;
 
 const runInContainer = ({ memory, nodeArgs = [], script, timeoutMs = 120000 }) =>

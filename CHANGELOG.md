@@ -5,7 +5,7 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.434] - 2026-12-23
+## [0.10.441] - 2026-12-23
 
 The relay masker now knows the credentials OpenClaw 2026.12.4 keeps in its databases. It still read only each agent's old `auth-profiles.json`, which OpenClaw no longer writes, so a model provider key, an MCP sign-in token or a stored secret was hidden in a relay reply or a saved relay conversation only when its shape gave it away.
 
@@ -23,6 +23,61 @@ The relay masker now knows the credentials OpenClaw 2026.12.4 keeps in its datab
 - After AlphaClaw restarts, only what the stores hold then is masked. A key whose store was removed, replaced or damaged can then appear in clear in a relay reply, and in a message that is saved to the brain for the first time after that. A message this version saved masked stays masked. Revoke a key before removing the agent or file that holds it. Earlier versions do the same or worse. Still open: the Alphaclaw Improver crew has the fix due by 30 December 2026.
 - A header or variable whose name and value do not look like a credential is not masked by value.
 - Secrets that plugins keep in OpenClaw's plugin state, login files channels keep under `credentials/`, phone push tokens, pairing codes, and the keys and tokens OpenClaw uses only inside the box are not masked by value.
+
+## [0.10.440] - 2026-12-23
+
+AlphaClaw needs Node 24.24.0 or newer on the Node 24 line, the release with the December 2026 Node.js security fixes.
+
+### Changed
+- **Node floor `>=24.22.1 <25 || >=26.12.1` → `>=24.24.0 <25 || >=26.12.1` (`package.json`, `lib/node-runtime.js`):** `npm install` and `alphaclaw start` refuse an older Node, as before. Move the image or host to Node 24.24.0 first. An AlphaClaw self-update on an older Node stops at the install and needs a new image. The Node 26 floor does not change.
+- **The reference `Dockerfile` names its Node version (`node:24.24.0-slim`)** instead of the floating `node:24-slim`, so a cached base image can no longer hold an older Node.
+- **`.nvmrc` names the same version**, so `nvm install` and the shells of a Capy workspace pick it when their own Node is older.
+
+### Tests
+- `node-runtime.test.js` checks the exact Node version of the `Dockerfile` base against the floor. The container and autotune tests run in the same image.
+
+## [0.10.438] - 2026-12-23
+
+Replaying old held Capy turns by hand no longer stops at the first turn AgentRun already has.
+
+### Fixed
+- **`--replay` goes on past a turn AgentRun already has with another body (`scripts/capy-agentrun-reporter.mjs`):** turns rebuilt after the reporter's state file was lost can differ from what was sent, so AgentRun answers their start with `idempotency_mismatch`, and the oldest one stopped every replay. Such a turn now leaves the queue and is counted as `has_run`: AgentRun has a run for it, whose completeness is not checked. Every other 409, failed answer or 5-second answer still stops the replay.
+
+## [0.10.437] - 2026-12-23
+
+The hourly Capy reporter for AgentRun no longer fails every run, or keeps a turn forever, because the turn's thread was archived before it was sent.
+
+### Fixed
+- **Turns of archived threads are sent instead of held forever (`scripts/capy-agentrun-reporter.mjs`):** Capy's thread list leaves archived threads out, so their queued turns were never proven not private. Once the listed threads' turns are sent, the reporter now reads each such thread and its project again right before each of its turns, for at most 20 threads a pass: both open sends, either private drops, anything else keeps the turn. Turns held for over a day are left alone.
+- **Held turns no longer fail every run:** a turn that failed 6 times and is now held is not counted in `rows_waiting`, and a watch run no longer exits 1 for a failed read a later pass cleared.
+- **A renamed Captain or cron job no longer loses its turns (`lib/server/agentrun-reporter/sender.js`):** AgentRun 0.1.0-beta.41 keeps an agent's name from its creation and refuses an edit that changes it. The reporters dropped every later turn of that agent, and a Captain turned private failed every hourly run. They now keep the old name, log `agent_name_kept` and send the turns.
+- **Private names and threads stay out of AgentRun in four more cases:** a project that turned private is no longer named by a turn queued before that; a listed Captain's crew threads go to the shared private agent instead of the crew's; a turn sent again after a wait has its thread read again first; and a Capy answer that is cut short counts as a failed read, not as an empty one.
+- **A state file caught half written is read again** up to three times, 10 seconds apart, before the reporter starts empty and queues the last 24 hours again.
+
+### Added
+- **`--replay <rows>` for turns held for over a day:** run by hand, it sends them one at a time under their old keys, completes only runs AgentRun did not have, and stops at the first slow or failed answer.
+- **One alert after three failed watch runs in a row:** the script counts failed, unconfigured and killed runs beside its state file and prints `alert_due` once until a run succeeds; the documented automation prompt sends that line to the owning Captain.
+
+## [0.10.436] - 2026-12-23
+
+Shorter instructions for coding agents. Nothing AlphaClaw runs changes.
+
+### Changed
+- **`CLAUDE.md` and `AGENTS.md` say each rule once:** Text that repeated another section or what CI already runs is gone. After a merge conflict with `main`, CI's run on the pushed merge is the full test run; a second one by hand is no longer asked for. Every structural guard, the merge gate and the test-removal declaration are as before.
+
+## [0.10.434] - 2026-12-23
+
+The push checks sign in only with the credential helpers AlphaClaw has, and a required plugin has to come from where it was installed.
+
+### Changed
+- **Push checks read a checkout through a git directory AlphaClaw makes (`lib/server/git-push-checks.js`, `lib/server/git-folder-view.js`):** Listed and discovered checkouts are read for their remotes, branch settings and commits, and nothing else in their `.git/config` applies. The checks sign in with the credential helpers the system and global git config name.
+- **A checkout that pushes with a helper of its own is checked in part:** Its log line says `own_helper=not_run`. Stuck pushes and ignored files are still checked; reaching the remote and the push path are not. To check those too, give its repository a `gitCredentials` route with `manageGlobalConfig` on and take the helper out of its `.git/config`. The alert about an outside helper answering ahead of a checkout's own one is gone; a push that would fail is still announced, and an alert that is open stays open until a check passes.
+- **A required plugin has to come from where it was installed (`lib/server/required-plugins.js`):** When the `.openclaw/extensions` of a workspace a configured agent runs in holds a plugin with a required plugin's id, and `plugins.load.paths` does not name the installed one, or when OpenClaw logs at start that it took a workspace plugin in its place, AlphaClaw reports `workspace_copy` and holds the gateway, as it does for a missing one. A plugin named in `plugins.load.paths` is not affected.
+- **The file browser's git summary and git sync look at a nested checkout's commit only (`lib/server/routes/browse/index.js`, `lib/cli/git-sync.js`):** Uncommitted edits inside a nested checkout no longer show in the file browser's list of changes; a moved commit still does.
+- **Git sync and the config restore fetch and push the managed repository only (`lib/cli/git-sync.js`, `lib/cli/openclaw-config-restore.js`):** A nested checkout is no longer fetched along with it when its commit moved on the remote.
+
+### Tests
+- The push check, write probe and credential tests put helpers in the global config. New cases cover a checkout's own helper, a workspace plugin with a required id, nested checkouts, and global settings that apply to some folders only.
 
 ## [0.10.433] - 2026-12-23
 

@@ -54,7 +54,7 @@ docker run -d --restart=unless-stopped -p 127.0.0.1:3000:3000 -e SETUP_PASSWORD=
 Reference [`Dockerfile`](../Dockerfile) layout (keep `--restart=unless-stopped` or `--restart=always` because container self-updates exit and rely on the orchestrator restart policy):
 
 ```dockerfile
-FROM node:24-slim
+FROM node:24.24.0-slim
 RUN apt-get update && apt-get install -y --no-install-recommends git curl procps cron tini tmux lsof ca-certificates && rm -rf /var/lib/apt/lists/*
 # Optional: the local Claude Code rescue session needs tmux (above) and the
 # pinned claude CLI. Drop this line to degrade to not_installed + cloud fallback.
@@ -63,8 +63,8 @@ WORKDIR /app
 ARG ALPHACLAW_PKG=alphaclaw.tgz
 COPY ${ALPHACLAW_PKG} /tmp/alphaclaw.tgz
 RUN npm install --omit=dev /tmp/alphaclaw.tgz && rm /tmp/alphaclaw.tgz
-# Fail the build, not the first boot, if the floating base tag resolved to a
-# Node below AlphaClaw's floor (>=24.22.1 since v0.10.48, the OpenClaw 2026.10.6 pin).
+# Fail the build, not the first boot, if the base image's Node is below
+# AlphaClaw's floor (>=24.24.0, the December 2026 Node.js security release).
 RUN node -e "require('/app/node_modules/alphaclaw/lib/node-runtime').assertSupportedNodeVersion()"
 ENV PATH="/app/node_modules/.bin:$PATH"
 ENV ALPHACLAW_ROOT_DIR=/data
@@ -316,6 +316,6 @@ limited container and follow the tested setup in the [cloud testing runbook](clo
 CI or a Docker Desktop/Colima host can also run these checks. The immutable
 two-image journey must pass before considering self-upgrade risk covered.
 
-**Requirements:** Node.js ≥ 24.22.1 on Node 24, or ≥ 26.12.1 on Node 26 (OpenClaw 2026.10.6 refuses to start a gateway on anything older — the October 2026 Node.js security releases; Node 22 and 25 have been unsupported since 2026.9.3)
+**Requirements:** Node.js ≥ 24.24.0 on Node 24 (the December 2026 Node.js security release), or ≥ 26.12.1 on Node 26 (AlphaClaw refuses to install or start on anything older; Node 22 and 25 have been unsupported since 2026.9.3)
 
 CI (`.github/workflows/ci.yml`) runs the hermetic suite on Node 24 and Node 26. The `main` ruleset requires `test (24)` plus the container-e2e `gate` aggregator; `test (26)` is an early-warning lane (`continue-on-error`) whose failures are reported but do not block a merge until the ruleset lists it as required. A new push to a pull request cancels that pull request's older CI and Container E2E runs; pushes to `main`, scheduled and manual runs, and re-runs each get their own concurrency group, so they are never cancelled or queued.

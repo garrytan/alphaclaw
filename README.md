@@ -9,7 +9,7 @@ This repository (`garrytan/alphaclaw`) is a maintained fork of [chrysb/alphaclaw
 
 ## Quickstart
 
-**Prerequisites:** Linux or Docker, Node.js `>=24.22.1 <25 || >=26.12.1` (Node 22 and 25 are unsupported), Git, and optionally `lsof` (a `/proc` shim handles missing `lsof` on Linux).
+**Prerequisites:** Linux or Docker, Node.js `>=24.24.0 <25 || >=26.12.1` (Node 22 and 25 are unsupported), Git, and optionally `lsof` (a `/proc` shim handles missing `lsof` on Linux).
 
 **Environment variables:**
 - `SETUP_PASSWORD` (required): sets the Setup UI login password. `alphaclaw start` exits with status `1` if it is missing or empty.
@@ -62,7 +62,7 @@ rm -rf "$ctx"
 docker run -d --restart=unless-stopped -p 127.0.0.1:3000:3000 -e SETUP_PASSWORD='<your-password>' -e TRUST_PROXY_HOPS=0 -v alphaclaw-data:/data alphaclaw
 ```
 
-The reference [`Dockerfile`](Dockerfile) builds on `node:24-slim` with `tini`, `tmux`, `lsof`, and the pinned Claude Code CLI for local rescue. Keep `--restart=unless-stopped` (or `--restart=always`) because container self-updates exit and rely on Docker to respawn the process, and keep `TRUST_PROXY_HOPS=0` without a reverse proxy (default `1` assumes one proxy writing `X-Forwarded-For`). See [Setup, Deployment, UI, and CLI](docs/setup-and-deployment.md) for Render, Railway, normal-user installs, and resource autotuning.
+The reference [`Dockerfile`](Dockerfile) builds on `node:24.24.0-slim` with `tini`, `tmux`, `lsof`, and the pinned Claude Code CLI for local rescue. Keep `--restart=unless-stopped` (or `--restart=always`) because container self-updates exit and rely on Docker to respawn the process, and keep `TRUST_PROXY_HOPS=0` without a reverse proxy (default `1` assumes one proxy writing `X-Forwarded-For`). See [Setup, Deployment, UI, and CLI](docs/setup-and-deployment.md) for Render, Railway, normal-user installs, and resource autotuning.
 
 ## What AlphaClaw Manages
 
@@ -117,7 +117,7 @@ Common commands below (in a source checkout, replace `alphaclaw` with `node bin/
 ## Development and Testing
 
 ```bash
-npm ci                     # install dependencies and build lib/public/dist/ (Node 24.22.1+ or 26.12.1+)
+npm ci                     # install dependencies and build lib/public/dist/ (Node 24.24.0+ or 26.12.1+)
 npm run build:ui           # rebuild lib/public/dist/ after editing lib/public/
 npm test                   # hermetic Vitest suite (fast, no Docker or live gateway)
 npm run test:live          # live OpenClaw e2e suite against the pinned runtime

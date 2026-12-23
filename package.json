@@ -1,6 +1,6 @@
 {
   "name": "alphaclaw",
-  "version": "0.10.434",
+  "version": "0.10.441",
   "publishConfig": {
     "access": "public"
   },
@@ -74,6 +74,6 @@
     "cross-spawn@7": "^7.1.0"
   },
   "engines": {
-    "node": ">=24.22.1 <25 || >=26.12.1"
+    "node": ">=24.24.0 <25 || >=26.12.1"
   }
 }

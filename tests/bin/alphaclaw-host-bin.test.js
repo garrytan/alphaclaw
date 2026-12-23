@@ -30,7 +30,7 @@ describe("bin/alphaclaw host bin directory", () => {
     fs.writeFileSync(
       preloadPath,
       `
-Object.defineProperty(process.versions, "node", { value: "24.22.1" });
+Object.defineProperty(process.versions, "node", { value: "24.24.0" });
 const fs = require("fs");
 const path = require("path");
 const Module = require("module");

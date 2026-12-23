@@ -15,7 +15,7 @@ const {
 //
 // The relay engine ships as upstream's standalone binary (no native addon),
 // fetched at first boot and checked against the sha256 pinned in
-// lib/server/relay/constants.js. This proves, in node:24-slim (the
+// lib/server/relay/constants.js. This proves, in node:24.24.0-slim (the
 // Dockerfile's base), with the real release download:
 //   - ensureEngineBinary downloads, verifies and installs it (0755)
 //   - a second call re-hashes the file on disk and does not download again
@@ -28,7 +28,7 @@ const {
 
 const kRunId = Date.now().toString(36);
 const kContainer = "alphaclaw-relay-engine-e2e-" + kRunId;
-const kImage = "node:24-slim";
+const kImage = "node:24.24.0-slim";
 const kMin = 60 * 1000;
 
 const kScript = String.raw`
@@ -95,7 +95,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 })().catch((e) => { console.log("RESULT " + JSON.stringify({ error: String(e && (e.code || "") + " " + e.message) })); process.exit(1); });
 `;
 
-describeContainer("container E2E: the relay engine binary downloads, verifies and serves in node:24-slim", () => {
+describeContainer("container E2E: the relay engine binary downloads, verifies and serves in node:24.24.0-slim", () => {
   let result = null;
 
   beforeAll(async () => {

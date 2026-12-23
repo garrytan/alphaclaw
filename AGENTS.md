@@ -29,7 +29,7 @@ Core layout and load-bearing invariants (do not regress):
 
 ### Key Technologies
 
-- Node.js `>=24.22.1 <25 || >=26.12.1` (Node 22/25 unsupported); `package.json` `engines.node`, `lib/node-runtime.js` (`kAlphaclawNodeEngines`), `node:24-slim`, and CI `check-latest` setup-node lanes move together.
+- Node.js `>=24.24.0 <25 || >=26.12.1` (Node 22/25 unsupported); `package.json` `engines.node`, `lib/node-runtime.js` (`kAlphaclawNodeEngines`), the `Dockerfile` base (`node:24.24.0-slim`), `.nvmrc`, and CI `check-latest` setup-node lanes move together.
 - Express 4, pinned `http-proxy-3`, `lil-http-terminator`, OpenClaw CLI/gateway, Preact + `htm`, Vitest + Supertest.
 
 ## Coding Conventions
@@ -37,7 +37,7 @@ Core layout and load-bearing invariants (do not regress):
 ### Change Patterns
 
 - Keep edits targeted and production-safe; preserve existing behavior unless asked, reuse existing route/state/UI patterns, and update tests when behavior changes.
-- Follow **Merge unification safety** in [CLAUDE.md](CLAUDE.md) before starting and before merging (check open PRs, merge `origin/main` first on conflicts, claim versions at merge time, declare removed/skipped tests).
+- Follow **Merge unification safety** in [CLAUDE.md](CLAUDE.md) before starting and before merging.
 - Run `npm install` in a fresh checkout before `npm test`. Set `ALPHACLAW_TEST_MAX_WORKERS=2` on shared hosts (default: all cores on <=4-core hosts, `clamp(2..6, cores/2)` above).
 - **Structural guards (`tests/server/guards/`):** Never add to `kKnownOffenders` (guards fail CI on new offenders AND stale fixed entries) — use the helpers:
   - `config-writers`: write `openclaw.json`/`alphaclaw.json`/`exec-approvals.json` only via `updateOpenclawConfig`/`writeFileAtomic`.
@@ -57,7 +57,7 @@ Core layout and load-bearing invariants (do not regress):
 
 ### Cloud container tests
 
-Follow [docs/cloud-testing.md](docs/cloud-testing.md) before declaring the container tier unavailable (`docker info` alone is insufficient under `domain threaded` cgroupv2). Use [scripts/dev/prepare-cloud-cgroups.py](scripts/dev/prepare-cloud-cgroups.py) for separate `/alphaclaw-host` and `/alphaclaw-docker` domains without dropping memory limits, verify `--memory=512m --memory-swap=512m`, keep Node `24.22.1+`/`26.12.1+` first on `PATH`, and run `autotune-container.e2e.test.js` then `npm run test:container` serially.
+Follow [docs/cloud-testing.md](docs/cloud-testing.md) before declaring the container tier unavailable (`docker info` alone is insufficient under `domain threaded` cgroupv2). Use [scripts/dev/prepare-cloud-cgroups.py](scripts/dev/prepare-cloud-cgroups.py) for separate `/alphaclaw-host` and `/alphaclaw-docker` domains without dropping memory limits, verify `--memory=512m --memory-swap=512m`, keep Node `24.24.0+`/`26.12.1+` first on `PATH`, and run `autotune-container.e2e.test.js` then `npm run test:container` serially.
 
 ### Code Structure
 
@@ -97,7 +97,7 @@ Follow [docs/cloud-testing.md](docs/cloud-testing.md) before declaring the conta
 ### Merge Gate (branch protection on `main`)
 
 GitHub ruleset on `main`: PRs required (no direct pushes), squash-only, required conversation resolution, non-strict status checks, 0 required approvals (CI is the gate), and required checks `test (24)` and `gate` (container-e2e aggregator). `test (26)` is a non-blocking early-warning lane on PRs (`continue-on-error`).
-- **Version guard (`scripts/ci/assert-version-advances.mjs`):** Every PR (including reverts) must strictly advance `package.json` version over `main`; claim final version at merge time (`package.json` is source of truth; no `VERSION` file).
+- **Version guard (`scripts/ci/assert-version-advances.mjs`):** Every PR (including reverts) must strictly advance `package.json` version over `main`; [CLAUDE.md](CLAUDE.md) says when to claim the number.
 - **Soak window removed (v0.9.65):** Do not resurrect `soak.yml`.
 - **Tags (`tag-release.yml`):** Every `main` push tags `v<version>` and fails loudly on duplicate-version collisions.
 - **No bypass:** Agents never disable, edit or bypass the ruleset or a required check, in any situation. Only the repository owner changes it, by hand in GitHub settings; if a merge is blocked, report the blocker and wait.
@@ -107,7 +107,7 @@ GitHub ruleset on `main`: PRs required (no direct pushes), squash-only, required
 Versions bump in-PR and `tag-release.yml` tags on merge — never run `npm version`:
 1. Ensure `main` is clean, synced, and tests pass.
 2. Beta: `npm publish --tag beta`, then pin exact beta version in `~/Projects/openclaw-railway-template` (`beta` branch) so Docker cache never reuses an older install.
-3. Production: `npm publish` (`latest`), then pin `@chrysb/alphaclaw` in `openclaw-railway-template`, `openclaw-render-template` (must track `render-examples/openclaw-render-template` with push access verified), and `openclaw-apex-template` on `main`. Never add `openclaw` `overrides` in templates; run `npm install`, verify `npm ls openclaw` matches AlphaClaw's pin, commit lockfiles, and keep every template Dockerfile on `node:24-slim`.
+3. Production: `npm publish` (`latest`), then pin `@chrysb/alphaclaw` in `openclaw-railway-template`, `openclaw-render-template` (must track `render-examples/openclaw-render-template` with push access verified), and `openclaw-apex-template` on `main`. Never add `openclaw` `overrides` in templates; run `npm install`, verify `npm ls openclaw` matches AlphaClaw's pin, commit lockfiles, and keep every template Dockerfile on a pinned Node at or above the floor.
 4. Return templates to `@chrysb/alphaclaw: "latest"`.
 
 ### OpenClaw Version (pinned in code)

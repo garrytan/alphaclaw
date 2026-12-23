@@ -932,6 +932,27 @@ describe("hardening: the hold and the webhook gate under repeated failures and r
     guard.stop();
   });
 
+  it("holds when the gateway logged that a workspace plugin took a required one's place, and only for a required one", async () => {
+    const copy = (id) => ({ id, state: "workspace_copy" });
+    const { guard, world } = setup({ raw: "guard-a", probe: async () => ({ ok: true, line: kLoaded, blockedHookIds: [copy("guard-a")] }) });
+    guard.start();
+    guard.onListening({ generation: 1, line: kLoaded, blockedHookIds: [copy("other")] });
+    await flush();
+    expect(guard.isHeld()).toBe(false);
+    guard.onListening({ generation: 2, line: kLoaded, blockedHookIds: [copy("other"), copy("guard-a")] });
+    await flush();
+    expect(guard.isHeld()).toBe(true);
+    expect(guard.getStatus().hold.missing).toEqual([{ id: "guard-a", state: "workspace_copy" }]);
+    expect(world.stops).toHaveLength(1);
+    expect(await guard.retry()).toMatchObject({ ok: false, reason: "probe_missing" });
+    world.probe = async () => ({ ok: true, line: kLoaded, blockedHookIds: [copy("*")] });
+    expect(await guard.retry()).toMatchObject({ ok: false, reason: "probe_missing" });
+    world.probe = async () => ({ ok: true, line: kLoaded, blockedHookIds: [copy("other")] });
+    expect(await guard.retry()).toMatchObject({ ok: true });
+    expect(guard.isHeld()).toBe(false);
+    guard.stop();
+  });
+
   it("emits deduplicated allowlist notices for service-failed and boot-log blocked hooks even when ALPHACLAW_REQUIRED_PLUGINS is unset", async () => {
     const { guard, world } = setup({
       raw: "",

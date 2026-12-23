@@ -125,6 +125,31 @@ describe("server/routes/browse", () => {
     ).toBe(false);
   });
 
+  it("lists a nested checkout in the git summary when its commit moved, not for edits inside it", async () => {
+    const root = createTestRoot();
+    const nested = path.join(root, "tools");
+    const commit = (cwd, name) => {
+      fs.writeFileSync(path.join(cwd, name), name, "utf8");
+      runGit(cwd, "add .");
+      runGit(cwd, "-c user.email=t@t -c user.name=t commit -qm " + name);
+    };
+    fs.mkdirSync(nested);
+    for (const cwd of [nested, root]) {
+      runGit(cwd, "init -q -b main");
+      commit(cwd, "a.txt");
+    }
+    const changed = async () => {
+      const res = await request(createApp(root)).get("/api/browse/git-summary");
+      expect(res.status).toBe(200);
+      return res.body.changedFiles.map((entry) => entry.path);
+    };
+    fs.writeFileSync(path.join(nested, "a.txt"), "edited", "utf8");
+    fs.writeFileSync(path.join(root, "a.txt"), "edited", "utf8");
+    expect(await changed()).toEqual(["a.txt"]);
+    commit(nested, "b.txt");
+    expect(await changed()).toEqual(["a.txt", "tools"]);
+  });
+
   it("caps requested browse tree depth", async () => {
     const rootDir = createTestRoot();
     fs.mkdirSync(path.join(rootDir, "level-1", "level-2", "level-3", "level-4"), {

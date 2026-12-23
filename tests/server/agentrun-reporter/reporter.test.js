@@ -841,6 +841,31 @@ describe("agentrun reporter: gateway start and refused agents", () => {
     expect(await sender.sendDue()).toMatchObject({ retry: 1, dropped: 0 });
     expect(first.outbox.counts()).toEqual({ sent: 1, queued: 1 });
   });
+
+  it("updates the runtime under the name AgentRun keeps when both changed, and sends the turn", async () => {
+    const rootDir = makeRoot();
+    const { handlers } = registerPlugin(rootDir);
+    driveTurn(handlers, { runId: "r1", sessionKey: "agent:main:main" });
+    const fake = createFakeAgentrun();
+    const first = makePipeline(rootDir, { fake });
+    first.source.ingest();
+    expect((await first.sender.sendDue()).sent).toBe(1);
+    const name = fake.agents.get("openclaw-agent-main").definition.name;
+    driveTurn(handlers, { runId: "r2", sessionKey: "agent:main:main" });
+    first.source.ingest();
+    const logs = [];
+    const sender = createSender({
+      outbox: first.outbox,
+      client: createAgentrunClient({ baseUrl: kBase, fetchImpl: fake.fetchImpl }),
+      token: fake.token,
+      getRuntime: () => "openclaw",
+      agentNameOf: () => "New name",
+      logger: { warn: (line) => logs.push(line) },
+    });
+    expect(await sender.sendDue()).toMatchObject({ sent: 1, dropped: 0 });
+    expect(fake.agents.get("openclaw-agent-main").definition).toMatchObject({ name, sdk: { runtime: "openclaw" } });
+    expect(logs.join("\n")).toContain("agent_name_kept op=agent source=openclaw agent=openclaw-agent-main");
+  });
 });
 
 describe("agentrun reporter: revoked content, live directories and unreadable spool", () => {

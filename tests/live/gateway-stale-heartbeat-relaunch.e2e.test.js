@@ -14,7 +14,7 @@
 // few seconds of it, the first launch got through with no watchdog relaunch,
 // and /readyz answered ready within the heartbeat window plus a cold-boot
 // margin.
-// Requires: Node 24.22.1+/26.12.1+ first on PATH, the pinned OpenClaw in
+// Requires: Node 24.24.0+/26.12.1+ first on PATH, the pinned OpenClaw in
 // node_modules, and unprivileged user + PID namespaces (`unshare -U
 // --map-current-user -pf --mount-proc`, util-linux 2.38+). Without them the
 // test fails under CI and is skipped with a warning elsewhere.
