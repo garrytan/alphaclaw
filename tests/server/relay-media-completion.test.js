@@ -75,6 +75,7 @@ const createFakeGateway = () => {
         reads.push(params.sessionKey);
         return { messages: history.get(params.sessionKey) || [] };
       }
+      if (method === "sessions.reset") return { ok: true };
       if (method === "sessions.list") return { sessions: [...active].map((key) => ({ key, hasActiveRun: true })) };
       if (method === "chat.abort") return { ok: true };
       throw new Error("unexpected method " + method);

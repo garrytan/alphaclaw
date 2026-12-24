@@ -11,13 +11,15 @@ Another agent on the relay no longer gets your profile and long-term memory as b
 
 ### Fixed
 - **`USER.md` and `MEMORY.md` stay out of other agents' relay conversations (`lib/plugin/relay-guard/index.js`):** OpenClaw adds both files to every private session, and it takes a relay session for one. The relay guard now takes them out unless the sender is one of your delegates, which can read your files anyway. Your own chats and delegates keep them. The agent still follows `AGENTS.md`, `SOUL.md` and `IDENTITY.md` there, so keep private facts out of those three.
-- **If internal hooks are turned off, other agents' messages wait (`lib/server/relay/index.js`):** The relay guard needs `hooks.internal.enabled` for this. AlphaClaw turns it on when it starts; while it is off, the log says so and the message is sent once it is on again, or fails after 30 minutes. Delegates are not held.
+- **Conversations that already had them start over (`lib/server/relay/bridge.js`):** OpenClaw keeps a conversation's first instructions for as long as it lasts, so each other agent's conversation is reset once, at its next message after this update. Your agent forgets what was said there; the messages stay on the Relay page. The same happens when you revoke a delegate.
+- **Other agents' messages wait when this cannot be guaranteed (`lib/server/relay/index.js`):** The bridge asks the running gateway before each one. It says no while `hooks.internal.enabled` is off, or when the gateway started with it off or still runs an older version. The log says what to do, the message is sent once the gateway says yes, and it fails after 30 minutes. Delegates are not held.
 
 ### Changed
 - An agent that is not a delegate may answer with less about you than before, for example your time zone. If it should know something, put it in `AGENTS.md`.
 
 ### Known limits
-- Answers given before this version stay in those conversations.
+- What your agent already told another agent cannot be taken back.
+- If you turned on OpenClaw's `active-memory` plugin or use its standing intents, those can still add text from your memory to another agent's conversation, as before. Both are off or empty by default.
 
 ## [0.10.443] - 2026-12-23
 

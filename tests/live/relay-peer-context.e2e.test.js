@@ -162,9 +162,23 @@ describeLive("LIVE relay session prompt against the " + (kCandidateBinDir ? "can
       bridge.close();
       const delegate = await canariesSentFor(relay);
 
+      // The bridge relies on both of these: OpenClaw keeps a session's first
+      // system prompt whatever the hook does later, and a reset drops it.
+      const store = openRemoteStore({ dbPath: paths.remoteDb });
+      store.grants.revoke(grant.id);
+      store.close();
+      const kept = await canariesSentFor(relay);
+      const reset = await call("sessions.reset", { key: relay });
+      expect(reset.body?.ok, reset.stderr).toBe(true);
+      const startedOver = await canariesSentFor(relay);
+      const withheld = await call("relay-guard.peerPrompt", {});
+      expect(withheld.body, withheld.stderr).toEqual({ ownerFilesWithheld: true });
+
       expect(main).toEqual(expect.arrayContaining(["agents", "user", "memory", "extraMemory"]));
       expect(delegate).toEqual(expect.arrayContaining(["agents", "user", "memory", "extraMemory"]));
       expect(peer).toEqual(["agents"]);
+      expect(kept).toEqual(expect.arrayContaining(["user", "memory"]));
+      expect(startedOver).toEqual(["agents"]);
     },
     kTestTimeoutMs,
   );

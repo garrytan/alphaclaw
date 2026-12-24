@@ -282,4 +282,25 @@ describe("relay guard plugin: the owner's files in a prompt (GST-7293)", () => {
     expect(names).toEqual(["AGENTS.md", "SOUL.md", "IDENTITY.md"]);
     expect(warnings.join("\n")).toContain("could not check the tier");
   });
+
+  it("says it withholds them only while OpenClaw runs the hook: on when the gateway loaded it and on now", async () => {
+    const answer = async (loadedWith, current) => {
+      const methods = {};
+      const { api } = createApi(root, {
+        config: loadedWith,
+        runtime: { config: { current: () => current } },
+        registerHook: () => {},
+        registerGatewayMethod: (name, handler, options) => (methods[name] = { handler, options }),
+      });
+      relayGuard.register(api);
+      expect(methods[relayGuard.kPeerPromptMethod].options).toEqual({ scope: "operator.read" });
+      return (await methods[relayGuard.kPeerPromptMethod].handler()).ownerFilesWithheld;
+    };
+    const on = { hooks: { internal: { enabled: true } } };
+    const off = { hooks: { internal: { enabled: false } } };
+    expect(await answer(on, on)).toBe(true);
+    expect(await answer({}, {})).toBe(true);
+    expect(await answer(on, off)).toBe(false);
+    expect(await answer(off, on)).toBe(false);
+  });
 });
