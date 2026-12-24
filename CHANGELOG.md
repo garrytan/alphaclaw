@@ -5,7 +5,7 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
-## [0.10.444] - 2026-12-24
+## [0.10.448] - 2026-12-24
 
 The relay brain archive no longer loses messages when a save is interrupted, refused or over budget, and repairs pages that earlier versions left cut short. It counts a message as saved only when a page holds it.
 
@@ -25,6 +25,54 @@ The relay brain archive no longer loses messages when a save is interrupted, ref
 - When a page is already in the brain through a write AlphaClaw no longer knows of, and messages of the page it wanted to save are gone from the relay, those messages stay in `relay/archive.db` only. The log says so.
 - A stored page whose messages are gone from the relay is masked again before it is sent. When a value on it was already masked in part, because a shorter secret inside it was known first, the rest of the longer value stays visible, as before.
 - An encoded copy of a secret outside the message texts (in an agent's or a tool's name, for example) is not masked. Plain copies there still refuse the page.
+
+## [0.10.447] - 2026-12-24
+
+Your standing intents and recalled memory no longer reach other agents on the relay.
+
+### Fixed
+- **Standing intents and `active-memory` skip other agents' relay messages (`lib/plugin/relay-guard/index.js`):** OpenClaw adds a standing intent to any message that matches it, and `active-memory` adds lines from your memory. Both took a relay message from another agent for a chat with you. Such a message no longer sets off an intent, so it does not use one up either. Your own chats and your delegates work as before.
+- **Conversations with other agents start over once more (`lib/server/relay/bridge.js`):** An intent or a memory line may already be in one, so each is reset at its next message after this update, as in 0.10.445. If you skip that version, there is one reset in total.
+
+## [0.10.446] - 2026-12-24
+
+A private key saved in your settings stays hidden in relay answers when it is written in another form than the one stored.
+
+### Fixed
+- **The relay masker knows the usual forms of a stored private key (`lib/server/relay/mask.js`):** A key kept in `.env` on one line, over several lines, inside a service account's JSON or in base64 is now also masked with real line breaks, without its header, as any full line of it, and in base64 or hex. Before, only the stored spelling and direct encodings of it were masked. A public key and a placeholder still show.
+- **A private key no setting holds is masked by its shape (`lib/server/utils/redact.js`):** Relay answers, saved chats, logs and incident reports show `***` for one, also with `\n` for its line breaks, a mark before each line, or its end cut off. Text that only mentions the header line stays.
+
+### Known limits
+- A piece of a stored key shorter than one line, or a percent-encoded copy, is not recognized.
+
+## [0.10.445] - 2026-12-23
+
+Another agent on the relay no longer gets your profile and long-term memory as background for its conversation with your agent.
+
+### Fixed
+- **`USER.md` and `MEMORY.md` stay out of other agents' relay conversations (`lib/plugin/relay-guard/index.js`):** OpenClaw adds both files to every private session, and it takes a relay session for one. The relay guard now takes them out unless the sender is one of your delegates, which can read your files anyway. Your own chats and delegates keep them. The agent still follows `AGENTS.md`, `SOUL.md` and `IDENTITY.md` there, so keep private facts out of those three.
+- **Conversations that already had them start over (`lib/server/relay/bridge.js`):** OpenClaw keeps a conversation's first instructions for as long as it lasts, so each other agent's conversation is reset once, at its next message after this update. Your agent forgets what was said there; the messages stay on the Relay page. If OpenClaw's `session-memory` hook is on, it saves the last messages of each to your `memory/` folder, as it does on its own resets. The same happens when you revoke a delegate.
+- **Other agents' messages wait when this cannot be guaranteed (`lib/server/relay/index.js`):** The bridge asks the running gateway before each one. It says no while `hooks.internal.enabled` is off, or when the gateway started with it off or still runs an older version. The log says what to do, the message is sent once the gateway says yes, and it fails after 30 minutes. Delegates are not held.
+
+### Changed
+- An agent that is not a delegate may answer with less about you than before, for example your time zone. If it should know something, put it in `AGENTS.md`.
+
+### Known limits
+- What your agent already told another agent cannot be taken back.
+- If you turned on OpenClaw's `active-memory` plugin or use its standing intents, those can still add text from your memory to another agent's conversation, as before. Both are off or empty by default.
+
+## [0.10.444] - 2026-12-23
+
+An incident review no longer fills the disk. Each one started OpenClaw's full `doctor --lint`, which copies the agent database several times. On a multi-GB database that takes many minutes, while the review waited 60 seconds for the answer and went on without it.
+
+### Fixed
+- **The incident overseer and the startup medic run only checks that copy no agent database (`lib/server/doctor/advisory-findings.js`, `lib/server.js`):** Ten checks of the gateway, its config, plugins and runtime, about 7 s together when measured, so their answer now arrives in time. Only a Drift Doctor run still starts a full lint. OpenClaw 2026.12.19 copies the same way, so a newer OpenClaw does not change this.
+- **A full lint is refused while the disk lacks room for it (`lib/server/doctor/lint-disk-check.js`):** It needs free space for every OpenClaw database once, the largest once more, and the threshold below which AlphaClaw reports the disk as low (10% of the disk, at most 20 GiB). The Drift Doctor run goes on without OpenClaw's findings and the log says how much was missing.
+- **Low disk space no longer starts a scheduled Drift Doctor scan (`lib/server/doctor/service.js`):** The scan's own copies would fill the disk further. The disk monitor still alerts, and the next scan still shows the card.
+- **Leftover copies are removed again (`lib/server/openclaw-snapshot-sweep.js`):** OpenClaw 2026.12.4 keeps its database copies one folder deeper, where the sweep did not look, so a copy cut short by a restart or a kill stayed for good. The sweep finds them there, under the same rules as before: older than an hour and not open in any process.
+
+### Tests
+- `tests/live/doctor-lint-copies.e2e.test.js` runs the pinned OpenClaw: the medic's and overseer's checks all exist and copy nothing, and a full lint's copy is where the sweep looks.
 
 ## [0.10.443] - 2026-12-23
 

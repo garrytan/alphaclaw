@@ -123,6 +123,34 @@ describe("doctor lint runner", () => {
     expect(spawns).toHaveLength(2);
   });
 
+  it("refuses a full lint while the disk lacks room, holds no refusal, and never asks for --only runs", async () => {
+    let disk = { ok: false, freeBytes: 30e9, neededBytes: 41.5e9, stateBytes: 10e9 };
+    const checkDisk = vi.fn(() => disk);
+    const { runner, logger, recordAvailability } = build({ checkDisk });
+    await expect(runner.run()).resolves.toMatchObject({
+      ok: false, spawned: false, timedOut: false, stdout: "", classification: { status: "unusable", reason: "low_disk_space" },
+    });
+    expect(spawns).toHaveLength(0);
+    expect(recordAvailability).not.toHaveBeenCalled();
+    expect(checkDisk).toHaveBeenCalledWith({ HOME: "/home/test" });
+    expect(logger.warn.mock.calls).toEqual([[
+      "[alphaclaw] doctor --lint skipped, too little disk space: 30.0 GB free, needs 41.5 GB for 10.0 GB of OpenClaw databases",
+    ]]);
+
+    runner.run({ only: kAdvisoryLintCheckIds });
+    expect(spawns).toHaveLength(1);
+    expect(checkDisk).toHaveBeenCalledTimes(1);
+
+    disk = { ok: true };
+    const full = runner.run();
+    expect(spawns).toHaveLength(2);
+    disk = { ok: false, freeBytes: 1, neededBytes: 2, stateBytes: 1 };
+    expect(runner.run()).toBe(full);
+    spawns[1].resolve({ ok: true, code: 0, tail: kFindings, timedOut: false });
+    await full;
+    await expect(runner.run()).resolves.toMatchObject({ reused: true, ok: true });
+  });
+
   it("does not hold a spawn failure as a result, and records it", async () => {
     const recordAvailability = vi.fn();
     const runner = createDoctorLintRunner({

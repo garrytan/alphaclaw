@@ -47,6 +47,14 @@ describeLive(`LIVE Agent Relay bridge against the ${kCandidateBinDir ? "candidat
   let relayPort;
   let slowNext = false;
   let modelRequests = 0;
+  // GST-7293: which requests carried the owner's USER.md or MEMORY.md.
+  const kOwnerNotes = ["canary-user-profile-7731", "canary-long-memory-9902"];
+  const modelBodies = [];
+  const ownerNotesSentWith = (needle) => {
+    const bodies = modelBodies.filter((body) => body.includes(needle));
+    expect(bodies.length, needle).toBeGreaterThan(0);
+    return kOwnerNotes.filter((note) => bodies.some((body) => body.includes(note)));
+  };
   let gatewaySends = 0;
   // Each turn the bridge sent, by socket: { admin: [runId], peer: [runId] }.
   const sendsBySocket = { admin: [], peer: [] };
@@ -109,6 +117,7 @@ describeLive(`LIVE Agent Relay bridge against the ${kCandidateBinDir ? "candidat
       req.on("data", (chunk) => (body += chunk));
       req.on("end", () => {
         modelRequests += 1;
+        modelBodies.push(body);
         const slow = slowNext;
         res.writeHead(200, { "content-type": "text/event-stream" });
         const chunk = (delta, finish = null) =>
@@ -174,6 +183,8 @@ describeLive(`LIVE Agent Relay bridge against the ${kCandidateBinDir ? "candidat
     relayPort = 18800 + Math.floor(Math.random() * 400);
     const token = "live-relay-token-000000000000000000000";
     fs.mkdirSync(path.join(OPENCLAW_DIR, "workspace"), { recursive: true });
+    fs.writeFileSync(path.join(OPENCLAW_DIR, "workspace", "USER.md"), kOwnerNotes[0] + "\n");
+    fs.writeFileSync(path.join(OPENCLAW_DIR, "workspace", "MEMORY.md"), kOwnerNotes[1] + "\n");
     fs.mkdirSync(process.env.NODE_COMPILE_CACHE, { recursive: true });
     fs.writeFileSync(path.join(OPENCLAW_DIR, "openclaw.json"), JSON.stringify({
       gateway: { mode: "local", bind: "loopback", port, auth: { mode: "token", token } },
@@ -307,6 +318,7 @@ describeLive(`LIVE Agent Relay bridge against the ${kCandidateBinDir ? "candidat
       expect(peerRow).toBeTruthy();
       expect(peerRow.__openclaw?.senderIsOwner === true).toBe(false);
       expect(sendsBySocket).toEqual({ admin: [], peer: ["relay-" + firstId] });
+      expect(ownerNotesSentWith("ping-41")).toEqual([]);
 
       // 2. SIGKILL the gateway while the relay run is in flight.
       slowNext = true;
@@ -612,6 +624,7 @@ describeLive(`LIVE Agent Relay bridge against the ${kCandidateBinDir ? "candidat
       slowNext = true;
       const slow = await remoteTool("relay_send", { ...as, to: "wintermute", text: "a long job" });
       await waitFor(async () => relay.getStore().get(slow.data.message_id)?.state === "dispatched", 60_000, "the slow turn running");
+      await waitFor(async () => modelBodies.some((body) => body.includes("a long job")), 60_000, "the slow turn reached the model");
       slowNext = false;
       const revoked = await request(remoteApp).post("/api/relay/remote/grants/" + granted.body.grant.id + "/revoke");
       expect(revoked.status).toBe(200);
@@ -621,6 +634,16 @@ describeLive(`LIVE Agent Relay bridge against the ${kCandidateBinDir ? "candidat
         kSlowTurnSeconds * 1000 - 5_000,
         "the aborted turn settling before the slow model would have finished",
       );
+
+      // GST-7293: OpenClaw keeps a session's first system prompt, so the
+      // session the delegate used still holds the owner's files; the bridge
+      // starts it over before the peer's turn.
+      expect(ownerNotesSentWith("a long job")).toEqual(kOwnerNotes);
+      const asPeer = await remoteTool("relay_send", { ...as, to: "wintermute", text: "ping-9041" });
+      expect(asPeer.data.trust).toBe("peer");
+      await waitFor(async () => relay.getStore().get(asPeer.data.message_id)?.state === "answered", 180_000, "the revoked sender's peer turn");
+      expect(relay.getStore().get(asPeer.data.message_id).sessionKey).toBe(relay.getStore().get(slow.data.message_id).sessionKey);
+      expect(ownerNotesSentWith("ping-9041")).toEqual([]);
     },
     kTestTimeoutMs,
   );

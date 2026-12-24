@@ -6,6 +6,7 @@ const { WebSocketServer, WebSocket } = require("ws");
 const { createRelayBridge, kRelaySessionPrefix, kLaneSessionInfix } = require("../../lib/server/relay/bridge");
 const { openBridgeStore } = require("../../lib/server/relay/bridge-store");
 const { createRelayService } = require("../../lib/server/relay");
+const { kPeerPromptMethod } = require("../../lib/plugin/relay-guard");
 const { kRelayGuardPluginId } = require("../../lib/server/relay/guard-entry");
 const { createGatewayClient, kGatewayChatBridgeScopes, kGatewayPeerScopes } = require("../../lib/server/chat/gateway-client");
 
@@ -57,6 +58,8 @@ const createFakeSocket = () => {
   const socket = {
     sends: [],
     calls: [],
+    ownerTextWithheld: true,
+    unknownMethods: [],
     down: false,
     requestGateway: async (method, params, timeoutMs, { onFrameWritten } = {}) => {
       socket.calls.push(method);
@@ -67,6 +70,9 @@ const createFakeSocket = () => {
         return { runId: params.idempotencyKey };
       }
       if (method === "chat.history") return { messages: [] };
+      if (socket.unknownMethods.includes(method)) throw Object.assign(new Error("unknown method: " + method), { gatewayResponded: true });
+      if (method === "sessions.reset") return { ok: true };
+      if (method === kPeerPromptMethod) return { ownerTextWithheld: socket.ownerTextWithheld };
       if (method === "sessions.list") return { sessions: [] };
       if (method === "chat.abort") return { ok: true };
       if (method === "plugins.list") return { plugins: [{ id: kRelayGuardPluginId, runtime: { state: "active" } }] };
@@ -250,6 +256,109 @@ describe("relay bridge: two gateway sockets (GST-2090)", () => {
   });
 });
 
+describe("relay bridge: a session whose prompt held the owner's files (GST-7293)", () => {
+  let ctx;
+  afterEach(() => ctx?.cleanup());
+  const resets = () => ctx.admin.calls.filter((method) => method === "sessions.reset").length;
+  const finish = async (socket) => {
+    const { runId, sessionKey } = { runId: socket.sends.at(-1).idempotencyKey, sessionKey: socket.sends.at(-1).sessionKey };
+    ctx.bridge.handleGatewayEvent({ type: "event", event: "agent", payload: { runId, sessionKey, stream: "assistant", data: { delta: "done" } } });
+    ctx.bridge.handleGatewayEvent({ type: "event", event: "agent", payload: { runId, sessionKey, stream: "lifecycle", data: { phase: "end" } } });
+    await flush(40);
+    ctx.nowRef.value += 1000;
+  };
+  const turn = async (socket) => {
+    ctx.engine.dm(kAgent, "hello");
+    const before = socket.sends.length;
+    await ctx.tick();
+    expect(socket.sends).toHaveLength(before + 1);
+    await finish(socket);
+  };
+
+  it("starts a peer's session over before its first turn, and not again on the next ones", async () => {
+    ctx = setupBridge();
+    await ctx.tick();
+    await turn(ctx.peer);
+    expect(resets()).toBe(1);
+    expect(ctx.peer.calls).not.toContain("sessions.reset");
+    await turn(ctx.peer);
+    await turn(ctx.peer);
+    expect(resets()).toBe(1);
+  });
+
+  it("starts it over when a delegate's turn came before, and never for a delegate", async () => {
+    ctx = setupBridge();
+    await ctx.tick();
+    await turn(ctx.peer);
+    ctx.trust.verdict = delegateVerdict;
+    await turn(ctx.admin);
+    await turn(ctx.admin);
+    expect(resets()).toBe(1);
+    ctx.trust.verdict = peerVerdict;
+    await turn(ctx.peer);
+    expect(resets()).toBe(2);
+  });
+
+  it("starts it over after a delegate's turn when the clock was set back before that turn", async () => {
+    ctx = setupBridge();
+    await ctx.tick();
+    await turn(ctx.peer);
+    ctx.nowRef.value -= 60 * 60 * 1000;
+    ctx.trust.verdict = delegateVerdict;
+    await turn(ctx.admin);
+    ctx.trust.verdict = peerVerdict;
+    await turn(ctx.peer);
+    expect(resets()).toBe(2);
+  });
+
+  it("runs waiting messages in the order they were stored when the clock was set back between them", () => {
+    ctx = setupBridge();
+    const row = (messageId) => ctx.store.insert({ messageId, sender: kAgent, conversationId: "c-1", sessionKey: "agent:main:relay-" + kAgent, hop: 0, state: "queued" });
+    row("m-1");
+    ctx.nowRef.value -= 60 * 60 * 1000;
+    row("m-2");
+    expect(ctx.store.listByState("queued").map(({ messageId }) => messageId)).toEqual(["m-1", "m-2"]);
+  });
+
+  it("starts it over when an older AlphaClaw ran the turn before, after a rollback too", async () => {
+    ctx = setupBridge();
+    await ctx.tick();
+    await turn(ctx.peer);
+    const last = ctx.store.lastPromptTier("agent:main:relay-" + kAgent, "none");
+    expect(last).toBe("peer-2");
+    await turn(ctx.peer);
+    ctx.store.update(ctx.peer.sends.at(-1).idempotencyKey.replace("relay-", ""), { promptTier: null });
+    await turn(ctx.peer);
+    expect(resets()).toBe(2);
+    ctx.store.update(ctx.peer.sends.at(-1).idempotencyKey.replace("relay-", ""), { promptTier: "peer" });
+    await turn(ctx.peer);
+    expect(resets()).toBe(3);
+  });
+
+  it("does not send the turn when the reset fails, and resets only once while the peer socket is down", async () => {
+    ctx = setupBridge();
+    await ctx.tick();
+    ctx.admin.unknownMethods = ["sessions.reset"];
+    ctx.engine.dm(kAgent, "hello");
+    await ctx.tick();
+    expect(ctx.peer.sends).toEqual([]);
+    ctx.admin.unknownMethods = [];
+    ctx.admin.calls.length = 0;
+    ctx.peer.down = true;
+    const id = ctx.engine.dm(kAgent, "again");
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await ctx.tick();
+      ctx.nowRef.value += 11_000;
+    }
+    expect(ctx.store.get(id).state).toBe("queued");
+    expect(resets()).toBe(1);
+    ctx.peer.down = false;
+    await ctx.tick();
+    expect(ctx.peer.sends).toHaveLength(1);
+    expect(resets()).toBe(1);
+  });
+});
+
 // The relay service wires both sockets: only the admin socket's events and
 // disconnects reach the bridge, and both close on stop.
 describe("relay service: two gateway sockets (GST-2090)", () => {
@@ -311,12 +420,11 @@ describe("relay service: two gateway sockets (GST-2090)", () => {
       logger: quiet,
       resolveSenderTrust: (sender) => (sender === kAgent ? delegateVerdict() : peerVerdict()),
       createGatewayClient: (options) => {
-        const client = {
-          ...createFakeSocket(),
+        const client = Object.assign(createFakeSocket(), {
           options,
           scopes: [...(dropScopes || !options.scopes ? kGatewayChatBridgeScopes : options.scopes)],
           closed: false,
-        };
+        });
         client.close = () => {
           client.closed = true;
         };
@@ -407,6 +515,42 @@ describe("relay service: two gateway sockets (GST-2090)", () => {
     await tick();
     expect(clients.flatMap((client) => client.sends)).toEqual([]);
     expect(service.getStore().get(messageId).state).toBe("queued");
+  });
+
+  it("holds a peer's turn, and no delegate's, until the running gateway says it keeps the owner's files out of the prompt (GST-7293)", async () => {
+    const { clients, dm, tick } = await boot();
+    const [admin, peer] = clients;
+    const peerMessages = [];
+    for (const answer of [false, undefined]) {
+      admin.ownerTextWithheld = answer;
+      peerMessages.push(dm("capy-peer", "hello"));
+      dm(kAgent, "save it");
+      const before = admin.sends.length;
+      await tick();
+      await tick();
+      expect(peer.sends).toEqual([]);
+      expect(admin.calls).not.toContain("sessions.reset");
+      expect(admin.sends).toHaveLength(before + 1);
+      broadcast(clients, admin.sends[before]);
+      await flush(80);
+      for (const id of peerMessages) {
+        expect(service.getStore().get(id).state).toBe("queued");
+        service.getStore().update(id, { nextAttemptAt: 0 });
+      }
+    }
+    admin.ownerTextWithheld = true;
+    await tick();
+    expect(peer.sends).toHaveLength(1);
+  });
+
+  it("holds a peer's turn when the running gateway does not know the method, as one with an older guard does not", async () => {
+    const { clients, dm, tick } = await boot();
+    const [admin, peer] = clients;
+    const held = dm("capy-peer", "hello");
+    admin.unknownMethods = [kPeerPromptMethod];
+    await tick();
+    expect(peer.sends).toEqual([]);
+    expect(service.getStore().get(held).state).toBe("queued");
   });
 });
 
