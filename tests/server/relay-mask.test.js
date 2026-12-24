@@ -539,6 +539,7 @@ describe("relay masker: private keys (GST-7292)", () => {
     "hex of the key's bytes": Buffer.from(body, "base64").toString("hex"),
     "URL-safe base64 of the key's bytes": Buffer.from(body, "base64").toString("base64url"),
     "body without its last line": body.split("\n").slice(0, -1).join("\n"),
+    "one full line, URL-safe": body.split("\n").slice(8, 12).join(" / ").replace(/\+/g, "-").replace(/\//g, "_"),
     "body with a mark before each line": body.replace(/^/gm, "> "),
   };
   const stores = {
@@ -577,6 +578,11 @@ describe("relay masker: private keys (GST-7292)", () => {
     const placeholder = maskerFor("MADE_UP_KEY='-----BEGIN PRIVATE KEY-----\\nREPLACE_ME secret private\\n-----END PRIVATE KEY-----'");
     for (const text of ["It is a secret.", "REPLACE_ME with the private one."]) expect(placeholder(text)).toBe(text);
     fs.rmSync(rootDir, { recursive: true, force: true });
+    const header = pem.split("\n")[0];
+    for (const line of [stores["over several lines"], "MADE_UP_KEY=" + pem]) {
+      expect(maskerFor(line)('The value starts with "' + header + '".')).toBe('The value starts with "' + header + '".');
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    }
     const publicKey = crypto.createPublicKey(pem);
     const mask = maskerFor("MADE_UP_KEY='" + crypto.createPrivateKey(pem).export({ type: "pkcs1", format: "pem" }).trim().replace(/\n/g, "\\n") + "'");
     for (const type of ["spki", "pkcs1"]) {
@@ -597,6 +603,11 @@ describe("relay masker: private keys (GST-7292)", () => {
     expect(redactSecretText(mention)).toBe(mention);
     const log = "09:01 the value has to start with -----BEGIN PRIVATE KEY-----\n09:02 gateway restarted\n09:03 and end with -----END PRIVATE KEY-----";
     expect(redactSecretText(log)).toBe(log);
+    const commit = "0123456789abcdef".repeat(3).slice(0, 40);
+    const fixed = "The check for -----BEGIN PRIVATE KEY----- was fixed in commit " + commit + " and is live.";
+    expect(redactSecretText(fixed)).toBe(fixed);
+    const after = "\ndeployed " + "Path/".repeat(12) + " ok\nlast line";
+    expect(redactSecretText(pem + after)).toBe("***" + after);
     const gap = pem.split("\n");
     gap.splice(5, 2, "[...]");
     const pgp = pem.replace(/PRIVATE KEY/g, "PGP PRIVATE KEY BLOCK");

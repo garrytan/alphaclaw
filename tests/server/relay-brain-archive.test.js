@@ -913,6 +913,8 @@ describe("relay brain archive: pure parts", () => {
     const keyLine = "Q".repeat(64) + "\n";
     const cutKey = "here: " + kFakePemHeader + "\n" + keyLine.repeat(3) + "[...]\n" + "short piece\n".repeat(30) + keyLine.repeat(3);
     expect(cleanForBrain(cutKey, { maskText: redactSecretText }).text).toBe("here: [private key removed]");
+    const cutPgp = cutKey.replace("PRIVATE KEY", "PGP PRIVATE KEY BLOCK");
+    expect(cleanForBrain(cutPgp, { maskText: redactSecretText }).text).toBe("here: [private key removed]");
   });
 
   it("fences peer text with a fence longer than any backtick run inside it", () => {
