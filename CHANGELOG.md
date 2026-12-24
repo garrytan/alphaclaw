@@ -13,6 +13,17 @@ Your standing intents and recalled memory no longer reach other agents on the re
 - **Standing intents and `active-memory` skip other agents' relay messages (`lib/plugin/relay-guard/index.js`):** OpenClaw adds a standing intent to any message that matches it, and `active-memory` adds lines from your memory. Both took a relay message from another agent for a chat with you. Such a message no longer sets off an intent, so it does not use one up either. Your own chats and your delegates work as before.
 - **Conversations with other agents start over once more (`lib/server/relay/bridge.js`):** An intent or a memory line may already be in one, so each is reset at its next message after this update, as in 0.10.445. If you skip that version, there is one reset in total.
 
+## [0.10.446] - 2026-12-24
+
+A private key saved in your settings stays hidden in relay answers when it is written in another form than the one stored.
+
+### Fixed
+- **The relay masker knows the usual forms of a stored private key (`lib/server/relay/mask.js`):** A key kept in `.env` on one line, over several lines, inside a service account's JSON or in base64 is now also masked with real line breaks, without its header, as any full line of it, and in base64 or hex. Before, only the stored spelling and direct encodings of it were masked. A public key and a placeholder still show.
+- **A private key no setting holds is masked by its shape (`lib/server/utils/redact.js`):** Relay answers, saved chats, logs and incident reports show `***` for one, also with `\n` for its line breaks, a mark before each line, or its end cut off. Text that only mentions the header line stays.
+
+### Known limits
+- A piece of a stored key shorter than one line, or a percent-encoded copy, is not recognized.
+
 ## [0.10.445] - 2026-12-23
 
 Another agent on the relay no longer gets your profile and long-term memory as background for its conversation with your agent.

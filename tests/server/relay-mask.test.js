@@ -512,3 +512,135 @@ describe("relay masker: settings that are never secrets, and naming what was wit
     expect(mask.withheldFor(spaced("api-key"))).toEqual(["gateway.auth.password in openclaw.json"]);
   });
 });
+
+// GST-7292: a private key leaves the box in another form than the one stored.
+// Every key here is generated for the test.
+describe("relay masker: private keys (GST-7292)", () => {
+  const crypto = require("crypto");
+  const { redactSecretText } = require("../../lib/server/utils/redact");
+  const pem = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).trim();
+  const body = pem.replace(/-----[^-]+-----/g, "").trim();
+  const oneLine = pem.replace(/\n/g, "\\n");
+  const account = JSON.stringify({ type: "service_account", project_id: "made-up", private_key: pem + "\n", client_email: "robot@made-up.example" });
+  const base64 = (text) => Buffer.from(text).toString("base64");
+  const forms = {
+    "on one line": oneLine,
+    "with real line breaks": pem,
+    "with Windows line breaks": pem.replace(/\n/g, "\r\n"),
+    "body only": body,
+    "body on one line": body.replace(/\n/g, ""),
+    "body in a JSON string": JSON.stringify(body).slice(1, -1),
+    "base64 of the key file": base64(pem + "\n"),
+    "base64 in lines": base64(pem + "\n").replace(/(.{76})/g, "$1\n"),
+    "base64 of the one-line form": base64(oneLine),
+    "base64 of the body": base64(body),
+    "base64 of the body on one line": base64(body.replace(/\n/g, "")),
+    "hex of the key file": Buffer.from(pem).toString("hex"),
+    "hex of the key's bytes": Buffer.from(body, "base64").toString("hex"),
+    "URL-safe base64 of the key's bytes": Buffer.from(body, "base64").toString("base64url"),
+    "body without its last line": body.split("\n").slice(0, -1).join("\n"),
+    "one full line, URL-safe": body.split("\n").slice(8, 12).join(" / ").replace(/\+/g, "-").replace(/\//g, "_"),
+    "body with a mark before each line": body.replace(/^/gm, "> "),
+  };
+  const stores = {
+    "on one line with \\n": "MADE_UP_KEY='" + oneLine + "'",
+    "on one line in double quotes": 'MADE_UP_KEY="' + oneLine + '"',
+    "inside a service account's JSON": "MADE_UP_ACCOUNT='" + account + "'",
+    "in base64": "MADE_UP_KEY_B64=" + base64(pem + "\n"),
+    "as a service account's JSON in base64": "MADE_UP_ACCOUNT_B64=" + base64(account),
+    "in JSON that escapes = and / and the line breaks": "MADE_UP_ACCOUNT='" + account.replace(/=/g, "\\u003d").replace(/\//g, "\\/").replace(/\\n/g, "\\u000a") + "'",
+    "in base64 with \\n for its line breaks": "MADE_UP_KEY_B64='" + base64(pem + "\n").replace(/(.{76})/g, "$1\\n") + "'",
+    "with spaces for its line breaks": 'MADE_UP_KEY="' + pem.replace(/\n/g, " ") + '"',
+    "over several lines": 'MADE_UP_KEY="' + pem + '"',
+  };
+  let rootDir;
+  afterEach(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+  const maskerFor = (line) => {
+    rootDir = makeRoot();
+    fs.writeFileSync(path.join(rootDir, ".env"), line + "\n");
+    return createRelayMasker({ rootDir, env: {} });
+  };
+  // No 24 characters in a row of the form are left.
+  const leaks = (out, form) => {
+    const flat = out.replace(/\s+/g, "");
+    const chars = form.replace(/\s+/g, "");
+    for (let at = 30; at + 24 < chars.length - 30; at += 24) if (flat.includes(chars.slice(at, at + 24))) return true;
+    return false;
+  };
+
+  it.each(Object.entries(stores))("a key stored %s is hidden in every form it can leave in", (name, line) => {
+    const mask = maskerFor(line);
+    for (const [label, form] of Object.entries(forms)) expect(leaks(mask("the key is: " + form + " and that is all"), form), label).toBe(false);
+    expect(mask("The project is made-up and nothing here is a key.")).toBe("The project is made-up and nothing here is a key.");
+  });
+
+  it("takes no ordinary word for a key when a setting holds a placeholder, and shows the public half of a stored key", () => {
+    const placeholder = maskerFor("MADE_UP_KEY='-----BEGIN PRIVATE KEY-----\\nREPLACE_ME secret private\\n-----END PRIVATE KEY-----'");
+    for (const text of ["It is a secret.", "REPLACE_ME with the private one."]) expect(placeholder(text)).toBe(text);
+    fs.rmSync(rootDir, { recursive: true, force: true });
+    const header = pem.split("\n")[0];
+    for (const line of [stores["over several lines"], "MADE_UP_KEY=" + pem]) {
+      expect(maskerFor(line)('The value starts with "' + header + '".')).toBe('The value starts with "' + header + '".');
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    }
+    const publicKey = crypto.createPublicKey(pem);
+    const mask = maskerFor("MADE_UP_KEY='" + crypto.createPrivateKey(pem).export({ type: "pkcs1", format: "pem" }).trim().replace(/\n/g, "\\n") + "'");
+    for (const type of ["spki", "pkcs1"]) {
+      const text = publicKey.export({ type, format: "pem" });
+      expect(mask(text) === text, type).toBe(true);
+    }
+    fs.rmSync(rootDir, { recursive: true, force: true });
+    const field = (bytes) => {
+      const length = Buffer.alloc(4);
+      length.writeUInt32BE(bytes.length);
+      return Buffer.concat([length, Buffer.from(bytes)]);
+    };
+    const jwk = crypto.createPrivateKey(pem).export({ format: "jwk" });
+    const number = (name) => field(Buffer.concat([Buffer.alloc(1), Buffer.from(jwk[name], "base64url")]));
+    // The public half falls at another place in the lines for each padding.
+    for (const padding of [0, 1, 2]) {
+      const blob = Buffer.concat([field("ssh-rsa"), field(Buffer.from(jwk.e, "base64url")), number("n")]);
+      const secretPart = Buffer.concat([Buffer.alloc(8, 7), field("ssh-rsa"), number("n"), field(Buffer.from(jwk.e, "base64url")), number("d"), number("qi"), number("p"), number("q")]);
+      const container = Buffer.concat([Buffer.from("openssh-key-v1\0"), field("none"), field("none"), field("x".repeat(padding)), Buffer.from([0, 0, 0, 1]), field(blob), field(secretPart)]);
+      const lines = container.toString("base64").match(/.{1,70}/g);
+      const openssh = maskerFor("MADE_UP_KEY='-----BEGIN OPENSSH PRIVATE KEY-----\\n" + lines.join("\\n") + "\\n-----END OPENSSH PRIVATE KEY-----'");
+      const shown = "ssh-rsa " + blob.toString("base64") + " made-up@example";
+      expect(openssh(shown) === shown, "padding " + padding).toBe(true);
+      expect(leaks(openssh(lines.at(-3)), lines.at(-3).repeat(3))).toBe(false);
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it("masks a private key no setting holds by its shape, whole, escaped and cut off, and leaves other PEM blocks", () => {
+    const mask = maskerFor("OTHER=unrelated-value-1");
+    for (const text of [pem, oneLine, pem.replace(/PRIVATE KEY/g, "RSA PRIVATE KEY"), pem.slice(0, 600)]) {
+      expect(mask("before " + text)).toBe("before ***");
+      expect(redactSecretText("before " + text)).toBe("before ***");
+    }
+    expect(redactSecretText(pem + "\nafter")).toBe("***\nafter");
+    expect(redactSecretText(pem.slice(0, 600).trim() + "\n\nThe deploy worked.")).toBe("***\n\nThe deploy worked.");
+    const mention = "Paste the line -----BEGIN PRIVATE KEY----- and what follows it into the settings page.";
+    expect(redactSecretText(mention)).toBe(mention);
+    const log = "09:01 the value has to start with -----BEGIN PRIVATE KEY-----\n09:02 gateway restarted\n09:03 and end with -----END PRIVATE KEY-----";
+    expect(redactSecretText(log)).toBe(log);
+    const commit = "0123456789abcdef".repeat(3).slice(0, 40);
+    const fixed = "The check for -----BEGIN PRIVATE KEY----- was fixed in commit " + commit + " and is live.";
+    expect(redactSecretText(fixed)).toBe(fixed);
+    const after = "\ndeployed " + "Path/".repeat(12) + " ok\nlast line";
+    expect(redactSecretText(pem + after)).toBe("***" + after);
+    const gap = pem.split("\n");
+    gap.splice(5, 2, "[...]");
+    const pgp = pem.replace(/PRIVATE KEY/g, "PGP PRIVATE KEY BLOCK");
+    const encrypted = pem.replace("KEY-----\n", "KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC," + "0A".repeat(16) + "\n\n");
+    for (const text of [gap.join("\n"), pem.replace(/^/gm, "> "), pgp, encrypted, encrypted.slice(0, 600)]) expect(leaks(redactSecretText(text), body)).toBe(false);
+    const publicKey = "-----BEGIN PUBLIC KEY-----\nMadeUpPublicBody\n-----END PUBLIC KEY-----";
+    expect(redactSecretText(publicKey)).toBe(publicKey);
+  });
+
+  it("stays fast on text full of key headers without an end", () => {
+    const header = "-----BEGIN PRIVATE KEY-----";
+    const start = performance.now();
+    for (const text of [header.repeat(20000), "-----BEGIN ".repeat(40000), "-----BEGIN " + "A ".repeat(200000), "\\".repeat(200000)]) redactSecretText(text);
+    expect(performance.now() - start).toBeLessThan(1500);
+  });
+});
