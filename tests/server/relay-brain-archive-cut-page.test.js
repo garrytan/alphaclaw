@@ -829,15 +829,26 @@ describe("relay brain archive: a page gbrain got cut short when AlphaClaw exited
   });
 
   it("a changed page that lacks only its last messages waits for Retry once its conversation goes on, which sends them all", async () => {
-    for (const where of ["between two messages", "right after the frontmatter"]) {
+    for (const where of ["between two messages", "right after the frontmatter", "an earlier one that was only planned"]) {
       for (const quiet of [false, true]) {
-        await cutThree(cuts[where]);
+        if (cuts[where]) await cutThree(cuts[where]);
+        else {
+          setup();
+          ctx.messages = [three[0], three[2]];
+          await ctx.save();
+          ctx.messages = three;
+        }
         const page = ctx.brain.pages.get(kSlug);
-        countedAsSaved();
+        if (cuts[where]) countedAsSaved();
+        else {
+          asOlderRow({ entryIds: ["m:1", "m:3", "m:2"] });
+          ctx.archive.stop();
+          ctx.start();
+        }
         Object.assign(page, { revision: "rev-someone", extra: { reviewed: "yes" } });
         if (quiet) ctx.at += 48 * 60 * 60000;
         await ctx.settle();
-        expect([where, quiet, ctx.brain.pages.get(kSlug), ctx.state().state]).toEqual([where, quiet, page, "idle"]);
+        expect([where, quiet, ctx.brain.pages.get(kSlug), ctx.state().state]).toEqual([where, quiet, page, cuts[where] ? "idle" : "parked"]);
         ctx.messages = [...three, { ...message(4, 220), createdAt: new Date(ctx.at).toISOString() }];
         await ctx.settle();
         expect([where, quiet, ctx.brain.pages.get(kSlug), ctx.state().code]).toEqual([where, quiet, page, "revision_conflict"]);
