@@ -589,6 +589,26 @@ describe("relay masker: private keys (GST-7292)", () => {
       const text = publicKey.export({ type, format: "pem" });
       expect(mask(text) === text, type).toBe(true);
     }
+    fs.rmSync(rootDir, { recursive: true, force: true });
+    const field = (bytes) => {
+      const length = Buffer.alloc(4);
+      length.writeUInt32BE(bytes.length);
+      return Buffer.concat([length, Buffer.from(bytes)]);
+    };
+    const jwk = crypto.createPrivateKey(pem).export({ format: "jwk" });
+    const number = (name) => field(Buffer.concat([Buffer.alloc(1), Buffer.from(jwk[name], "base64url")]));
+    // The public half falls at another place in the lines for each padding.
+    for (const padding of [0, 1, 2]) {
+      const blob = Buffer.concat([field("ssh-rsa"), field(Buffer.from(jwk.e, "base64url")), number("n")]);
+      const secretPart = Buffer.concat([Buffer.alloc(8, 7), field("ssh-rsa"), number("n"), field(Buffer.from(jwk.e, "base64url")), number("d"), number("qi"), number("p"), number("q")]);
+      const container = Buffer.concat([Buffer.from("openssh-key-v1\0"), field("none"), field("none"), field("x".repeat(padding)), Buffer.from([0, 0, 0, 1]), field(blob), field(secretPart)]);
+      const lines = container.toString("base64").match(/.{1,70}/g);
+      const openssh = maskerFor("MADE_UP_KEY='-----BEGIN OPENSSH PRIVATE KEY-----\\n" + lines.join("\\n") + "\\n-----END OPENSSH PRIVATE KEY-----'");
+      const shown = "ssh-rsa " + blob.toString("base64") + " made-up@example";
+      expect(openssh(shown) === shown, "padding " + padding).toBe(true);
+      expect(leaks(openssh(lines.at(-3)), lines.at(-3).repeat(3))).toBe(false);
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    }
   });
 
   it("masks a private key no setting holds by its shape, whole, escaped and cut off, and leaves other PEM blocks", () => {
