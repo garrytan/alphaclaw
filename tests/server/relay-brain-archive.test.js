@@ -908,6 +908,13 @@ describe("relay brain archive: pure parts", () => {
     expect(cleanForBrain("[10:01] Garry: hi\n[10:02] Sam: hello", { maskText: (value) => value }).withheld).toEqual(["meeting"]);
     expect(findSecretResidue("all clean ***")).toBeNull();
     expect(findSecretResidue(kFakePemHeader + "\nabc")).toBe("secret_assignment");
+    // A key with a gap in it and no last line goes whole, whatever the masker
+    // makes of its first part (GST-7292).
+    const keyLine = "Q".repeat(64) + "\n";
+    const cutKey = "here: " + kFakePemHeader + "\n" + keyLine.repeat(3) + "[...]\n" + "short piece\n".repeat(30) + keyLine.repeat(3);
+    expect(cleanForBrain(cutKey, { maskText: redactSecretText }).text).toBe("here: [private key removed]");
+    const cutPgp = cutKey.replace("PRIVATE KEY", "PGP PRIVATE KEY BLOCK");
+    expect(cleanForBrain(cutPgp, { maskText: redactSecretText }).text).toBe("here: [private key removed]");
   });
 
   it("fences peer text with a fence longer than any backtick run inside it", () => {

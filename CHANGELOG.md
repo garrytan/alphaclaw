@@ -5,6 +5,17 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.446] - 2026-12-24
+
+A private key saved in your settings stays hidden in relay answers when it is written in another form than the one stored.
+
+### Fixed
+- **The relay masker knows the usual forms of a stored private key (`lib/server/relay/mask.js`):** A key kept in `.env` on one line, over several lines, inside a service account's JSON or in base64 is now also masked with real line breaks, without its header, as any full line of it, and in base64 or hex. Before, only the stored spelling and direct encodings of it were masked. A public key and a placeholder still show.
+- **A private key no setting holds is masked by its shape (`lib/server/utils/redact.js`):** Relay answers, saved chats, logs and incident reports show `***` for one, also with `\n` for its line breaks, a mark before each line, or its end cut off. Text that only mentions the header line stays.
+
+### Known limits
+- A piece of a stored key shorter than one line, or a percent-encoded copy, is not recognized.
+
 ## [0.10.445] - 2026-12-23
 
 Another agent on the relay no longer gets your profile and long-term memory as background for its conversation with your agent.
