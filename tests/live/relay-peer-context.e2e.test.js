@@ -22,7 +22,7 @@ const kCandidateBinDir = process.env.OPENCLAW_CONTRACT_INSTALL_DIR
   : null;
 process.env.PATH = [kCandidateBinDir, liveHelpers.repoBinDir(), process.env.PATH].filter(Boolean).join(path.delimiter);
 
-const { kLiveEnabled, waitFor, readDeclaredPin } = liveHelpers;
+const { kLiveEnabled, waitFor, readDeclaredPin, repoOpenclawBin, runCliJson } = liveHelpers;
 const describeLive = kLiveEnabled && process.platform === "linux" ? describe : describe.skip;
 const kTestTimeoutMs = 10 * 60 * 1000;
 
@@ -54,8 +54,8 @@ describeLive("LIVE relay session prompt against the " + (kCandidateBinDir ? "can
   const canariesSentFor = async (sessionKey) => {
     turn += 1;
     const tag = "ctx-" + turn + "-" + Math.random().toString(36).slice(2, 8);
-    const sent = await call("chat.send", { sessionKey, message: "case " + tag, idempotencyKey: tag, deliver: false });
-    expect(sent.body?.status, sent.stderr).toBe("started");
+    const sent = call("chat.send", { sessionKey, message: "case " + tag, idempotencyKey: tag, deliver: false });
+    expect(sent.status).toBe("started");
     await waitFor(async () => requests.some((body) => body.includes(tag)), 180_000, sessionKey + " reached the model");
     const seen = requests.filter((body) => body.includes(tag)).join("\n");
     const found = Object.keys(kCanaries).filter((name) => seen.includes(kCanaries[name]));
@@ -111,16 +111,8 @@ describeLive("LIVE relay session prompt against the " + (kCandidateBinDir ? "can
     fs.writeFileSync(kOnboardingMarkerPath, JSON.stringify({ live: true }));
     process.env.OPENCLAW_GATEWAY_TOKEN = token;
     gateway = require("../../lib/server/gateway");
-    const { clawCmd } = require("../../lib/server/commands").createCommands({ gatewayEnv: gateway.gatewayEnv });
-    const { shellEscapeArg } = require("../../lib/server/agents/shared");
-    call = async (method, params) => {
-      const result = await clawCmd("gateway call " + shellEscapeArg(method) + " --params " + shellEscapeArg(JSON.stringify(params)) + " --json", { quiet: true, timeoutMs: 30_000 });
-      let parsed = null;
-      try {
-        parsed = JSON.parse(result.stdout);
-      } catch {}
-      return { body: parsed, stderr: String(result.stderr || "") };
-    };
+    call = (method, params) =>
+      runCliJson(repoOpenclawBin(), ["gateway", "call", method, "--params", JSON.stringify(params), "--json"], { env: gateway.gatewayEnv(), label: method, timeoutMs: 60_000 });
     await gateway.startGateway();
     await waitFor(readyzOk, 180_000, "gateway /readyz 200");
   }, 6 * 60 * 1000);
@@ -168,11 +160,10 @@ describeLive("LIVE relay session prompt against the " + (kCandidateBinDir ? "can
       store.grants.revoke(grant.id);
       store.close();
       const kept = await canariesSentFor(relay);
-      const reset = await call("sessions.reset", { key: relay });
-      expect(reset.body?.ok, reset.stderr).toBe(true);
+      const reset = call("sessions.reset", { key: relay });
+      expect(reset.ok).toBe(true);
       const startedOver = await canariesSentFor(relay);
-      const withheld = await call("relay-guard.peerPrompt", {});
-      expect(withheld.body, withheld.stderr).toEqual({ ownerFilesWithheld: true });
+      expect(call("relay-guard.peerPrompt", {})).toEqual({ ownerFilesWithheld: true });
 
       expect(main).toEqual(expect.arrayContaining(["agents", "user", "memory", "extraMemory"]));
       expect(delegate).toEqual(expect.arrayContaining(["agents", "user", "memory", "extraMemory"]));
