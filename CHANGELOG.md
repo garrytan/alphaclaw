@@ -10,8 +10,11 @@ Versions follow this repository's `package.json` release counter.
 A private key saved in your settings stays hidden in relay answers when it is written in another form than the one stored.
 
 ### Fixed
-- **The relay masker knows every form of a stored private key (`lib/server/relay/mask.js`):** A key kept in `.env` on one line, inside a service account's JSON or in base64 is now masked with real line breaks too, and so are its body alone and the base64 or hex of either. Before, only the stored form and direct encodings of it were masked.
-- **A private key no setting holds is masked by its shape (`lib/server/utils/redact.js`):** Relay answers, saved chats, logs and incident reports show `***` for a PEM private key, also one with `\n` for its line breaks or cut off before its end. Public keys and certificates stay as they are.
+- **The relay masker knows the usual forms of a stored private key (`lib/server/relay/mask.js`):** A key kept in `.env` on one line, over several lines, inside a service account's JSON or in base64 is now also masked with real line breaks, without its header, as any full line of it, and in base64 or hex. Before, only the stored spelling and direct encodings of it were masked. A public key and a placeholder still show.
+- **A private key no setting holds is masked by its shape (`lib/server/utils/redact.js`):** Relay answers, saved chats, logs and incident reports show `***` for one, also with `\n` for its line breaks, a mark before each line, or its end cut off. Text that only mentions the header line stays.
+
+### Known limits
+- A piece of a stored key shorter than one line, or a percent-encoded copy, is not recognized.
 
 ## [0.10.444] - 2026-12-23
 
