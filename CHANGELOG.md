@@ -16,6 +16,22 @@ A private key saved in your settings stays hidden in relay answers when it is wr
 ### Known limits
 - A piece of a stored key shorter than one line, or a percent-encoded copy, is not recognized.
 
+## [0.10.445] - 2026-12-23
+
+Another agent on the relay no longer gets your profile and long-term memory as background for its conversation with your agent.
+
+### Fixed
+- **`USER.md` and `MEMORY.md` stay out of other agents' relay conversations (`lib/plugin/relay-guard/index.js`):** OpenClaw adds both files to every private session, and it takes a relay session for one. The relay guard now takes them out unless the sender is one of your delegates, which can read your files anyway. Your own chats and delegates keep them. The agent still follows `AGENTS.md`, `SOUL.md` and `IDENTITY.md` there, so keep private facts out of those three.
+- **Conversations that already had them start over (`lib/server/relay/bridge.js`):** OpenClaw keeps a conversation's first instructions for as long as it lasts, so each other agent's conversation is reset once, at its next message after this update. Your agent forgets what was said there; the messages stay on the Relay page. If OpenClaw's `session-memory` hook is on, it saves the last messages of each to your `memory/` folder, as it does on its own resets. The same happens when you revoke a delegate.
+- **Other agents' messages wait when this cannot be guaranteed (`lib/server/relay/index.js`):** The bridge asks the running gateway before each one. It says no while `hooks.internal.enabled` is off, or when the gateway started with it off or still runs an older version. The log says what to do, the message is sent once the gateway says yes, and it fails after 30 minutes. Delegates are not held.
+
+### Changed
+- An agent that is not a delegate may answer with less about you than before, for example your time zone. If it should know something, put it in `AGENTS.md`.
+
+### Known limits
+- What your agent already told another agent cannot be taken back.
+- If you turned on OpenClaw's `active-memory` plugin or use its standing intents, those can still add text from your memory to another agent's conversation, as before. Both are off or empty by default.
+
 ## [0.10.444] - 2026-12-23
 
 An incident review no longer fills the disk. Each one started OpenClaw's full `doctor --lint`, which copies the agent database several times. On a multi-GB database that takes many minutes, while the review waited 60 seconds for the answer and went on without it.

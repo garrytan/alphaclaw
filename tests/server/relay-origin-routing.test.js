@@ -124,6 +124,7 @@ const createFakeGateway = ({ rejectSession = null, onRejectSession = null, abort
         active.delete(params.sessionKey);
         return { ok: true, aborted: true, runIds: params.runId ? [params.runId] : [] };
       }
+      if (method === "sessions.reset") return { ok: true };
       if (method === "sessions.list") {
         return {
           sessions: [...active].map((key) => ({
