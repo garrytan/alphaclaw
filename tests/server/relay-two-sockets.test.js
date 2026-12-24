@@ -408,6 +408,25 @@ describe("relay service: two gateway sockets (GST-2090)", () => {
     expect(clients.flatMap((client) => client.sends)).toEqual([]);
     expect(service.getStore().get(messageId).state).toBe("queued");
   });
+
+  it("holds a peer's turn, and no delegate's, while hooks.internal.enabled is false, and sends it once it is on (GST-7293)", async () => {
+    const { clients, dm, tick } = await boot();
+    const [admin, peer] = clients;
+    const configPath = path.join(root, ".openclaw", "openclaw.json");
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+    fs.writeFileSync(configPath, JSON.stringify({ hooks: { internal: { enabled: false } } }));
+    const held = dm("capy-peer", "hello");
+    dm(kAgent, "save it");
+    await tick();
+    await tick();
+    expect(peer.sends).toEqual([]);
+    expect(admin.sends).toHaveLength(1);
+    expect(service.getStore().get(held).state).toBe("queued");
+    fs.writeFileSync(configPath, JSON.stringify({ hooks: { internal: { enabled: true, entries: {} } } }));
+    service.getStore().update(held, { nextAttemptAt: 0 });
+    await tick();
+    expect(peer.sends).toHaveLength(1);
+  });
 });
 
 // The gateway client itself: the scopes it connects with, and two clients

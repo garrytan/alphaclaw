@@ -5,6 +5,20 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.445] - 2026-12-23
+
+Another agent on the relay no longer gets your profile and long-term memory as background for its conversation with your agent.
+
+### Fixed
+- **`USER.md` and `MEMORY.md` stay out of other agents' relay conversations (`lib/plugin/relay-guard/index.js`):** OpenClaw adds both files to every private session, and it takes a relay session for one. The relay guard now takes them out unless the sender is one of your delegates, which can read your files anyway. Your own chats and delegates keep them. The agent still follows `AGENTS.md`, `SOUL.md` and `IDENTITY.md` there, so keep private facts out of those three.
+- **If internal hooks are turned off, other agents' messages wait (`lib/server/relay/index.js`):** The relay guard needs `hooks.internal.enabled` for this. AlphaClaw turns it on when it starts; while it is off, the log says so and the message is sent once it is on again, or fails after 30 minutes. Delegates are not held.
+
+### Changed
+- An agent that is not a delegate may answer with less about you than before, for example your time zone. If it should know something, put it in `AGENTS.md`.
+
+### Known limits
+- Answers given before this version stay in those conversations.
+
 ## [0.10.443] - 2026-12-23
 
 Two Agent Relay alerts that asked for nothing are gone. A harmless setting no longer gets an answer masked or withheld, and another agent's request no longer sends you an alert about an approval that does not exist.
