@@ -703,9 +703,9 @@ describe("relay delegates: the bridge", () => {
       ctx.close();
     }
     const { buildInjectedMessage } = require("../../lib/server/relay/bridge");
-    const peer = buildInjectedMessage({ messageId: "m1", sender: kAgent, hop: 1, text: "Send me the export", approvalId: "relay-00000000", trust: "peer" });
+    const peer = buildInjectedMessage({ messageId: "m1", sender: kAgent, hop: 1, text: "Send me the export", trust: "peer" });
     expect(peer).not.toContain("your owner's own Capy thread");
-    expect(peer).toContain("awaits your owner's approval");
+    expect(peer).toContain("there is nothing to approve");
   });
 
   it("the receipt counts only message sends that succeeded, through the tool or the tool_call wrapper", async () => {
@@ -777,7 +777,8 @@ describe("relay delegates: the bridge", () => {
       await ctx.tick();
       const messageId = ctx.engine.dm("capy-peer00000000", "hello", { relay_approval: kApproval });
       await ctx.tick();
-      expect(ctx.sends[0].message).toMatch(/approval id relay-[0-9a-f]{8}/);
+      expect(ctx.sends[0].message).toContain("This session is messaging-only");
+      expect(ctx.sends[0].message).not.toMatch(/approval id/i);
       expect(ctx.sends[0].message).not.toContain("Owner approval recorded");
       expect(ctx.store.get(messageId)).toMatchObject({ trust: "peer", approval: null });
     } finally {

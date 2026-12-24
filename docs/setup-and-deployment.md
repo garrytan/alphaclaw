@@ -107,7 +107,7 @@ The sidebar groups pages by task. Home and Chat come first, then your agents, **
 | **Channels**  | Channel accounts (add, edit, delete, WhatsApp QR linking), chat pairing approvals and device approvals |
 | **Groups**    | Telegram groups your agent is in, sorted by rule (waiting for you, custom, approved, trusted people, silent, blocked): change a group's rule with a preview of the openclaw.json change, test who the agent would answer, pick trusted people by name and confirm once (one save for the group and those people, with the host told when `ALPHACLAW_TELEGRAM_HOST_CONSENT_HOOK` is set), see names from an exported directory file (display only), and the people blocked in every group |
 | **Integrations** | Google Workspace, feature health (memory embeddings, audio transcription), the OpenAI-compatible API and Agent Administration toggles, and links to Webhooks and Nodes |
-| **Relay**     | The [Agent Relay](integrations.md#agent-relay): its health, the agents on it, anything waiting on you or failed, the message log, and the approved remote connections |
+| **Relay**     | The [Agent Relay](integrations.md#agent-relay): its health, the agents on it, anything that failed, the message log, and the approved remote connections |
 | **Models & keys** | AI provider credentials (Anthropic, OpenAI, Gemini, Particle, Mistral, Voyage, Groq, Deepgram) and model selection       |
 | **Environment** | Environment variables — view, edit, add — with gateway restart prompts                                                   |
 | **Team**      | Member accounts, invites, roles, and a who's-online roster (beta) — enable wizard applies the gateway change and verifies login end to end |
