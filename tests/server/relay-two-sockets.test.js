@@ -311,6 +311,15 @@ describe("relay bridge: a session whose prompt held the owner's files (GST-7293)
     expect(resets()).toBe(2);
   });
 
+  it("runs waiting messages in the order they were stored when the clock was set back between them", () => {
+    ctx = setupBridge();
+    const row = (messageId, receivedAt) =>
+      ctx.store.insert({ messageId, sender: kAgent, conversationId: "c-1", sessionKey: "agent:main:relay-" + kAgent, hop: 0, state: "queued", receivedAt });
+    row("m-2", 7_200_000);
+    row("m-1", 3_600_000);
+    expect(ctx.store.listByState("queued").map(({ messageId }) => messageId)).toEqual(["m-2", "m-1"]);
+  });
+
   it("starts it over when an older AlphaClaw ran the turn before, after a rollback too", async () => {
     ctx = setupBridge();
     await ctx.tick();
