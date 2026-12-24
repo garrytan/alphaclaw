@@ -3005,7 +3005,7 @@ describe("server/doctor-service", () => {
       expect(critical).not.toBe(suspected);
     });
 
-    it("adds the disk-space card from watchdog.getDiskSpace(), none when the getter throws, and flips the env signature", async () => {
+    it("adds the disk-space card from watchdog.getDiskSpace(), none when the getter throws, and leaves the env signature alone", async () => {
       const disk = (state) => ({ volumes: [{
         id: "state", path: "/data/.openclaw", mountPath: "/data", freeBytes: 4 * 1024 ** 3, sizeBytes: 100 * 1024 ** 3,
         state, episodeId: state === "ok" ? null : "disk-state-1792911600000", growers: null,
@@ -3031,7 +3031,7 @@ describe("server/doctor-service", () => {
       const ok = await runFor(() => disk("ok"));
       expect(ok.keys).toEqual([]);
       expect((await runFor(() => { throw new Error("boom"); })).keys).toEqual([]);
-      expect(new Set([critical.signature, low.signature, ok.signature]).size).toBe(3);
+      expect(new Set([critical.signature, low.signature, ok.signature]).size).toBe(1);
     });
 
     it("adds the pin-boundary card from openclawRuntime.getInfo() on every run, and none when the getter throws", async () => {

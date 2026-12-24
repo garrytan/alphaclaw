@@ -129,6 +129,25 @@ describe("server/openclaw-snapshot-sweep", () => {
     expect(sweepAbandonedSnapshotCopies({ env, procRoot: makeProc(base), logger })).toMatchObject({ removed: 2 });
   });
 
+  it("sweeps the copies OpenClaw 2026.12.4 nests in a folder per state directory, by the same rules", () => {
+    const namespace = path.join(cacheRoot, "sqlite-55483c9202393767034334ae");
+    const nest = (id, options) => {
+      const outer = path.join(namespace, `openclaw-sqlite-readonly-v2-${id}`);
+      const { staged } = makeSnapshot(outer, "openclaw-sqlite-readonly-v2-InNer1", options);
+      fs.writeFileSync(path.join(outer, "owner.sqlite"), "");
+      return { outer, staged };
+    };
+    const orphan = nest("OrPhn1", { bytes: 1 << 20 });
+    const held = nest("HeLd02");
+    const fresh = nest("FrEsh2", { ageMs: kSnapshotMinAgeMs - 60_000 });
+    const other = makeSnapshot(path.join(cacheRoot, "sqlite-other"), "openclaw-sqlite-readonly-v2-OtHer2");
+    const result = sweepAbandonedSnapshotCopies({ env, procRoot: makeProc(base, [held.staged]), logger });
+    expect(result).toMatchObject({ candidates: 3, removed: 1, held: 1, recent: 1 });
+    expect(result.freedBytes).toBeGreaterThanOrEqual(1 << 20);
+    expect(fs.existsSync(orphan.outer)).toBe(false);
+    for (const target of [held.staged, fresh.staged, other.staged, namespace]) expect(fs.existsSync(target)).toBe(true);
+  });
+
   it("logs one line even when there is nothing to sweep", () => {
     const result = sweepAbandonedSnapshotCopies({ env, procRoot: makeProc(base), trigger: "periodic", logger });
     expect(result).toMatchObject({ candidates: 0, removed: 0 });
