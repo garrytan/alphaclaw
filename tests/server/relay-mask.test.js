@@ -428,6 +428,25 @@ describe("relay masker: settings that are never secrets, and naming what was wit
     }
   });
 
+  it.each([
+    ["a GitLab token", "glpat-abcdefghijklmnopqrst"],
+    ["a provider key", "sk-abcdefghijklmnop"],
+    ["an app password", "abcd-efgh-ijkl-mnop"],
+    ["a passphrase", "correct-horse-battery-staple"],
+    ["a sign-in", "admin:superSecretPassword1234"],
+    ["a bearer token", "Bearer mySuperSecretTokenValue"],
+    ["a word with a year", "Hunter2024"],
+    ["a generated password", "qWeRtYzXcV"],
+  ])("masks %s pasted into a name setting, and withholds an encoded copy", (_what, value) => {
+    for (const key of ["BACKBLAZE_KEY_NAME", "GBRAIN_SCHEMA_PACK", "GITHUB_AGENTS_USER"]) {
+      fs.writeFileSync(path.join(rootDir, ".env"), key + "=" + value + "\n");
+      const mask = createRelayMasker({ rootDir, env: {} });
+      expect(mask("it is " + value + " here"), key).toBe("it is *** here");
+      expect(mask(spaced(value)), key).toBe(kRelayWithheldText);
+      expect(mask(Buffer.from(value).toString("base64")), key).toBe(kRelayWithheldText);
+    }
+  });
+
   it("shows how a provider signs in, and still masks its key and anything else in that field", () => {
     setProviders({ meta: { auth: "api-key", apiKey: kKey }, cloud: { auth: "aws-sdk" }, odd: { auth: "not-a-mode-7731" } });
     const mask = createRelayMasker({ rootDir, env: {} });
@@ -463,10 +482,31 @@ describe("relay masker: settings that are never secrets, and naming what was wit
     expect(mask.withheldFor(spaced(kSecrets.internal))).toEqual(["the relay's internal secret"]);
   });
 
-  it("does not quote a .env line that is not a variable, or a name that holds a value", () => {
-    fs.appendFileSync(path.join(rootDir, ".env"), "made-up/part+of/a+key=rest-of-a-key-88\nPREFIX_hidden_word=made-up-second-99\nWORD=hidden_word\n");
+  it("does not quote a name that can be part of a secret, from .env or from the environment it was loaded into", () => {
+    const lines = { "db password: made-up-first!x": "tail-part-88117", "https://hooks.example.test/auth/made-up-cap?x": "tail-part-88118", Zx81MadeUpPart9917: "tail-part-88119", PREFIX_hidden_word: "made-up-second-99" };
+    addEnv({ ...lines, WORD: "hidden_word" });
+    const mask = createRelayMasker({ rootDir, env: lines });
+    for (const value of Object.values(lines)) {
+      expect(mask(spaced(value))).toBe(kRelayWithheldText);
+      expect(mask.withheldFor(spaced(value))).toEqual(["a variable with an unusual name"]);
+    }
+    fs.appendFileSync(path.join(rootDir, ".env"), "KEY_FOR_MADEUPVALUE=made-up-third-77\nOTHER=MADEUPVALUE\n");
+    expect(createRelayMasker({ rootDir, env: {} }).withheldFor(spaced("made-up-third-77"))).toEqual(["KEY_FOR_***"]);
+    const cap = "https://hooks.example.test/cap/AbCd1234EfGh5678IjKl";
+    setProviders({}, { hooks: { [cap]: { token: kKey }, [Buffer.from(kSecrets.envFile).toString("base64")]: { token: "made-up-fourth-66" } } });
+    addEnv({ PLAIN_SETTING: kSecrets.envFile });
+    const names = createRelayMasker({ rootDir, env: {} });
+    expect(names.withheldFor(spaced(kKey))).toEqual(["hooks.https://hooks.example.test/cap/*** in openclaw.json"]);
+    expect(names.withheldFor(spaced("made-up-fourth-66"))).toEqual(["a setting whose name holds a secret"]);
+  });
+
+  it("names the store that holds a value before openclaw.json fields that only mention it", () => {
+    const agentDir = path.join(rootDir, ".openclaw", "agents", "main", "agent");
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.writeFileSync(path.join(agentDir, "auth-profiles.json"), JSON.stringify({ profiles: { "openai:default": { type: "api_key", key: kKey } } }));
+    setProviders({ meta: { auth: "api-key" } }, { gateway: { auth: { password: "api-key" }, notes: "see " + kKey } });
     const mask = createRelayMasker({ rootDir, env: {} });
-    expect(mask.withheldFor(spaced("rest-of-a-key-88"))).toEqual(["a .env line without a variable name"]);
-    expect(mask.withheldFor(spaced("made-up-second-99"))).toEqual(["PREFIX_***"]);
+    expect(mask.withheldFor(spaced(kKey))).toEqual(["OpenClaw's " + path.join("agents", "main", "agent", "auth-profiles.json")]);
+    expect(mask.withheldFor(spaced("api-key"))).toEqual(["gateway.auth.password in openclaw.json"]);
   });
 });
