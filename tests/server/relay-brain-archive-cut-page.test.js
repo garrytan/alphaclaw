@@ -17,7 +17,14 @@ const message = (id, chars = 61000) => ({
 });
 
 const splitPage = (markdown) => {
-  const [, head, body] = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(markdown);
+  let [, head, body] = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(markdown) || [];
+  if (head === undefined) {
+    // A cut inside the frontmatter: gbrain keeps the keys it can still read,
+    // or, cut inside a value, all of it as the page's text.
+    head = markdown.slice(4).trimEnd();
+    body = "";
+    if (!head.split("\n").every((line) => /^[a-z_]+: ("[^"]*"|[^"]+)$/.test(line))) return { frontmatter: {}, body: markdown };
+  }
   const values = Object.fromEntries(head.split("\n").map((line) => [line.slice(0, line.indexOf(": ")), line.slice(line.indexOf(": ") + 2)]));
   for (const key of Object.keys(values)) values[key] = JSON.parse(/^["\d]|^(true|false)$/.test(values[key]) ? values[key] : JSON.stringify(values[key]));
   const { type, title, ...frontmatter } = values;
@@ -717,6 +724,127 @@ describe("relay brain archive: a page gbrain got cut short when AlphaClaw exited
       fs.rmSync(ctx.dir, { recursive: true, force: true });
     }
     setup();
+  });
+
+  // Where a page of three short messages can break off.
+  const three = [message(1, 220), message(2, 220), message(3, 220)];
+  const cuts = {
+    "inside a value of the frontmatter": (page) => page.indexOf('capy-y"\nconversation_id'),
+    "after a key of the frontmatter": (page) => page.indexOf("relay_agent: "),
+    "after its conversation_id": (page) => page.indexOf("started_at: "),
+    "right after the frontmatter": (page) => page.indexOf("\n---\n") + 5,
+    "inside the header": (page) => page.indexOf("Tool calls are listed"),
+    "inside a time": (page) => page.indexOf(three[2].createdAt) + 8,
+    "inside an author": (page) => page.indexOf("@capy-x", page.indexOf(three[2].createdAt)) + 4,
+    "inside a message's opening marks": (page) => page.indexOf("text\n[Start-3]") + 2,
+    "inside a message": (page) => page.indexOf("[End-3]"),
+    "inside a message's closing marks": (page) => page.lastIndexOf("\x60\x60\x60") + 2,
+    "between two messages": (page) => page.indexOf("### " + three[2].createdAt),
+  };
+  const cutThree = async (cutAt, { saved = 0 } = {}) => {
+    setup();
+    ctx.messages = three.slice(0, saved);
+    if (saved) await ctx.save();
+    ctx.messages = three;
+    const { putPage } = ctx.brain.runner;
+    ctx.brain.runner.putPage = (write) => ((ctx.brain.exitBytes = Buffer.byteLength(write.markdown.slice(0, cutAt(write.markdown)))), putPage(write));
+    await ctx.exitDuringPut();
+    ctx.brain.runner.putPage = putPage;
+  };
+  // 0.10.417 took gbrain's receipt for the page as it was sent.
+  const countedAsSaved = (fields) => {
+    const [row] = ctx.parts();
+    asOlderRow({ requestId: null, requestPending: false, savedHash: row.pendingHash, pendingMarkdown: null, pendingHash: null, revision: ctx.brain.pages.get(kSlug).revision, ...fields });
+    ctx.archive._internal.store().updateConversation("c1", { state: "idle", code: null, dirtySince: null });
+    ctx.archive.stop();
+    ctx.start();
+  };
+
+  it.each(Object.entries(cuts))("a page cut %s is made whole, whatever this box knows of its write", async (_where, cutAt) => {
+    for (const saved of [0, 1]) {
+      await cutThree(cutAt, { saved });
+      ctx.messages = [];
+      await ctx.settle();
+      ctx.messages = three;
+      expect(["not answered", saved, ctx.whole()]).toEqual(["not answered", saved, [1, 1, 1]]);
+      isWhole();
+      ctx.archive.stop();
+      fs.rmSync(ctx.dir, { recursive: true, force: true });
+
+      await cutThree(cutAt, { saved });
+      countedAsSaved();
+      ctx.messages = [...three, message(4, 220)];
+      await ctx.settle();
+      expect(["counted as saved", saved, ctx.whole()]).toEqual(["counted as saved", saved, [1, 1, 1, 1]]);
+      isWhole();
+      ctx.archive.stop();
+      fs.rmSync(ctx.dir, { recursive: true, force: true });
+    }
+    await cutThree(cutAt, { saved: 1 });
+    asOlderRow({ requestId: null, requestPending: false });
+    ctx.archive._internal.store().updateConversation("c1", { state: "parked", code: "revision_conflict", nextAttemptAt: 0 });
+    ctx.archive.stop();
+    ctx.start();
+    ctx.messages = [];
+    await ctx.settle();
+    if (_where === "between two messages") {
+      // Someone can have removed the last message: that waits for Retry.
+      expect(ctx.parts()[0].pendingMarkdown).toContain("[End-3]");
+      ctx.archive.retry();
+      await ctx.settle();
+    }
+    ctx.messages = three;
+    expect(["parked", ctx.whole()]).toEqual(["parked", [1, 1, 1]]);
+    isWhole();
+  });
+
+  it("a cut page counted as saved never passes for whole, also after a Retry or when someone changed it", async () => {
+    for (const quiet of [false, true]) {
+      for (const how of ["after a Retry", "changed"]) {
+        await cutThree(cuts["inside a message"]);
+        const page = ctx.brain.pages.get(kSlug);
+        countedAsSaved(how === "changed" ? {} : { revision: null });
+        if (how === "changed") Object.assign(page, { revision: "rev-someone", extra: { reviewed: "yes" } });
+        if (quiet) ctx.at += 48 * 60 * 60000;
+        await ctx.settle();
+        expect([how, quiet, ctx.whole()]).toEqual([how, quiet, [1, 1, 1]]);
+        expect(ctx.state().state).toBe("idle");
+        if (how === "changed") expect(ctx.brain.pages.get(kSlug)).toBe(page);
+        ctx.archive.stop();
+        fs.rmSync(ctx.dir, { recursive: true, force: true });
+      }
+    }
+    setup();
+  });
+
+  it("what a cut page has of a message that is gone from its source stays there", async () => {
+    for (const closed of [false, true]) {
+      await cutThree((page) => page.indexOf("[End-1]"));
+      countedAsSaved({ closed });
+      ctx.messages = [...three.slice(1), message(4, 220)];
+      await ctx.settle();
+      expect([closed, ctx.whole(), ctx.starts(1)]).toEqual([closed, [1, 1, 1], 1]);
+      expect(ctx.state().state).toBe("idle");
+      ctx.archive.stop();
+      fs.rmSync(ctx.dir, { recursive: true, force: true });
+    }
+    setup();
+  });
+
+  it("a page this version stored and an older one sent cut is made whole after the return", async () => {
+    setup();
+    ctx.messages = three;
+    ctx.brain.runner.putPage = ((putPage) => async (write) => (ctx.brain.puts.length ? putPage(write) : (ctx.brain.puts.push(write), { exitCode: 75, json: { code: "lock_busy" } })))(ctx.brain.runner.putPage);
+    await ctx.save();
+    const [row] = ctx.parts();
+    expect(row).toMatchObject({ savedHash: null, pageProof: expect.any(String) });
+    ctx.brain.pages.set(kSlug, { markdown: row.pendingMarkdown.slice(0, cuts["inside a message"](row.pendingMarkdown)), revision: "rev-older", extra: {} });
+    ctx.archive._internal.store().updatePart("c1", 1, { savedHash: row.pendingHash, revision: "rev-older", pendingMarkdown: null, pendingHash: null, requestId: null, requestPending: false });
+    ctx.archive.stop();
+    ctx.start();
+    await ctx.settle();
+    expect(ctx.whole()).toEqual([1, 1, 1]);
+    isWhole();
   });
 
   it("comparePage tells a whole page from a cut one at every length, and from any other text", () => {

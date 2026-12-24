@@ -807,6 +807,95 @@ describe("relay brain archive: what an older version's page holds", () => {
     }
   });
 
+  it("someone's edit of a page is not replaced when an older version forgot its write to it, also after the Retry for the page it refused", async () => {
+    for (const landed of [true, false]) {
+      ctx?.cleanup();
+      ctx = setup();
+      await ctx.pass();
+      ctx.say("charlie");
+      ctx.brain.next = ["queue"];
+      await ctx.pass();
+      ctx.asOlderRow(1);
+      ctx.olderVersionWrites(1, { pending_markdown: null, pending_hash: null, request_id: null });
+      if (landed) ctx.brain.commitQueued();
+      else ctx.brain.dropQueued();
+      const page = ctx.brain.pages.get(kSlug);
+      page.markdown += "\nA note someone added.\n";
+      page.revision = "rev-by-someone";
+      ctx.restart();
+      ctx.retry();
+      ctx.say("delta");
+      await ctx.pass();
+      expect([landed, ctx.brain.pages.get(kSlug)]).toEqual([landed, page]);
+      ctx.retry();
+      await ctx.pass();
+      expect([landed, ...["alpha", "bravo", "charlie", "delta"].map(ctx.saved)]).toEqual([landed, 1, 1, 1, 1]);
+    }
+  });
+
+  it.each([
+    ["the earlier one is gone from its source", ["earlier"]],
+    ["both are still there", []],
+  ])("a cut page has the messages first in time, not those planned first: %s", async (_name, gone) => {
+    for (const closed of [0, 1]) {
+      ctx?.cleanup();
+      ctx = setup({ texts: [] });
+      ctx.say("later", { at: kT0 + 5000 });
+      await ctx.pass();
+      ctx.say("earlier", { at: kT0 + 2000 });
+      await ctx.pass();
+      expect(ctx.parts()[0].entryIds).toEqual(["m:1", "m:2"]);
+      ctx.asOlderRow(1);
+      ctx.olderVersionWrites(1, { closed });
+      const page = ctx.brain.pages.get(kSlug);
+      page.markdown = page.markdown.slice(0, page.markdown.indexOf("later\n"));
+      for (const text of gone) ctx.evict(text);
+      ctx.advance(35 * 60 * 60 * 1000);
+      ctx.restart();
+      await ctx.pass();
+      expect([closed, ...["earlier", "later"].map(ctx.saved)]).toEqual([closed, 1, 1]);
+      expect(ctx.state()).toEqual(idle);
+    }
+  });
+
+  it("a masked working note is recognized when a later one with the same time is gone", async () => {
+    ctx = setup({ texts: ["alpha"] });
+    ctx.say("the answer", { from: "box-agent" });
+    ctx.set("KEPT", value);
+    const at = Date.parse(ctx.messages[1].createdAt);
+    ctx.session.push(
+      { role: "assistant", content: "the answer", timestamp: at - 100, __openclaw: { id: "row-0" } },
+      { role: "assistant", content: "the note is " + value, timestamp: at + 1000, __openclaw: { id: "row-1" } },
+    );
+    await ctx.pass();
+    ctx.asOlderRow(1);
+    const ids = JSON.parse(ctx.row(1).entry_ids);
+    ctx.olderVersionWrites(1, { entry_ids: [...ids, ids.at(-1).replace("row-1", "row-2")] });
+    ctx.restart();
+    await ctx.pass();
+    expect(ctx.saved("the note is ***")).toBe(1);
+  });
+
+  it("a value that became a setting is masked on its page also when the pass for it comes more than a day after the last message", async () => {
+    ctx = setup({ texts: ["alpha is " + value, "bravo"] });
+    await ctx.tick();
+    ctx.advance(5 * 60 * 1000);
+    await ctx.tick();
+    expect(ctx.saved("alpha is " + value)).toBe(1);
+    ctx.set("LATER", value);
+    ctx.failHistory = 1000;
+    ctx.advance(2 * 60 * 60 * 1000);
+    await ctx.tick();
+    expect(ctx.state().state).toBe("backoff");
+    ctx.advance(30 * 60 * 60 * 1000);
+    await ctx.tick();
+    ctx.failHistory = 0;
+    ctx.restart();
+    await ctx.pass();
+    expect([ctx.saved("alpha is " + value), ctx.saved("alpha is ***")]).toEqual([0, 1]);
+    expect(ctx.state()).toEqual(idle);
+  });
+
   // A page an older version saved, with one more message planned and one gone.
   const unknownPage = async () => {
     ctx = setup();
