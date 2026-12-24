@@ -51,6 +51,7 @@ describe("relay lanes: the bridge", () => {
         return { runId: params.idempotencyKey };
       }
       if (method === "chat.history") return { messages: history.get(params.sessionKey) || [] };
+      if (method === "sessions.reset") return { ok: true };
       if (method === "sessions.list") return { sessions: [] };
       if (method === "chat.abort") return { ok: true };
       throw new Error("unexpected " + method);

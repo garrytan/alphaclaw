@@ -173,3 +173,138 @@ describe("relay guard plugin (ALPH-71 H-1)", () => {
 
   // gpt-6.1-sol on #336 (6bce314e), probe 1: path.resolve collapsed ".."
 });
+
+// GST-7293: OpenClaw puts the workspace's USER.md and MEMORY.md in the prompt
+// of a relay session as it does in the owner's own. tests/live/
+// relay-peer-context.e2e.test.js reads the real prompts.
+describe("relay guard plugin: the owner's files in a prompt (GST-7293)", () => {
+  const { openBridgeStore } = require("../../lib/server/relay/bridge-store");
+  const { openRemoteStore } = require("../../lib/server/relay/remote-store");
+  const { relayPaths } = require("../../lib/server/relay/constants");
+  const kAgent = "capy-contextowner01";
+  const kFiles = ["AGENTS.md", "SOUL.md", "IDENTITY.md", "USER.md", "MEMORY.md"];
+  let root;
+  beforeEach(() => {
+    root = makeRoot();
+  });
+  afterEach(() => fs.rmSync(root.rootDir, { recursive: true, force: true }));
+
+  const promptFiles = (sessionKey, { plugin = relayGuard, extra = [], context = {} } = {}) => {
+    const hooks = {};
+    const { api, warnings } = createApi(root, { registerHook: (event, handler, options) => (hooks[event] = { handler, options }) });
+    plugin.register(api);
+    expect(hooks["agent:bootstrap"].options.name).toBe("relay-guard-owner-context");
+    const event = {
+      type: "agent",
+      action: "bootstrap",
+      sessionKey,
+      context: { sessionKey, bootstrapFiles: [...kFiles.map((name) => ({ name, path: path.join(root.workspace, name) })), ...extra], ...context },
+    };
+    hooks["agent:bootstrap"].handler(event);
+    return { names: event.context.bootstrapFiles.map((file) => file.name), warnings };
+  };
+  const seedDelegate = () => {
+    const paths = relayPaths(root.rootDir);
+    const remote = openRemoteStore({ dbPath: paths.remoteDb });
+    remote.clients.insert({ client_id: "c1", client_name: "Capy", redirect_uris: ["https://capy.ai/web/callbacks/mcp"] });
+    remote.clients.markConsented("c1");
+    remote.bindings.upsert({ agent: kAgent, threadId: "jam_ctx", clientId: "c1", webhookUrl: "https://api.capy.ai/w/ctx", until: Date.now() + 60_000, capabilityHash: "h", agentToken: "at" });
+    const grant = remote.grants.create({ agent: kAgent, createdBy: "test" });
+    const bridge = openBridgeStore({ dbPath: paths.bridgeDb });
+    const sessionKey = "agent:main:relay-" + kAgent;
+    bridge.insert({ messageId: "81", sender: kAgent, conversationId: "dm", threadRoot: "81", sessionKey, state: "queued", bindingGeneration: 1 });
+    bridge.update("81", { state: "dispatched", runId: "relay-81", trust: "delegate", grantId: grant.id, dispatchedAt: Date.now() });
+    return {
+      sessionKey,
+      revoke: () => remote.clients.revoke("c1"),
+      finish: () => bridge.update("81", { state: "answered" }),
+      close: () => {
+        bridge.close();
+        remote.close();
+      },
+    };
+  };
+
+  it("takes USER.md and MEMORY.md out of a peer's prompt and leaves the agent's own files", () => {
+    for (const sessionKey of ["agent:main:relay-rook", "agent:ops:relay-capy-a1b2c3d4e5f6", "AGENT:main:RELAY-rook"]) {
+      expect(promptFiles(sessionKey).names, sessionKey).toEqual(["AGENTS.md", "SOUL.md", "IDENTITY.md"]);
+    }
+  });
+
+  it("takes out copies added by another hook too, whatever the case or the folder", () => {
+    const extra = [
+      { name: "MEMORY.md", path: path.join(root.workspace, "hooks", "bootstrap", "MEMORY.md") },
+      { name: "user.md", path: path.join(root.workspace, "users", "p1", "user.md") },
+      { name: "notes", path: path.join(root.workspace, "team", "Memory.md") },
+      { name: "AGENTS.md", path: path.join(root.workspace, "hooks", "bootstrap", "AGENTS.md") },
+    ];
+    expect(promptFiles("agent:main:relay-rook", { extra }).names).toEqual(["AGENTS.md", "SOUL.md", "IDENTITY.md", "AGENTS.md"]);
+  });
+
+  it("leaves every session that is not a relay session alone", () => {
+    for (const sessionKey of ["agent:main:main", "agent:main:telegram:group:-1", "agent:main:main:relay-note", undefined]) {
+      expect(promptFiles(sessionKey).names, String(sessionKey)).toEqual(kFiles);
+    }
+  });
+
+  it("a live delegate keeps them, and loses them when it is revoked", () => {
+    const delegate = seedDelegate();
+    try {
+      expect(promptFiles(delegate.sessionKey).names).toEqual(kFiles);
+      expect(promptFiles("agent:main:relay-rook").names).not.toContain("MEMORY.md");
+      delegate.revoke();
+      expect(promptFiles(delegate.sessionKey).names).toEqual(["AGENTS.md", "SOUL.md", "IDENTITY.md"]);
+    } finally {
+      delegate.close();
+    }
+  });
+
+  it("a finished delegate message leaves nothing behind for the session's next prompt", () => {
+    const delegate = seedDelegate();
+    try {
+      delegate.finish();
+      expect(promptFiles(delegate.sessionKey).names).toEqual(["AGENTS.md", "SOUL.md", "IDENTITY.md"]);
+    } finally {
+      delegate.close();
+    }
+  });
+
+  it("counts a relay session as a peer when its tier cannot be read, since OpenClaw keeps the files when a hook throws", () => {
+    const plugin = relayGuard.createRelayGuardPlugin({
+      policy: {
+        ...policy,
+        resolveTrust: () => {
+          throw new Error("database is locked");
+        },
+      },
+    });
+    const { names, warnings } = promptFiles("agent:main:relay-rook", { plugin });
+    expect(names).toEqual(["AGENTS.md", "SOUL.md", "IDENTITY.md"]);
+    expect(warnings.join("\n")).toContain("could not check the tier");
+  });
+
+  it("says it withholds them only while OpenClaw runs the hook: on when the gateway loaded it and on now", async () => {
+    const answer = async (loadedWith, current) => {
+      const methods = {};
+      const { api } = createApi(root, {
+        config: loadedWith,
+        runtime: { config: { current: typeof current === "function" ? current : () => current } },
+        registerHook: () => {},
+        registerGatewayMethod: (name, handler, options) => (methods[name] = { handler, options }),
+      });
+      relayGuard.register(api);
+      expect(methods[relayGuard.kPeerPromptMethod].options).toEqual({ scope: "operator.read" });
+      return (await methods[relayGuard.kPeerPromptMethod].handler()).ownerFilesWithheld;
+    };
+    const on = { hooks: { internal: { enabled: true } } };
+    const off = { hooks: { internal: { enabled: false } } };
+    expect(await answer(on, on)).toBe(true);
+    expect(await answer({}, {})).toBe(true);
+    expect(await answer(on, off)).toBe(false);
+    expect(await answer(off, on)).toBe(false);
+    const unreadable = () => {
+      throw new Error("config is locked");
+    };
+    expect(await answer(on, unreadable)).toBe(false);
+  });
+});
