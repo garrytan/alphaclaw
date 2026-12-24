@@ -80,8 +80,8 @@ const createBrain = () => {
         if (scripted) return scripted;
         const page = pages.get(slug);
         if (!page) return { exitCode: 1, json: { code: "page_not_found" } };
-        const conversationId = /^conversation_id: "([^"]*)"$/m.exec(page.markdown)?.[1];
-        return { exitCode: 0, json: { revision: page.revision, frontmatter: { conversation_id: conversationId }, compiled_truth: page.markdown.replace(/^---\n[\s\S]*?\n---\n/, ""), timeline: "" } };
+        const frontmatter = Object.fromEntries([.../^---\n([\s\S]*?)\n---\n/.exec(page.markdown)[1].matchAll(/^(?!type|title)(\w+): "?(.*?)"?$/gm)].map(([, key, text]) => [key, text]));
+        return { exitCode: 0, json: { revision: page.revision, frontmatter, compiled_truth: page.markdown.replace(/^---\n[\s\S]*?\n---\n/, ""), timeline: "" } };
       },
     },
   };

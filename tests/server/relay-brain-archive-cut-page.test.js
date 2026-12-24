@@ -78,7 +78,7 @@ const createBrain = () => {
       const page = pages.get(slug);
       if (!page) return { exitCode: 1, json: { code: "page_not_found" } };
       const { type, title, frontmatter, body } = splitPage(page.markdown);
-      return { exitCode: 0, json: { slug, type, title, tags: [], revision: page.revision, frontmatter: { ...frontmatter, trust_tier: "agent_written", source_kind: "put_page", ingested_via: "put_page", ingested_at: "2026-12-01T00:00:00.000Z", ...page.extra }, compiled_truth: body.trim(), timeline: "" } };
+      return { exitCode: 0, json: { slug, type, title: title ?? slug, tags: [], revision: page.revision, frontmatter: { ...frontmatter, trust_tier: "agent_written", source_kind: "put_page", ingested_via: "put_page", ingested_at: "2026-12-01T00:00:00.000Z", ...page.extra }, compiled_truth: body.trim(), timeline: "" } };
     },
     putPage: async (write) => {
       brain.puts.push(write);
@@ -760,7 +760,7 @@ describe("relay brain archive: a page gbrain got cut short when AlphaClaw exited
     ctx.start();
   };
 
-  it.each(Object.entries(cuts))("a page cut %s is made whole, whatever this box knows of its write", async (_where, cutAt) => {
+  it.each(Object.entries(cuts))("a page cut %s is made whole, whatever this box knows of its write", async (where, cutAt) => {
     for (const saved of [0, 1]) {
       await cutThree(cutAt, { saved });
       ctx.messages = [];
@@ -787,8 +787,9 @@ describe("relay brain archive: a page gbrain got cut short when AlphaClaw exited
     ctx.start();
     ctx.messages = [];
     await ctx.settle();
-    if (_where === "between two messages") {
-      // Someone can have removed the last message: that waits for Retry.
+    if (["between two messages", "right after the frontmatter"].includes(where)) {
+      // Someone can have removed what is missing: that waits for Retry.
+      expect(ctx.state()).toMatchObject({ state: "parked", code: "revision_conflict" });
       expect(ctx.parts()[0].pendingMarkdown).toContain("[End-3]");
       ctx.archive.retry();
       await ctx.settle();
@@ -810,9 +811,131 @@ describe("relay brain archive: a page gbrain got cut short when AlphaClaw exited
         expect([how, quiet, ctx.whole()]).toEqual([how, quiet, [1, 1, 1]]);
         expect(ctx.state().state).toBe("idle");
         if (how === "changed") expect(ctx.brain.pages.get(kSlug)).toBe(page);
+        else expect([...ctx.brain.pages.keys()]).toEqual([kSlug]);
         ctx.archive.stop();
         fs.rmSync(ctx.dir, { recursive: true, force: true });
       }
+    }
+    setup();
+  });
+
+  const someoneChanges = (change) => {
+    const page = ctx.brain.pages.get(kSlug);
+    page.revision = "rev-someone";
+    change(page);
+    return page;
+  };
+  const without = (...ids) => (page) => {
+    for (const id of ids) page.markdown = page.markdown.replace(new RegExp("### " + message(id).createdAt + "[^\\n]*\\n\\n(\x60+)text\\n[\\s\\S]*?\\n\\1\\n\\n?"), "");
+  };
+
+  it("what someone removed from the brain is not written there again", async () => {
+    const removals = {
+      "the first": [[1], without(1)],
+      "the second": [[2], without(2)],
+      "the last": [[3], without(3)],
+      "every message": [[1, 2, 3], without(1, 2, 3)],
+      "the text": [[1, 2, 3], (page) => (page.markdown = page.markdown.slice(0, page.markdown.indexOf("\n---\n") + 5))],
+      "the text and the keys": [[1, 2, 3], (page) => (page.markdown = "---\n---\nremoved\n")],
+      "the page": [[1, 2, 3], () => ctx.brain.pages.delete(kSlug)],
+    };
+    for (const [what, [ids, remove]] of Object.entries(removals)) {
+      for (const moment of ["days later", "with a new message", "after one expired", "after a Retry in 0.10.417"]) {
+        setup();
+        ctx.messages = three;
+        await ctx.save();
+        const page = someoneChanges(remove);
+        const left = { ...page };
+        asOlderRow({ closed: true, ...(moment.startsWith("after a Retry") ? { revision: null } : {}) });
+        ctx.archive.stop();
+        ctx.start();
+        if (moment === "days later") ctx.at += 48 * 60 * 60000;
+        else ctx.messages = [...(moment === "after one expired" ? three.slice(1) : three), ...(moment === "days later" ? [] : [{ ...message(4, 220), createdAt: new Date(ctx.at).toISOString() }])];
+        await ctx.settle();
+        ctx.messages = three;
+        const isLeft = what === "the page" ? !ctx.brain.pages.has(kSlug) : ctx.brain.pages.get(kSlug).markdown === left.markdown;
+        expect([what, moment, ctx.whole(), isLeft]).toEqual([what, moment, [1, 2, 3].map((id) => (ids.includes(id) ? 0 : 1)), true]);
+        ctx.archive.stop();
+        fs.rmSync(ctx.dir, { recursive: true, force: true });
+      }
+    }
+    setup();
+  });
+
+  it("a page someone emptied or made is never taken for one that was cut", async () => {
+    const emptied = (page) => (page.markdown = page.markdown.slice(0, page.markdown.indexOf("\n---\n") + 5));
+    for (const change of [emptied, (page) => (page.markdown = "---\n---\n"), (page) => (page.markdown = "---"), (page) => (page.markdown = '---\nreviewed: "yes"\n---\n')]) {
+      for (const parked of change === emptied ? [true] : [true, false]) {
+        setup();
+        ctx.messages = three;
+        if (parked) {
+          ctx.messages = three.slice(0, 1);
+          await ctx.save();
+          ctx.messages = three;
+          await ctx.exitDuringPut(700);
+          asOlderRow({ requestId: null, requestPending: false });
+          ctx.archive._internal.store().updateConversation("c1", { state: "parked", code: "revision_conflict", nextAttemptAt: 0 });
+          ctx.archive.stop();
+          ctx.start();
+        } else {
+          ctx.brain.pages.set(kSlug, { markdown: "---\n---\n", extra: {} });
+        }
+        const { markdown } = someoneChanges(change);
+        await ctx.settle();
+        expect(ctx.brain.pages.get(kSlug)).toMatchObject({ markdown, revision: "rev-someone" });
+        expect(ctx.state()).toMatchObject({ state: "parked", code: "revision_conflict" });
+        ctx.archive.stop();
+        fs.rmSync(ctx.dir, { recursive: true, force: true });
+      }
+    }
+    setup();
+  });
+
+  it("a write an older version forgot is gone on from only when nobody changed its page, the frontmatter included", async () => {
+    for (const change of [null, (page) => (page.extra = { visibility: "private" }), (page) => (page.markdown = page.markdown.replace(/^title: .*$/m, 'title: "Mine"'))]) {
+      setup();
+      ctx.messages = three.slice(0, 2);
+      await ctx.save();
+      const { revision } = ctx.parts()[0];
+      ctx.messages = three;
+      await ctx.save();
+      asOlderRow({ requestPending: true, revision });
+      const page = change ? someoneChanges(change) : null;
+      ctx.archive.stop();
+      ctx.start();
+      ctx.messages = [...three, message(4, 220)];
+      await ctx.settle();
+      if (change) {
+        expect(ctx.brain.pages.get(kSlug)).toBe(page);
+        expect(ctx.state()).toMatchObject({ state: "parked", code: "revision_conflict" });
+      } else {
+        expect(ctx.whole()).toEqual([1, 1, 1, 1]);
+        isWhole();
+      }
+      ctx.archive.stop();
+      fs.rmSync(ctx.dir, { recursive: true, force: true });
+    }
+    setup();
+  });
+
+  it("of two messages with the same time and author, the one that is gone from its source keeps what the page has of it", async () => {
+    for (const [cutAt, gone] of [["[End-b]", "a"], ["[End-b]", "b"]]) {
+      setup();
+      const twin = (id) => ({ ...message(1, 220), id, text: message(1, 220).text.replaceAll("-1]", "-" + id + "]") });
+      // Planned b first, then a; the page has a first. With b gone, nothing says
+      // whose block that is, so a is saved once more.
+      ctx.messages = [twin("b")];
+      await ctx.save();
+      ctx.messages = [twin("b"), twin("a")];
+      await ctx.exitDuringPut();
+      const page = ctx.brain.pages.get(kSlug);
+      page.markdown = page.markdown.slice(0, page.markdown.indexOf(cutAt));
+      countedAsSaved();
+      ctx.messages = [twin(gone === "a" ? "b" : "a"), message(4, 220)];
+      await ctx.settle();
+      expect([gone, ctx.starts(gone), ctx.whole()]).toEqual([gone, 1, [gone === "a" ? 1 : 2, 1]]);
+      ctx.archive.stop();
+      fs.rmSync(ctx.dir, { recursive: true, force: true });
     }
     setup();
   });
