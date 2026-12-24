@@ -862,6 +862,27 @@ describe("relay brain archive: a page gbrain got cut short when AlphaClaw exited
     setup();
   });
 
+  it("what someone removed before gbrain answered the write that saved it is not written again", async () => {
+    for (const isFirst of [true, false]) {
+      setup();
+      ctx.messages = three.slice(0, 2);
+      if (!isFirst) await ctx.save();
+      ctx.messages = three;
+      ctx.brain.answersLater = true;
+      await ctx.save();
+      ctx.brain.answersLater = false;
+      const page = someoneChanges(without(2));
+      const { markdown } = page;
+      await ctx.settle();
+      expect([isFirst, ctx.whole(), ctx.state().state]).toEqual([isFirst, [1, 0, 1], "idle"]);
+      expect(ctx.brain.pages.get(kSlug)).toMatchObject({ markdown, revision: "rev-someone" });
+      expect(ctx.parts()).toHaveLength(1);
+      ctx.archive.stop();
+      fs.rmSync(ctx.dir, { recursive: true, force: true });
+    }
+    setup();
+  });
+
   it("a page someone emptied or made is never taken for one that was cut", async () => {
     const emptied = (page) => (page.markdown = page.markdown.slice(0, page.markdown.indexOf("\n---\n") + 5));
     for (const change of [emptied, (page) => (page.markdown = "---\n---\n"), (page) => (page.markdown = "---"), (page) => (page.markdown = '---\nreviewed: "yes"\n---\n')]) {
