@@ -78,7 +78,7 @@ const createBrain = () => {
       const page = pages.get(slug);
       if (!page) return { exitCode: 1, json: { code: "page_not_found" } };
       const { type, title, frontmatter, body } = splitPage(page.markdown);
-      return { exitCode: 0, json: { slug, type, title: title ?? slug, tags: [], revision: page.revision, frontmatter: { ...frontmatter, trust_tier: "agent_written", source_kind: "put_page", ingested_via: "put_page", ingested_at: "2026-12-01T00:00:00.000Z", ...page.extra }, compiled_truth: body.trim(), timeline: "" } };
+      return { exitCode: 0, json: { slug, type, title: title ?? slug, tags: page.tags || [], revision: page.revision, frontmatter: { ...frontmatter, trust_tier: "agent_written", source_kind: "put_page", ingested_via: "put_page", ingested_at: "2026-12-01T00:00:00.000Z", ...page.extra }, compiled_truth: body.trim(), timeline: "" } };
     },
     putPage: async (write) => {
       brain.puts.push(write);
@@ -734,7 +734,8 @@ describe("relay brain archive: a page gbrain got cut short when AlphaClaw exited
     "after its conversation_id": (page) => page.indexOf("started_at: "),
     "right after the frontmatter": (page) => page.indexOf("\n---\n") + 5,
     "inside the header": (page) => page.indexOf("Tool calls are listed"),
-    "inside a time": (page) => page.indexOf(three[2].createdAt) + 8,
+    "inside the last time of the frontmatter": (page) => page.indexOf(three[2].createdAt) + 8,
+    "inside a time": (page) => page.lastIndexOf(three[2].createdAt) + 8,
     "inside an author": (page) => page.indexOf("@capy-x", page.indexOf(three[2].createdAt)) + 4,
     "inside a message's opening marks": (page) => page.indexOf("text\n[Start-3]") + 2,
     "inside a message": (page) => page.indexOf("[End-3]"),
@@ -800,20 +801,28 @@ describe("relay brain archive: a page gbrain got cut short when AlphaClaw exited
   });
 
   it("a cut page counted as saved never passes for whole, also after a Retry or when someone changed it", async () => {
-    for (const quiet of [false, true]) {
-      for (const how of ["after a Retry", "changed"]) {
-        await cutThree(cuts["inside a message"]);
-        const page = ctx.brain.pages.get(kSlug);
-        countedAsSaved(how === "changed" ? {} : { revision: null });
-        if (how === "changed") Object.assign(page, { revision: "rev-someone", extra: { reviewed: "yes" } });
-        if (quiet) ctx.at += 48 * 60 * 60000;
-        await ctx.settle();
-        expect([how, quiet, ctx.whole()]).toEqual([how, quiet, [1, 1, 1]]);
-        expect(ctx.state().state).toBe("idle");
-        if (how === "changed") expect(ctx.brain.pages.get(kSlug)).toBe(page);
-        else expect([...ctx.brain.pages.keys()]).toEqual([kSlug]);
-        ctx.archive.stop();
-        fs.rmSync(ctx.dir, { recursive: true, force: true });
+    const changes = {
+      "after a Retry": null,
+      changed: (page) => (page.extra = { reviewed: "yes" }),
+      "with a note": (page) => (page.markdown = page.markdown.trimEnd() + "\n\nA note of mine.\n"),
+    };
+    const places = { ...cuts, "inside the last key": (page) => page.indexOf("facts_backstop"), "inside the title": (page) => page.indexOf("# Relay conv") + 9, "after the title": (page) => page.indexOf("> Archived"), "inside the marks of a heading": (page) => page.indexOf("### " + three[1].createdAt) + 2 };
+    for (const where of ["inside a value of the frontmatter", "after a key of the frontmatter", "after its conversation_id", "inside the last key", "inside the title", "after the title", "inside the header", "inside the marks of a heading", "inside the last time of the frontmatter", "inside a time", "inside an author", "inside a message's opening marks", "inside a message"]) {
+      for (const quiet of [false, true]) {
+        for (const [how, change] of Object.entries(changes)) {
+          await cutThree(places[where]);
+          const page = ctx.brain.pages.get(kSlug);
+          countedAsSaved(change ? {} : { revision: null });
+          if (change) (page.revision = "rev-someone"), change(page);
+          if (quiet) ctx.at += 48 * 60 * 60000;
+          await ctx.settle();
+          expect([where, how, quiet, ctx.whole()]).toEqual([where, how, quiet, [1, 1, 1]]);
+          expect(ctx.state().state).toBe("idle");
+          if (change) expect(ctx.brain.pages.get(kSlug)).toBe(page);
+          else expect([...ctx.brain.pages.keys()]).toEqual([kSlug]);
+          ctx.archive.stop();
+          fs.rmSync(ctx.dir, { recursive: true, force: true });
+        }
       }
     }
     setup();
@@ -913,7 +922,7 @@ describe("relay brain archive: a page gbrain got cut short when AlphaClaw exited
   });
 
   it("a write an older version forgot is gone on from only when nobody changed its page, the frontmatter included", async () => {
-    for (const change of [null, (page) => (page.extra = { visibility: "private" }), (page) => (page.markdown = page.markdown.replace(/^title: .*$/m, 'title: "Mine"'))]) {
+    for (const change of [null, (page) => (page.extra = { visibility: "private" }), (page) => (page.markdown = page.markdown.replace(/^title: .*$/m, 'title: "Mine"')), (page) => (page.markdown = page.markdown.replace(/^type: .*$/m, "type: decision")), (page) => (page.tags = ["follow-up"])]) {
       setup();
       ctx.messages = three.slice(0, 2);
       await ctx.save();
