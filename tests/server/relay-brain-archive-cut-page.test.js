@@ -828,6 +828,30 @@ describe("relay brain archive: a page gbrain got cut short when AlphaClaw exited
     setup();
   });
 
+  it("a changed page that lacks only its last messages waits for Retry once its conversation goes on, which sends them all", async () => {
+    for (const where of ["between two messages", "right after the frontmatter"]) {
+      for (const quiet of [false, true]) {
+        await cutThree(cuts[where]);
+        const page = ctx.brain.pages.get(kSlug);
+        countedAsSaved();
+        Object.assign(page, { revision: "rev-someone", extra: { reviewed: "yes" } });
+        if (quiet) ctx.at += 48 * 60 * 60000;
+        await ctx.settle();
+        expect([where, quiet, ctx.brain.pages.get(kSlug), ctx.state().state]).toEqual([where, quiet, page, "idle"]);
+        ctx.messages = [...three, { ...message(4, 220), createdAt: new Date(ctx.at).toISOString() }];
+        await ctx.settle();
+        expect([where, quiet, ctx.brain.pages.get(kSlug), ctx.state().code]).toEqual([where, quiet, page, "revision_conflict"]);
+        ctx.archive.retry();
+        await ctx.settle();
+        expect([where, quiet, ctx.whole()]).toEqual([where, quiet, [1, 1, 1, 1]]);
+        isWhole();
+        ctx.archive.stop();
+        fs.rmSync(ctx.dir, { recursive: true, force: true });
+      }
+    }
+    setup();
+  });
+
   const someoneChanges = (change) => {
     const page = ctx.brain.pages.get(kSlug);
     page.revision = "rev-someone";
