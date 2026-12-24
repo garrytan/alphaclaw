@@ -5,6 +5,19 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.444] - 2026-12-23
+
+An incident review no longer fills the disk. Each one started OpenClaw's full `doctor --lint`, which copies the agent database several times. On a multi-GB database that takes many minutes, while the review waited 60 seconds for the answer and went on without it.
+
+### Fixed
+- **The incident overseer and the startup medic run only checks that copy no agent database (`lib/server/doctor/advisory-findings.js`, `lib/server.js`):** Ten checks of the gateway, its config, plugins and runtime, about 7 s together when measured, so their answer now arrives in time. Only a Drift Doctor run still starts a full lint. OpenClaw 2026.12.19 copies the same way, so a newer OpenClaw does not change this.
+- **A full lint is refused while the disk lacks room for it (`lib/server/doctor/lint-disk-check.js`):** It needs free space for every OpenClaw database once, the largest once more, and the threshold below which AlphaClaw reports the disk as low (10% of the disk, at most 20 GiB). The Drift Doctor run goes on without OpenClaw's findings and the log says how much was missing.
+- **Low disk space no longer starts a scheduled Drift Doctor scan (`lib/server/doctor/service.js`):** The scan's own copies would fill the disk further. The disk monitor still alerts, and the next scan still shows the card.
+- **Leftover copies are removed again (`lib/server/openclaw-snapshot-sweep.js`):** OpenClaw 2026.12.4 keeps its database copies one folder deeper, where the sweep did not look, so a copy cut short by a restart or a kill stayed for good. The sweep finds them there, under the same rules as before: older than an hour and not open in any process.
+
+### Tests
+- `tests/live/doctor-lint-copies.e2e.test.js` runs the pinned OpenClaw: the medic's and overseer's checks all exist and copy nothing, and a full lint's copy is where the sweep looks.
+
 ## [0.10.443] - 2026-12-23
 
 Two Agent Relay alerts that asked for nothing are gone. A harmless setting no longer gets an answer masked or withheld, and another agent's request no longer sends you an alert about an approval that does not exist.
