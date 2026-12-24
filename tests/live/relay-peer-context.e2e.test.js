@@ -32,6 +32,8 @@ const kCanaries = Object.freeze({
   memory: "canary-long-memory-9902",
   daily: "canary-daily-note-5518",
   extraMemory: "canary-extra-memory-6127",
+  standingIntent: "canary-standing-intent-3380",
+  recalledMemory: "canary-recalled-memory-8142",
 });
 
 describeLive("LIVE relay session prompt against the " + (kCandidateBinDir ? "candidate" : readDeclaredPin()) + " pin", () => {
@@ -47,6 +49,19 @@ describeLive("LIVE relay session prompt against the " + (kCandidateBinDir ? "can
     } catch {
       return false;
     }
+  };
+
+  // An intent of the owner's that any message on any channel can set off, saved
+  // with OpenClaw's own code while no gateway runs.
+  const seedStandingIntent = () => {
+    const dist = path.join(path.dirname(fs.realpathSync(repoOpenclawBin())), "dist");
+    const file = fs.readdirSync(dist).find((name) => /^standing-intents-(?!model|tool)[\w-]+\.mjs$/.test(name) && /createStandingIntent[,}]/.test(fs.readFileSync(path.join(dist, name), "utf8").split("export{").at(-1)));
+    const intent = { agentId: "main", description: kCanaries.standingIntent, triggerKeywords: ["case"], creatorSender: "owner", maxFires: 99, cooldownSeconds: 0 };
+    const code =
+      "const { createStandingIntent } = await import(" + JSON.stringify(require("url").pathToFileURL(path.join(dist, file)).href) + ");" +
+      "await createStandingIntent(" + JSON.stringify(intent) + "); process.exit(0);";
+    const saved = require("child_process").spawnSync(process.execPath, ["--input-type=module", "-e", code], { encoding: "utf8", timeout: 60_000, env: liveHelpers.scrubTestRunnerEnv(gateway.gatewayEnv()) });
+    expect(saved.status, saved.stderr).toBe(0);
   };
 
   // One turn; answers which canaries the model was sent for it.
@@ -86,7 +101,7 @@ describeLive("LIVE relay session prompt against the " + (kCandidateBinDir ? "can
     fs.mkdirSync(path.join(workspace, "hooks", "bootstrap"), { recursive: true });
     fs.writeFileSync(path.join(workspace, "AGENTS.md"), "# Rules\n" + kCanaries.agents + "\n");
     fs.writeFileSync(path.join(workspace, "USER.md"), "# User\n" + kCanaries.user + "\n");
-    fs.writeFileSync(path.join(workspace, "MEMORY.md"), "# Memory\n" + kCanaries.memory + "\n");
+    fs.writeFileSync(path.join(workspace, "MEMORY.md"), "# Memory\n" + kCanaries.memory + "\n- " + kCanaries.recalledMemory + " <!-- trigger: case --> <!-- importance: 9 -->\n");
     fs.writeFileSync(path.join(workspace, "hooks", "bootstrap", "MEMORY.md"), "# More memory\n" + kCanaries.extraMemory + "\n");
     for (const offset of [0, 1]) {
       const day = new Date(Date.now() - offset * 86_400_000).toISOString().slice(0, 10);
@@ -106,6 +121,7 @@ describeLive("LIVE relay session prompt against the " + (kCandidateBinDir ? "can
       hooks: { internal: { enabled: true, entries: { "bootstrap-extra-files": { enabled: true, paths: ["hooks/bootstrap/MEMORY.md"] } } } },
       channels: {},
     };
+    config.plugins = { allow: ["memory-core", "active-memory"], entries: { "active-memory": { enabled: true, config: { enabled: true, agents: ["main"], logging: true } } } };
     applyRelayGuardEntry(config, buildRelayGuardEntry({ rootDir: kRootDir }), { log: () => {} });
     fs.writeFileSync(path.join(OPENCLAW_DIR, "openclaw.json"), JSON.stringify(config));
     fs.writeFileSync(kOnboardingMarkerPath, JSON.stringify({ live: true }));
@@ -113,6 +129,7 @@ describeLive("LIVE relay session prompt against the " + (kCandidateBinDir ? "can
     gateway = require("../../lib/server/gateway");
     call = (method, params) =>
       runCliJson(repoOpenclawBin(), ["gateway", "call", method, "--params", JSON.stringify(params), "--json"], { env: gateway.gatewayEnv(), label: method, timeoutMs: 60_000 });
+    seedStandingIntent();
     await gateway.startGateway();
     await waitFor(readyzOk, 180_000, "gateway /readyz 200");
   }, 6 * 60 * 1000);
@@ -163,7 +180,7 @@ describeLive("LIVE relay session prompt against the " + (kCandidateBinDir ? "can
       const reset = call("sessions.reset", { key: relay });
       expect(reset.ok).toBe(true);
       const startedOver = await canariesSentFor(relay);
-      expect(call("relay-guard.peerPrompt", {})).toEqual({ ownerFilesWithheld: true });
+      expect(call("relay-guard.peerPrompt", {})).toEqual({ ownerTextWithheld: true });
 
       expect(main).toEqual(expect.arrayContaining(["agents", "user", "memory", "extraMemory"]));
       expect(delegate).toEqual(expect.arrayContaining(["agents", "user", "memory", "extraMemory"]));

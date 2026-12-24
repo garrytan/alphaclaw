@@ -58,7 +58,7 @@ const createFakeSocket = () => {
   const socket = {
     sends: [],
     calls: [],
-    ownerFilesWithheld: true,
+    ownerTextWithheld: true,
     unknownMethods: [],
     down: false,
     requestGateway: async (method, params, timeoutMs, { onFrameWritten } = {}) => {
@@ -72,7 +72,7 @@ const createFakeSocket = () => {
       if (method === "chat.history") return { messages: [] };
       if (socket.unknownMethods.includes(method)) throw Object.assign(new Error("unknown method: " + method), { gatewayResponded: true });
       if (method === "sessions.reset") return { ok: true };
-      if (method === kPeerPromptMethod) return { ownerFilesWithheld: socket.ownerFilesWithheld };
+      if (method === kPeerPromptMethod) return { ownerTextWithheld: socket.ownerTextWithheld };
       if (method === "sessions.list") return { sessions: [] };
       if (method === "chat.abort") return { ok: true };
       if (method === "plugins.list") return { plugins: [{ id: kRelayGuardPluginId, runtime: { state: "active" } }] };
@@ -325,11 +325,14 @@ describe("relay bridge: a session whose prompt held the owner's files (GST-7293)
     await ctx.tick();
     await turn(ctx.peer);
     const last = ctx.store.lastPromptTier("agent:main:relay-" + kAgent, "none");
-    expect(last).toBe("peer");
+    expect(last).toBe("peer-2");
     await turn(ctx.peer);
     ctx.store.update(ctx.peer.sends.at(-1).idempotencyKey.replace("relay-", ""), { promptTier: null });
     await turn(ctx.peer);
     expect(resets()).toBe(2);
+    ctx.store.update(ctx.peer.sends.at(-1).idempotencyKey.replace("relay-", ""), { promptTier: "peer" });
+    await turn(ctx.peer);
+    expect(resets()).toBe(3);
   });
 
   it("does not send the turn when the reset fails, and resets only once while the peer socket is down", async () => {
@@ -519,7 +522,7 @@ describe("relay service: two gateway sockets (GST-2090)", () => {
     const [admin, peer] = clients;
     const peerMessages = [];
     for (const answer of [false, undefined]) {
-      admin.ownerFilesWithheld = answer;
+      admin.ownerTextWithheld = answer;
       peerMessages.push(dm("capy-peer", "hello"));
       dm(kAgent, "save it");
       const before = admin.sends.length;
@@ -535,7 +538,7 @@ describe("relay service: two gateway sockets (GST-2090)", () => {
         service.getStore().update(id, { nextAttemptAt: 0 });
       }
     }
-    admin.ownerFilesWithheld = true;
+    admin.ownerTextWithheld = true;
     await tick();
     expect(peer.sends).toHaveLength(1);
   });
