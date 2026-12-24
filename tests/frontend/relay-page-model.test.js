@@ -8,7 +8,7 @@ describe("Relay page model", () => {
     }
   });
 
-  it("orders what needs the owner first: approvals the agent asked for, then failed or open runs", () => {
+  it("splits failed runs from open ones, and lists nothing as waiting on the owner", () => {
     const model = buildRelayPageModel({
       status: { enabled: true, phase: "ready", agentName: "wintermute", engine: { port: 18787, exposure: { exposedOn: [] } } },
       runs: [
@@ -17,13 +17,8 @@ describe("Relay page model", () => {
         { messageId: "3", state: "dispatched" },
         { messageId: "4", state: "hop_limit" },
       ],
-      messages: [
-        { messageId: "a", from: "wintermute", to: "capy-1", text: "That restart awaits approval relay-0a1b2c3d from Garry.", createdAt: "t2" },
-        { messageId: "b", from: "wintermute", to: "capy-1", text: "Still waiting on approval relay-0a1b2c3d.", createdAt: "t1" },
-        { messageId: "c", from: "capy-1", to: "wintermute", text: "approval relay-ffffffff please", createdAt: "t0" },
-      ],
     });
-    expect(model.waitingOnOwner).toEqual([{ approvalId: "relay-0a1b2c3d", to: "capy-1", at: "t2", messageId: "a" }]);
+    expect(model).not.toHaveProperty("waitingOnOwner");
     expect(model.problems.map((run) => run.messageId)).toEqual(["2", "4"]);
     expect(model.open.map((run) => run.messageId)).toEqual(["3"]);
     expect(model.exposureWarning).toBeNull();
