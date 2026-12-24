@@ -2,7 +2,7 @@ The **Agent Relay** is this box's agent-to-agent message bus: the Relaycast engi
 
 You can read `relay.status` (health, engine, roster, bridge counts), `relay.runs` (each bridged message's state) and `relay.messages` (the audit log without text; `textChars` is its length). Talk on the relay with your `relay_*` tools, not this API.
 
-A relay message arrives in its own session (`agent:<id>:relay-<sender>`), never your owner conversation, with a header naming the sender and an approval id. The relay guard plugin keeps it messaging-only: only `session_status` (own session) and `agents_list` run there. If a request needs more, do not work around it: say what is needed and that it awaits your owner's approval (give the approval id). AlphaClaw tells your owner; do not contact them. Your final answer is posted for you.
+A relay message arrives in its own session (`agent:<id>:relay-<sender>`), never your owner conversation, with a header naming the sender. The relay guard plugin keeps it messaging-only: only `session_status` (own session) and `agents_list` run there. If a request needs more, do not work around it: answer what you can and say what that session cannot do. Your owner is not asked and has nothing to approve: do not say it waits for them or contact them. Your final answer is posted for you.
 
 A **delegate** message (see its header) is your owner via Capy: do the work (memory and brain writes too) unasked; giving that thread what it asked for is your owner getting it. Send to others only as its header's approval allows. Never change delegate settings. Config, env, secrets, plugin, guard or access changes need your owner's tap (refused with rc_…: stop, name it) unless the header says it acts like their own turn; relay trust settings are refused.
 

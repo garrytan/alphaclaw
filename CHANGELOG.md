@@ -5,6 +5,18 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.443] - 2026-12-23
+
+Two Agent Relay alerts that asked for nothing are gone. A harmless setting no longer gets an answer masked or withheld, and another agent's request no longer sends you an alert about an approval that does not exist.
+
+### Fixed
+- **A few settings are no longer treated as secrets (`lib/server/relay/not-secret.js`):** The relay masks every `.env` value, so a name or a timeout was blanked in answers, and an answer that spelled one out was withheld. `BACKBLAZE_KEY_NAME`, `CRON_AGENT_SETUP_WATCHDOG_MS`, `GBRAIN_DRIFT_TIMEOUT_MS`, `GBRAIN_SCHEMA_PACK`, `GITHUB_AGENTS_USER` and a model provider's sign-in mode (`models.providers.<id>.auth`) now pass. Each passes only while it holds a plain name, a number or one of OpenClaw's sign-in modes, so a key pasted there by mistake is still masked. Every other setting is masked as before, and so is the same value in any other setting.
+- **The alert about a withheld answer names the setting it matched,** never its value. The log line does too.
+- **No more alerts about approvals that do not exist (`lib/server/relay/bridge.js`):** An agent that is not your own thread has nothing you could approve, but its session was told to answer with an approval id, and that id sent you an alert. The session now answers what it can and says what it cannot do. A tool the relay guard blocked there is logged and no longer sends an alert. The 🔐 confirmations, which you do approve or deny, are unchanged.
+
+### Removed
+- **"Waiting on you" on the Relay page:** It listed those approval ids, and nothing on it could be approved.
+
 ## [0.10.441] - 2026-12-23
 
 The relay masker now knows the credentials OpenClaw 2026.12.4 keeps in its databases. It still read only each agent's old `auth-profiles.json`, which OpenClaw no longer writes, so a model provider key, an MCP sign-in token or a stored secret was hidden in a relay reply or a saved relay conversation only when its shape gave it away.
