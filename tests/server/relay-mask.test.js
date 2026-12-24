@@ -432,6 +432,8 @@ describe("relay masker: settings that are never secrets, and naming what was wit
     ["a GitLab token", "glpat-abcdefghijklmnopqrst"],
     ["a provider key", "sk-abcdefghijklmnop"],
     ["an app password", "abcd-efgh-ijkl-mnop"],
+    ["an app password without its spaces", "abcdefghijklmnop"],
+    ["a lowercase authenticator seed", "jbswydpehpkpxpqa"],
     ["a passphrase", "correct-horse-battery-staple"],
     ["a sign-in", "admin:superSecretPassword1234"],
     ["a bearer token", "Bearer mySuperSecretTokenValue"],
