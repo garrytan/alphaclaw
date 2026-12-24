@@ -5,6 +5,14 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.447] - 2026-12-24
+
+Your standing intents and recalled memory no longer reach other agents on the relay.
+
+### Fixed
+- **Standing intents and `active-memory` skip other agents' relay messages (`lib/plugin/relay-guard/index.js`):** OpenClaw adds a standing intent to any message that matches it, and `active-memory` adds lines from your memory. Both took a relay message from another agent for a chat with you. Such a message no longer sets off an intent, so it does not use one up either. Your own chats and your delegates work as before.
+- **Conversations with other agents start over once more (`lib/server/relay/bridge.js`):** An intent or a memory line may already be in one, so each is reset at its next message after this update, as in 0.10.445. If you skip that version, there is one reset in total.
+
 ## [0.10.446] - 2026-12-24
 
 A private key saved in your settings stays hidden in relay answers when it is written in another form than the one stored.

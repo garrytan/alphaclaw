@@ -50,7 +50,7 @@ describe("relay guard plugin (ALPH-71 H-1)", () => {
   const blocked = (result) => result?.block === true;
 
   it("registers one before_tool_call hook and publishes only the tool-name allowlist", () => {
-    expect(Object.keys(guard.handlers).sort()).toEqual(["before_tool_call", "message_received"]);
+    expect(Object.keys(guard.handlers).sort()).toEqual(["before_prompt_build", "before_tool_call", "message_received"]);
     expect(policy.kRelayAllowedTools).toEqual(["session_status", "agents_list"]);
   });
 
@@ -294,17 +294,47 @@ describe("relay guard plugin: the owner's files in a prompt (GST-7293)", () => {
       });
       relayGuard.register(api);
       expect(methods[relayGuard.kPeerPromptMethod].options).toEqual({ scope: "operator.read" });
-      return (await methods[relayGuard.kPeerPromptMethod].handler()).ownerFilesWithheld;
+      return (await methods[relayGuard.kPeerPromptMethod].handler()).ownerTextWithheld;
     };
-    const on = { hooks: { internal: { enabled: true } } };
-    const off = { hooks: { internal: { enabled: false } } };
+    const plugins = (hooks) => ({ entries: { "relay-guard": { enabled: true, hooks } } });
+    const allowed = plugins({ allowConversationAccess: true });
+    const on = { hooks: { internal: { enabled: true } }, plugins: allowed };
+    const off = { hooks: { internal: { enabled: false } }, plugins: allowed };
     expect(await answer(on, on)).toBe(true);
-    expect(await answer({}, {})).toBe(true);
-    expect(await answer(on, off)).toBe(false);
-    expect(await answer(off, on)).toBe(false);
+    expect(await answer({ plugins: allowed }, { plugins: allowed })).toBe(true);
+    for (const blocked of [off, {}, { plugins: plugins(undefined) }, { plugins: plugins({ allowConversationAccess: true, allowPromptModification: false }) }]) {
+      expect(await answer(on, blocked)).toBe(false);
+      expect(await answer(blocked, on)).toBe(false);
+    }
     const unreadable = () => {
       throw new Error("config is locked");
     };
     expect(await answer(on, unreadable)).toBe(false);
+  });
+
+  it("hides a peer's message from the handlers that add the owner's intents and memory, before they run (GST-7294)", () => {
+    const delegate = seedDelegate();
+    const { api } = createApi(root);
+    const handlers = [];
+    relayGuard.register({ ...api, on: (name, handler, options) => name === "before_prompt_build" && handlers.push({ handler, options }) });
+    expect(handlers.map(({ options }) => options.requiresToolAuthority === true).sort()).toEqual([false, true]);
+    const seen = ({ handler }, sessionKey) => {
+      const event = { prompt: "mention the launch", currentUserMessage: "mention the launch", messages: [] };
+      expect(handler(event, { sessionKey })).toBeUndefined();
+      return [event.prompt, event.currentUserMessage];
+    };
+    try {
+      for (const entry of handlers) {
+        expect(entry.options.priority).toBe(Number.MAX_SAFE_INTEGER);
+        expect(seen(entry, "agent:main:relay-rook")).toEqual(["", ""]);
+        for (const sessionKey of ["agent:main:main", "agent:main:telegram:group:-1", undefined, delegate.sessionKey]) {
+          expect(seen(entry, sessionKey), String(sessionKey)).toEqual(["mention the launch", "mention the launch"]);
+        }
+      }
+      delegate.revoke();
+      expect(seen(handlers[0], delegate.sessionKey)).toEqual(["", ""]);
+    } finally {
+      delegate.close();
+    }
   });
 });
