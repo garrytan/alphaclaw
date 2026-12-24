@@ -5,6 +5,14 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.446] - 2026-12-24
+
+A private key saved in your settings stays hidden in relay answers when it is written in another form than the one stored.
+
+### Fixed
+- **The relay masker knows every form of a stored private key (`lib/server/relay/mask.js`):** A key kept in `.env` on one line, inside a service account's JSON or in base64 is now masked with real line breaks too, and so are its body alone and the base64 or hex of either. Before, only the stored form and direct encodings of it were masked.
+- **A private key no setting holds is masked by its shape (`lib/server/utils/redact.js`):** Relay answers, saved chats, logs and incident reports show `***` for a PEM private key, also one with `\n` for its line breaks or cut off before its end. Public keys and certificates stay as they are.
+
 ## [0.10.444] - 2026-12-23
 
 An incident review no longer fills the disk. Each one started OpenClaw's full `doctor --lint`, which copies the agent database several times. On a multi-GB database that takes many minutes, while the review waited 60 seconds for the answer and went on without it.
