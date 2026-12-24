@@ -732,11 +732,12 @@ describe("relay brain archive: a page gbrain got cut short when AlphaClaw exited
     "inside a value of the frontmatter": (page) => page.indexOf('capy-y"\nconversation_id'),
     "after a key of the frontmatter": (page) => page.indexOf("relay_agent: "),
     "after its conversation_id": (page) => page.indexOf("started_at: "),
+    "after the title": (page) => page.indexOf("> Archived"),
     "right after the frontmatter": (page) => page.indexOf("\n---\n") + 5,
     "inside the header": (page) => page.indexOf("Tool calls are listed"),
     "inside the last time of the frontmatter": (page) => page.indexOf(three[2].createdAt) + 8,
     "inside a time": (page) => page.lastIndexOf(three[2].createdAt) + 8,
-    "inside an author": (page) => page.indexOf("@capy-x", page.indexOf(three[2].createdAt)) + 4,
+    "inside an author": (page) => page.lastIndexOf("@capy-x") + 4,
     "inside a message's opening marks": (page) => page.indexOf("text\n[Start-3]") + 2,
     "inside a message": (page) => page.indexOf("[End-3]"),
     "inside a message's closing marks": (page) => page.lastIndexOf("\x60\x60\x60") + 2,
@@ -800,23 +801,31 @@ describe("relay brain archive: a page gbrain got cut short when AlphaClaw exited
     isWhole();
   });
 
+  const places = { ...cuts, "inside the last key": (page) => page.indexOf("facts_backstop"), "inside the title": (page) => page.indexOf("# Relay conv") + 9, "inside the notice": (page) => page.indexOf("> Archived") + 6, "inside the marks of a heading": (page) => page.indexOf("### " + three[1].createdAt) + 2 };
+  // Only there it is sure that nobody took out what is missing: inside a
+  // message, or before the frontmatter says when the last message was.
+  const isSurelyCut = (where) => ["after its conversation_id", "inside an author", "inside a message's opening marks", "inside a message", "inside a message's closing marks"].includes(where);
+  // Without its conversation_id a changed page can be anyone's, also for a Retry.
+  const isNameless = (where) => ["inside a value of the frontmatter", "after a key of the frontmatter", "inside the last time of the frontmatter"].includes(where);
+
   it("a cut page counted as saved never passes for whole, also after a Retry or when someone changed it", async () => {
     const changes = {
       "after a Retry": null,
       changed: (page) => (page.extra = { reviewed: "yes" }),
       "with a note": (page) => (page.markdown = page.markdown.trimEnd() + "\n\nA note of mine.\n"),
     };
-    const places = { ...cuts, "inside the last key": (page) => page.indexOf("facts_backstop"), "inside the title": (page) => page.indexOf("# Relay conv") + 9, "after the title": (page) => page.indexOf("> Archived"), "inside the marks of a heading": (page) => page.indexOf("### " + three[1].createdAt) + 2 };
-    for (const where of ["inside a value of the frontmatter", "after a key of the frontmatter", "after its conversation_id", "inside the last key", "inside the title", "after the title", "inside the header", "inside the marks of a heading", "inside the last time of the frontmatter", "inside a time", "inside an author", "inside a message's opening marks", "inside a message"]) {
+    for (const where of Object.keys(places).filter((name) => !["between two messages", "after the title", "right after the frontmatter"].includes(name))) {
       for (const quiet of [false, true]) {
         for (const [how, change] of Object.entries(changes)) {
+          if (change && !isSurelyCut(where)) continue;
           await cutThree(places[where]);
           const page = ctx.brain.pages.get(kSlug);
           countedAsSaved(change ? {} : { revision: null });
           if (change) (page.revision = "rev-someone"), change(page);
           if (quiet) ctx.at += 48 * 60 * 60000;
           await ctx.settle();
-          expect([where, how, quiet, ctx.whole()]).toEqual([where, how, quiet, [1, 1, 1]]);
+          // The whole text without its closing marks counts as not whole.
+          expect([where, how, quiet, ctx.whole()]).toEqual([where, how, quiet, [1, 1, change && where === "inside a message's closing marks" ? 2 : 1]]);
           expect(ctx.state().state).toBe("idle");
           if (change) expect(ctx.brain.pages.get(kSlug)).toBe(page);
           else expect([...ctx.brain.pages.keys()]).toEqual([kSlug]);
@@ -829,9 +838,9 @@ describe("relay brain archive: a page gbrain got cut short when AlphaClaw exited
   });
 
   it("a changed page that lacks only its last messages waits for Retry once its conversation goes on, which sends them all", async () => {
-    for (const where of ["between two messages", "right after the frontmatter", "an earlier one that was only planned"]) {
+    for (const where of [...Object.keys(places).filter((name) => !isSurelyCut(name)), "an earlier one that was only planned"]) {
       for (const quiet of [false, true]) {
-        if (cuts[where]) await cutThree(cuts[where]);
+        if (places[where]) await cutThree(places[where]);
         else {
           setup();
           ctx.messages = [three[0], three[2]];
@@ -839,7 +848,7 @@ describe("relay brain archive: a page gbrain got cut short when AlphaClaw exited
           ctx.messages = three;
         }
         const page = ctx.brain.pages.get(kSlug);
-        if (cuts[where]) countedAsSaved();
+        if (places[where]) countedAsSaved();
         else {
           asOlderRow({ entryIds: ["m:1", "m:3", "m:2"] });
           ctx.archive.stop();
@@ -848,14 +857,19 @@ describe("relay brain archive: a page gbrain got cut short when AlphaClaw exited
         Object.assign(page, { revision: "rev-someone", extra: { reviewed: "yes" } });
         if (quiet) ctx.at += 48 * 60 * 60000;
         await ctx.settle();
-        expect([where, quiet, ctx.brain.pages.get(kSlug), ctx.state().state]).toEqual([where, quiet, page, cuts[where] ? "idle" : "parked"]);
+        expect([where, quiet, ctx.brain.pages.get(kSlug), ctx.state().state]).toEqual([where, quiet, page, places[where] ? "idle" : "parked"]);
         ctx.messages = [...three, { ...message(4, 220), createdAt: new Date(ctx.at).toISOString() }];
         await ctx.settle();
         expect([where, quiet, ctx.brain.pages.get(kSlug), ctx.state().code]).toEqual([where, quiet, page, "revision_conflict"]);
         ctx.archive.retry();
         await ctx.settle();
-        expect([where, quiet, ctx.whole()]).toEqual([where, quiet, [1, 1, 1, 1]]);
-        isWhole();
+        if (isNameless(where)) {
+          expect([where, ctx.brain.pages.get(kSlug), ctx.state().code]).toEqual([where, page, "revision_conflict"]);
+          expect(ctx.parts()[0].pendingMarkdown).toContain("[End-3]");
+        } else {
+          expect([where, quiet, ctx.whole()]).toEqual([where, quiet, [1, 1, 1, 1]]);
+          isWhole();
+        }
         ctx.archive.stop();
         fs.rmSync(ctx.dir, { recursive: true, force: true });
       }
@@ -880,6 +894,7 @@ describe("relay brain archive: a page gbrain got cut short when AlphaClaw exited
       "the last": [[3], without(3)],
       "every message": [[1, 2, 3], without(1, 2, 3)],
       "the text": [[1, 2, 3], (page) => (page.markdown = page.markdown.slice(0, page.markdown.indexOf("\n---\n") + 5))],
+      "the text below the title": [[1, 2, 3], (page) => (page.markdown = page.markdown.slice(0, page.markdown.indexOf("> Archived")) + "Emptied.\n")],
       "the text and the keys": [[1, 2, 3], (page) => (page.markdown = "---\n---\nremoved\n")],
       "the page": [[1, 2, 3], () => ctx.brain.pages.delete(kSlug)],
     };
@@ -923,6 +938,64 @@ describe("relay brain archive: a page gbrain got cut short when AlphaClaw exited
       expect(ctx.parts()).toHaveLength(1);
       ctx.archive.stop();
       fs.rmSync(ctx.dir, { recursive: true, force: true });
+    }
+    setup();
+  });
+
+  it("a write cut short that someone tagged before it was read back keeps its copy, wherever it broke off", async () => {
+    for (const saved of [0, 1]) {
+      for (const where of Object.keys(places).filter((name) => !["between two messages", "right after the frontmatter"].includes(name))) {
+        await cutThree(places[where], { saved });
+        const page = someoneChanges((found) => (found.tags = ["follow-up"]));
+        ctx.messages = [];
+        await ctx.settle();
+        expect([saved, where, ctx.brain.pages.get(kSlug)]).toEqual([saved, where, page]);
+        expect([saved, where, Boolean(ctx.parts()[0].pendingMarkdown?.includes("[End-3]"))]).toEqual([saved, where, true]);
+        ctx.archive.retry();
+        await ctx.settle();
+        ctx.messages = three;
+        // A first page is kept as found, also after a Retry.
+        if (saved) expect([where, ctx.whole()]).toEqual([where, [1, 1, 1]]);
+        else expect(ctx.parts()[0].pendingMarkdown).toContain("[End-3]");
+        ctx.archive.stop();
+        fs.rmSync(ctx.dir, { recursive: true, force: true });
+      }
+    }
+    setup();
+  });
+
+  it("a page someone rewrote stays as it is when a message of it is gone from the relay, also after a Retry", async () => {
+    const rewrites = {
+      summary: (page) => (page.markdown = page.markdown.slice(0, page.markdown.indexOf("# Relay")) + "# Summary\n\n" + three.map((item) => item.text).join("\n") + "\n"),
+      headings: (page) => (page.markdown = page.markdown.replace(/^### .*$/gm, "## A message")),
+      "last messages": without(2, 3),
+      note: (page) => (page.markdown += "\nA note of mine.\n"),
+    };
+    for (const [how, rewrite] of Object.entries(rewrites)) {
+      for (const gone of [1, 2, 3]) {
+        for (const quiet of [false, true]) {
+          setup();
+          ctx.messages = three;
+          await ctx.save();
+          asOlderRow({});
+          const page = someoneChanges(rewrite);
+          const { markdown } = page;
+          ctx.archive.stop();
+          ctx.start();
+          ctx.messages = three.slice(gone);
+          if (quiet) ctx.at += 48 * 60 * 60000;
+          await ctx.settle();
+          const next = { ...message(4, 220), createdAt: new Date(ctx.at).toISOString() };
+          ctx.messages = [...three.slice(gone), next];
+          await ctx.settle();
+          ctx.archive.retry();
+          await ctx.settle();
+          ctx.messages = [next];
+          expect([how, gone, quiet, ctx.brain.pages.get(kSlug).markdown === markdown, ctx.whole(), ctx.state().state]).toEqual([how, gone, quiet, true, [1], "idle"]);
+          ctx.archive.stop();
+          fs.rmSync(ctx.dir, { recursive: true, force: true });
+        }
+      }
     }
     setup();
   });

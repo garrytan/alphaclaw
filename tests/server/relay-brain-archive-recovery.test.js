@@ -372,24 +372,32 @@ describe("relay brain archive: a message counts as saved only when a page holds 
   });
 
   it("a page someone changed in the brain waits for Retry, also when its row is from an older version", async () => {
-    ctx = setup();
-    await ctx.pass();
-    ctx.asOlderRow(1);
-    ctx.say("charlie");
-    ctx.olderVersionWrites(1, { entry_ids: ["m:1", "m:2", "m:3"] });
-    ctx.evict("charlie");
-    const page = ctx.brain.pages.get(kSlug);
-    page.markdown += "\nA note someone added.\n";
-    page.revision = "rev-by-someone";
-    ctx.say("delta");
-    ctx.restart();
-    await ctx.pass();
-    expect(ctx.state()).toEqual({ state: "parked", code: "revision_conflict" });
-    expect(ctx.saved("A note someone added.")).toBe(1);
-    ctx.retry();
-    await ctx.pass();
-    expect(["alpha", "bravo", "delta"].map(ctx.saved)).toEqual([1, 1, 1]);
-    expect(ctx.state()).toEqual(idle);
+    // With a message on the row that is gone, the page may hold it in other
+    // words: then nothing replaces the page, and there is nothing to wait for.
+    for (const gone of [false, true]) {
+      ctx?.cleanup();
+      ctx = setup();
+      await ctx.pass();
+      ctx.asOlderRow(1);
+      if (gone) {
+        ctx.say("charlie");
+        ctx.olderVersionWrites(1, { entry_ids: ["m:1", "m:2", "m:3"] });
+        ctx.evict("charlie");
+      }
+      const page = ctx.brain.pages.get(kSlug);
+      page.markdown += "\nA note someone added.\n";
+      page.revision = "rev-by-someone";
+      ctx.say("delta");
+      ctx.restart();
+      await ctx.pass();
+      expect(ctx.state()).toEqual(gone ? idle : { state: "parked", code: "revision_conflict" });
+      expect(ctx.saved("A note someone added.")).toBe(1);
+      ctx.retry();
+      await ctx.pass();
+      expect(["alpha", "bravo", "delta"].map(ctx.saved)).toEqual([1, 1, 1]);
+      expect(ctx.saved("A note someone added.")).toBe(gone ? 1 : 0);
+      expect(ctx.state()).toEqual(idle);
+    }
   });
 
   it("a message planned while an older version's page waited for gbrain is saved after retention removes an older one", async () => {
