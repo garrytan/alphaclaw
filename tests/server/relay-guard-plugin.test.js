@@ -288,7 +288,7 @@ describe("relay guard plugin: the owner's files in a prompt (GST-7293)", () => {
       const methods = {};
       const { api } = createApi(root, {
         config: loadedWith,
-        runtime: { config: { current: () => current } },
+        runtime: { config: { current: typeof current === "function" ? current : () => current } },
         registerHook: () => {},
         registerGatewayMethod: (name, handler, options) => (methods[name] = { handler, options }),
       });
@@ -302,5 +302,9 @@ describe("relay guard plugin: the owner's files in a prompt (GST-7293)", () => {
     expect(await answer({}, {})).toBe(true);
     expect(await answer(on, off)).toBe(false);
     expect(await answer(off, on)).toBe(false);
+    const unreadable = () => {
+      throw new Error("config is locked");
+    };
+    expect(await answer(on, unreadable)).toBe(false);
   });
 });

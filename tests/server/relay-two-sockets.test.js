@@ -299,6 +299,18 @@ describe("relay bridge: a session whose prompt held the owner's files (GST-7293)
     expect(resets()).toBe(2);
   });
 
+  it("starts it over after a delegate's turn when the clock was set back before that turn", async () => {
+    ctx = setupBridge();
+    await ctx.tick();
+    await turn(ctx.peer);
+    ctx.nowRef.value -= 60 * 60 * 1000;
+    ctx.trust.verdict = delegateVerdict;
+    await turn(ctx.admin);
+    ctx.trust.verdict = peerVerdict;
+    await turn(ctx.peer);
+    expect(resets()).toBe(2);
+  });
+
   it("starts it over when an older AlphaClaw ran the turn before, after a rollback too", async () => {
     ctx = setupBridge();
     await ctx.tick();
