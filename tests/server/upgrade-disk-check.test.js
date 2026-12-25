@@ -1,4 +1,5 @@
 const { evaluateUpgradeDiskCheck, kCoveredStateBytes } = require("../../lib/server/upgrade-disk-check");
+const { summarizeDoctorResult } = require("../../lib/server/doctor-outcome");
 
 const kGb = 1e9;
 
@@ -37,5 +38,12 @@ describe("upgrade disk check (ALPH-23)", () => {
   it("never refuses on an unmeasured free space or an empty state", () => {
     expect(evaluateUpgradeDiskCheck({ stateBytes: 30 * kGb, freeBytes: null }).verdict).toBe("ok");
     expect(evaluateUpgradeDiskCheck({ stateBytes: 0, freeBytes: 0 }).verdict).toBe("ok");
+  });
+
+  it("a refusal warns that starting OpenClaw can still upgrade the databases, and the recorded copy keeps the warning", () => {
+    const { sentences } = evaluateUpgradeDiskCheck({ stateBytes: 3000 * kGb, freeBytes: 3200 * kGb });
+    expect(sentences[0]).toMatch(/Starting OpenClaw can still upgrade the databases without those backups, so going back to the older version needs a backup from before the update\.$/);
+    const summary = summarizeDoctorResult({ ok: false, stdout: "", stderr: sentences[0], code: "insufficient_disk" });
+    expect(summary).toMatchObject({ reason: "insufficient_disk", detail: sentences[0] });
   });
 });
