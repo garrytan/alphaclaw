@@ -51,7 +51,7 @@ beforeAll(async () => {
   const distDir = path.resolve(__dirname, "../../node_modules/openclaw/dist");
   const files = fs
     .readdirSync(distDir)
-    .filter((name) => /^(account-selection|group-policy|helpers|send|text-chunk-limit)-.*\.mjs$/.test(name))
+    .filter((name) => /^(account-config|account-selection|group-policy|helpers|send|text-chunk-limit)-.*\.mjs$/.test(name))
     .filter((name) => {
       const source = fs.readFileSync(path.join(distDir, name), "utf8");
       return kOpenClawFunctions.some((fn) => source.includes("function " + fn + "(") || source.includes("const " + fn + "="));
