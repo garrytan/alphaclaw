@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.448] - 2026-12-25
+
+Nothing changes for your install. This release only updates a repository setting.
+
+### Changed
+- **Trusted account for the landing check (`.gstack/land-check.json`):** pull request comments from `capy-ai[bot]` now count as a trusted account's.
+
 ## [0.10.447] - 2026-12-24
 
 Your standing intents and recalled memory no longer reach other agents on the relay.
