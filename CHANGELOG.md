@@ -13,9 +13,12 @@ Long chats with Claude on an Anthropic API key no longer save their whole histor
 
 ### Changed
 - **OpenClaw 2026.12.21 (`package.json`):** Clearing old tool results on Anthropic's side is now off by default, so a long chat keeps its prompt cache. What you may notice: a chat can compact sooner, and a very long chat that is mostly tool output can cost more than before. To turn clearing back on, set `agents.defaults.contextPruning.anthropicToolClearing` to `true`. A `contextPruning` you set yourself is kept. Claude through a subscription or another provider is unaffected.
-- **Dreaming is gone from OpenClaw:** its nightly job that moved short-term notes into `MEMORY.md` no longer runs, and the update deletes that job's working files. `MEMORY.md`, daily notes, `DREAMS.md` and your chats stay.
+- **Dreaming is gone from OpenClaw:** it was on by default. Its nightly job that moved short-term notes into `MEMORY.md` no longer runs, and the update deletes that job's working files and records, including its copies of `MEMORY.md` from before each rewrite. `MEMORY.md`, daily notes, `DREAMS.md` and your chats stay.
 - **Shell approvals follow the program that really runs:** a command behind a wrapper, a variable or a loop can ask for approval where it passed an allowlist before.
 - **Agent logins on the new database version (`lib/server/auth-store.js`):** AlphaClaw reads and writes them on state schema 42.
+
+### Known issue
+- **A refused or failed data upgrade doesn't keep the old data:** when the disk is too full for a backup, or OpenClaw's upgrade step fails, AlphaClaw still starts the gateway, and OpenClaw upgrades the databases as it starts, without a full backup. This isn't new, but the notice said the gateway was "starting on the old data". It now tells you that going back needs your own backup from before the update.
 
 ### Fixed
 - **Signing in to an MCP server from a phone (`lib/server/mcp-oauth-callback-proxy.js`):** OpenClaw reworded its "You're connected" page. AlphaClaw recognises both wordings, so reloading that page still doesn't use the sign-in link twice.

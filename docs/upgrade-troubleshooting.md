@@ -16,7 +16,9 @@ before the gateway starts (upstream defers legacy repairs and database
 migrations to it) and records the version it completed for in
 `<root>/.openclaw/.alphaclaw/openclaw-boot-migration.json`. A Doctor run that
 fails or times out sends a notification naming the reason and the gateway
-starts anyway; the watchdog's crash classifier and startup medic own whatever
+starts anyway (OpenClaw 2026.12.21 then upgrades the databases itself as it starts,
+without a full backup of every one, so going back needs a backup from before
+the update); the watchdog's crash classifier and startup medic own whatever
 the build then rejects. To retry by hand, run `openclaw doctor --fix` from the
 Health page terminal, read its output, then restart the gateway.
 
