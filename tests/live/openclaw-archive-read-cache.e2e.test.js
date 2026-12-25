@@ -204,10 +204,13 @@ describeLive("live: OpenClaw's archive read cache through AlphaClaw's data-volum
     try { if (fs.lstatSync(kLink).isSymbolicLink()) fs.unlinkSync(kLink); } catch {}
     fs.symlinkSync(targetDir, kLink, "dir");
 
-    const stateDir = path.join(scratch, "openclaw-state");
+    // OpenClaw 2026.12.21 checks this shared cache only for the default state
+    // directory (no OPENCLAW_STATE_DIR), so the state sits in HOME/.openclaw.
+    const stateDir = path.join(scratch, ".openclaw");
     fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     fs.writeFileSync(path.join(stateDir, "openclaw.json"), JSON.stringify({ gateway: { mode: "local" } }));
-    const doctorEnv = { ...scrubTestRunnerEnv(), OPENCLAW_STATE_DIR: stateDir, HOME: scratch };
+    const doctorEnv = { ...scrubTestRunnerEnv(), HOME: scratch };
+    delete doctorEnv.OPENCLAW_STATE_DIR;
     const doctorArgs = ["doctor", "--lint", "--json", "--only", "core/doctor/session-archive-read-cache"];
 
     // Before retirement, OpenClaw Doctor refuses the symlinked cache directory.

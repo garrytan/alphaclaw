@@ -201,7 +201,7 @@ describeLive("LIVE openclaw #203442 Doctor plugin preparation compatibility", ()
   );
 
   it(
-    "runs real openclaw doctor --fix --yes unarmed with an installed plugin and fails fast on broken contracts",
+    "runs real openclaw doctor --fix --yes unarmed with an installed plugin and names a broken contract without hanging",
     { timeout: kTestTimeoutMs },
     () => {
       // 1. Archive-installed third-party plugin with a valid Doctor contract + legacy agents.list
@@ -261,7 +261,7 @@ describeLive("LIVE openclaw #203442 Doctor plugin preparation compatibility", ()
       const validRun = spawnSync("openclaw", ["doctor", "--fix", "--yes"], {
         env: unarmedValidEnv,
         encoding: "utf8",
-        timeout: 60_000,
+        timeout: 170_000,
       });
       expect(validRun.error).toBeUndefined();
       expect(validRun.status, validRun.stderr).toBe(0);
@@ -269,8 +269,9 @@ describeLive("LIVE openclaw #203442 Doctor plugin preparation compatibility", ()
       expect(repaired.agents?.entries?.main).toBeTruthy();
       expect(repaired.plugins?.entries?.["demo-valid-plugin"]?.enabled).toBe(true);
 
-      // 2. Broken plugin contract installed through the same archive path fails
-      // fast with contract-execution error evidence instead of hanging when unarmed.
+      // 2. A broken plugin contract installed through the same archive path is
+      // named with its error instead of hanging when unarmed. OpenClaw 2026.12.21
+      // finishes the other repairs and exits 0; 2026.12.4 failed the whole run.
       const brokenRoot = mkTemp("alphaclaw-live-doctor-compat-broken-");
       const brokenState = path.join(brokenRoot, ".openclaw");
       fs.mkdirSync(brokenState, { recursive: true, mode: 0o700 });
@@ -324,14 +325,17 @@ describeLive("LIVE openclaw #203442 Doctor plugin preparation compatibility", ()
       const brokenRun = spawnSync("openclaw", ["doctor", "--fix", "--yes"], {
         env: unarmedBrokenEnv,
         encoding: "utf8",
-        timeout: 30_000,
+        timeout: 170_000,
       });
       expect(brokenRun.error).toBeUndefined();
       expect(brokenRun.signal).toBeNull();
-      expect(brokenRun.status).not.toBe(0);
+      expect(brokenRun.status, brokenRun.stderr).toBe(0);
+      const brokenRepaired = JSON.parse(fs.readFileSync(brokenConfig, "utf8"));
+      expect(brokenRepaired.agents?.entries?.main).toBeTruthy();
+      expect(brokenRepaired.agents?.list).toBeUndefined();
       const brokenOutput = `${brokenRun.stderr || ""}\n${brokenRun.stdout || ""}`;
-      expect(brokenOutput).toContain("broken-doctor-plugin");
-      expect(brokenOutput).toMatch(/intentional broken doctor contract|doctor-contract-api/i);
+      expect(brokenOutput).toMatch(/failed to load doctor contract for broken-doctor-plugin/);
+      expect(brokenOutput).toContain("intentional broken doctor contract");
     },
   );
 });

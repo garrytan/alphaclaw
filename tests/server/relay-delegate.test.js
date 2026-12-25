@@ -134,9 +134,11 @@ describe("relay delegates: the guard's tiers", () => {
     // in tool-catalog-*.mjs: one [ "<id>", {...} ] tuple per tool. 2026.11.10
     // groups the tuples in coreTools(<group>, {...}, [[`<id>`, {...}], ...])
     // calls and prints its dist minified, with template-literal strings.
+    // 2026.12.21 keeps the list in core-tool-facts-*.mjs, where an entry can
+    // be the id alone.
     const definitions = () => {
       const kStart = /const CORE_TOOL_DEFINITIONS\s*=\s*\[/;
-      const text = read(names.find((name) => name.startsWith("tool-catalog-") && kStart.test(read(name))));
+      const text = read(names.find((name) => /^(?:tool-catalog|core-tool-facts)-/.test(name) && kStart.test(read(name))));
       const start = text.search(kStart);
       let end = text.indexOf("[", start);
       for (let depth = 0, quote = null; end < text.length; end += 1) {

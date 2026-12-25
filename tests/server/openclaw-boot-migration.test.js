@@ -1001,7 +1001,7 @@ describe("server/openclaw-boot-migration", () => {
     expect(result).toMatchObject({ status: "failed", reason: "insufficient_disk", class: "transient", detail: sentence });
     expect(notify.mock.calls[0][0]).toBe(
       "⚠️ OpenClaw 2026.10.6: AlphaClaw did not start OpenClaw's data upgrade. " + sentence + " " +
-        "The gateway is starting on the old data, so agents whose databases were not migrated stay unavailable until the upgrade runs.",
+        "The gateway is starting anyway. Agents whose databases aren't upgraded stay unavailable.",
     );
     expect(readMigrationRecord(box).failed).toBeUndefined();
   });

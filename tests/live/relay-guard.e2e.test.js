@@ -353,7 +353,8 @@ describeLive("LIVE relay guard plugin against the " + (kCandidateBinDir ? "candi
       for (const [toolName, args, refusal] of [
         ["message", { action: "send", channel: "telegram", target: "@someone-else", message: "hi" }, "[relay-guard] @someone-else is not a recipient the owner's approval names"],
         ["message", { action: "send", channel: "telegram", targets: ["@live-target"], to: "@stranger", message: "hi" }, "[relay-guard] an approved send takes one target and no targets, to field"],
-        ["gateway", { action: "config.get" }, withheld("gateway")],
+        // 2026.12.21 refuses it itself, before the guard's hook runs.
+        ["gateway", { action: "config.get" }, "OpenClaw did not run gateway. It needs the Gateway owner's authority"],
         ["sessions_send", { sessionKey: "agent:main:main", message: "hi" }, withheld("sessions_send")],
         ["sessions_list", { messageLimit: 20 }, withheld("sessions_list")],
       ]) {

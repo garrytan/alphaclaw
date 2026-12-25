@@ -390,6 +390,9 @@ describeLive("live: HTTPS proxy MCP OAuth sign-in, callbacks, and origin securit
       kBootTimeoutMs,
       `Control UI WS connect on ${kCanonicalOrigin}`,
     );
+    // 2026.12.21 accepts connections a moment before it finishes loading its
+    // plugins, and a sign-in started then is told the server changed.
+    await waitFor(async () => /\[gateway\] ready$/m.test(install.getServerLog().replace(/\x1b\[[0-9;]*m/g, "")), kBootTimeoutMs, "the gateway finished starting");
 
     try {
       session?.ws?.close();

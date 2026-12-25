@@ -20,9 +20,10 @@
 // completion saying it "was stopped when the Gateway shut down"), so
 // AlphaClaw tells the owner nothing.
 //
-// A SIGKILL writes no marker. 2026.11.10 resumes the turn anyway (its boot
-// record names the killed process's lifetime), so the lost-turn check stays
-// silent; naming a turn nothing resumed is held by the hermetic sweep tests.
+// A SIGKILL writes no marker. 2026.11.10 to 2026.12.4 resumed the turn anyway;
+// 2026.12.21 refuses to, because it did not save who asked ("OpenClaw did not
+// run your saved work"), and says so in the session. The lost-turn check then
+// names that session, and the same message sent again runs.
 //
 // ALPH-18's "exec turn lost" verdict came from its blackbox mock model, which
 // answered the recovery prompt with plain text instead of acting on it. This
@@ -312,14 +313,35 @@ describeLive(`LIVE exec turn across every restart class against the ${kCandidate
     await expectSilentCheck();
   }, kCaseTimeoutMs);
 
-  it("SIGKILL crash and relaunch: OpenClaw resumes the turn the killed gateway left open, and the lost-turn check stays silent", async () => {
+  it("SIGKILL crash and relaunch: OpenClaw leaves the turn stopped and says so in the session, the lost-turn check names it once, and the message sent again runs", async () => {
     const { tag, sessionKey } = await startExec("sigkill");
     sweepJob = null;
     gateway.killManagedGatewayChildNow();
     await new Promise((resolve) => setTimeout(resolve, 2000));
     await gateway.startGateway();
     await waitFor(readyzOk, 240_000, "sigkill: /readyz after the relaunch");
-    await waitForResumed("sigkill", tag, sessionKey, Date.now());
-    await expectSilentCheck();
+    await waitFor(async () => Boolean(sweepJob), 120_000, "sigkill: the relaunch scheduled a check");
+    expect(await sweepJob).toEqual({ alerted: [sessionKey] });
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][0]).toContain("OpenClaw has not picked it up again");
+    expect(requests.filter((r) => r.tag === tag && r.recovery)).toEqual([]);
+    const history = (await call("chat.history", { sessionKey, limit: 30 })).body?.messages || [];
+    originalLog(`[live] sigkill: session after the relaunch ${JSON.stringify(history.map((m) => ({ role: m.role, text: textOf(m.content).slice(0, 300) })))}`);
+    expect(JSON.stringify(history)).toMatch(/Before retrying, check whether earlier actions took effect/);
+
+    const again = await call("chat.send", {
+      sessionKey,
+      message: `Run it exec: echo again-${tag}`,
+      idempotencyKey: `${tag}-again`,
+      deliver: false,
+    });
+    expect(again.body?.status, again.stderr).toBe("started");
+    await waitFor(async () => {
+      const messages = (await call("chat.history", { sessionKey, limit: 30 })).body?.messages || [];
+      return textOf([...messages].reverse().find((m) => m.role === "assistant")?.content).includes(`exec done: again-${tag}`);
+    }, 120_000, "sigkill: the message sent again ran");
+    const row = await listedRow(sessionKey);
+    expect(row.hasActiveRun).not.toBe(true);
+    expect(row.abortedLastRun).not.toBe(true);
   }, kCaseTimeoutMs);
 });

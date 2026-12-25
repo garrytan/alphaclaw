@@ -17,6 +17,7 @@ tests/live/artifacts/
 # QA working artifacts (reports/screenshots) stay local; the pregate policy
 # (/ship's CI carry) is committed
 .gstack/*
+!.gstack/land-check.json
 !.gstack/pregate.json
 
 # CI test inventory (scripts/ci/test-inventory.mjs)
