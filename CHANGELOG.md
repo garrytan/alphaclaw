@@ -5,6 +5,29 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.449] - 2026-12-25
+
+**Back up before you update.** This release moves OpenClaw from 2026.12.4 to 2026.12.21, and its first start changes the databases so that the older version can't open them. Going back needs a backup from before the update and loses what was written since: press **Back up now** first. [How to go back](docs/operations.md#openclaw-version).
+
+Long chats with Claude on an Anthropic API key no longer save their whole history again every time old tool results are cleared.
+
+### Changed
+- **OpenClaw 2026.12.21 (`package.json`):** Clearing old tool results on Anthropic's side is now off by default, so a long chat keeps its prompt cache. What you may notice: a chat can compact sooner, and a very long chat that is mostly tool output can cost more than before. To turn clearing back on, set `agents.defaults.contextPruning.anthropicToolClearing` to `true`. A `contextPruning` you set yourself is kept. Claude through a subscription or another provider is unaffected.
+- **Dreaming is gone from OpenClaw:** it was on by default. Its nightly job that moved short-term notes into `MEMORY.md` no longer runs, and the update deletes that job's working files and records, including its copies of `MEMORY.md` from before each rewrite. `MEMORY.md`, daily notes, `DREAMS.md` and your chats stay.
+- **After a crash or running out of memory, send your last message again:** OpenClaw no longer continues the reply it was working on when it was killed. It says so in the chat, and AlphaClaw's notice names the chat. Check first what was already done. Normal restarts still continue the reply, and queued messages still run.
+- **Shell approvals follow the program that really runs:** a command behind a wrapper, a variable or a loop can ask for approval where it passed an allowlist before.
+- **Agent logins on the new database version (`lib/server/auth-store.js`):** AlphaClaw reads and writes them on state schema 42.
+
+### Known issue
+- **A refused or failed data upgrade doesn't keep the old data:** when the disk is too full for a backup, or OpenClaw's upgrade step fails, AlphaClaw still starts the gateway, and OpenClaw upgrades the databases as it starts, without a full backup. This isn't new, but the notice said the gateway was "starting on the old data". It now tells you that going back needs your own backup from before the update.
+
+### Fixed
+- **Signing in to an MCP server from a phone (`lib/server/mcp-oauth-callback-proxy.js`):** OpenClaw reworded its "You're connected" page. AlphaClaw recognises both wordings, so reloading that page still doesn't use the sign-in link twice.
+- **The MCP sign-in self-check no longer reports a fault that isn't there (`lib/server/oauth-callback-smoke.js`):** OpenClaw also reworded its "sign-in link expired" page.
+- **The model check knows OpenClaw's new built-in provider `acp-antigravity` (`lib/server/model-check/openclaw-provider-defaults.js`).**
+- **A relay request cut off by a crash is reported as cut off (`lib/server/relay/bridge.js`):** OpenClaw's own notice in that chat would have gone back to the sender as the answer.
+- **Relay answers also hide the sandbox's SSH data and the sign-in proxy headers for a remote gateway (`lib/server/relay/openclaw-secrets.js`):** `sandbox.ssh.identityData`, `certificateData`, `knownHostsData` and `gateway.remote.edgeAuth`.
+
 ## [0.10.448] - 2026-12-25
 
 Nothing changes for your install. This release only updates a repository setting.

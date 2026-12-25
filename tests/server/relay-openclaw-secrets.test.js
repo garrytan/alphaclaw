@@ -1109,6 +1109,7 @@ describe("the installed OpenClaw keeps its secrets where the masker looks", () =
     "native_hook_relay_bridges",
     "session_suggestions",
     "web_push_approval_deliveries",
+    "web_push_subscription_openclaw_id_grants",
     "worker_environment_credentials",
   ];
   const sourceWith = (needle) => {

@@ -132,7 +132,7 @@ describe("post-relaunch lost-turn check (OpenClaw 2026.11.5+)", () => {
     expect(message).toContain("🐺 *AlphaClaw Watchdog*");
     expect(message).toContain("The last restart cut off work in this conversation, and OpenClaw has not picked it up again:");
     expect(message).toContain("• Garry DM");
-    expect(message).toContain("No need to resend your message: reply “continue” there to carry on.");
+    expect(message).toContain("Check that first, then send your last message there again, or reply “continue”.");
     expect(opts).toEqual({ eventType: "session_wedge", id: expect.stringMatching(/^session-lost-[0-9a-f]{16}$/) });
     expect(insertEvent.mock.calls.map(([event]) => [event.status, event.details.sessionKey, event.details.reason])).toEqual([["alerted", "agent:main:telegram:direct:1", "lost"]]);
     expect(lines()).toEqual([

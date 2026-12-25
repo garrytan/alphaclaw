@@ -77,6 +77,8 @@ describeLive(`LIVE Agent Relay bridge against the ${kCandidateBinDir ? "candidat
   // Narration (GST-2304) runs on a clock the test moves ahead, so the case
   // need not sit out the 30-second and 60-second windows.
   let narrationClockOffsetMs = 0;
+  // The bridge's own clock, moved past its ten-minute wait for a cut-off run.
+  let relayClockOffsetMs = 0;
   const fakeGbrainCalls = () =>
     fs.existsSync(path.join(fakeGbrainDir, "calls.jsonl"))
       ? fs.readFileSync(path.join(fakeGbrainDir, "calls.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line))
@@ -223,6 +225,7 @@ describeLive(`LIVE Agent Relay bridge against the ${kCandidateBinDir ? "candidat
         sleep: async () => {},
       },
       narrationOptions: { now: () => Date.now() + narrationClockOffsetMs },
+      now: () => Date.now() + relayClockOffsetMs,
       rootDir: kRootDir,
       getSupervisor: () => sidecars.find("relay-engine"),
       resolveAgentId: () => "main",
@@ -280,7 +283,7 @@ describeLive(`LIVE Agent Relay bridge against the ${kCandidateBinDir ? "candidat
   });
 
   it(
-    "a relay DM becomes a run in the sender's own session and its answer comes back as one reply; a gateway SIGKILL mid-run is resumed by OpenClaw and still ends in exactly one reply and no second send",
+    "a relay DM becomes a run in the sender's own session and its answer comes back as one reply; a gateway SIGKILL mid-run is not resumed by OpenClaw and still ends in exactly one reply, that the run was cut off, and no second send",
     async () => {
       await gateway.startGateway();
       await waitFor(readyzOk, 180_000, "gateway /readyz 200");
@@ -331,20 +334,38 @@ describeLive(`LIVE Agent Relay bridge against the ${kCandidateBinDir ? "candidat
       await new Promise((resolve) => setTimeout(resolve, 2000));
       await gateway.startGateway();
       await waitFor(readyzOk, 180_000, "relaunched gateway /readyz 200");
-      await waitFor(async () => (await repliesOf(capy.token, slowId)).length > 0, 300_000, "relay reply after the SIGKILL");
+      // OpenClaw 2026.12.21 does not resume a run a killed gateway left open
+      // (it did not save who asked) and leaves the session marked aborted. The
+      // bridge gives restart recovery ten minutes, then says it was cut off.
+      const { clawCmd } = require("../../lib/server/commands").createCommands({ gatewayEnv: gateway.gatewayEnv });
+      await waitFor(async () => {
+        const listed = await clawCmd("gateway call 'sessions.list' --params '{\"limit\":50}' --json", { quiet: true });
+        let rows = [];
+        try {
+          rows = JSON.parse(listed.stdout).sessions;
+        } catch {}
+        const row = rows.find((s) => s.key === "agent:main:relay-capy-live");
+        return row?.abortedLastRun === true && row.hasActiveRun !== true;
+      }, 180_000, "OpenClaw marked the cut-off relay session");
+      await waitFor(async () => relay.getStore().get(slowId).state === "reconciling", 60_000, "the bridge reconciles the cut-off message");
+      await new Promise((resolve) => setTimeout(resolve, 15_000));
+      expect(await repliesOf(capy.token, slowId)).toEqual([]);
+      relayClockOffsetMs = 10 * 60 * 1000 + 1000;
+      try {
+        await waitFor(async () => (await repliesOf(capy.token, slowId)).length > 0, 120_000, "relay reply after the SIGKILL");
+      } finally {
+        relayClockOffsetMs = 0;
+      }
       await new Promise((resolve) => setTimeout(resolve, 5000));
       const replies = await repliesOf(capy.token, slowId);
       expect(replies).toHaveLength(1);
       expect(gatewaySends).toBe(2);
       const counts = relay.getStatus().bridge.counts;
-      console.log("[live] relay after SIGKILL: " + JSON.stringify({ text: replies[0].text.slice(0, 200), metadata: replies[0].metadata, counts }));
-      // OpenClaw 2026.11.10 resumes a run the killed gateway left open (its
-      // boot record names the crashed process's lifetime), so the bridge
-      // relays the resumed run's answer: one reply, never a second send.
-      expect(replies[0].text).toContain("pong-42 from the box");
-      expect(replies[0].metadata).toMatchObject({ relay_status: "answered" });
-      expect(counts.answered).toBe(2);
-      expect(counts.interrupted || 0).toBe(0);
+      console.log("[live] relay after SIGKILL: " + JSON.stringify({ text: replies[0].text.slice(0, 400), metadata: replies[0].metadata, counts }));
+      expect(replies[0].text).not.toContain("pong-42 from the box");
+      expect(replies[0].metadata).toMatchObject({ relay_status: "failed", relay_code: "run_interrupted" });
+      expect(counts.answered).toBe(1);
+      expect(counts.interrupted).toBe(1);
       expect(counts.dispatched || 0).toBe(0);
       expect(counts.reconciling || 0).toBe(0);
     },

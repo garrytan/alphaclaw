@@ -16,7 +16,9 @@ before the gateway starts (upstream defers legacy repairs and database
 migrations to it) and records the version it completed for in
 `<root>/.openclaw/.alphaclaw/openclaw-boot-migration.json`. A Doctor run that
 fails or times out sends a notification naming the reason and the gateway
-starts anyway; the watchdog's crash classifier and startup medic own whatever
+starts anyway (OpenClaw 2026.12.21 then upgrades the databases itself as it starts,
+without a full backup of every one, so going back needs a backup from before
+the update); the watchdog's crash classifier and startup medic own whatever
 the build then rejects. To retry by hand, run `openclaw doctor --fix` from the
 Health page terminal, read its output, then restart the gateway.
 
@@ -427,10 +429,10 @@ exec processes were stopped; rerun them if still needed" and 2026.11.10 sends
 an exec completion saying it "was stopped when the Gateway shut down"). A crash, a SIGKILL (the
 watchdog's kill step, the kernel's out-of-memory kill) or a container that dies
 writes no marker. OpenClaw 2026.11.5 and 2026.11.6 accept that loss by design:
-nothing resumes the turn. OpenClaw 2026.11.10 resumes it too, when the boot
-record it keeps names the dead process's lifetime, so on that pin this notice
-means OpenClaw could not resume the turn (for example a resume it deferred
-because the agent database was unavailable). After every launch, once the new gateway is ready + 90 s (AlphaClaw waits
+nothing resumes the turn. OpenClaw 2026.11.10 to 2026.12.4 resumed it. OpenClaw
+2026.12.21 (the current pin) doesn't: it did not save who asked, so it leaves the
+turn stopped and says so in the chat ("OpenClaw did not resume this run after the Gateway restarted"), and
+this notice follows. After every launch, once the new gateway is ready + 90 s (AlphaClaw waits
 up to 30 minutes for ready), AlphaClaw reads OpenClaw's `sessions.list` and
 names each session whose last turn started before the launch, never ended and
 has no live run. 2026.11.10 can lose a turn killed moments after it started
@@ -454,8 +456,8 @@ AlphaClaw never resets or resumes a session, never reads OpenClaw's SQLite files
 and never posts into the session's own chat; the notice goes to the watchdog's
 admin targets.
 
-**What to do:** open the session and send "continue" to pick the work up
-again; the original message does not need to be sent again. If SIGKILLs are frequent, look at why the gateway
+**What to do:** open the session, check what was already done, and send your last
+message again, or "continue" to pick the work up. If SIGKILLs are frequent, look at why the gateway
 did not stop cleanly: an out-of-memory kill (see Pre-OOM auto-restart) or a
 restart's drain that ran past its kill step.
 

@@ -124,7 +124,7 @@ const buildFixture = ({
         optionalDependencies: stockPkg.optionalDependencies,
         peerDependencies: stockPkg.peerDependencies,
         bundleDependencies: stockPkg.bundleDependencies,
-        openclaw: stockPkg.openclaw,
+        openclaw: { ...stockPkg.openclaw, schemaVersions: { state: stateVersion, agent: agentVersion } },
       },
       extraFiles: { "openclaw.mjs": "export default {};\n" },
     });

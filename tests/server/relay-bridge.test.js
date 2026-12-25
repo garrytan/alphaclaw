@@ -348,6 +348,30 @@ describe("relay bridge", () => {
     expect(ctx.engine.replies.map((reply) => reply.data.relay_status).sort()).toEqual(["answered", "failed"]);
   });
 
+  it("a crash OpenClaw refuses to resume is run_interrupted, never OpenClaw's own notice posted as the answer", async () => {
+    ctx = setup();
+    await ctx.tick();
+    const cut = ctx.engine.dm("one", "is cut off by a crash");
+    await ctx.tick();
+    const [send] = ctx.gateway.sends;
+    ctx.bridge.onGatewayDisconnect();
+    ctx.gateway.history.get(send.sessionKey).push(
+      { role: "assistant", content: [{ type: "text", text: "The Gateway restarted before it could verify the result of a shell command." }] },
+      {
+        role: "custom",
+        customType: "run-failed-before-reply",
+        content: "Before retrying, check whether earlier actions took effect or any workers are still running. OpenClaw did not resume this run after the Gateway restarted.",
+      },
+    );
+    ctx.gateway.active.delete(send.sessionKey);
+    ctx.nowRef.value += 3 * 60 * 1000;
+    await ctx.reconcile();
+    await flush(20);
+    expect(ctx.store.get(cut)).toMatchObject({ state: "interrupted", code: "run_interrupted" });
+    expect(ctx.gateway.sends).toHaveLength(1);
+    expect(ctx.engine.replies.map((reply) => reply.data.relay_status)).toEqual(["failed"]);
+  });
+
   it("a session still running after a restart is left alone until it ends", async () => {
     ctx = setup();
     await ctx.tick();

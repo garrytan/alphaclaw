@@ -1,5 +1,7 @@
 const crypto = require("crypto");
+const fs = require("fs");
 const http = require("http");
+const path = require("path");
 const express = require("express");
 const compression = require("compression");
 const httpProxy = require("http-proxy-3");
@@ -30,7 +32,7 @@ const {
 // Zero live credentials, zero real OAuth providers, zero prod/network access.
 // Drives real AlphaClaw Express + compression + setupUiSecurityHeaders +
 // registerProxyRoutes against an isolated synthetic OAuth token endpoint and a
-// faithful gateway callback fixture using pinned openclaw@2026.12.4 HTML/CSP.
+// faithful gateway callback fixture using pinned openclaw@2026.12.21 HTML/CSP.
 
 const listen = (server) =>
   new Promise((resolve) => {
@@ -55,29 +57,33 @@ const kMobileSafariHeaders = Object.freeze({
 const extractCookiePair = (setCookieHeader) =>
   String(setCookieHeader || "").split(";")[0].trim();
 
+// The pages OpenClaw's own callback handler answers with, titles and all.
+const readPinnedOpenclawCallbackPages = () => {
+  const dist = path.join(__dirname, "../../node_modules/openclaw/dist");
+  const source = fs
+    .readdirSync(dist)
+    .filter((name) => /^mcp-oauth-callback-.*\.mjs$/.test(name))
+    .map((name) => fs.readFileSync(path.join(dist, name), "utf8"))
+    .find((text) => text.includes("CONNECTED_HTML=renderOAuthPage("));
+  const page = (name) => {
+    const [, args] = source.match(new RegExp(name + "=renderOAuthPage\\(\\{(.*?)\\}\\)"));
+    return Object.fromEntries([...args.matchAll(/(\w+):`([^`]*)`/g)].map(([, key, value]) => [key, value]));
+  };
+  return { connected: page("CONNECTED_HTML"), retry: page("RETRY_HTML"), expired: page("EXPIRED_HTML") };
+};
+
 const loadPinnedOpenclawOAuthTemplates = async () => {
   const { i: renderOAuthPage } = await import(
-    "../../node_modules/openclaw/dist/oauth-page-11tnaQi5.mjs"
+    "../../node_modules/openclaw/dist/oauth-page-D2w70qYo.mjs"
   );
   const { t: oauthPageCsp } = await import(
-    "../../node_modules/openclaw/dist/oauth-page-csp-BqDb0ZJ1.mjs"
+    "../../node_modules/openclaw/dist/oauth-page-csp-bPNv9Wyc.mjs"
   );
+  const pages = readPinnedOpenclawCallbackPages();
   return {
-    connectedHtml: renderOAuthPage({
-      title: "Account connected",
-      heading: "You're connected.",
-      message: "Return to the chat.",
-    }),
-    retryHtml: renderOAuthPage({
-      title: "Sign-in incomplete",
-      heading: "Sign-in wasn't completed.",
-      message: "Ask the bot to connect again.",
-    }),
-    expiredHtml: renderOAuthPage({
-      title: "Sign-in link expired",
-      heading: "This sign-in link expired or was already used.",
-      message: "Ask the bot to connect again.",
-    }),
+    connectedHtml: renderOAuthPage(pages.connected),
+    retryHtml: renderOAuthPage(pages.retry),
+    expiredHtml: renderOAuthPage(pages.expired),
     oauthPageCsp,
   };
 };
@@ -95,6 +101,13 @@ describe("server/mcp-oauth-callback-proxy (unit helpers & proof cookie)", () => 
     expect(hasOAuthCallbackCodeAndState("/oauth/mcp/callback?code=&state=xyz")).toBe(false);
     expect(hasOAuthCallbackCodeAndState("/oauth/mcp/callback?code=abc&state=xyz&error=denied")).toBe(false);
     expect(hasOAuthCallbackCodeAndState("/oauth/mcp/callback")).toBe(false);
+  });
+
+  it("recognises the connected page of OpenClaw 2026.12.4 and of the pinned one", () => {
+    const page = (heading) => "<html><head><title>Account connected</title></head><body><h1>" + heading + "</h1></body></html>";
+    expect(readPinnedOpenclawCallbackPages().connected.heading).toBe("You\u2019re connected");
+    for (const heading of ["You&#39;re connected.", "You\u2019re connected"]) expect(isMcpOAuthConnectedHtml(page(heading)), heading).toBe(true);
+    expect(isMcpOAuthConnectedHtml(page("Sign-in didn\u2019t complete"))).toBe(false);
   });
 
   it("detects any query string strictly", () => {
@@ -403,7 +416,7 @@ describe("server/mcp-oauth-callback-proxy (isolated synthetic provider + Express
     expect(replay.headers.get("cache-control")).toBe("no-store");
     const replayHtml = await replay.text();
     expect(replayHtml).toContain("<title>Sign-in link expired</title>");
-    expect(replayHtml).toContain("This sign-in link expired or was already used.");
+    expect(replayHtml).toContain("This sign-in link expired or was already used");
     expect(tokenExchanges).toHaveLength(1);
   });
 
@@ -511,7 +524,7 @@ describe("server/mcp-oauth-callback-proxy (isolated synthetic provider + Express
     expect(browserRes.headers.get("set-cookie")).toBeNull();
     const browserHtml = await browserRes.text();
     expect(browserHtml).toContain("<title>Sign-in link expired</title>");
-    expect(browserHtml).toContain("This sign-in link expired or was already used.");
+    expect(browserHtml).toContain("This sign-in link expired or was already used");
     expect(browserHtml).not.toContain(validState);
     expect(browserHtml).not.toContain(validCode);
     expect(tokenExchanges).toHaveLength(1);
