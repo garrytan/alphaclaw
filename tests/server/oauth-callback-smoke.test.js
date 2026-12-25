@@ -22,6 +22,17 @@ const kExpiredCallbackHtml = [
   "<body><h1>Sign-in link expired</h1><p>This sign-in link expired or was already used.</p></body></html>",
 ].join("");
 
+// The heading the pinned OpenClaw's own callback handler uses on that page.
+const readPinnedExpiredHeading = () => {
+  const dist = path.join(__dirname, "../../node_modules/openclaw/dist");
+  const source = fs
+    .readdirSync(dist)
+    .filter((name) => /^mcp-oauth-callback-.*\.mjs$/.test(name))
+    .map((name) => fs.readFileSync(path.join(dist, name), "utf8"))
+    .find((text) => text.includes("EXPIRED_HTML=renderOAuthPage("));
+  return source.match(/EXPIRED_HTML=renderOAuthPage\(\{title:`Sign-in link expired`,heading:`([^`]+)`/)[1];
+};
+
 const kExpiredHeaders = {
   "content-type": "text/html; charset=utf-8",
   "cache-control": "no-store",
@@ -113,6 +124,16 @@ describe("oauth-callback-smoke classification & origin validation", () => {
     expect(resolveTrustedPublicHttpsOrigin("https://box.example.test#frag")).toBe("");
     expect(resolveTrustedPublicHttpsOrigin("javascript:alert(1)")).toBe("");
     expect(resolveTrustedPublicHttpsOrigin("not-a-url")).toBe("");
+  });
+
+  it("accepts the expired-link page as the pinned OpenClaw words it", () => {
+    expect(
+      classifyCallbackProbeResponse({
+        status: 404,
+        headers: kExpiredHeaders,
+        body: `<html><head><title>Sign-in link expired</title></head><body><h1>${readPinnedExpiredHeading()}</h1></body></html>`,
+      }),
+    ).toMatchObject({ ok: true, code: "ok" });
   });
 
   it("classifies valid expired-link HTML, bare 404, 502, login redirect, auth rejection, and reflected state", () => {
