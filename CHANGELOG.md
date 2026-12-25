@@ -5,6 +5,30 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.450] - 2026-12-25
+
+The relay brain archive no longer loses messages when a save is interrupted, refused or over budget, and repairs pages that earlier versions left cut short. It counts a message as saved only when a page holds it.
+
+### Fixed
+- **A message planned onto a page but never written is saved (`lib/server/relay/brain-archive/held.js`, `index.js`):** Versions before 0.10.426 stored which messages go on a page before they had the page, and took that list as proof. If retention or a session reset then removed another message of that page, the unwritten ones stayed out of the brain. A page's messages and its bytes are now stored with a proof that ties the two, and a row without one is checked against the page itself, also in conversations nobody has written in since.
+- **A page that was refused or over budget is kept:** Refusing a page erased it and the id of an earlier write gbrain could still be working on. It can be the only copy left of a message, so it now stays in `relay/archive.db` until it can be saved.
+- **A save that a restart cut off is settled before anything else is written:** A write is marked as open before it starts and read back first after a restart, and the page itself is read before its stored copy is let go. A conversation whose earlier write reached gbrain late, or without AlphaClaw hearing back, goes on by itself instead of waiting for Retry as `revision_conflict`.
+- **Pages that versions before 0.10.426 left cut short are repaired:** gbrain could get only the start of a page when AlphaClaw exited while sending it. Such a page is sent again whole when nobody changed it since: at the next start when its conversation waits for Retry, and otherwise when its conversation is next looked at. When someone did change it, its title, tags and frontmatter included, it stays as it is; if it broke off inside a message, that one and the ones after it go to the next page, and otherwise see Known limits. What it has of a message that is gone from the relay stays too.
+- **What you remove from a page in the brain stays removed.** The repair does not write a message again that was on the page when you took it out, or a page you deleted.
+- **A stop between two conversations no longer leaves out the second one,** whose messages can be gone at the next start.
+
+### Changed
+- `relay/archive.db` gains two optional columns, `page_proof` and `earlier_requests`. Earlier versions ignore them.
+
+### Known limits
+- A message that leaves the relay before its page was first stored is lost, as before. If `relay/archive.db` itself is lost, so are the pages it was keeping.
+- Going back to 0.10.417 can still lose messages there. Going back and forward again can save a message twice.
+- When a page is already in the brain through a write AlphaClaw no longer knows of, and messages of the page it wanted to save are gone from the relay, those messages stay in `relay/archive.db` only. The log says so. If you removed a message from such a page before AlphaClaw heard back about that write, it can come back on the next page, as before.
+- When someone changed a cut page that did not break off inside a message, it cannot be told from one a person shortened. The log says how many entries it lacks, and the conversation waits for Retry once someone writes in it, as before. Retry replaces the page with all its messages, also those a person took off its end. A changed page with a message that is gone from the relay stays as it is, and new messages go to the next page. Retry replaces it only when a stored copy of it was already waiting.
+- A page someone changed is not written again unless you press Retry, so a value on it that becomes a setting later stays readable there.
+- A stored page whose messages are gone from the relay is masked again before it is sent. When a value on it was already masked in part, because a shorter secret inside it was known first, the rest of the longer value stays visible, as before.
+- An encoded copy of a secret outside the message texts (in an agent's or a tool's name, for example) is not masked. Plain copies there still refuse the page.
+
 ## [0.10.449] - 2026-12-25
 
 **Back up before you update.** This release moves OpenClaw from 2026.12.4 to 2026.12.21, and its first start changes the databases so that the older version can't open them. Going back needs a backup from before the update and loses what was written since: press **Back up now** first. [How to go back](docs/operations.md#openclaw-version).
