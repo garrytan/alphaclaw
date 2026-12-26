@@ -1,6 +1,6 @@
 # AlphaClaw Subsystems & Runtime Model
 
-Detailed subsystem contracts, security boundaries, and boot/gateway runtime invariants extracted from the root [AGENTS.md](../../AGENTS.md). Keep root AGENTS.md concise (<24 KB); add deep subsystem history and edge-case notes here (or in the dedicated design docs under [docs/designs/](../designs/)).
+Detailed subsystem contracts, security boundaries, and boot/gateway runtime invariants extracted from the root [AGENTS.md](../../AGENTS.md). Keep root AGENTS.md short; add deep subsystem history and edge-case notes here (or in the dedicated design docs under [docs/designs/](../designs/)).
 
 ### Architecture At A Glance
 

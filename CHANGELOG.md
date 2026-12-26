@@ -5,6 +5,14 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.451] - 2026-12-26
+
+Coding agents working on this repository load about 8,600 bytes of instructions instead of 27,500. Nothing changes for a running AlphaClaw.
+
+### Changed
+- **Shorter `AGENTS.md`; `CLAUDE.md` only points to it:** What stays is how to build, test and land, and the rules that protect data, keys, sign-in and a running server. Subsystem details were already in `docs/architecture/`. A change a revert undoes needs tests and CI only; one that can lose or expose data gets a second look.
+- **The guard on these files checks their size and links, not their wording:** `tests/docs/merge-safety-policy.test.js`, which only looked for phrases, is gone.
+
 ## [0.10.450] - 2026-12-25
 
 The relay brain archive no longer loses messages when a save is interrupted, refused or over budget, and repairs pages that earlier versions left cut short. It counts a message as saved only when a page holds it.
