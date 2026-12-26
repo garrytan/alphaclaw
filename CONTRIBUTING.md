@@ -92,7 +92,7 @@ CI (`.github/workflows/ci.yml`) runs `npm test` on Node 24 and Node 26. The `mai
 1. Fork the repo and create a branch from `main`.
 2. Make your changes. Write tests if applicable.
 3. Run `npm test` and make sure everything passes. CI runs the suite on Node 24 (the required check) and Node 26 (an advisory, non-blocking lane).
-4. Bump the version. CI's version guard (`scripts/ci/assert-version-advances.mjs`) fails any PR whose `package.json` version does not strictly advance `main`'s — every PR bumps, reverts included. Claim the next free number in your final pre-merge commit, keep `package-lock.json` in step, and add a matching `CHANGELOG.md` entry (see "Merge unification safety" in `CLAUDE.md`).
+4. Bump the version. CI's version guard (`scripts/ci/assert-version-advances.mjs`) fails any PR whose `package.json` version does not strictly advance `main`'s — every PR bumps, reverts included. Claim the next free number in your final pre-merge commit, keep `package-lock.json` in step, and add a matching `CHANGELOG.md` entry (see "Merge unification safety" in `AGENTS.md`).
 5. Write a clear PR description: what changed, why, and how to test it.
 6. Sign off your commits (see DCO below).
 

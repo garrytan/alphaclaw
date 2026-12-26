@@ -66,7 +66,7 @@ if (isMain) {
       console.error(
         `Version guard FAILED: package.json version ${head} does not advance base ${base}. ` +
           `Bump the version (every PR must, including reverts) — main moves fast, so claim the ` +
-          `next free number at merge time. See CLAUDE.md "Merge unification safety".`,
+          `next free number at merge time. See AGENTS.md "Merge unification safety".`,
       );
       process.exit(1);
     }
