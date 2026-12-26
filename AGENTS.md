@@ -53,7 +53,7 @@ Read the matching part before you change:
 
 1. **A change a revert undoes needs tests and CI, nothing else:** no review, no `/ship`, no `/document-release`. Say in the pull request how to undo it. **A change that can lose or expose data** (deleting, migrations, backups, keys, sign-in, access) also gets a second look at exactly that harm, by someone who didn't write it.
 2. Last, after merging `main`, take the next free version in `package.json` and `package-lock.json` (both places) and put a matching entry on top of `CHANGELOG.md`. Every pull request needs one, reverts too.
-3. If you removed, renamed or skipped a test, a commit message must name it. CI prints the exact line, such as `Removed-test: <file> :: <full name>`.
+3. If you removed, renamed or skipped a test, a commit message must name it. CI prints the exact line, such as `Removed-test: <file> :: <full name>` (`describe` and test names joined by a space, not `>`).
 4. Required checks are `test (24)` and `gate`; `test (26)` only warns. When they're green and you may merge: `gh pr merge <n> --squash --match-head-commit <sha>`. If `main` took your version meanwhile, renumber first.
 
 Agents never disable, edit or bypass the ruleset or a required check. If a merge is blocked, report it and wait.
