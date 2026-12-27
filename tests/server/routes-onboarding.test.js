@@ -6,6 +6,7 @@ const request = require("supertest");
 
 const { registerOnboardingRoutes } = require("../../lib/server/routes/onboarding");
 const { kSetupDir } = require("../../lib/server/constants");
+const { stopManagedScheduler } = require("../../lib/server/system-cron");
 const { createAsyncMutex } = require("../../lib/server/utils/async-mutex");
 
 const createBaseDeps = ({ onboarded = false, hasCodexOauth = false } = {}) => {
@@ -89,6 +90,7 @@ const createBaseDeps = ({ onboarded = false, hasCodexOauth = false } = {}) => {
     },
     ensureGatewayProxyConfig: vi.fn(),
     getBaseUrl: vi.fn(() => "https://example.com"),
+    platform: "linux",
     runOnboardedBootSequence: vi.fn(),
   };
 };
@@ -527,6 +529,32 @@ describe("server/routes/onboarding", () => {
       enabled: true,
       paths: ["hooks/bootstrap/AGENTS.md", "hooks/bootstrap/reference/AGENTS.md"],
     });
+  });
+
+  it("installs the hourly git sync for the managed scheduler on macOS, without /etc/cron.d", async () => {
+    const deps = createBaseDeps();
+    deps.platform = "darwin";
+    deps.fs.readFileSync.mockImplementation((p) =>
+      p === path.join(kSetupDir, "hourly-git-sync.sh") ? "echo Auto-commit hourly sync" : "{}",
+    );
+    const app = createApp(deps);
+    mockGithubVerifyAndCreate();
+
+    try {
+      const res = await request(app).post("/api/onboard").send(makeValidBody());
+
+      expect(res.status).toBe(200);
+      expect(deps.fs.writeFileSync).toHaveBeenCalledWith(
+        "/tmp/openclaw/cron/system-sync.json",
+        // The install's offset minute, never :00 (issue #140).
+        expect.stringMatching(/"schedule": "([1-9]|[1-5][0-9]) \* \* \* \*"/),
+      );
+      expect(
+        deps.fs.writeFileSync.mock.calls.some(([target]) => String(target).startsWith("/etc/cron.d/")),
+      ).toBe(false);
+    } finally {
+      stopManagedScheduler();
+    }
   });
 
   it("keeps cron config but skips system cron writes when disabled by runtime env", async () => {

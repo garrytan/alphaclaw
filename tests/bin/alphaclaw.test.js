@@ -287,7 +287,8 @@ process.on("exit", () => {
     expect(output).toContain("SETUP_PASSWORD is missing or empty");
   });
 
-  it("boot reconcile falls back to the default schedule when system-sync.json holds an injected one", () => {
+  // macOS has no /etc/cron.d (tests/server/managed-system-cron.test.js).
+  it.skipIf(process.platform === "darwin")("boot reconcile falls back to the default schedule when system-sync.json holds an injected one", () => {
     const preloadPath = path.join(tmpDir, "capture-cron-write.js");
     const capturePath = path.join(tmpDir, "captured-cron-content.txt");
     // Seed an on-disk cron config carrying the injection payload the shared
