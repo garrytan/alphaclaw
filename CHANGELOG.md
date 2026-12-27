@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.459] - 2026-12-27
+
+Pull requests now also run the test suite on macOS. The result is only reported and never blocks a merge. Nothing changes for a running AlphaClaw.
+
+### Added
+- **`test (macOS)` in `ci.yml`:** The full suite on `macos-latest` with Node 24. `test (24)` and `gate` stay the required checks.
+
 ## [0.10.452] - 2026-12-27
 
 You can close AlphaClaw's page to the internet, so it opens only on devices in your Tailscale network, and Home lists every sign-in with time, address and browser. Closing the page is off until you set it up; the list is always on.

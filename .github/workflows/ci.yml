@@ -166,3 +166,28 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           INVENTORY_GUARD: enforce
         run: bash scripts/ci/inventory-guard.sh
+
+  # macOS, reported only: a failure here never blocks a merge, and the ruleset
+  # does not list this job. The jobs above decide.
+  test-macos:
+    name: test (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    continue-on-error: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          check-latest: true
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm run build:ui
+
+      - run: npm install --global pnpm@11.15.1
+
+      - run: npm test

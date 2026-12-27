@@ -35,6 +35,15 @@ describe("ci/merge-gate workflow contract", () => {
     expect(ci).toMatch(/if:\s*github\.event_name == 'pull_request' && matrix\.node-version == 24/);
   });
 
+  it("ci.yml runs the suite on macOS as a report-only job that no other job waits for", () => {
+    const ci = wf("ci.yml");
+    const job = ci.split(/^ {2}test-macos:$/m)[1];
+    expect(job).toMatch(/runs-on:\s*macos-latest/);
+    expect(job).toMatch(/continue-on-error:\s*true/);
+    expect(job).toMatch(/run:\s*npm test$/m);
+    expect(ci).not.toMatch(/needs:.*test-macos/);
+  });
+
   it("ci.yml scopes the Install zsh apt-get step to official Ubuntu sources and no sibling workflow runs unscoped apt-get update", () => {
     const ci = wf("ci.yml");
     const step = ci.split("name: Install zsh")[1].split(/\n\s{6}- /)[0];
