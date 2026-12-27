@@ -156,7 +156,7 @@ const render = (props = {}) =>
 
 // Today's General reads plus the incidents, usage and cron reads the 3a spec
 // names for the strip and Coming up, and the relay status read its Channels
-// card names (an endpoint the Relay page already serves).
+// card names (an endpoint the Relay page already serves), and the Sign-ins card.
 const kAllowedHomeReads = new Set([
   "/api/openclaw/capabilities",
   "/api/openclaw/upgrade-status",
@@ -169,6 +169,7 @@ const kAllowedHomeReads = new Set([
   "/api/usage/summary?days=30",
   "/api/cron/jobs?sortBy=nextRunAtMs&sortDir=asc",
   "/api/relay/status",
+  "/api/auth/sign-ins",
 ]);
 
 beforeEach(async () => {
