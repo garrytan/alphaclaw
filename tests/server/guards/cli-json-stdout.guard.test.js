@@ -59,10 +59,10 @@ describe("CLI --json stdout carries exactly one JSON document", () => {
     return { rootDir, homeDir };
   };
 
-  const runCli = ({ rootDir, homeDir }, cliArgs) => {
+  const runCli = ({ rootDir, homeDir }, cliArgs, nodeArgs = []) => {
     const result = spawnSync(
       process.execPath,
-      ["--require", preloadPath, binPath, "--root-dir", rootDir, ...cliArgs],
+      ["--require", preloadPath, ...nodeArgs, binPath, "--root-dir", rootDir, ...cliArgs],
       {
         encoding: "utf8",
         timeout: 30_000,
@@ -129,10 +129,29 @@ describe("CLI --json stdout carries exactly one JSON document", () => {
   it("keeps a pending self-update's npm output off stdout", () => {
     const root = makeRoot("pending-update");
     fs.writeFileSync(path.join(root.rootDir, ".alphaclaw-update-pending"), "");
-    const result = runCli(root, ["admin", "manifest", "--json"]);
+    // The checkout itself is not an npm install, so declare one for the bin.
+    const npmInstallPath = path.join(scratchDir, "npm-install.js");
+    fs.writeFileSync(
+      npmInstallPath,
+      `require(${JSON.stringify(path.resolve(__dirname, "../../../lib/server/self-dependency"))}).resolveSelfDependency = () => (${JSON.stringify(
+        { installDir: scratchDir, key: "@chrysb/alphaclaw", spec: "0.9.18", isGit: false },
+      )});`,
+    );
+    const result = runCli(root, ["admin", "manifest", "--json"], ["--require", npmInstallPath]);
     expectOneJsonDocument(result.stdout);
     expect(JSON.parse(result.stdout).ok).toBe(true);
     expect(result.stderr).toContain("[alphaclaw] Pending update");
+    expect(result.stderr).toContain("fake npm: added 1 package");
+    expect(fs.existsSync(path.join(root.rootDir, ".alphaclaw-update-pending"))).toBe(false);
+  });
+
+  it("skips npm for a pending update when the install does not come from npm", () => {
+    const root = makeRoot("pending-update-source");
+    fs.writeFileSync(path.join(root.rootDir, ".alphaclaw-update-pending"), "");
+    const result = runCli(root, ["admin", "manifest", "--json"]);
+    expectOneJsonDocument(result.stdout);
+    expect(result.stderr).toContain("Skipping npm install");
+    expect(result.stderr).not.toContain("fake npm");
     expect(fs.existsSync(path.join(root.rootDir, ".alphaclaw-update-pending"))).toBe(false);
   });
 

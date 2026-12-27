@@ -5,6 +5,7 @@ const path = require("node:path");
 const {
   looksLikeGitDependency,
   resolveSelfDependency,
+  resolveSelfUpdatePackage,
 } = require("../../lib/server/self-dependency");
 
 describe("server/self-dependency", () => {
@@ -24,6 +25,34 @@ describe("server/self-dependency", () => {
     it("does not flag npm version specs", () => {
       for (const spec of ["0.9.18", "^0.9.0", "latest", "~1.2.3", ""]) {
         expect(looksLikeGitDependency(spec)).toBe(false);
+      }
+    });
+  });
+
+  describe("resolveSelfUpdatePackage", () => {
+    it("updates the published package under its own name or an alias", () => {
+      expect(resolveSelfUpdatePackage({ key: "@chrysb/alphaclaw", spec: "0.9.18" })).toEqual({
+        key: "@chrysb/alphaclaw",
+        spec: "latest",
+      });
+      for (const spec of ["npm:@chrysb/alphaclaw", "npm:@chrysb/alphaclaw@^0.9.0"]) {
+        expect(resolveSelfUpdatePackage({ key: "alphaclaw", spec })).toEqual({
+          key: "alphaclaw",
+          spec: "npm:@chrysb/alphaclaw@latest",
+        });
+      }
+    });
+
+    it("never names the unrelated npm package called alphaclaw", () => {
+      for (const selfDep of [
+        undefined,
+        { key: null, spec: null },
+        { key: "alphaclaw", spec: "0.7.2" },
+        { key: "alphaclaw", spec: "latest" },
+        { key: "alphaclaw", spec: "file:../alphaclaw.tgz" },
+        { key: "alphaclaw", spec: "npm:@chrysb/alphaclaw-other@1.0.0" },
+      ]) {
+        expect(resolveSelfUpdatePackage(selfDep)).toBeNull();
       }
     });
   });
