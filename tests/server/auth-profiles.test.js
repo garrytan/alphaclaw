@@ -1200,4 +1200,46 @@ describe("server/auth-profiles agent sqlite store fail-closed (fix wave F183/F18
     ).toThrow(expect.objectContaining({ code: "AUTH_STORE_UNREADABLE" }));
     expect(fs.existsSync(jsonStorePath())).toBe(false);
   });
+
+  const writeConfig = (config) =>
+    fs.writeFileSync(path.join(tmpDir, ".openclaw", "openclaw.json"), JSON.stringify(config));
+
+  it("reads and writes one agent's model without changing the defaults or other agents", () => {
+    const config = readJson("openclaw.json");
+    config.agents.entries = {
+      main: {
+        model: { primary: "openai/gpt-5.6-sol", fallbacks: ["anthropic/claude-opus-4-6"] },
+        identity: { name: "Claudia" },
+      },
+      wolf: { model: "anthropic/claude-opus-4-6" },
+    };
+    writeConfig(config);
+    expect(ap.getModelConfig("wolf").primary).toBe("anthropic/claude-opus-4-6");
+    ap.setModelConfig({ primary: "openai/gpt-6.1-sol" }, "main");
+    const saved = readJson("openclaw.json");
+    expect(saved.agents.defaults.model).toEqual(config.agents.defaults.model);
+    expect(saved.agents.entries.wolf).toEqual(config.agents.entries.wolf);
+    expect(saved.agents.entries.main.model).toEqual({
+      primary: "openai/gpt-6.1-sol",
+      fallbacks: ["anthropic/claude-opus-4-6"],
+    });
+    expect(saved.agents.entries.main.identity.name).toBe("Claudia");
+    expect(ap.getModelConfig("main").primary).toBe("openai/gpt-6.1-sol");
+    expect(ap.getModelConfig().primary).toBe("anthropic/claude-opus-4-6");
+  });
+
+  it("uses the defaults for a main agent that has no entry of its own", () => {
+    expect(ap.getModelConfig("main").primary).toBe("anthropic/claude-opus-4-6");
+    ap.setModelConfig({ primary: "openai/gpt-6.1-sol" }, "main");
+    expect(ap.getModelConfig().primary).toBe("openai/gpt-6.1-sol");
+  });
+
+  it("refuses an unknown agent and leaves the config alone", () => {
+    const before = readJson("openclaw.json");
+    for (const id of ["missing", "__proto__", "constructor"]) {
+      expect(() => ap.setModelConfig({ primary: "openai/gpt-6.1-sol" }, id)).toThrow("not found");
+      expect(() => ap.getModelConfig(id)).toThrow("not found");
+    }
+    expect(readJson("openclaw.json")).toEqual(before);
+  });
 });
