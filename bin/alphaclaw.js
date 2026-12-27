@@ -536,6 +536,13 @@ if (command === "bobochang") {
   return;
 }
 
+// One server per data folder: taken before the placeholder binds the port and
+// before anything below writes to the folder. The short commands run beside a
+// live server, so only `start` takes the lock.
+if (command === "start") {
+  require("../lib/server/data-folder-lock").lockDataFolderOrExit(rootDir);
+}
+
 // ---------------------------------------------------------------------------
 // 1b. Boot placeholder server
 // ---------------------------------------------------------------------------
