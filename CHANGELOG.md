@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.454] - 2026-12-28
+
+Choosing a model for one agent no longer changes the model of the others.
+
+### Fixed
+- **Models of one agent:** The page read and saved the defaults for all agents, whichever agent was selected. It now reads and saves that agent's own model and model list, and shows the defaults where the agent has none.
+
 ## [0.10.452] - 2026-12-27
 
 You can close AlphaClaw's page to the internet, so it opens only on devices in your Tailscale network, and Home lists every sign-in with time, address and browser. Closing the page is off until you set it up; the list is always on.
