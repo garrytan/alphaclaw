@@ -9,6 +9,18 @@ const {
 
 describe("server/proxy-identity", () => {
   describe("sanitizeProxyHeaders", () => {
+    it("strips what tailscale serve adds, so OpenClaw can attribute the request, and keeps the Funnel mark", () => {
+      const sanitized = sanitizeProxyHeaders({
+        "Tailscale-User-Login": "owner@example.com",
+        "tailscale-user-name": "Owner",
+        "tailscale-user-profile-pic": "https://example.com/p.png",
+        "tailscale-headers-info": "https://tailscale.com/s/serve-headers",
+        "tailscale-funnel-request": "?1",
+        accept: "text/html",
+      });
+      expect(sanitized).toEqual({ "tailscale-funnel-request": "?1", accept: "text/html" });
+    });
+
     it("strips identity headers regardless of team mode", () => {
       const sanitized = sanitizeProxyHeaders({
         host: "example.com",

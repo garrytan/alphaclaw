@@ -62,7 +62,7 @@
     },
     "leg3": {
       "browser": true,
-      "budgetSeconds": 1127,
+      "budgetSeconds": 1189,
       "files": [
         "tests/live/admin-skill-references.e2e.test.js",
         "tests/live/autotune-container.e2e.test.js",
@@ -81,10 +81,11 @@
         "tests/live/openclaw-live-auth-migration.e2e.test.js",
         "tests/live/openclaw-memory-telemetry.e2e.test.js",
         "tests/live/session-wedge-sweep.e2e.test.js",
-        "tests/live/shutdown-drain.e2e.test.js"
+        "tests/live/shutdown-drain.e2e.test.js",
+        "tests/live/tailnet-page.e2e.test.js"
       ],
       "maxTestTimeoutSeconds": 960,
-      "timeoutMinutes": 47
+      "timeoutMinutes": 50
     }
   }
 }

@@ -5,11 +5,16 @@ const {
   classifyPublicPortRequest,
   createTailnetPage,
   kPagePortEnvKey,
+  kPageReturnRoutes,
+  kPublicRoutes,
   kPageUrlEnvKey,
   readTailnetPageConfig,
 } = require("../../lib/server/tailnet-page");
 const { kDeploymentOnlyEnvKeys } = require("../../lib/server/deployment-only-env");
 const { createWatchdogTerminalWsBridge } = require("../../lib/server/watchdog-terminal-ws");
+
+const fs = require("fs");
+const path = require("path");
 
 const quiet = { log: () => {}, warn: () => {}, error: () => {} };
 const kPageUrl = "https://box.example.ts.net";
@@ -94,6 +99,8 @@ const kPageReturns = [
   "/auth/codex/callback?code=1",
   "/slack/oauth/callback?code=1",
   "/relay/oauth/authorize?client_id=x",
+  "/openclaw",
+  "/openclaw/ask/ask_00000000000000000000000000000000",
 ];
 
 const kTailscaleSide = [
@@ -110,8 +117,8 @@ const kTailscaleSide = [
   ["POST", "/api/auth/login"],
   ["POST", "/api/auth/accept-invite"],
   ["GET", "/api/auth/sign-ins"],
-  ["GET", "/openclaw"],
-  ["GET", "/openclaw/ask/ask_00000000000000000000000000000000"],
+  ["POST", "/openclaw"],
+  ["POST", "/openclaw/ask/ask_00000000000000000000000000000000"],
   ["GET", "/assets/index.js"],
   ["GET", "/gateway/launch"],
   ["GET", "/rescue/abc"],
@@ -164,6 +171,23 @@ const kTricks = [
   "http://127.0.0.1:3001/health",
   "*",
 ];
+
+describe("docs/tailscale-only-page.md", () => {
+  // The tables under "What stays public" name every route of both lists.
+  const text = fs.readFileSync(path.join(__dirname, "../../docs/tailscale-only-page.md"), "utf8");
+  const section = text.split("## What stays public")[1].split("\n## ")[0];
+  const [publicTable, returnTable] = section
+    .split("| Path | For |")
+    .slice(1)
+    .map((table) => [...table.matchAll(/`(\/[^`]*)`/g)].map((match) => match[1].replace(/<[^>]+>/g, "x")));
+
+  it("lists exactly the routes the public port answers", () => {
+    for (const [paths, routes] of [[publicTable, kPublicRoutes], [returnTable, kPageReturnRoutes]]) {
+      for (const documented of paths) expect([documented, routes.some((route) => route.pattern.test(documented))]).toEqual([documented, true]);
+      for (const route of routes) expect([String(route.pattern), paths.some((documented) => route.pattern.test(documented))]).toEqual([String(route.pattern), true]);
+    }
+  });
+});
 
 describe("server/tailnet-page", () => {
   let mainServer;
