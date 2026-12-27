@@ -884,7 +884,8 @@
 }
 
 /* Below two columns Home reads in one column with the work first:
-   Attention, Finish setting up, Agents, Channels, Coming up, This box. */
+   Attention, Finish setting up, Agents, Channels, Coming up, This box,
+   Sign-ins. */
 @media (max-width: 1023px) {
   .home-col { display: contents; }
   .home-slot--attention { order: 1; }
@@ -893,6 +894,7 @@
   .home-slot--channels { order: 4; }
   .home-slot--coming { order: 5; }
   .home-slot--box { order: 6; }
+  .home-slot--sign-ins { order: 7; }
 }
 
 .home-slot:empty { display: none; }

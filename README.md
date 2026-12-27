@@ -134,6 +134,7 @@ CI (`.github/workflows/ci.yml` and `.github/workflows/container-e2e.yml`) requir
 | [Operations, Pin, Watchdog, and Local Rescue](docs/operations.md) | OpenClaw pin lifecycle, Watchdog checks, push/credential verification, fix probes, hooks, required plugins, box lock, deploy behavior, and Claude Code rescue runbook. |
 | [Integrations, Agent Admin, Relay, and Proxies](docs/integrations.md) | Agent Administration, Secret Drop, Connect Slack, Agent Relay MCP, Guest Notes, AgentRun reporter, Google Workspace, `/v1` proxy, and A2A peers. |
 | [Environment Variables Reference](docs/environment-variables.md) | Complete inventory of server, gateway, watchdog, relay, and integration environment variables. |
+| [The Page Only over Tailscale](docs/tailscale-only-page.md) | Closing the page to the internet with Tailscale, what stays public, turning it off, and the sign-in list. |
 | [Security Notes](docs/security.md) | Authentication model, secret isolation, and deployment-only environment boundaries. |
 | [Upgrade Troubleshooting](docs/upgrade-troubleshooting.md) | Recovery runbooks for boot holds, schema checks, readiness failures, and lost-turn investigations. |
 | [Architecture Subsystems](docs/architecture/subsystems.md) | Subsystem contracts, boot lifecycle, and [OpenClaw Pin History](docs/architecture/openclaw-pin-history.md). |

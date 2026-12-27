@@ -5,6 +5,24 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.452] - 2026-12-27
+
+You can close AlphaClaw's page to the internet, so it opens only on devices in your Tailscale network, and Home lists every sign-in with time, address and browser. Closing the page is off until you set it up; the list is always on.
+
+### Added
+- **The page only over Tailscale (`ALPHACLAW_TAILNET_PAGE_URL`, deployment env only):** The page, its API, the Control UI, the terminal and the chat then answer only on a loopback port that `tailscale serve` forwards to (3001, or `ALPHACLAW_TAILNET_PAGE_PORT`). The public address answers webhooks, Gmail, OAuth and Agent Relay, and refuses everything else, with a valid session too. A route added later is closed there until it is listed. OAuth returns for the page and OpenClaw's own links pass the browser on to the Tailscale address. Setup, the list of public routes and the way back: `docs/tailscale-only-page.md`.
+- **Home → Sign-ins:** Sign-ins, sign-outs, wrong passwords, and sign-ins tried on the closed public address, for 180 days, in `db/auth.db`. Admins see it; members and the agent's API access don't. No password, email or token is stored.
+
+### Fixed
+- **The Control UI connects through `tailscale serve`:** OpenClaw refused such requests because of the `Tailscale-User-*` headers Serve adds. AlphaClaw no longer passes them on.
+
+### Changed
+- `db/auth.db` and its `-wal` and `-shm` files are set to mode `0600` at start.
+
+### Known limits
+- With the option on, OpenClaw apps, nodes, the Chrome extension relay, A2A peers and `/v1` callers reach this server only over Tailscale.
+- An earlier version ignores the option: going back opens the page to the internet again. The sign-in list stays in the database, unread.
+
 ## [0.10.451] - 2026-12-26
 
 Coding agents working on this repository load about 8,600 bytes of instructions instead of 27,500. Nothing changes for a running AlphaClaw.
