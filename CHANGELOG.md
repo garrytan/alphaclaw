@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.453] - 2026-12-27
+
+An update no longer installs someone else's npm package.
+
+### Fixed
+- **Update now:** The npm package named plain `alphaclaw` belongs to another project, but AlphaClaw installed it when it ran from a source checkout, a tarball or a local path. Only an install of `@chrysb/alphaclaw`, also under an alias, now updates from npm. Other installs show how to update from their source.
+
 ## [0.10.452] - 2026-12-27
 
 You can close AlphaClaw's page to the internet, so it opens only on devices in your Tailscale network, and Home lists every sign-in with time, address and browser. Closing the page is off until you set it up; the list is always on.
