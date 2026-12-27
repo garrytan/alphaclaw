@@ -28,7 +28,7 @@ Set `SETUP_PASSWORD` at deploy time and visit your deployment URL. The welcome w
 
 ### Local / Docker
 
-This repository (`garrytan/alphaclaw`) is a maintained fork of upstream [chrysb/alphaclaw](https://github.com/chrysb/alphaclaw) and is not published to npm. Install and run from source (`alphaclaw start` binds `0.0.0.0`, so choose a strong password and set `TRUST_PROXY_HOPS=0` when running without a reverse proxy):
+This repository (`garrytan/alphaclaw`) is a maintained fork of upstream [chrysb/alphaclaw](https://github.com/chrysb/alphaclaw) and is not published to npm. Install and run from source (`alphaclaw start` listens on `127.0.0.1` outside a container, see `ALPHACLAW_BIND_HOST`; choose a strong password and set `TRUST_PROXY_HOPS=0` when running without a reverse proxy):
 
 ```bash
 git clone https://github.com/garrytan/alphaclaw.git

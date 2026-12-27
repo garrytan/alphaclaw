@@ -114,7 +114,7 @@ describe("bin boot placeholder child process", () => {
     });
     await new Promise((resolve, reject) => {
       blocker.once("error", reject);
-      blocker.listen(port, "0.0.0.0", resolve);
+      blocker.listen(port, "127.0.0.1", resolve);
     });
 
     child = spawn(process.execPath, [kChildPath], {
@@ -215,7 +215,7 @@ describe("bin boot placeholder child process", () => {
     const probe = http.createServer(() => {});
     await new Promise((resolve, reject) => {
       probe.once("error", reject);
-      probe.listen(port, "0.0.0.0", resolve);
+      probe.listen(port, "127.0.0.1", resolve);
     });
     await new Promise((resolve) => probe.close(() => resolve()));
   });

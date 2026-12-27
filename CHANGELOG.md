@@ -5,6 +5,19 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.455] - 2026-12-27
+
+Outside a container, AlphaClaw's page now answers only on the computer it runs on. **If you open the page of a plain Linux server from another device without a local reverse proxy, set `ALPHACLAW_BIND_HOST=0.0.0.0` before you update.** Docker, Podman, Kubernetes, Railway, Render and Fly.io keep working as before.
+
+### Added
+- **`ALPHACLAW_BIND_HOST` (deployment env only):** The address the page, the API and the page shown during start listen on. `.env` cannot set it, because the agent can write that file.
+
+### Changed
+- **Loopback by default on macOS and on a plain Linux host:** The default there was `0.0.0.0`, which offered the page to the whole network. A Linux host that cannot be told apart from a container keeps `0.0.0.0`, so an update cannot cut off a running deployment.
+
+### Known limits
+- Any other container runtime that AlphaClaw does not recognize needs `ALPHACLAW_BIND_HOST=0.0.0.0`.
+
 ## [0.10.452] - 2026-12-27
 
 You can close AlphaClaw's page to the internet, so it opens only on devices in your Tailscale network, and Home lists every sign-in with time, address and browser. Closing the page is off until you set it up; the list is always on.
