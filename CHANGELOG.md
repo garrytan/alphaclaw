@@ -5,6 +5,16 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.461] - 2026-12-27
+
+A program on the same computer can now check which AlphaClaw install answers on a port before it trusts it.
+
+### Added
+- **`GET /instance-proof?nonce=...`:** The server signs the caller's random value with a key that is new at each start and is kept in `alphaclaw-instance.json` (mode `0600`) in the data folder. A caller that can read that file can check the answer. The answer holds only the signature: no key, path or account. Like `/health`, the route needs no sign-in. With the page only over Tailscale, it is closed on the public address.
+
+### Changed
+- Agent Relay's guard treats `alphaclaw-instance.json` as a credential file.
+
 ## [0.10.452] - 2026-12-27
 
 You can close AlphaClaw's page to the internet, so it opens only on devices in your Tailscale network, and Home lists every sign-in with time, address and browser. Closing the page is off until you set it up; the list is always on.
