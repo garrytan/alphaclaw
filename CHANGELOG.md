@@ -5,6 +5,22 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.460] - 2026-12-27
+
+You can connect AlphaClaw to an OpenClaw setup you already have without letting it rewrite that setup.
+
+### Added
+- **Use existing local setup (read-only):** A third choice on the welcome page. It needs an `openclaw.json` in the OpenClaw folder. Onboarding and start then leave the config, the prompt files and the Git repository as they are, skip Doctor and the start-up config changes, and start the gateway. A model choice is not needed, and GitHub details are optional.
+
+### Changed
+- In a read-only setup the hourly Git sync is off, an entry left in `/etc/cron.d` is removed at start, and `/api/sync-cron` refuses changes.
+- Before onboarding, the server no longer moves AlphaClaw's internal files in the OpenClaw folder. Onboarding does that.
+
+### Known limits
+- Changes you make yourself in the Setup UI are still saved to OpenClaw's config.
+- AlphaClaw keeps its own files in `.alphaclaw` in the OpenClaw folder. The gateway itself still writes its state there.
+- Turning read-only off again means onboarding again.
+
 ## [0.10.452] - 2026-12-27
 
 You can close AlphaClaw's page to the internet, so it opens only on devices in your Tailscale network, and Home lists every sign-in with time, address and browser. Closing the page is off until you set it up; the list is always on.

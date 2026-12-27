@@ -1339,6 +1339,17 @@ describe("server/routes/system", () => {
     );
   });
 
+  it("refuses to schedule the Git sync in a read-only setup, and writes nothing", async () => {
+    const deps = createSystemDeps();
+    deps.isConfigReadOnly = () => true;
+
+    const res = await request(createApp(deps)).put("/api/sync-cron").send({ enabled: true });
+
+    expect(res.status).toBe(409);
+    expect(res.body.error).toContain("read-only setup");
+    expect(deps.fs.writeFileSync).not.toHaveBeenCalled();
+  });
+
   it("reconciles gateway config and marks restart required when disabling OpenAI-compatible API", async () => {
     const deps = createSystemDeps();
     deps.ensureGatewayProxyConfig.mockReturnValue(true);

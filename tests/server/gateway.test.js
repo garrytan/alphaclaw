@@ -2812,6 +2812,20 @@ describe("server/gateway restart behavior", () => {
         expect(modelPolicy.applyModelPolicyBeforeLaunch).toHaveBeenCalledWith({ openclawDir: OPENCLAW_DIR });
         expect(modelDefaults.applyOwnedProviderThinkingDefaultsBeforeLaunch).toHaveBeenCalledWith({ openclawDir: OPENCLAW_DIR });
 
+        // A read-only setup launches too, but its openclaw.json is never written.
+        order.length = 0;
+        const { kOnboardingMarkerPath } = require("../../lib/server/constants");
+        const readFileSync = fs.readFileSync;
+        fs.existsSync = vi.fn((target) => target === kOnboardingMarkerPath);
+        fs.readFileSync = vi.fn((target, ...rest) =>
+          target === kOnboardingMarkerPath ? '{"readOnly":true}' : readFileSync(target, ...rest),
+        );
+        delete require.cache[modulePath];
+        expect(await require(modulePath).requestGatewayLaunch({ site: "crash restart" })).toMatchObject({ outcome: "launch_requested" });
+        expect(order).toEqual(["spawn"]);
+        fs.readFileSync = readFileSync;
+        fs.existsSync = vi.fn(() => false);
+
         installFakeProc(kIncumbentTree);
         childProcess.spawn = vi.fn(() => createChild());
         net.createConnection = vi.fn(() => createSocket(true));

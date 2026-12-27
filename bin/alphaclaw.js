@@ -1419,9 +1419,12 @@ if (!gogInstalled) {
 // ---------------------------------------------------------------------------
 
 const packagedHourlyGitSyncPath = path.join(setupDir, "hourly-git-sync.sh");
+const { isReadOnlyOnboarding } = require("../lib/server/onboarding/state");
+// Read-only setup: no sync script in the user's OpenClaw folder and no schedule for it.
+const kReadOnlySetup = isReadOnlyOnboarding();
 
 try {
-  if (fs.existsSync(packagedHourlyGitSyncPath)) {
+  if (!kReadOnlySetup && fs.existsSync(packagedHourlyGitSyncPath)) {
     const packagedSyncScript = fs.readFileSync(
       packagedHourlyGitSyncPath,
       "utf8",
@@ -1445,7 +1448,16 @@ try {
   );
 }
 
-if (fs.existsSync(hourlyGitSyncPath)) {
+if (kReadOnlySetup) {
+  console.log("[alphaclaw] Read-only setup: hourly Git sync is off");
+  if (!shouldSkipSystemCronInstall()) {
+    try {
+      fs.rmSync("/etc/cron.d/openclaw-hourly-sync", { force: true });
+    } catch (e) {
+      console.log(`[alphaclaw] The old hourly sync entry is still there: ${e.message}`);
+    }
+  }
+} else if (fs.existsSync(hourlyGitSyncPath)) {
   try {
     const syncCronConfig = path.join(openclawDir, "cron", "system-sync.json");
     let cronEnabled = true;
@@ -1747,7 +1759,8 @@ try {
 const configPath = path.join(openclawDir, "openclaw.json");
 const githubRepo = process.env.GITHUB_WORKSPACE_REPO;
 
-if (fs.existsSync(path.join(openclawDir, ".git"))) {
+// A read-only setup keeps its Git remote and upstream as they are.
+if (!kReadOnlySetup && fs.existsSync(path.join(openclawDir, ".git"))) {
   if (githubRepo) {
     const repoUrl = resolveGithubRepoPath(githubRepo);
     // GITHUB_WORKSPACE_REPO comes from the agent-writable .env; it used to be

@@ -19,6 +19,39 @@ describe("server/startup", () => {
     vi.restoreAllMocks();
   });
 
+  it("changes nothing in the OpenClaw folder in a read-only setup, and still starts the gateway", async () => {
+    const writers = {
+      normalizeBootConfig: vi.fn(),
+      runBootMigration: vi.fn(),
+      runBootNativeMaintenance: vi.fn(),
+      applyResourceAutotuneOnBoot: vi.fn(),
+      ensureManagedExecDefaults: vi.fn(),
+      ensureUsageTrackerPluginConfig: vi.fn(),
+      ensureWebhookMappingIds: vi.fn(),
+      doSyncPromptFiles: vi.fn(),
+      syncChannelConfig: vi.fn(),
+      ensureGatewayProxyConfig: vi.fn(),
+    };
+    const reloadEnv = vi.fn();
+    const startGateway = vi.fn();
+    await runOnboardedBootSequence({
+      ...writers,
+      isConfigReadOnly: () => true,
+      reportLockContentionAtBoot: vi.fn(),
+      reloadEnv,
+      readEnvFile: () => [],
+      resolveSetupUrl: () => "",
+      startGateway,
+      watchdog: { start: vi.fn() },
+      gmailWatchService: { start: vi.fn() },
+    });
+    for (const [name, writer] of Object.entries(writers)) {
+      expect(writer, name).not.toHaveBeenCalled();
+    }
+    expect(reloadEnv).toHaveBeenCalledOnce();
+    expect(startGateway).toHaveBeenCalledOnce();
+  });
+
   it("reports lock contention FIRST inside the boot lock — before any step that can spawn the openclaw CLI", async () => {
     const callOrder = [];
     const mkStep = (name, ret) =>

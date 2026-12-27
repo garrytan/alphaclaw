@@ -24,6 +24,16 @@ describe("frontend/welcome-config", () => {
     ).toBe(false);
   });
 
+  it("asks for nothing in a read-only setup, but refuses half of the GitHub pair", async () => {
+    const { findFirstInvalidWelcomeGroup, getWelcomeGroupError } = await loadWelcomeConfig();
+    const readOnly = { _GITHUB_FLOW: "read-only" };
+    expect(findFirstInvalidWelcomeGroup(readOnly, { hasAi: false })).toBe(null);
+    for (const half of [{ GITHUB_TOKEN: "t" }, { GITHUB_WORKSPACE_REPO: "owner/repo" }]) {
+      expect(getWelcomeGroupError("github", { ...readOnly, ...half })).toContain("leave both blank");
+    }
+    expect(findFirstInvalidWelcomeGroup({ _GITHUB_FLOW: "fresh" })?.id).toBe("github");
+  });
+
   it("reports a target repo format error for invalid GitHub input", async () => {
     const welcomeConfig = await loadWelcomeConfig();
 

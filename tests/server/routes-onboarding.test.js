@@ -529,6 +529,100 @@ describe("server/routes/onboarding", () => {
     });
   });
 
+  it("supports read-only onboarding without rewriting the existing config", async () => {
+    const deps = createBaseDeps();
+    deps.fs.existsSync.mockImplementation(
+      (targetPath) => targetPath === "/tmp/openclaw/openclaw.json",
+    );
+    deps.fs.readFileSync.mockImplementation((p) => {
+      if (p === "/tmp/openclaw/openclaw.json") {
+        return JSON.stringify({
+          agents: { defaults: { model: { primary: "openai/gpt-5.1-codex" } } },
+          channels: { telegram: { enabled: true } },
+        });
+      }
+      return "{}";
+    });
+    deps.ensureOwnedProviders = vi.fn();
+    deps.resolveExecApprovalsBackend = vi.fn();
+    const app = createApp(deps);
+
+    const res = await request(app).post("/api/onboard").send({
+      modelKey: "openai/gpt-5.1-codex",
+      readOnlyMode: true,
+      vars: [
+        { key: "OPENAI_API_KEY", value: "sk-test-123456789" },
+        { key: "TELEGRAM_BOT_TOKEN", value: "telegram_123456789" },
+      ],
+    });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ ok: true });
+    expect(deps.runOnboardedBootSequence).toHaveBeenCalledTimes(1);
+    expect(deps.ensureGatewayProxyConfig).not.toHaveBeenCalled();
+    expect(deps.ensureOwnedProviders).not.toHaveBeenCalled();
+    expect(deps.resolveExecApprovalsBackend).not.toHaveBeenCalled();
+    expect(deps.authProfiles.upsertApiKeyProfileForEnvVar).not.toHaveBeenCalled();
+    expect(deps.authProfiles.syncConfigAuthReferencesForAgent).not.toHaveBeenCalled();
+    // No openclaw, git or git-sync process, through either runner.
+    expect(deps.execFileCmd).not.toHaveBeenCalled();
+    expect(deps.shellCmd).not.toHaveBeenCalled();
+    // Nothing at all lands in the OpenClaw folder.
+    for (const write of [
+      deps.fs.writeFileSync,
+      deps.fs.renameSync,
+      deps.fs.mkdirSync,
+      deps.fs.copyFileSync,
+      deps.fs.rmSync,
+      deps.fs.appendFileSync,
+    ]) {
+      expect(
+        write.mock.calls.some(([first, second]) =>
+          [first, second].some((value) =>
+            String(value).startsWith("/tmp/openclaw"),
+          ),
+        ),
+      ).toBe(false);
+    }
+    expect(
+      deps.fs.writeFileSync.mock.calls.some(
+        ([pathValue]) => pathValue === "/tmp/openclaw/openclaw.json",
+      ),
+    ).toBe(false);
+    expect(deps.fs.writeFileSync).toHaveBeenCalledWith(
+      "/tmp/alphaclaw/onboarded.json",
+      expect.stringContaining('"readOnly": true'),
+    );
+  });
+
+  it("accepts the existing repo of a read-only setup and never creates one", async () => {
+    const deps = createBaseDeps();
+    deps.fs.existsSync.mockImplementation((p) => p === "/tmp/openclaw/openclaw.json");
+    deps.fs.readFileSync.mockImplementation(() => "{}");
+    const reply = (status, body) => ({ ok: status < 400, status, headers: new Headers(), json: async () => body, text: async () => JSON.stringify(body) });
+    const originalFetch = global.fetch;
+    let status = 200;
+    global.fetch = vi.fn(async (url) =>
+      String(url).endsWith("/user") ? reply(200, { login: "owner" }) : reply(status, status === 200 ? [{ sha: "a" }] : {}),
+    );
+    const onboard = () =>
+      request(createApp(deps)).post("/api/onboard").send({
+        readOnlyMode: true,
+        vars: [
+          { key: "GITHUB_TOKEN", value: "ghp_test_123456789" },
+          { key: "GITHUB_WORKSPACE_REPO", value: "owner/repo" },
+        ],
+      });
+    try {
+      expect((await onboard()).body).toEqual({ ok: true });
+      status = 404;
+      expect((await onboard()).body.error).toContain("not found");
+      expect(global.fetch.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
   it("keeps cron config but skips system cron writes when disabled by runtime env", async () => {
     const previousValue = process.env.ALPHACLAW_SKIP_SYSTEM_CRON_INSTALL;
     process.env.ALPHACLAW_SKIP_SYSTEM_CRON_INSTALL = "true";
