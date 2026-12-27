@@ -5,6 +5,7 @@ const {
   kSystemBinDir,
   isRootProcess,
   resolveHostBinDir,
+  resolveGogBinDir,
   prependPathDir,
   removeStaleSystemGitShim,
 } = require("../../lib/cli/host-bin");
@@ -18,8 +19,19 @@ describe("lib/cli/host-bin", () => {
   });
 
   it("resolves /usr/local/bin for root and <root>/bin otherwise", () => {
-    expect(resolveHostBinDir({ rootDir: "/srv/claw", isRoot: true })).toBe(kSystemBinDir);
+    expect(resolveHostBinDir({ rootDir: "/srv/claw", isRoot: true, platform: "linux" })).toBe(kSystemBinDir);
     expect(resolveHostBinDir({ rootDir: "/srv/claw", isRoot: false })).toBe("/srv/claw/bin");
+  });
+
+  it("never uses /usr/local/bin on macOS, and puts gog in ~/.local/bin there", () => {
+    const hostBinDir = path.join("/srv/claw", "bin");
+    for (const isRoot of [true, false]) {
+      expect(resolveHostBinDir({ rootDir: "/srv/claw", isRoot, platform: "darwin" })).toBe(hostBinDir);
+    }
+    expect(resolveGogBinDir({ hostBinDir, homeDir: "/home/me", platform: "darwin" })).toBe(
+      path.join("/home/me", ".local", "bin"),
+    );
+    expect(resolveGogBinDir({ hostBinDir, homeDir: "/home/me", platform: "linux" })).toBe(hostBinDir);
   });
 
   it("puts the directory first on PATH exactly once", () => {
