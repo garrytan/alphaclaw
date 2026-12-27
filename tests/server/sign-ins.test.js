@@ -62,7 +62,20 @@ describe("the sign-in list", () => {
     clock += 2 * kMinute;
     store.record({ result: "blocked", ip: "203.0.113.1", browser: "bot", actor: "" });
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("left out 440"));
-    expect(store.list({ limit: 200 }).filter((row) => row.result === "signed_in")).toHaveLength(1);
+    expect(store.list({ limit: 1 }).map((row) => row.result)).toEqual(["blocked", "signed_in"]);
+  });
+
+  it("keeps a wrong password on the page visible while the public address is flooded", () => {
+    for (let i = 0; i < 500; i += 1) store.record({ result: "blocked", ip: `203.0.113.${i}`, browser: "bot", actor: "" });
+    store.record({ result: "failed", ip: "100.64.0.9", browser: kSafari, actor: "owner" });
+    clock += kMinute;
+    for (let i = 0; i < 60; i += 1) store.record({ result: "blocked", ip: `198.51.100.${i}`, browser: "bot", actor: "" });
+    expect(store.list().filter((row) => row.result === "failed")).toMatchObject([{ ip: "100.64.0.9" }]);
+  });
+
+  it("counts one stranger once an hour, whatever browser it claims", () => {
+    for (let i = 0; i < 50; i += 1) store.record({ result: "blocked", ip: "203.0.113.9", browser: `ua-${i}`, actor: "" });
+    expect(store.list()).toMatchObject([{ ip: "203.0.113.9", attempts: 50, browser: "ua-49" }]);
   });
 
   it("forgets after 180 days and bounds what it returns", () => {

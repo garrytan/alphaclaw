@@ -41,6 +41,19 @@ describe("frontend/sign-ins card", () => {
     expect(markup).toContain("Show all");
   });
 
+  it("leaves room for real sign-ins when strangers fill the list", () => {
+    read.data = {
+      signIns: [
+        ...Array.from({ length: 30 }, (_, i) => entry({ id: 100 + i, result: "blocked", ip: `203.0.113.${i}` })),
+        entry({ id: 1, ip: "100.64.0.1" }),
+      ],
+    };
+    const markup = render();
+    expect(markup.match(/<li/g)).toHaveLength(3);
+    expect(markup).toContain("100.64.0.1");
+    expect(markup).toContain("Show all");
+  });
+
   it("marks and counts what did not get in", () => {
     read.data = { signIns: [entry({ result: "blocked", attempts: 12, ip: "203.0.113.9" })] };
     expect(render()).toContain("Blocked, not on Tailscale ×12");

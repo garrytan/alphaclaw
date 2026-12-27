@@ -327,6 +327,7 @@ describe("server/tailnet-page", () => {
     expect((await send(publicPort, { path: "/api/status", headers: { cookie: "setup_token=valid" } })).status).toBe(403);
     expect((await send(publicPort, { path: "/api/auth/sign-ins", headers: { authorization } })).status).toBe(403);
     expect((await send(publicPort, { method: "POST", path: "/api/auth/login", headers: { authorization } })).status).toBe(403);
+    expect((await send(publicPort, { method: "POST", path: "/api/AUTH/login", headers: { authorization } })).status).toBe(403);
     expect((await send(publicPort, { path: "/", headers: { authorization } })).status).toBe(403);
   });
 
