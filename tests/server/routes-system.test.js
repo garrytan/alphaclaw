@@ -114,6 +114,7 @@ const createSystemDeps = () => {
       removeApiKeyProfileForEnvVar: vi.fn(),
     },
     OPENCLAW_DIR: "/tmp/openclaw",
+    platform: "linux",
     ensureGatewayProxyConfig: vi.fn(() => false),
     // Req-shaped like the production helper (helpers.js getBaseUrl reads
     // req.headers): a caller that forgets the request dereferences undefined
@@ -1158,6 +1159,29 @@ describe("server/routes/system", () => {
     expect(res.body.ok).toBe(true);
   });
 
+  it("rejects named cron tokens on PUT /api/sync-cron", async () => {
+    const deps = createSystemDeps();
+    deps.fs.readFileSync.mockReturnValueOnce(
+      JSON.stringify({ enabled: true, schedule: "0 * * * *" }),
+    );
+    const app = createApp(deps);
+
+    const res = await request(app).put("/api/sync-cron").send({
+      enabled: true,
+      schedule: "0 * * * MON",
+    });
+
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({
+      ok: false,
+      error: expect.stringContaining("names and @aliases are not"),
+    });
+    expect(deps.fs.writeFileSync).not.toHaveBeenCalledWith(
+      "/tmp/openclaw/cron/system-sync.json",
+      expect.anything(),
+    );
+  });
+
   it("updates sync cron config without touching system cron when disabled by runtime env", async () => {
     const previousValue = process.env.ALPHACLAW_SKIP_SYSTEM_CRON_INSTALL;
     process.env.ALPHACLAW_SKIP_SYSTEM_CRON_INSTALL = "true";
@@ -1336,6 +1360,35 @@ describe("server/routes/system", () => {
     expect(res.body.gatewayConfigChanged).toBe(true);
     expect(deps.restartRequiredState.markRequired).toHaveBeenCalledWith(
       "openai_compat_api_enabled",
+    );
+  });
+
+  it("updates sync cron config for the managed scheduler on macOS", async () => {
+    const deps = createSystemDeps();
+    deps.platform = "darwin";
+    deps.fs.readFileSync
+      .mockReturnValueOnce(JSON.stringify({ enabled: true, schedule: "0 * * * *" }))
+      .mockReturnValueOnce(JSON.stringify({ enabled: true, schedule: "*/20 * * * *" }));
+    const app = createApp(deps);
+
+    const res = await request(app).put("/api/sync-cron").send({
+      enabled: true,
+      schedule: "*/20 * * * *",
+    });
+
+    expect(res.status).toBe(200);
+    expect(deps.fs.writeFileSync).toHaveBeenCalledWith(
+      "/tmp/openclaw/cron/system-sync.json",
+      expect.stringContaining('"schedule": "*/20 * * * *"'),
+    );
+    expect(res.body.syncCron).toEqual(
+      expect.objectContaining({
+        enabled: true,
+        schedule: "*/20 * * * *",
+        installed: false,
+        platform: "darwin",
+        installMethod: "managed_scheduler",
+      }),
     );
   });
 

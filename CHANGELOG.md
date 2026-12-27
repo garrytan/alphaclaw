@@ -5,6 +5,21 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.458] - 2026-12-27
+
+The hourly Git sync now runs on macOS, which has no `/etc/cron.d`. Nothing changes on Linux.
+
+### Added
+- **Hourly Git sync on macOS:** A timer inside the server runs the sync on the schedule set in General. For an hourly schedule, a LaunchAgent (`com.alphaclaw.hourly-sync`) also runs it, so the sync goes on while the server is down. `ALPHACLAW_SKIP_SYSTEM_CRON_INSTALL` turns the LaunchAgent off.
+
+### Changed
+- The onboarding step and `/api/sync-cron` now share one module for the schedule (`lib/server/system-cron.js`). `/api/sync-cron` also returns `platform` and `installMethod`.
+
+### Known limits
+- On macOS the LaunchAgent and the server's timer can both run in the same hour. The second run finds little or nothing to commit.
+- After you restart the Mac or sign out, the LaunchAgent comes back only when AlphaClaw starts again.
+- A schedule that is not hourly runs only while the server is up.
+
 ## [0.10.452] - 2026-12-27
 
 You can close AlphaClaw's page to the internet, so it opens only on devices in your Tailscale network, and Home lists every sign-in with time, address and browser. Closing the page is off until you set it up; the list is always on.

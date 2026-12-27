@@ -111,6 +111,8 @@ const { withPinnedOpenclawOnPath } = require("../lib/server/openclaw-build");
 const {
   migrateManagedInternalFiles,
 } = require("../lib/server/internal-files-migration");
+const { readSystemCronConfig, startManagedScheduler } = require("../lib/server/system-cron");
+const { reconcileLaunchAgent } = require("../lib/cli/launch-agent");
 const { assertSupportedNodeVersion } = require("../lib/node-runtime");
 const { isEarlyExitCliCommand, isJsonCliInvocation } = require("../lib/boot-cli-verbs");
 
@@ -1445,7 +1447,32 @@ try {
   );
 }
 
-if (fs.existsSync(hourlyGitSyncPath)) {
+const kIsMac = process.platform === "darwin";
+if (fs.existsSync(hourlyGitSyncPath) && kIsMac) {
+  try {
+    startManagedScheduler({ fs, openclawDir, platform: process.platform });
+  } catch (e) {
+    console.log(`[alphaclaw] Managed scheduler not started: ${e.message}`);
+  }
+  // macOS has no /etc/cron.d: a LaunchAgent covers the time when the server is down.
+  if (shouldSkipSystemCronInstall()) {
+    console.log("[alphaclaw] LaunchAgent skipped by ALPHACLAW_SKIP_SYSTEM_CRON_INSTALL");
+  } else {
+    try {
+      const outcome = reconcileLaunchAgent({
+        fs,
+        execFileSync,
+        config: readSystemCronConfig({ fs, openclawDir, platform: process.platform }),
+        scriptPath: hourlyGitSyncPath,
+        rootDir,
+        openclawDir,
+      });
+      console.log(`[alphaclaw] LaunchAgent for the hourly sync: ${outcome}`);
+    } catch (e) {
+      console.log(`[alphaclaw] LaunchAgent not updated: ${e.message}`);
+    }
+  }
+} else if (fs.existsSync(hourlyGitSyncPath)) {
   try {
     const syncCronConfig = path.join(openclawDir, "cron", "system-sync.json");
     let cronEnabled = true;
@@ -1730,15 +1757,18 @@ if (hostBinDir !== kSystemBinDir) {
 // 9. Start cron daemon if available
 // ---------------------------------------------------------------------------
 
-try {
-  execSync("command -v cron", { stdio: "ignore" });
+// On macOS the server and launchd keep the schedule.
+if (!kIsMac) {
   try {
-    execSync("pgrep -x cron", { stdio: "ignore" });
-  } catch {
-    execSync("cron", { stdio: "ignore" });
-  }
-  console.log("[alphaclaw] Cron daemon running");
-} catch {}
+    execSync("command -v cron", { stdio: "ignore" });
+    try {
+      execSync("pgrep -x cron", { stdio: "ignore" });
+    } catch {
+      execSync("cron", { stdio: "ignore" });
+    }
+    console.log("[alphaclaw] Cron daemon running");
+  } catch {}
+}
 
 // ---------------------------------------------------------------------------
 // 10. Reconcile channels if already onboarded
