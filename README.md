@@ -17,7 +17,7 @@ This repository (`garrytan/alphaclaw`) is a maintained fork of [chrysb/alphaclaw
 - `ALPHACLAW_ROOT_DIR` (optional, default `~/.alphaclaw`): persistent state root for `.openclaw/`, `.env`, logs, and SQLite databases.
 - **To finish onboarding and start the gateway:** add an AI provider key (Anthropic, OpenAI, Gemini, Particle, or others) plus GitHub workspace sync credentials (`GITHUB_TOKEN` and `GITHUB_WORKSPACE_REPO`) in the Setup UI wizard at `http://localhost:3000`. No provider or GitHub token is needed just to boot the Setup UI or run diagnostics.
 
-Clone, install dependencies (`npm ci` builds the Setup UI bundle via its `prepare` hook), and boot against a local state root (`alphaclaw start` binds `0.0.0.0`, so choose a strong password and set `TRUST_PROXY_HOPS=0` when running without a reverse proxy):
+Clone, install dependencies (`npm ci` builds the Setup UI bundle via its `prepare` hook), and boot against a local state root (`alphaclaw start` listens on `127.0.0.1` outside a container, see `ALPHACLAW_BIND_HOST`; choose a strong password and set `TRUST_PROXY_HOPS=0` when running without a reverse proxy):
 
 ```bash
 git clone https://github.com/garrytan/alphaclaw.git
