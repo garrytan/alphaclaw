@@ -5,6 +5,16 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.456] - 2026-12-27
+
+A second AlphaClaw server on the same data folder now stops before it changes anything there.
+
+### Added
+- **One server per data folder:** `alphaclaw start`, and the server when it is started directly, take a lock on `alphaclaw.lock` in the data folder. If another server holds it, the new one waits up to 5 seconds, then stops with a message. The system releases the lock when the server ends, also after a crash, so there is nothing to clean up.
+
+### Known limits
+- The lock covers one computer. It does not reach across network shares or between containers.
+
 ## [0.10.452] - 2026-12-27
 
 You can close AlphaClaw's page to the internet, so it opens only on devices in your Tailscale network, and Home lists every sign-in with time, address and browser. Closing the page is off until you set it up; the list is always on.
