@@ -78,6 +78,7 @@ const {
 const {
   kSystemBinDir,
   resolveHostBinDir,
+  resolveGogBinDir,
   prependPathDir,
   removeStaleSystemGitShim,
 } = require("../lib/cli/host-bin");
@@ -341,7 +342,10 @@ const rootDir = resolveRootDirFromArgv(args);
 process.env.ALPHACLAW_ROOT_DIR = rootDir;
 
 // /usr/local/bin for a root install, <rootDir>/bin otherwise (lib/cli/host-bin.js).
+const kIsMac = process.platform === "darwin";
 const hostBinDir = resolveHostBinDir({ rootDir });
+// Resolved here, because the start path points HOME at rootDir further down.
+const gogBinDir = resolveGogBinDir({ hostBinDir });
 
 const portFlag = flagValue(args, "--port");
 if (portFlag) {
@@ -1185,8 +1189,13 @@ if (hostBinDir !== kSystemBinDir) {
   } catch (e) {
     console.log(`[alphaclaw] ${hostBinDir} not created: ${e.message}`);
   }
+  if (gogBinDir !== hostBinDir) process.env.PATH = prependPathDir(gogBinDir, process.env.PATH);
   process.env.PATH = prependPathDir(hostBinDir, process.env.PATH);
-  console.log(`[alphaclaw] Not running as root: AlphaClaw's git shim, systemctl shim and gog live in ${hostBinDir}`);
+  console.log(
+    kIsMac
+      ? `[alphaclaw] macOS: AlphaClaw's git shim lives in ${hostBinDir}, gog in ${gogBinDir}`
+      : `[alphaclaw] Not running as root: AlphaClaw's git shim, systemctl shim and gog live in ${hostBinDir}`,
+  );
   if (
     resolveGitShimPath({ binDir: hostBinDir }) !== path.join(kSystemBinDir, "git") &&
     removeStaleSystemGitShim({ openclawDir })
@@ -1399,7 +1408,8 @@ if (!gogInstalled) {
     const extractedPath = path.join(gogTmpDir, plan.memberName);
     const verified = verifyExtractedBinary(extractedPath);
     if (!verified.ok) throw new Error(`extracted gog binary rejected (${verified.reason})`);
-    const gogDest = path.join(hostBinDir, "gog");
+    fs.mkdirSync(gogBinDir, { recursive: true });
+    const gogDest = path.join(gogBinDir, "gog");
     fs.copyFileSync(extractedPath, gogDest);
     fs.chmodSync(gogDest, 0o755);
     console.log(`[alphaclaw] gog CLI ${resolvedGog.version} installed (${checksumNote})`);
@@ -1536,14 +1546,13 @@ if (String(process.env.ALPHACLAW_SKIP_PROFILE_ENV || "") === "1") {
   );
 } else if (
   !kWrapperPathOverride &&
-  typeof process.getuid === "function" &&
-  process.getuid() !== 0
+  (kIsMac || (typeof process.getuid === "function" && process.getuid() !== 0))
 ) {
   // Writing /usr/local/bin and /etc/profile.d is a root-deployment concern
   // (the Docker images run as root); a non-root dev/test run must not spray
   // files onto the host. Overriding the path opts back in (tests use this).
   console.log(
-    "[alphaclaw] Operator-shell openclaw env skipped (not running as root) — `openclaw` in operator shells will not carry the managed state dir",
+    "[alphaclaw] Operator-shell openclaw env skipped (macOS, or not running as root) — `openclaw` in operator shells will not carry the managed state dir",
   );
 } else {
   // Persisted install outcome (never silent, survives the boot log): the
@@ -1823,7 +1832,9 @@ if (fs.existsSync(path.join(openclawDir, ".git"))) {
   } catch {
     existingSystemctl = null;
   }
-  if (!existingSystemctl) {
+  if (kIsMac) {
+    // launchd is the service manager on macOS, so there is nothing to imitate.
+  } else if (!existingSystemctl) {
     try {
       fs.copyFileSync(shimSrc, shimDest);
       fs.chmodSync(shimDest, 0o755);
@@ -1919,7 +1930,7 @@ try {
       .replace("@@ASKPASS_PATH@@", gitAskPassDest);
     fs.mkdirSync(path.dirname(gitShimDest), { recursive: true });
     fs.writeFileSync(gitShimDest, gitShimContent, { mode: 0o755 });
-    console.log("[alphaclaw] git auth shim installed");
+    console.log(`[alphaclaw] git auth shim installed at ${gitShimDest}`);
   }
 } catch (e) {
   console.log(`[alphaclaw] git auth shim skipped: ${e.message}`);

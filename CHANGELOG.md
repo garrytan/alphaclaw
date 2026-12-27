@@ -5,6 +5,17 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.457] - 2026-12-27
+
+On macOS, AlphaClaw no longer writes to `/usr/local/bin`, which belongs to Homebrew. Nothing changes on Linux.
+
+### Changed
+- **AlphaClaw's own tools on macOS:** The git shim goes to `bin` in the data folder, also when AlphaClaw runs as root. `gog`, which people also run themselves, goes to `~/.local/bin`.
+
+### Fixed
+- **No `systemctl` shim on macOS:** launchd manages services there, so there is nothing to imitate.
+- **No `/etc/profile.d` or `/usr/local/bin/openclaw` for a root install on macOS:** macOS does not read the first, and the second is Homebrew's folder.
+
 ## [0.10.452] - 2026-12-27
 
 You can close AlphaClaw's page to the internet, so it opens only on devices in your Tailscale network, and Home lists every sign-in with time, address and browser. Closing the page is off until you set it up; the list is always on.

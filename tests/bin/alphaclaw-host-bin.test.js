@@ -36,6 +36,7 @@ const path = require("path");
 const Module = require("module");
 const childProcess = require("child_process");
 
+Object.defineProperty(process, "platform", { value: process.env.ALPHACLAW_TEST_PLATFORM });
 if (process.env.ALPHACLAW_TEST_UID) process.getuid = () => Number(process.env.ALPHACLAW_TEST_UID);
 const hostWrites = [];
 const isHostPath = (target) => /^\\/(usr\\/local\\/bin|etc)\\//.test(String(target || ""));
@@ -88,12 +89,13 @@ Module._load = function patchedLoad(request, parent) {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  const boot = ({ uid, gitShimPath, existingSystemctl } = {}) => {
+  const boot = ({ uid, gitShimPath, existingSystemctl, platform = "linux", home = rootDir, operatorShell = true } = {}) => {
     const env = {
       ...process.env,
       SETUP_PASSWORD: "test-password",
       ALPHACLAW_ROOT_DIR: rootDir,
-      HOME: rootDir,
+      HOME: home,
+      ALPHACLAW_TEST_PLATFORM: platform,
       XDG_CONFIG_HOME: path.join(rootDir, ".config"),
       ALPHACLAW_OPENCLAW_WRAPPER_PATH: path.join(tmpDir, "wrapper-openclaw.sh"),
       ALPHACLAW_PROFILE_SNIPPET_PATH: path.join(tmpDir, "profile-openclaw.sh"),
@@ -104,6 +106,10 @@ Module._load = function patchedLoad(request, parent) {
     };
     delete env.ALPHACLAW_GIT_SHIM_PATH;
     delete env.PORT;
+    if (!operatorShell) {
+      delete env.ALPHACLAW_OPENCLAW_WRAPPER_PATH;
+      delete env.ALPHACLAW_PROFILE_SNIPPET_PATH;
+    }
     delete env.GITHUB_WORKSPACE_REPO;
     if (uid !== undefined) env.ALPHACLAW_TEST_UID = String(uid);
     if (gitShimPath) env.ALPHACLAW_GIT_SHIM_PATH = gitShimPath;
@@ -143,6 +149,24 @@ Module._load = function patchedLoad(request, parent) {
     expect(fs.readFileSync(path.join(tmpDir, "wrapper-openclaw.sh"), "utf8")).not.toContain("export PATH=");
     expect(fs.readFileSync(path.join(tmpDir, "profile-openclaw.sh"), "utf8")).not.toContain("export PATH=");
   });
+
+  it.each([["root", 0], ["a normal user", 501]])(
+    "macOS as %s: git shim under <root>/bin, gog in ~/.local/bin, no systemctl shim, no host path",
+    (_name, uid) => {
+      const home = path.join(tmpDir, "home");
+      fs.mkdirSync(home);
+      const { captured, output } = boot({ uid, platform: "darwin", home, operatorShell: false });
+      const managedBin = path.join(rootDir, "bin");
+      const gogBin = path.join(home, ".local", "bin");
+
+      expect(captured.hostWrites).toEqual([]);
+      expect(pathEntries(captured).slice(0, 2)).toEqual([managedBin, gogBin]);
+      expect(fs.readFileSync(path.join(managedBin, "git"), "utf8")).toContain("# Git auth shim");
+      expect(fs.readFileSync(path.join(gogBin, "gog"), "utf8")).toContain("fake-gog");
+      expect(fs.existsSync(path.join(managedBin, "systemctl"))).toBe(false);
+      expect(output).toContain(`[alphaclaw] macOS: AlphaClaw's git shim lives in ${managedBin}, gog in ${gogBin}`);
+    },
+  );
 
   it("override: ALPHACLAW_GIT_SHIM_PATH still decides the git shim; systemctl and gog follow the uid", () => {
     if (typeof process.getuid === "function" && process.getuid() === 0) return;
