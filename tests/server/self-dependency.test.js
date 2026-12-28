@@ -5,6 +5,7 @@ const path = require("node:path");
 const {
   looksLikeGitDependency,
   resolveSelfDependency,
+  resolveSelfUpdatePackage,
 } = require("../../lib/server/self-dependency");
 
 describe("server/self-dependency", () => {
@@ -25,6 +26,36 @@ describe("server/self-dependency", () => {
       for (const spec of ["0.9.18", "^0.9.0", "latest", "~1.2.3", ""]) {
         expect(looksLikeGitDependency(spec)).toBe(false);
       }
+    });
+  });
+
+  describe("resolveSelfUpdatePackage", () => {
+    it.each([
+      ["@chrysb/alphaclaw", "0.9.18", "@chrysb/alphaclaw@latest"],
+      ["@chrysb/alphaclaw", ">=0.9.0 <1", "@chrysb/alphaclaw@latest"],
+      ["@chrysb/alphaclaw", "latest", "@chrysb/alphaclaw@latest"],
+      ["alphaclaw", "npm:@chrysb/alphaclaw", "alphaclaw@npm:@chrysb/alphaclaw@latest"],
+      ["alphaclaw", "npm:@chrysb/alphaclaw@^0.9.0", "alphaclaw@npm:@chrysb/alphaclaw@latest"],
+    ])("updates %s declared as %s", (key, spec, target) => {
+      expect(resolveSelfUpdatePackage({ key, spec }).target).toBe(target);
+    });
+
+    it.each([
+      [null, null],
+      ["alphaclaw", "0.7.2"],
+      ["alphaclaw", "latest"],
+      ["alphaclaw", "file:../alphaclaw.tgz"],
+      ["alphaclaw", "npm:alphaclaw@0.7.2"],
+      ["alphaclaw", "npm:@chrysb/alphaclaw-other@1.0.0"],
+      ["@chrysb/alphaclaw", "npm:alphaclaw@latest"],
+      ["@chrysb/alphaclaw", "file:../alphaclaw"],
+      ["@chrysb/alphaclaw", "../alphaclaw"],
+      ["@chrysb/alphaclaw", "alphaclaw.tgz"],
+      ["@chrysb/alphaclaw", "workspace:*"],
+      ["@chrysb/alphaclaw", "https://example.com/alphaclaw.tgz"],
+      ["@chrysb/alphaclaw", "git+https://github.com/garrytan/alphaclaw.git#main"],
+    ])("never updates %s declared as %s from npm", (key, spec) => {
+      expect(resolveSelfUpdatePackage({ key, spec })).toBeNull();
     });
   });
 

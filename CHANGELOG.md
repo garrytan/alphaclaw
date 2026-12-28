@@ -5,6 +5,14 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.453] - 2026-12-27
+
+An update never installs another project's npm package, and a relay session can plan its automations before it adds them.
+
+### Fixed
+- **Update now:** The npm package named plain `alphaclaw` belongs to another project. An AlphaClaw run from a `git clone`, a tarball or a local folder fell back to it. npm now only installs `@chrysb/alphaclaw`, under its own name or an alias. Every other install answers an update request with how to update from its source, and an update marker left from before is cleared without running npm. Git, Docker, Render, Railway and managed installs update as before. Reported by @diazMelgarejo (#608, #610).
+- **Relay sessions and `automations plan`:** OpenClaw asks for `plan` before `add`, and the relay guard refused it. `plan` saves no job, so it runs like the read actions. `add` still waits for the owner's approval.
+
 ## [0.10.452] - 2026-12-27
 
 You can close AlphaClaw's page to the internet, so it opens only on devices in your Tailscale network, and Home lists every sign-in with time, address and browser. Closing the page is off until you set it up; the list is always on.

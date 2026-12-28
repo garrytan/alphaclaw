@@ -8,6 +8,7 @@ const {
   kOpenclawUpdateCopyTimeoutMs,
   kRootDir,
 } = require("../../lib/server/constants");
+const { writeNpmInstallPreload } = require("./helpers/npm-install-preload");
 const modulePath = require.resolve("../../lib/server/alphaclaw-version");
 const originalExec = childProcess.exec;
 const originalExecFile = childProcess.execFile;
@@ -33,6 +34,10 @@ const loadVersionModule = ({ execMock, execFileMock } = {}) => {
   return require(modulePath);
 };
 
+const {
+  resolveSelfDependency: readSelfDependency,
+} = require("../../lib/server/self-dependency");
+
 const createService = ({
   env = {},
   readOpenclawVersion = () => "2026.4.1",
@@ -47,7 +52,12 @@ const createService = ({
   onRestart,
   killGatewayNow,
   drainTimeoutMs,
-  resolveSelfDependency,
+  // The checkout these tests run in is not an npm install: unless a test's own
+  // fsImpl declares AlphaClaw, it stands for an install of the published package.
+  resolveSelfDependency = (options) => {
+    const selfDep = readSelfDependency(options);
+    return selfDep.key ? selfDep : { ...selfDep, key: "@chrysb/alphaclaw", spec: "0.9.18" };
+  },
 } = {}) => {
   const { createAlphaclawVersionService } = loadVersionModule({ execMock, execFileMock });
   const service = createAlphaclawVersionService({
@@ -63,7 +73,7 @@ const createService = ({
     ...(onRestart ? { onRestart } : {}),
     ...(killGatewayNow ? { killGatewayNow } : {}),
     ...(drainTimeoutMs !== undefined ? { drainTimeoutMs } : {}),
-    ...(resolveSelfDependency ? { resolveSelfDependency } : {}),
+    resolveSelfDependency,
   });
   return { service, fetchMock, execMock, execFileMock };
 };
@@ -116,6 +126,51 @@ describe("server/alphaclaw-version", () => {
         }),
       }),
     );
+  });
+
+  it.each([
+    ["a git clone", { key: null, spec: null }],
+    ["a plain alphaclaw version", { key: "alphaclaw", spec: "0.7.2" }],
+    ["a tarball", { key: "@chrysb/alphaclaw", spec: "file:../alphaclaw.tgz" }],
+  ])("refuses the npm update of %s and says how to update from its source", async (name, selfDep) => {
+    const fetchMock = vi.fn();
+    const execMock = vi.fn();
+    const { service } = createService({
+      fetchMock,
+      execMock,
+      fsImpl: createFsMock({ existsSync: vi.fn(() => false) }),
+      resolveSelfDependency: () => ({ installDir: "/app", isGit: false, ...selfDep }),
+    });
+
+    const status = await service.getVersionStatus(true);
+    expect(status).toMatchObject({
+      ok: true,
+      hasUpdate: false,
+      latestVersion: null,
+      updateStrategy: { action: "instructions", provider: "source" },
+    });
+    expect(status.updateStrategy.steps.join(" ")).toContain("git pull");
+
+    const result = await service.updateAlphaclaw();
+    expect(result.status).toBe(409);
+    expect(result.body).toMatchObject({ ok: false, updateStrategy: { provider: "source" } });
+    expect(service.isUpdateInProgress()).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(execMock).not.toHaveBeenCalled();
+  });
+
+  it("asks npm for the published package when it is installed under an alias", async () => {
+    const execMock = vi.fn((cmd, opts, callback) => callback(new Error("stop here"), "", ""));
+    const fsImpl = createFsMock({ existsSync: vi.fn(() => false) });
+    const { service } = createService({
+      execMock,
+      fsImpl,
+      resolveSelfDependency: () => ({ installDir: "/app", key: "alphaclaw", spec: "npm:@chrysb/alphaclaw@^0.9.0", isGit: false }),
+    });
+    await service.updateAlphaclaw();
+    const manifest = fsImpl.writeFileSync.mock.calls.find(([file]) => String(file).endsWith("package.json"));
+    expect(JSON.parse(manifest[1]).dependencies).toEqual({ alphaclaw: "npm:@chrysb/alphaclaw@latest" });
+    expect(execMock).toHaveBeenCalledTimes(1);
   });
 
   it("returns git-source instructions and skips the npm registry for git installs", async () => {
@@ -1350,7 +1405,7 @@ describe("server/alphaclaw-version", () => {
         execMock: failExec,
         execFileMock: failCp,
         fsImpl: makeXdevFs(),
-        resolveSelfDependency: () => ({ installDir: installRoot, key: "alphaclaw", spec: "1.0.0", isGit: false }),
+        resolveSelfDependency: () => ({ installDir: installRoot, key: "alphaclaw", spec: "npm:@chrysb/alphaclaw@1.0.0", isGit: false }),
       });
       const failed = await failSvc.updateAlphaclaw();
       expect(failed.status).toBe(500);
@@ -1368,7 +1423,7 @@ describe("server/alphaclaw-version", () => {
         execMock: okExec,
         execFileMock: okCp,
         fsImpl: makeXdevFs(),
-        resolveSelfDependency: () => ({ installDir: installRoot, key: "alphaclaw", spec: "1.0.0", isGit: false }),
+        resolveSelfDependency: () => ({ installDir: installRoot, key: "alphaclaw", spec: "npm:@chrysb/alphaclaw@1.0.0", isGit: false }),
       });
       const ok = await okSvc.updateAlphaclaw();
       expect(ok.status).toBe(200);
@@ -1422,7 +1477,7 @@ describe("server/alphaclaw-version", () => {
         execMock,
         execFileMock,
         fsImpl: fsWithSafeMarker,
-        resolveSelfDependency: () => ({ installDir: installRoot, key: "alphaclaw", spec: "1.0.0", isGit: false }),
+        resolveSelfDependency: () => ({ installDir: installRoot, key: "alphaclaw", spec: "npm:@chrysb/alphaclaw@1.0.0", isGit: false }),
       });
 
       const res = await service.updateAlphaclaw();
@@ -1455,7 +1510,7 @@ describe("server/alphaclaw-version", () => {
         execMock: execMockFail,
         execFileMock,
         fsImpl: fsRollback,
-        resolveSelfDependency: () => ({ installDir: installRoot, key: "alphaclaw", spec: "2.0.0", isGit: false }),
+        resolveSelfDependency: () => ({ installDir: installRoot, key: "alphaclaw", spec: "npm:@chrysb/alphaclaw@2.0.0", isGit: false }),
       });
 
       const failed = await rollbackService.updateAlphaclaw();
@@ -1499,7 +1554,7 @@ describe("server/alphaclaw-version", () => {
         execMock,
         execFileMock,
         fsImpl: fsWithSafeMarker,
-        resolveSelfDependency: () => ({ installDir: installRoot, key: "alphaclaw", spec: "1.0.0", isGit: false }),
+        resolveSelfDependency: () => ({ installDir: installRoot, key: "alphaclaw", spec: "npm:@chrysb/alphaclaw@1.0.0", isGit: false }),
       });
       const result = await service.updateAlphaclaw();
       expect(result.status).toBe(200);
@@ -1557,7 +1612,7 @@ describe("server/alphaclaw-version", () => {
         execMock,
         execFileMock,
         fsImpl: fsEnospc,
-        resolveSelfDependency: () => ({ installDir: installRoot, key: "alphaclaw", spec: "1.0.0", isGit: false }),
+        resolveSelfDependency: () => ({ installDir: installRoot, key: "alphaclaw", spec: "npm:@chrysb/alphaclaw@1.0.0", isGit: false }),
       });
       const result = await service.updateAlphaclaw();
       expect(result.status).toBe(500);
@@ -1582,16 +1637,17 @@ describe("server/alphaclaw-version", () => {
       [
         `#!${process.execPath}`,
         'const fs = require("fs");',
-        `fs.writeFileSync(${JSON.stringify(capturedPath)}, JSON.stringify({ keys: Object.keys(process.env).sort(), registry: process.env.npm_config_registry || null, updateNotifier: process.env.npm_config_update_notifier || null }));`,
+        `fs.writeFileSync(${JSON.stringify(capturedPath)}, JSON.stringify({ args: process.argv.slice(2), keys: Object.keys(process.env).sort(), registry: process.env.npm_config_registry || null, updateNotifier: process.env.npm_config_update_notifier || null }));`,
       ].join("\n") + "\n",
       { mode: 0o755 },
     );
 
     const binPath = path.resolve(__dirname, "../../bin/alphaclaw.js");
+    const preloadPath = writeNpmInstallPreload(scratchDir);
     try {
       const result = childProcess.spawnSync(
         process.execPath,
-        [binPath, "--root-dir", rootDir, "admin", "manifest", "--json"],
+        ["--require", preloadPath, binPath, "--root-dir", rootDir, "admin", "manifest", "--json"],
         {
           encoding: "utf8",
           env: {
@@ -1609,6 +1665,7 @@ describe("server/alphaclaw-version", () => {
       expect(result.status).toBe(0);
       expect(fs.existsSync(capturedPath)).toBe(true);
       const captured = JSON.parse(fs.readFileSync(capturedPath, "utf8"));
+      expect(captured.args.slice(0, 2)).toEqual(["install", "@chrysb/alphaclaw@latest"]);
       expect(captured.keys).not.toContain("SETUP_PASSWORD");
       expect(captured.keys).not.toContain("GITHUB_TOKEN");
       expect(captured.keys).not.toContain("ANTHROPIC_API_KEY");
