@@ -106,7 +106,10 @@ const {
   resolveWriterLockPath,
   acquireWriterLock,
 } = require("../lib/cli/git-writer-lock");
-const { resolveSelfDependency } = require("../lib/server/self-dependency");
+const {
+  resolveSelfDependency,
+  resolveSelfUpdatePackage,
+} = require("../lib/server/self-dependency");
 const { withPinnedOpenclawOnPath } = require("../lib/server/openclaw-build");
 const {
   migrateManagedInternalFiles,
@@ -614,6 +617,7 @@ console.log(`[alphaclaw] Root directory: ${rootDir}`);
 const pendingUpdateMarker = path.join(rootDir, ".alphaclaw-update-pending");
 if (fs.existsSync(pendingUpdateMarker)) {
   const selfDep = resolveSelfDependency({ fsImpl: fs });
+  const selfUpdate = resolveSelfUpdatePackage(selfDep);
   if (selfDep.isGit) {
     // Git-based installs update by redeploying (which reinstalls from the pinned
     // ref), not by `npm install <pkg>@latest`. Clear the marker and move on.
@@ -621,17 +625,21 @@ if (fs.existsSync(pendingUpdateMarker)) {
       "[alphaclaw] Pending update marker found, but this install is git-based; updates apply on redeploy. Skipping npm install.",
     );
     fs.unlinkSync(pendingUpdateMarker);
-  } else {
-    const selfUpdatePackageName = selfDep.key || "alphaclaw";
+  } else if (!selfUpdate) {
     console.log(
-      `[alphaclaw] Pending update detected, installing ${selfUpdatePackageName}@latest...`,
+      "[alphaclaw] Pending update marker found, but this AlphaClaw was not installed from npm; update it from its source. Skipping npm install.",
+    );
+    fs.unlinkSync(pendingUpdateMarker);
+  } else {
+    console.log(
+      `[alphaclaw] Pending update detected, installing ${selfUpdate.target}...`,
     );
     try {
       const { buildNpmInstallEnv } = require("../lib/server/alphaclaw-version");
       const { getDeploymentEnvBaseline } = require("../lib/server/deployment-only-env");
       execFileSync(
         "npm",
-        ["install", `${selfUpdatePackageName}@latest`, "--omit=dev", "--prefer-online"],
+        ["install", selfUpdate.target, "--omit=dev", "--prefer-online"],
         {
           cwd: selfDep.installDir,
           env: buildNpmInstallEnv(getDeploymentEnvBaseline() || process.env),

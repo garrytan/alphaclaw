@@ -37,6 +37,8 @@ npm ci
 SETUP_PASSWORD='<your-password>' TRUST_PROXY_HOPS=0 node bin/alphaclaw.js start
 ```
 
+To update a clone, stop AlphaClaw, run `git pull` and `npm ci`, and start it again. The in-app update installs from npm only when AlphaClaw was installed from the published `@chrysb/alphaclaw`; the npm package named plain `alphaclaw` belongs to another project.
+
 On a Debian/Ubuntu host also run `command -v lsof || apt-get install -y lsof`: the pinned OpenClaw CLI finds the running gateway through `lsof`, and without it the graceful restart ask (`openclaw gateway restart --wait`) refuses with "No verified gateway process is listening" and every restart goes straight to SIGTERM (AlphaClaw ships a `/proc`-backed shim for the ask when `lsof` is missing; see [`ALPHACLAW_LSOF_SHIM`](environment-variables.md#environment-variables)).
 
 Or build and run with Docker using the reference [`Dockerfile`](../Dockerfile) (run `npm ci` first so `npm pack` can run its `prepack` UI build, then stage the tarball outside the repo root because `.dockerignore` excludes `*.tgz`):

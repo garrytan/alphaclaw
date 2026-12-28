@@ -191,7 +191,7 @@ describe("relay delegates: the guard's tiers", () => {
     box = makeBox();
     box.message();
     register();
-    for (const action of ["status", "list", "get", "runs", "next_check", "LIST"]) expect(call("automations", { action, jobId: "job-1" }), action).toEqual({});
+    for (const action of ["status", "list", "get", "runs", "next_check", "plan", "LIST"]) expect(call("automations", { action, jobId: "job-1" }), action).toEqual({});
     for (const [params, label] of [
       [{ action: "add", job: { name: "nightly" } }, "automations add nightly"],
       [{ action: "update", jobId: "job-1", patch: { enabled: false } }, "automations update job-1"],
