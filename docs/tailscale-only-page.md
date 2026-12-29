@@ -30,7 +30,7 @@ AlphaClaw tells the two apart by the port a connection arrived on, never by a he
    ```
 
    With another port in step 2, add it here: `https://box.example.ts.net:8446`. If 3001 is taken on the server, set `ALPHACLAW_TAILNET_PAGE_PORT` and use the same number in step 2.
-4. Open the address on a device with Tailscale on, and sign in. Then open the public address: it answers "opens only on a device signed in to its owner's Tailscale network."
+4. Open the address on a device with Tailscale on, and sign in. Then open the public address: it refuses, and shows a link to the Tailscale address.
 
 Keep `ALPHACLAW_SETUP_URL` on the public address. Webhook, Gmail and OAuth redirect addresses are built from it and don't change. Links meant for you (rescue, secret and approval links, watchdog notices, invites) use the Tailscale address.
 
@@ -68,7 +68,9 @@ A browser that comes back from Google, Codex or Slack, that an app sends to you 
 | `/relay/oauth/authorize` | an app asking you to approve it |
 | `/openclaw`, `/openclaw/<page>` | OpenClaw's own links, which start with the public address |
 
-Anyone who asks for one of these on the public address sees the server's Tailscale name, and nothing else.
+Any other page opened in a browser on the public address gets a short refusal (403) with a link to the Tailscale address, and a reminder that Tailscale has to be on and that another VPN, such as Mullvad, can block it. Programs get `{"code":"tailscale_only"}` without the address.
+
+So anyone who opens the public address can see the server's Tailscale name, and nothing else. The name opens nothing without a device in your tailnet.
 
 Processes on the server itself still call the API on the public port over loopback, with the agent's token or an internal secret. A session cookie is dropped there, and signing in is not possible there.
 
