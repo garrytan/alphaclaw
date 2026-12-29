@@ -57,6 +57,12 @@ afterEach(() => {
 });
 
 describe("native notification admission", () => {
+  it("starts no OpenClaw while a refused package holds the data upgrade", async () => {
+    const cell = createCell({ isOpenclawHeld: () => true });
+    await expect(cell.deliver(kMessage)).resolves.toMatchObject({ ok: false, reason: "native_delivery_openclaw_held" });
+    expect(cell.runStreamed).not.toHaveBeenCalled();
+  });
+
   it("wires production WhatsApp delivery to late-bound boot, lease and executing-build admission", () => {
     const source = fs.readFileSync(path.join(__dirname, "../../lib/server.js"), "utf8");
     const start = source.indexOf("const watchdogNotifier = createWatchdogNotifier({");
