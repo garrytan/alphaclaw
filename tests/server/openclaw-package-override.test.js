@@ -1345,6 +1345,17 @@ describe("a refused package before this version's Doctor holds everything that w
     }
   });
 
+  it("answers every OpenClaw command but --version with the refusal while it holds", () => {
+    const install = upgrade();
+    const read = (args) => override.readHeldOpenclawCommand({ args, managedDir: install.managedDir });
+    expect(read(["plugins", "list"])).toBeNull();
+    apply(install, { ALPHACLAW_OPENCLAW_PACKAGES: "nonsense" });
+    expect(read(["plugins", "list"])).toMatchObject({ ok: false, code: "openclaw_package_refused", stderr: expect.stringContaining("was refused") });
+    expect(read("models status --json")).not.toBeNull();
+    expect(read(["--version"])).toBeNull();
+    expect(() => override.assertOpenclawCommandAllowed({ managedDir: install.managedDir })).toThrow("was refused");
+  });
+
   it("ends once a corrected entry applies, or the setting is removed", () => {
     const pkgFile = makePackage();
     const install = upgrade();
