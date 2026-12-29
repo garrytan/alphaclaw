@@ -264,6 +264,34 @@ describe("server/tailnet-page", () => {
     expect(seen).toEqual([]);
   });
 
+  it("names the page's address to a browser it refuses, and nothing else", async () => {
+    await boot({ pageUrl: `${kPageUrl}:8446` });
+    const browser = { ...outside, accept: "text/html,application/xhtml+xml,*/*;q=0.8", host: "old.example.com" };
+    const home = await send(publicPort, { headers: browser });
+    expect([home.status, home.headers["cache-control"], home.headers["referrer-policy"]]).toEqual([403, "no-store", "no-referrer"]);
+    expect(home.headers["content-type"]).toMatch(/^text\/html/);
+    expect(home.headers["content-security-policy"]).toContain("default-src 'none'");
+    expect(home.body.match(/(?:href|src|action)="[^"]*"/g)).toEqual([`href="${kPageUrl}:8446"`]);
+    expect(home.body).toContain("Tailscale has to be on. Another VPN, such as Mullvad, can block it.");
+    for (const path of ["/setup?next=%3Cscript%3E", "/api/status", "/rescue/secret-token", "/not-a-route"]) {
+      expect([path, (await send(publicPort, { path, headers: { ...browser, cookie: "setup_token=valid" } })).body]).toEqual([path, home.body]);
+    }
+    expect(seen).toEqual([]);
+  });
+
+  it("answers programs without the address, and browsers in plain text when it can't be read", async () => {
+    await boot();
+    const api = await send(publicPort, { path: "/api/status", headers: { ...outside, accept: "application/json" } });
+    expect([api.status, JSON.parse(api.body).code, api.body.includes("box.example.ts.net")]).toEqual([403, "tailscale_only", false]);
+    page.stop();
+    mainServer.closeAllConnections();
+    await new Promise((resolve) => mainServer.close(resolve));
+    await boot({ pageUrl: "" });
+    const res = await send(publicPort, { headers: { ...outside, accept: "text/html" } });
+    expect([res.status, res.headers["content-type"]]).toEqual([403, expect.stringMatching(/^text\/plain/)]);
+    expect(res.body).toContain("Tailscale network");
+  });
+
   it("refuses other spellings of a route", async () => {
     await boot();
     for (const path of kTricks) {
