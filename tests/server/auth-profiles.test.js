@@ -1201,3 +1201,101 @@ describe("server/auth-profiles agent sqlite store fail-closed (fix wave F183/F18
     expect(fs.existsSync(jsonStorePath())).toBe(false);
   });
 });
+
+describe("model settings of one agent", () => {
+  const configPath = () => path.join(tmpDir, ".openclaw", "openclaw.json");
+  const shared = {
+    model: { primary: "anthropic/claude-opus-4-6", fallbacks: ["openai/gpt-5"] },
+    models: {
+      "anthropic/claude-opus-4-6": { params: { thinking: "high" } },
+      "openai/gpt-5": {},
+    },
+  };
+  const write = (entries, extra = {}) =>
+    fs.writeFileSync(configPath(), JSON.stringify({ agents: { defaults: shared, ...(entries ? { entries } : {}), ...extra } }));
+  const agents = () => readJson("openclaw.json").agents;
+
+  it("saves a model for the named agent and leaves the defaults and other agents alone", () => {
+    write({
+      main: {},
+      research: { model: { primary: "openai/gpt-5", fallbacks: ["anthropic/claude-opus-4-6"] }, tools: { profile: "coding" } },
+      ops: { model: "openai/gpt-5" },
+    });
+    ap.setModelConfig({ agentId: "research", primary: "anthropic/claude-opus-4-6" });
+    expect(agents().defaults).toMatchObject(shared);
+    expect(agents().entries.research).toEqual({
+      model: { primary: "anthropic/claude-opus-4-6", fallbacks: ["anthropic/claude-opus-4-6"] },
+      tools: { profile: "coding" },
+    });
+    expect(agents().entries.ops).toEqual({ model: "openai/gpt-5" });
+    expect(agents().entries.main).not.toHaveProperty("model");
+  });
+
+  it("reads the agent's own settings over the shared ones", () => {
+    write({
+      main: {},
+      research: {
+        model: "openai/gpt-5",
+        models: { "anthropic/claude-opus-4-6": { params: { maxTokens: 5 } }, "google/gemini-3-pro": {} },
+      },
+    });
+    expect(ap.getModelConfig("research")).toEqual({
+      primary: "openai/gpt-5",
+      configuredModels: {
+        "anthropic/claude-opus-4-6": { params: { thinking: "high", maxTokens: 5 } },
+        "openai/gpt-5": {},
+        "google/gemini-3-pro": {},
+      },
+    });
+    expect(ap.getModelConfig("main")).toEqual({ primary: shared.model.primary, configuredModels: shared.models });
+    expect(ap.getModelConfig()).toEqual({ primary: shared.model.primary, configuredModels: shared.models });
+  });
+
+  it("does not pin inherited settings when a client saves back what it read", () => {
+    write({ main: {}, research: { models: { "google/gemini-3-pro": { alias: "gem" } } } });
+    const before = agents();
+    ap.setModelConfig({ agentId: "research", ...ap.getModelConfig("research") });
+    expect(agents().entries.research).toEqual(before.entries.research);
+    expect(agents().defaults).toMatchObject(shared);
+  });
+
+  it("adds and removes only the agent's own rows, and keeps saved params a row leaves out", () => {
+    write({ main: {}, research: { models: { "google/gemini-3-pro": { params: { temperature: 1 } }, "xai/grok-4": {} } } });
+    ap.setModelConfig({
+      agentId: "research",
+      configuredModels: {
+        "anthropic/claude-opus-4-6": {},
+        "google/gemini-3-pro": { alias: "gem" },
+        "mistral/large": {},
+      },
+    });
+    expect(agents().entries.research.models).toEqual({
+      "google/gemini-3-pro": { alias: "gem", params: { temperature: 1 } },
+      "mistral/large": {},
+    });
+    expect(agents().defaults).toMatchObject(shared);
+  });
+
+  it("uses the defaults for main while it is the only agent, and main's own entry once others exist", () => {
+    write(null);
+    ap.setModelConfig({ agentId: "main", primary: "openai/gpt-5" });
+    expect(agents().defaults.model.primary).toBe("openai/gpt-5");
+
+    write({ research: {} });
+    ap.setModelConfig({ agentId: "main", primary: "openai/gpt-5" });
+    expect(agents().defaults).toMatchObject(shared);
+    expect(agents().entries.main.model).toEqual({ primary: "openai/gpt-5" });
+    expect(agents().entries.research).not.toHaveProperty("model");
+  });
+
+  it("refuses an agent that does not exist without touching the file", () => {
+    write({ main: {}, research: {} });
+    const before = fs.readFileSync(configPath(), "utf8");
+    for (const call of [
+      () => ap.assertModelAgent("ghost"),
+      () => ap.getModelConfig("ghost"),
+      () => ap.setModelConfig({ agentId: "ghost", primary: "openai/gpt-5" }),
+    ]) expect(call).toThrow(/Agent "ghost" not found/);
+    expect(fs.readFileSync(configPath(), "utf8")).toBe(before);
+  });
+});

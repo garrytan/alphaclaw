@@ -524,6 +524,40 @@ describe("server/routes/models", () => {
   });
 });
 
+describe("GET and PUT /api/models/config?agentId=", () => {
+  it("reads and saves the model settings of that agent", async () => {
+    const deps = createModelDeps();
+    deps.authProfiles.assertModelAgent = vi.fn();
+    const app = createApp(deps);
+    expect((await request(app).get("/api/models/config?agentId=research")).status).toBe(200);
+    expect(deps.authProfiles.getModelConfig).toHaveBeenCalledWith("research");
+    const res = await request(app).put("/api/models/config?agentId=research").send({ primary: "openai/gpt-5" });
+    expect(res.status).toBe(200);
+    expect(deps.authProfiles.setModelConfig).toHaveBeenCalledWith({ primary: "openai/gpt-5", agentId: "research" });
+  });
+
+  it("answers 404 for an unknown agent before anything is written", async () => {
+    const deps = createModelDeps();
+    const notFound = () => {
+      throw Object.assign(new Error('Agent "ghost" not found'), { code: "AGENT_NOT_FOUND" });
+    };
+    deps.authProfiles.assertModelAgent = vi.fn(notFound);
+    deps.authProfiles.getModelConfig.mockImplementation(notFound);
+    const app = createApp(deps);
+    expect((await request(app).get("/api/models/config?agentId=ghost")).status).toBe(404);
+    const res = await request(app).put("/api/models/config?agentId=ghost").send({
+      primary: "openai/gpt-5",
+      profiles: [{ id: "openai:default", type: "api_key", provider: "openai", key: "synthetic" }],
+      authOrder: { openai: ["openai:default"] },
+    });
+    expect(res.status).toBe(404);
+    for (const write of ["upsertProfile", "setAuthOrder", "setModelConfig", "syncConfigAuthReferencesForAgent"]) {
+      expect(deps.authProfiles[write]).not.toHaveBeenCalled();
+    }
+    expect(deps.writeEnvFile).not.toHaveBeenCalled();
+  });
+});
+
 describe("server/routes/models auth-store reads and writes", () => {
   it("PUT /api/models/config orders every auth-store write before the openclaw.json model write", async () => {
     const deps = createModelDeps();
