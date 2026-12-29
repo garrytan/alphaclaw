@@ -8,6 +8,7 @@ describe("server/openclaw-thinking", () => {
     expect(normalizeThinkingLevel("extra-high")).toBe("xhigh");
     expect(normalizeThinkingLevel("max")).toBe("max");
     expect(normalizeThinkingLevel("ultra")).toBe("ultra");
+    expect(normalizeThinkingLevel("persistent")).toBe("persistent");
     expect(normalizeThinkingLevel("unknown")).toBeNull();
   });
 

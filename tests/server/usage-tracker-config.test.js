@@ -47,6 +47,16 @@ describe("server/usage-tracker-config", () => {
     });
   });
 
+  it("keeps the owner's other hook settings, including those OpenClaw's Doctor renamed", () => {
+    const hooks = { allowPromptModification: false, allowModelRequest: true, timeoutMs: 4000, timeouts: { llm_output: 9000 } };
+    const cfg = { plugins: { entries: { "usage-tracker": { enabled: true, hooks } } } };
+
+    ensureUsageTrackerPluginEntry(cfg);
+
+    expect(cfg.plugins.entries["usage-tracker"].hooks).toEqual({ ...hooks, allowConversationAccess: true });
+    expect(ensureUsageTrackerPluginEntry(cfg)).toBe(false);
+  });
+
   it("forces conversation access policy when an older alphaclaw config has it missing or false", () => {
     const cfg = {
       plugins: {
