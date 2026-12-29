@@ -2412,6 +2412,8 @@ describe("server/gateway restart behavior", () => {
     // Every other path falls through to the real fs.
     const installFakeProc = (procs) => {
       const byPid = new Map(procs.map((proc) => [proc.pid, proc]));
+      // Every process here runs on this AlphaClaw's data folder.
+      vi.spyOn(gatewayIdentity, "usesStateDir").mockImplementation((pid) => byPid.has(pid));
       lockContention.listLiveOpenclawProcesses.mockImplementation(({ match = null } = {}) =>
         procs
           .filter((proc) => typeof match !== "function" || match(proc.argv))

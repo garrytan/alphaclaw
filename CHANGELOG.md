@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.457] - 2026-12-28
+
+A second AlphaClaw on the same machine no longer stops the first one's gateway.
+
+### Fixed
+- **Only its own gateway (`lib/server/gateway.js`, `lib/server/gateway-identity.js`):** An AlphaClaw that hadn't started a gateway itself took the only OpenClaw gateway it found on the machine for its own, and stopped it when it shut down or restarted, even one with other data on another port. A test copy next to a running server was enough to take that server's agent offline. A gateway now counts as its own only if it runs on its data folder. Others are left alone, and the log says so: `Left an OpenClaw gateway running (pid …)`. If another install's gateway holds this AlphaClaw's port, a restart is refused and says which process it is. A gateway on its own data folder that outlived a crash is still found and stopped as before.
+
 ## [0.10.456] - 2026-12-28
 
 This release moves OpenClaw to 2026.12.22, which keeps automations and helpers going across a restart.

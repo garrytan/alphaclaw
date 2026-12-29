@@ -187,6 +187,7 @@ const createFakeGateway = ({
   );
   vi.spyOn(gatewayIdentity, "isOpenclawPid").mockReturnValue(true);
   vi.spyOn(gatewayIdentity, "isOpenclawProgramPid").mockReturnValue(true);
+  vi.spyOn(gatewayIdentity, "usesStateDir").mockReturnValue(true);
   vi.spyOn(gatewayIdentity, "listProcessGroupMembers").mockReturnValue([]);
   vi.spyOn(gatewayIdentity, "describeProcessCommand").mockReturnValue("node openclaw");
   vi.spyOn(lockContention, "readProcParentPid").mockReturnValue(null);
