@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.454] - 2026-12-28
+
+With the page only over Tailscale, the old public address now says where the page is.
+
+### Changed
+- **The refused page names the new address (`ALPHACLAW_TAILNET_PAGE_URL`):** A browser on the public address gets a link to the Tailscale address, and one line: Tailscale has to be on, and another VPN, such as Mullvad, can block it. So anyone who opens the public address can read the server's Tailscale name; nothing else about the server is shown, and the name opens nothing outside your tailnet. Programs get the same answer as before.
+
 ## [0.10.453] - 2026-12-27
 
 An update never installs another project's npm package, and a relay session can plan its automations before it adds them.
