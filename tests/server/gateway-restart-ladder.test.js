@@ -60,6 +60,7 @@ const createWorld = () => {
     listenDelayMs: 200,
     lockWaitLine: false,
     slowReap: new Set(),
+    otherInstall: new Set(),
     slowReapMs: 300,
     spawned: [],
     add(pid, { ppid = null, listens = false, openclaw = true, ignoreSigterm = false, pgid = null, child = null, cmd = null, zombie = false, unknown = false } = {}) {
@@ -255,6 +256,8 @@ const installWorld = (world) => {
   vi.spyOn(gatewayIdentity, "isSameProcess").mockImplementation((pid) => world.verdict(pid).verdict === "alive");
   vi.spyOn(gatewayIdentity, "resolveProcessVerdict").mockImplementation((pid) => world.verdict(pid));
   vi.spyOn(gatewayIdentity, "isOpenclawPid").mockImplementation((pid) => world.procs.get(pid)?.openclaw === true);
+  // Another install's gateway runs on its own data folder.
+  vi.spyOn(gatewayIdentity, "usesStateDir").mockImplementation((pid) => world.procs.has(pid) && !world.otherInstall.has(pid));
   vi.spyOn(gatewayIdentity, "isOpenclawProgramPid").mockImplementation((pid) => world.procs.get(pid)?.openclaw === true);
   vi.spyOn(gatewayIdentity, "listProcessGroupMembers").mockImplementation((pgid) => world.groupMembers(pgid));
   vi.spyOn(gatewayIdentity, "describeProcessCommand").mockImplementation((pid) => world.procs.get(pid)?.cmd ?? "");
@@ -477,6 +480,57 @@ describe("stop ladder + cold restart (v0.10.0)", () => {
     const { error } = await runRestart({}, 500);
     expect(error).toMatchObject({ code: "stop_refused" });
     expect(childProcess.spawn).not.toHaveBeenCalled();
+  });
+
+  describe("the gateway of another install on the same machine (ALPH-469)", () => {
+    const bootOther = ({ listens }) => {
+      const root = nextPid++;
+      const worker = nextPid++;
+      world.add(root, { ppid: 1 });
+      world.add(worker, { ppid: root, listens, pgid: root });
+      for (const pid of [root, worker]) world.otherInstall.add(pid);
+      lockContention.listLiveOpenclawProcesses.mockReturnValue([
+        { pid: root, cmdline: "openclaw gateway run" },
+        { pid: worker, cmdline: "node /app/node_modules/openclaw/dist/entry.js gateway run" },
+      ]);
+      return { root, worker };
+    };
+    const signalsSent = () => world.signals.filter(([, sig]) => sig !== 0);
+
+    it("is left running when this AlphaClaw shuts down, and the log says so", async () => {
+      const { root, worker } = bootOther({ listens: false });
+      const { error } = await drive(gateway.stopGatewayForShutdown({ budgetMs: 3000 }), 4000);
+      expect(error).toBeNull();
+      expect(signalsSent()).toEqual([]);
+      expect(world.restartArgs).toEqual([]);
+      expect(world.alive(root) && world.alive(worker)).toBe(true);
+      expect(console.log.mock.calls.map(([line]) => String(line))).toContain(
+        `[alphaclaw] Left an OpenClaw gateway running (pid ${root}): not started on this AlphaClaw's data folder`,
+      );
+    });
+
+    it("is refused, not stopped, by a restart that finds it on this AlphaClaw's port", async () => {
+      const { root, worker } = bootOther({ listens: true });
+      const { error } = await runRestart({}, 2000);
+      expect(error).toMatchObject({ code: "stop_refused" });
+      expect(error.message).toContain(String(worker));
+      expect(signalsSent()).toEqual([]);
+      expect(world.alive(root)).toBe(true);
+      expect(childProcess.spawn).not.toHaveBeenCalled();
+    });
+
+    it("doesn't hide our own gateway: that one is still found and stopped", async () => {
+      const { root: other } = bootOther({ listens: false });
+      const own = nextPid++;
+      world.add(own, { ppid: 1, listens: true });
+      lockContention.listLiveOpenclawProcesses.mockReturnValue([
+        { pid: other, cmdline: "openclaw gateway run" },
+        { pid: own, cmdline: "openclaw gateway run" },
+      ]);
+      await drive(gateway.stopGatewayForShutdown({ budgetMs: 3000 }), 4000);
+      expect(world.alive(own)).toBe(false);
+      expect(world.alive(other)).toBe(true);
+    });
   });
 
   it("an adopted incumbent (serving tree discovered in /proc, no managed child) is stopped per pid in tree order with start ticks re-checked, and a pid that changed identity mid-ladder is never signalled", async () => {
