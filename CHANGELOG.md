@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.455] - 2026-12-28
+
+A model saved for one agent through the API stays with that agent.
+
+### Fixed
+- **Models API, `/api/models/config?agentId=`:** Saving a model for one agent changed the shared default, so every agent without its own model switched too, and reading showed the shared default instead of what the agent runs. Both now work on that agent's own entry. Saving writes only what differs from the shared settings, keeps the agent's fallbacks and other settings, and refuses an unknown agent before it saves anything. Without `agentId`, nothing changes. Reported and first fixed by @diazMelgarejo (#608, #609).
+
 ## [0.10.454] - 2026-12-28
 
 With the page only over Tailscale, the old public address now says where the page is.
