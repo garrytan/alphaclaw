@@ -60,6 +60,24 @@ describe("server/commands", () => {
     });
   });
 
+  it("runs no openclaw command but --version while a refused package holds the data upgrade", async () => {
+    const spawnMock = vi.fn(() => makeFakeChild({ hang: true }));
+    const { createCommands } = loadCommandsModule({ spawnMock });
+    const held = { ok: false, stdout: "", stderr: "package refused", code: "openclaw_package_refused" };
+    const readHeldCommand = (args) => ([].concat(args).join(" ") === "--version" ? null : held);
+    const { clawCmd, execFileCmd, shellCmd } = createCommands({ gatewayEnv: () => ({}), readHeldCommand });
+
+    await expect(clawCmd("plugins list --json", { quiet: true })).resolves.toMatchObject({ ok: false, stderr: "package refused", code: "openclaw_package_refused" });
+    await expect(execFileCmd("openclaw", ["models", "list"])).rejects.toMatchObject({ message: "package refused", code: "openclaw_package_refused" });
+    await expect(shellCmd("openclaw models status --json")).rejects.toMatchObject({ message: "package refused" });
+    const { createRunStream } = require("../../lib/server/openclaw-run-stream");
+    await expect(createRunStream({ readHeldCommand, spawnImpl: spawnMock }).runStreamed({ command: "openclaw", args: ["message", "send"] })).resolves.toMatchObject({ ok: false, tail: "package refused" });
+    expect(spawnMock).not.toHaveBeenCalled();
+    await clawCmd("--version", { quiet: true, timeoutMs: 20 });
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    await expect(execFileCmd(process.execPath, ["-e", "console.log(1)"])).resolves.toBe("1");
+  });
+
   it("preserves timeout metadata on clawCmd failures", async () => {
     const spawnMock = vi.fn(() => makeFakeChild({ hang: true }));
     const { createCommands } = loadCommandsModule({ spawnMock });

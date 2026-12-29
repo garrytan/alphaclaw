@@ -681,6 +681,25 @@ describe("server/startup", () => {
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("Boot config mutations and gateway launch held"));
   });
 
+  it("holds a refused package before the data upgrade the same way, and still reports the refusal", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const message = "The pinned OpenClaw package was refused: no entry";
+    const reportOpenclawPackageHold = vi.fn(async () => {});
+    const deps = createBootDeps({
+      readPreUpgradeConfigHold: vi.fn(() => ({ package: true, reason: "no_entry_for_pin", detail: null, message })),
+      reportOpenclawPackageHold,
+      runBootMigration: vi.fn(),
+    });
+
+    await runOnboardedBootSequence(deps);
+
+    expect(deps.runBootMigration).not.toHaveBeenCalled();
+    expect(deps.startGateway).not.toHaveBeenCalled();
+    expect(reportOpenclawPackageHold).toHaveBeenCalledTimes(1);
+    expect(deps.watchdog.start).toHaveBeenCalled();
+    expect(getBootPhase()).toMatchObject({ phase: "failed", error: message });
+  });
+
   it("keeps async startGateway inside the cleanup barrier and fences ownership loss without marking boot ready", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     try {
