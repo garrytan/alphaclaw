@@ -5,6 +5,26 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.456] - 2026-12-28
+
+This release moves OpenClaw to 2026.12.22, which keeps automations and helpers going across a restart.
+
+**Coming from OpenClaw 2026.12.4 or older (AlphaClaw 0.10.448 or older), back up before you update:** the first start changes the databases so that the older version can't open them, and going back needs a backup from before. Press **Back up now** first. [How to go back](docs/operations.md#openclaw-version). From 2026.12.21 (0.10.449 or newer) no database changes, and you can go back by deploying the earlier release.
+
+### Changed
+- **OpenClaw 2026.12.22 (`package.json`):**
+  - Automations that repeat and come due while the gateway starts now run instead of being skipped.
+  - Helpers an agent started go on after a restart and still report back.
+  - A Telegram chat no longer hangs after you tap Stop.
+  - A long chat keeps its first message when it is summarized, and goes on after a summary fails.
+  - A one-time reminder fires in the time zone you name; before, its time was read as UTC.
+  - After you change the gateway token, you can turn the automations made through the old one on again yourself.
+
+### Fixed
+- **A stop because data has to be upgraded is no longer reported as a config error (`lib/server/gateway-exit-signatures.js`):** when OpenClaw refuses to start until its data is migrated, AlphaClaw told you to fix the config, and its automatic repair could remove settings that were fine. It now says that the data needs a migration.
+- **Your settings for the usage tracker's hooks stay (`lib/server/usage-tracker-config.js`):** each start erased `allowPromptModification`, `allowModelRequest`, `timeoutMs` and `timeouts`.
+- **The thinking level `persistent` can be saved (`lib/server/openclaw-thinking.js`):** OpenClaw has it since 2026.12.21, but AlphaClaw's API refused it.
+
 ## [0.10.455] - 2026-12-28
 
 A model saved for one agent through the API stays with that agent.

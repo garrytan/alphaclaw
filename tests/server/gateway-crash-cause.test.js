@@ -152,6 +152,26 @@ describe("classifyGatewayCrash — version family", () => {
     });
   });
 
+  it.each([
+    "state migration",
+    "offline media migration",
+    "state database schema migration",
+    "cron run history migration",
+    "workspace setup state migration",
+    "session store migration",
+  ])("OpenClaw 2026.12's 'Gateway requires %s.' → state_schema_migration_failed, not config_invalid", (reason) => {
+    const line = `Gateway failed to start: Saved state is from an older version. Gateway requires ${reason}. Run "openclaw doctor --fix" against the same state/config, then restart the gateway.`;
+    expect(classifyGatewayCrash({ code: 78, stderrTail: [line] })).toMatchObject({
+      cause: "state_schema_migration_failed",
+      matchedLine: line,
+    });
+  });
+
+  it("OpenClaw 2026.12's 'state database schema migration required (<kind>)' → state_schema_migration_failed", () => {
+    const line = "OpenClaw state database schema migration required (audit-events-v2) at /data/.openclaw/state/openclaw.sqlite; run openclaw doctor --fix to migrate it.";
+    expect(classifyGatewayCrash({ code: 78, stderrTail: [line] }).cause).toBe("state_schema_migration_failed");
+  });
+
   it("'Legacy exec approvals exist at <file>.' → legacy_exec_approvals naming the file (issue #23)", () => {
     const result = classifyGatewayCrash({ code: 1, stderrTail: [kLegacyExecApprovalsLine] });
     expect(result).toEqual({

@@ -16,7 +16,7 @@ before the gateway starts (upstream defers legacy repairs and database
 migrations to it) and records the version it completed for in
 `<root>/.openclaw/.alphaclaw/openclaw-boot-migration.json`. A Doctor run that
 fails or times out sends a notification naming the reason and the gateway
-starts anyway (OpenClaw 2026.12.21 then upgrades the databases itself as it starts,
+starts anyway (OpenClaw 2026.12.22 then upgrades the databases itself as it starts,
 without a full backup of every one, so going back needs a backup from before
 the update); the watchdog's crash classifier and startup medic own whatever
 the build then rejects. To retry by hand, run `openclaw doctor --fix` from the
@@ -429,8 +429,8 @@ exec processes were stopped; rerun them if still needed" and 2026.11.10 sends
 an exec completion saying it "was stopped when the Gateway shut down"). A crash, a SIGKILL (the
 watchdog's kill step, the kernel's out-of-memory kill) or a container that dies
 writes no marker. OpenClaw 2026.11.5 and 2026.11.6 accept that loss by design:
-nothing resumes the turn. OpenClaw 2026.11.10 to 2026.12.4 resumed it. OpenClaw
-2026.12.21 (the current pin) doesn't: it did not save who asked, so it leaves the
+nothing resumes the turn. OpenClaw 2026.11.10 to 2026.12.4 resumed it. Since
+2026.12.21 OpenClaw doesn't: it did not save who asked, so it leaves the
 turn stopped and says so in the chat ("OpenClaw did not resume this run after the Gateway restarted"), and
 this notice follows. After every launch, once the new gateway is ready + 90 s (AlphaClaw waits
 up to 30 minutes for ready), AlphaClaw reads OpenClaw's `sessions.list` and

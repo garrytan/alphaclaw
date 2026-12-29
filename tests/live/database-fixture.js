@@ -7,6 +7,9 @@ const { runCliJson, scrubTestRunnerEnv } = require("./live-helpers");
 // Independent observations of immutable releases, not production's schema
 // oracle. Schema ordering is deliberately non-monotonic across these lines.
 const kObservedSchemas = Object.freeze({
+  // 2026.12.22: declared by its package.json `openclaw.schemaVersions`,
+  // unchanged from 2026.12.21.
+  "2026.12.22": Object.freeze({ state: 42, agent: 48 }),
   // 2026.12.21: declared by its package.json `openclaw.schemaVersions` and
   // observed on real 2026.12.4 state after its `doctor --fix` (state 41 -> 42,
   // agent 43 -> 48). One-way: 2026.12.4 refuses the state it writes.
