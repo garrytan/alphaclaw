@@ -189,12 +189,18 @@ describe("bobochang-kid non-owner profile & provisioning", () => {
     const distDir = path.join(pkgRoot, "dist");
     const scopeFile = fs
       .readdirSync(distDir)
-      .find((f) => /^agent-scope-config-.*\.mjs$/.test(f));
+      .find(
+        (f) =>
+          /^agent-scope-config-.*\.mjs$/.test(f) &&
+          fs.readFileSync(path.join(distDir, f), "utf8").includes("function resolveAgentWorkspaceDir("),
+      );
     expect(scopeFile).toBeTruthy();
     const { pathToFileURL } = require("url");
     const ocScopeUrl = pathToFileURL(path.join(distDir, scopeFile)).href;
     const ocScope = await import(/* @vite-ignore */ ocScopeUrl);
-    const resolveOcWorkspace = ocScope.p;
+    const resolveOcWorkspace = Object.values(ocScope).find(
+      (value) => typeof value === "function" && value.name === "resolveAgentWorkspaceDir",
+    );
     expect(typeof resolveOcWorkspace).toBe("function");
 
     const topologies = [
