@@ -60,6 +60,22 @@ describe("server/commands", () => {
     });
   });
 
+  it("runs no openclaw command but --version while a refused package holds the data upgrade", async () => {
+    const spawnMock = vi.fn(() => makeFakeChild({ hang: true }));
+    const { createCommands } = loadCommandsModule({ spawnMock });
+    const { clawCmd, execFileCmd } = createCommands({
+      gatewayEnv: () => ({}),
+      readOpenclawHold: () => ({ message: "package refused" }),
+    });
+
+    await expect(clawCmd("plugins list --json", { quiet: true })).resolves.toMatchObject({ ok: false, stderr: "package refused", code: "openclaw_package_refused" });
+    await expect(execFileCmd("openclaw", ["models", "list"])).rejects.toMatchObject({ message: "package refused", code: "openclaw_package_refused" });
+    expect(spawnMock).not.toHaveBeenCalled();
+    await clawCmd("--version", { quiet: true, timeoutMs: 20 });
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    await expect(execFileCmd(process.execPath, ["-e", "console.log(1)"])).resolves.toBe("1");
+  });
+
   it("preserves timeout metadata on clawCmd failures", async () => {
     const spawnMock = vi.fn(() => makeFakeChild({ hang: true }));
     const { createCommands } = loadCommandsModule({ spawnMock });

@@ -1320,6 +1320,85 @@ describe("a pinned @openclaw/codex next to the pinned OpenClaw", () => {
   });
 });
 
+describe("a refused package before this version's Doctor holds everything that would upgrade the data", () => {
+  const { recordDoctorCompletedForPin } = require("../../lib/server/openclaw-boot-migration");
+  const upgrade = ({ completedFor = "2026.11.3" } = {}) => {
+    const install = makeInstall();
+    write(path.join(install.openclawDir, "state", "openclaw.sqlite"), "db");
+    if (completedFor) recordDoctorCompletedForPin({ managedDir: install.managedDir, version: completedFor, nowFn: () => 1_788_681_500_000 });
+    return install;
+  };
+  const hold = (install) => override.readPreUpgradeConfigHold({ managedDir: install.managedDir });
+
+  it("holds for a missing entry, a wrong sha256, a missing file and an unreadable setting", () => {
+    const pkgFile = makePackage();
+    const settings = {
+      no_entry_for_pin: settingOf({ ...pkgFile, version: "2026.11.3" }),
+      sha_mismatch: settingOf({ ...pkgFile, sha256: "0".repeat(64) }),
+      missing: settingOf({ ...pkgFile, file: `${pkgFile.file}.gone` }),
+      invalid_setting: "nonsense",
+    };
+    for (const [reason, setting] of Object.entries(settings)) {
+      const install = upgrade();
+      expect(apply(install, { ALPHACLAW_OPENCLAW_PACKAGES: setting })).toMatchObject({ status: "refused", reason, stockVersion: kVersion });
+      expect(hold(install), reason).toMatchObject({ package: true, reason });
+    }
+  });
+
+  it("ends once a corrected entry applies, or the setting is removed", () => {
+    const pkgFile = makePackage();
+    const install = upgrade();
+    apply(install, { ALPHACLAW_OPENCLAW_PACKAGES: "nonsense" });
+    expect(hold(install)).not.toBeNull();
+    expect(apply(install, { ALPHACLAW_OPENCLAW_PACKAGES: settingOf(pkgFile) })).toMatchObject({ status: "applied" });
+    expect(hold(install)).toBeNull();
+    apply(install, { ALPHACLAW_OPENCLAW_PACKAGES: "nonsense" });
+    apply(install, {});
+    expect(hold(install)).toBeNull();
+  });
+
+  it("does not hold when Doctor already completed for this version, or on a new server without data", () => {
+    const done = upgrade({ completedFor: kVersion });
+    apply(done, { ALPHACLAW_OPENCLAW_PACKAGES: "nonsense" });
+    expect(hold(done)).toBeNull();
+    const fresh = makeInstall();
+    apply(fresh, { ALPHACLAW_OPENCLAW_PACKAGES: "nonsense" });
+    expect(hold(fresh)).toBeNull();
+    const unrecorded = upgrade({ completedFor: null });
+    apply(unrecorded, { ALPHACLAW_OPENCLAW_PACKAGES: "nonsense" });
+    expect(hold(unrecorded)).toMatchObject({ package: true });
+  });
+
+  it("does not hold for a deferral that leaves the applied package in place", () => {
+    const pkgFile = makePackage();
+    const install = upgrade();
+    apply(install, { ALPHACLAW_OPENCLAW_PACKAGES: settingOf(pkgFile) });
+    expect(apply(install, {}, { gatewayRunning: () => true })).toMatchObject({ reason: "deferred", inPlace: { status: "applied" } });
+    expect(hold(install)).toBeNull();
+  });
+
+  it("refuses doctor --fix from every caller, and nothing is spawned", async () => {
+    const { createDoctorFixRunner } = require("../../lib/server/doctor-fix-runner");
+    const { summarizeDoctorResult } = require("../../lib/server/doctor-outcome");
+    const install = upgrade();
+    apply(install, { ALPHACLAW_OPENCLAW_PACKAGES: "nonsense" });
+    const runStream = { runStreamed: vi.fn(async () => ({ ok: true, tail: "" })) };
+    const run = createDoctorFixRunner({
+      openclawDir: install.openclawDir,
+      managedDir: install.managedDir,
+      doctorGuard: { withDoctorRestoreGuard: async ({ run: inner }) => inner() },
+      runStream,
+      gatewayEnv: () => ({}),
+      notifier: { notify: vi.fn() },
+      logger: { log: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    });
+    const result = await run({ source: "manual" });
+    expect(runStream.runStreamed).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ ok: false, code: "openclaw_package_refused" });
+    expect(summarizeDoctorResult(result)).toMatchObject({ class: "transient", reason: "openclaw_package_refused", detail: expect.stringContaining("OpenClaw's data was not upgraded") });
+  });
+});
+
 describe("a second start, a failed restore and an unreadable package.json", () => {
   it("a start without the setting leaves the tree alone while a gateway runs from it, and that gateway's launch check still passes", () => {
     const install = makeInstall();

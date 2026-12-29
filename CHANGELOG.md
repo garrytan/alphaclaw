@@ -5,6 +5,13 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.458] - 2026-12-28
+
+A missing or wrong pinned OpenClaw package no longer upgrades the data with the stock OpenClaw.
+
+### Fixed
+- **Refused package before an upgrade (`lib/server/openclaw-package-override.js`, `lib/server/doctor-fix-runner.js`, `lib/server/commands.js`, `lib/server/startup.js`):** On a server that loads its own OpenClaw package (`ALPHACLAW_OPENCLAW_PACKAGES`), a new release without the right entry correctly didn't start the gateway, but AlphaClaw had already run the stock OpenClaw's `doctor --fix`. That upgraded the databases for good, so deploying the earlier release again needed a backup. Now the data stays as it was until the package is accepted: no Doctor, no config changes and no `openclaw` command that opens the databases, also not from a manual repair. The owner gets the same notice as before. Correct the entry to go on, or deploy the earlier release to go back. Servers without that setting are not affected.
+
 ## [0.10.457] - 2026-12-28
 
 A second AlphaClaw on the same machine no longer stops the first one's gateway.
