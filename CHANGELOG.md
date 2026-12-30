@@ -5,6 +5,16 @@ All notable changes to AlphaClaw are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow this repository's `package.json` release counter.
 
+## [0.10.459] - 2026-12-29
+
+Give each relay connection a name, and the daily message, confirmation requests, short notices and the Relay page show that name instead of an id like `@capy-1a2b3c4d5e6f`.
+
+### Added
+- **Names for relay connections (`lib/server/relay/display-names.js`, `lib/public/js/components/relay-tab/names.js`, `lib/cli/relay-names.js`):** On the Relay page, press **Name** beside a bound thread or an agent. On the server, `alphaclaw relay names` lists the connections and `alphaclaw relay name <id> "<name>"` sets a name (`--clear` removes it). It shows at once, without a restart. A connection without a name shows its Capy thread code, else `Unnamed` and its id. On the Relay page and the confirmation page the id stays beside the name in small print. A connection can't name itself. Only what you read changes: relay ids, keys, grants and logs stay as they are, and an earlier AlphaClaw starts on the same data and ignores the names.
+
+### Changed
+- **Shorter daily message (`lib/server/relay/confirmations.js`):** "Agent Relay, the last 24 hours" now has one line per connection with its name and number of messages, the busiest first. The changes you were asked to approve, and access you took back, follow in plain words on days that had any. Lanes and grant ids are on the Relay page.
+
 ## [0.10.458] - 2026-12-28
 
 A missing or wrong pinned OpenClaw package no longer upgrades the data with the stock OpenClaw.

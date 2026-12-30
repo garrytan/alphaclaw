@@ -2052,6 +2052,39 @@ div.home-strip-link:hover { background: none; }
   overflow-wrap: anywhere;
 }
 
+.relay-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Leaves room for the status dot, so a long name wraps beside it. */
+.relay-row > .relay-name { max-width: calc(100% - 24px); }
+
+.relay-name-title { color: var(--text-bright); }
+
+.relay-name-id {
+  display: inline-block;
+  max-width: 100%;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-caption);
+  color: var(--text-muted);
+}
+
+.relay-name-form {
+  display: flex;
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+}
+
+.relay-name-input {
+  flex: 1 1 14rem;
+  min-width: 0;
+  max-width: 32rem;
+  min-height: 40px;
+}
+
 .relay-subtitle {
   margin: var(--space-3) 0 var(--space-1);
   font-size: var(--font-size-copy);

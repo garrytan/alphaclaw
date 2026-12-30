@@ -69,6 +69,7 @@ describe("boot-cli-verbs isJsonCliInvocation", () => {
     [["admin", "GET", "/api/status", "--json"]],
     [["admin", "manifest", "--json"]],
     [["guest-notes", "sweep", "--apply", "--json"]],
+    [["relay", "names", "--json"]],
     [["bobochang", "canary", "--json"]],
     [["bobochang", "canary", "--release-sha", "abc123", "--json"]],
     [["transcript-delta", "--json"]],

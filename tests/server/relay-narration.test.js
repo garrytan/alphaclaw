@@ -150,7 +150,7 @@ describe("relay narration: batching, folding and the hourly cap", () => {
     ctx.narration.tick();
     expect(ctx.notices).toHaveLength(1);
     expect(ctx.notices[0].opts).toEqual({ eventType: "relay_narration", id: "relay-narration-" + first, verbose: true });
-    expect(linesOf(ctx.notices[0])).toEqual(["🛰 @" + kAgent + " (peer, 42 characters) asks: \"`check the backups`\" · queued"]);
+    expect(linesOf(ctx.notices[0])).toEqual(["🛰 Unnamed `" + kAgent + "` (peer, 42 characters) asks: \"`check the backups`\" · queued"]);
     expect(ctx.store.get(first)).toMatchObject({ narration: "sent", narratedAt: ctx.clock.now });
 
     ctx.advance(kSecond);
@@ -177,7 +177,7 @@ describe("relay narration: batching, folding and the hourly cap", () => {
     expect(ctx.notices).toHaveLength(1);
     const lines = linesOf(ctx.notices[0]);
     expect(lines).toHaveLength(11);
-    expect(lines[10]).toBe("🛰 +27 more asks from @" + kAgent + " (15), @" + kOther + " (12), in later notices");
+    expect(lines[10]).toBe("🛰 +27 more asks from Unnamed `" + kAgent + "` (15), Unnamed `" + kOther + "` (12), in later notices");
     const outcomes = () => ctx.store.recent({ limit: 100 }).map((row) => row.narration);
     expect(outcomes().filter((outcome) => outcome === "sent")).toHaveLength(10);
     expect(outcomes().filter((outcome) => outcome === null)).toHaveLength(27);
@@ -216,7 +216,7 @@ describe("relay narration: batching, folding and the hourly cap", () => {
     expect(listed.length).toBeGreaterThan(0);
     expect(listed.length).toBeLessThan(10);
     const pending = 10 - listed.length;
-    expect(linesOf(ctx.notices[0]).at(-1)).toBe("🛰 +" + pending + " more ask" + (pending === 1 ? "" : "s") + " from @" + kAgent + ", in later notices");
+    expect(linesOf(ctx.notices[0]).at(-1)).toBe("🛰 +" + pending + " more ask" + (pending === 1 ? "" : "s") + " from *ALPH-92*, in later notices");
     expect(ids.slice(0, listed.length).map((id) => ctx.store.get(id).narration)).toEqual(Array(listed.length).fill("sent"));
     expect(ids.slice(listed.length).map((id) => ctx.store.get(id).narratedAt)).toEqual(Array(pending).fill(null));
 
@@ -334,9 +334,9 @@ describe("relay narration: what a line says", () => {
     ctx.advance(31 * kSecond);
     ctx.narration.tick();
     expect(linesOf(ctx.notices[0])).toEqual([
-      "🛰 @" + kAgent + " (thread `ALPH-92`, lane gbrain, delegate, tailnet, 812 characters) asks: \"`re-import yesterday's meeting notes into gbrain`\" · queued",
-      "🛰 @" + kOther + " (thread id `jam_01ABCDEF`, peer, public URL) asks: (no summary given, 1 character) · refused (rate limit)",
-      "🛰 @capy-cccccccccccc (peer, 42 characters) asks: \"`check the backups`\" · running",
+      "🛰 *ALPH-92* (lane gbrain, delegate, tailnet, 812 characters) asks: \"`re-import yesterday's meeting notes into gbrain`\" · queued",
+      "🛰 Unnamed `" + kOther + "` (thread id `jam_01ABCDEF`, peer, public URL) asks: (no summary given, 1 character) · refused (rate limit)",
+      "🛰 Unnamed `capy-cccccccccccc` (peer, 42 characters) asks: \"`check the backups`\" · running",
     ]);
   });
 
@@ -423,8 +423,8 @@ describe("relay narration: intake through the bridge", () => {
     ctx.advance(31 * kSecond);
     ctx.narration.tick();
     expect(linesOf(ctx.notices[0])).toEqual([
-      expect.stringMatching(/@capy-b+ \(peer, 10 characters\) asks: .*keep going.* · refused \(hop limit\)$/),
-      expect.stringMatching(/@capy-a+ \(lane evals, delegate, tailnet, 12 characters\) asks: .*do the thing.* · queued$/),
+      expect.stringMatching(/Unnamed `capy-b+` \(peer, 10 characters\) asks: .*keep going.* · refused \(hop limit\)$/),
+      expect.stringMatching(/Unnamed `capy-a+` \(lane evals, delegate, tailnet, 12 characters\) asks: .*do the thing.* · queued$/),
     ]);
   });
 

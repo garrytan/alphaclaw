@@ -21,6 +21,25 @@ const now = Date.now();
 const iso = (agoMs) => new Date(now - agoMs).toISOString();
 let exposedOn = ["169.254.0.21"];
 let consentWindowUntil = null;
+let failNextName = true;
+const names = { "capy-alph-63": "Garden planner (PLAN-7), waters the plants" };
+const saveName = (req, res) => {
+  let body = "";
+  req.on("data", (chunk) => (body += chunk));
+  req.on("end", () => {
+    res.setHeader("Content-Type", "application/json");
+    if (failNextName) {
+      failNextName = false;
+      res.statusCode = 503;
+      return res.end(JSON.stringify({ error: "The relay is still starting" }));
+    }
+    const agent = decodeURIComponent(req.url.split("/").pop());
+    const { name } = JSON.parse(body);
+    if (name) names[agent] = name;
+    else delete names[agent];
+    return res.end(JSON.stringify({ ok: true, names }));
+  });
+};
 const fixtures = {
   "/api/relay/status": () => ({ ok: true, enabled: true, phase: "ready", error: null, retryAt: null,
     engine: { version: "12.8.0", target: "linux-x64", port: 18787,
@@ -44,9 +63,10 @@ const fixtures = {
     clients: [{ clientId: "c1", name: "Capy", redirectHosts: ["capy.ai"], createdAt: now - 86_400_000, consentedAt: now - 86_000_000, revokedAt: null, activeGrants: 1 }],
     bindings: [
       { agent: "capy-62a929e44271", threadId: "jam_01M6RSW4R1H4GDKPTPZM1PH1BR", clientId: "c1", webhookHost: "api.capy.ai", until: now + 6 * 86_400_000, expired: false, deadAt: null, lastWakeAt: now - 60_000, lastWakeStatus: "delivered", createdAt: now - 3_600_000 },
-      { agent: "capy-0a0b0c0d0e0f", threadId: "jam_01OLD", clientId: "c1", webhookHost: "api.capy.ai", until: now - 86_400_000, expired: true, deadAt: now - 90_000_000, lastWakeAt: null, lastWakeStatus: "dead_410", createdAt: now - 9 * 86_400_000 },
+      { agent: "capy-0a0b0c0d0e0f", threadId: "jam_01OLD", threadCode: "SHED-12", clientId: "c1", webhookHost: "api.capy.ai", until: now - 86_400_000, expired: true, deadAt: now - 90_000_000, lastWakeAt: null, lastWakeStatus: "dead_410", createdAt: now - 9 * 86_400_000 },
     ],
     wakes: { delivered: 4, dead: 1 }, audit: [] }),
+  "/api/relay/names": () => ({ ok: true, names }),
   "/api/relay/remote/consent-window": () => {
     consentWindowUntil = new Date(now + 10 * 60_000).toISOString();
     return { ok: true, until: consentWindowUntil, code: "K7QX-M4PZ" };
@@ -64,6 +84,7 @@ const fixtures = {
   ] }),
 };
 const server = http.createServer((req, res) => {
+  if (req.method === "PUT" && req.url.startsWith("/api/relay/names/")) return saveName(req, res);
   const fixture = fixtures[req.url];
   if (fixture) { res.setHeader("Content-Type", "application/json"); res.end(JSON.stringify(fixture())); }
   else if (req.url === "/bundle.js") { res.setHeader("Content-Type", "text/javascript"); res.end(result.outputFiles[0].contents); }
@@ -86,7 +107,7 @@ try {
   await page.getByText("Relay is ready. Two conversations, all answered.", { exact: true }).waitFor();
   assert.equal(await page.locator(".ac-btn-solid").count(), 1, "one solid button on the page");
   assert.equal(await page.locator(".ac-btn-solid").innerText(), "Allow a new connection");
-  assert.equal(await page.getByRole("link", { name: /@capy-alph-63/ }).first().getAttribute("href"), "#/chat/" + encodeURIComponent("agent:main:relay-capy-alph-63"), "a row opens its session in Chat");
+  assert.equal(await page.getByRole("link", { name: /Garden planner/ }).first().getAttribute("href"), "#/chat/" + encodeURIComponent("agent:main:relay-capy-alph-63"), "a row opens its session in Chat");
   assert.equal(await page.getByRole("button", { name: "Relay log" }).count(), 1, "a session past retention has no relay log");
   const logToggle = page.getByRole("button", { name: "Relay log" });
   assert.equal(await logToggle.getAttribute("aria-expanded"), "false");
@@ -103,6 +124,28 @@ try {
   assert.match(text, /https:\/\/wintermute\.example\.com\/relay\/mcp/, "connections show the MCP URL");
   assert.match(text, /capy-62a929e44271[\s\S]*wake delivered/);
   assert.match(text, /webhook gone/);
+  assert.match(text, /Garden planner \(PLAN-7\), waters the plants @capy-alph-63/, "a named connection shows its name with the id beside it");
+  assert.match(text, /SHED-12 @capy-0a0b0c0d0e0f/, "a connection without a name shows its thread code");
+  assert.match(text, /Unnamed @capy-62a929e44271/, "one with neither shows Unnamed and its id");
+  assert.equal(await page.getByRole("button", { name: /ame @wintermute/ }).count(), 0, "this box's agent keeps its own name");
+  await page.getByRole("button", { name: "Name @capy-62a929e44271" }).click();
+  const nameInput = page.getByLabel("Display name of @capy-62a929e44271");
+  assert.ok(await nameInput.evaluate((element) => element === document.activeElement), "the name field has the focus");
+  await nameInput.fill("Compost heap");
+  await nameInput.press("Enter");
+  await page.getByText("The name was not saved.", { exact: true }).waitFor();
+  assert.match(await page.locator("body").innerText(), /Unnamed @capy-62a929e44271/, "a failed save goes back");
+  assert.equal(await nameInput.inputValue(), "Compost heap", "and keeps what was typed");
+  if (shots) await page.screenshot({ path: path.join(shots, "relay-name-failed.png"), fullPage: true });
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await page.getByText("Compost heap", { exact: true }).waitFor();
+  await nameInput.waitFor({ state: "detached" });
+  await page.getByRole("button", { name: "Rename @capy-62a929e44271" }).click();
+  await nameInput.press("Escape");
+  assert.equal(await nameInput.count(), 0, "Escape closes the field");
+  await page.getByRole("button", { name: "Remove" }).first().click();
+  await page.getByText("Compost heap (@capy-62a929e44271) stops being woken", { exact: false }).waitFor();
+  await page.getByRole("button", { name: "Cancel" }).click();
   await page.getByRole("button", { name: "Revoke" }).click();
   await page.getByText("loses access at once", { exact: false }).waitFor();
   await page.getByRole("button", { name: "Cancel" }).click();
@@ -116,7 +159,7 @@ try {
   }
   if (shots) await page.screenshot({ path: path.join(shots, "relay-page-mobile.png"), fullPage: true });
   assert.deepEqual(errors, []);
-  console.log("PASS: headline, one solid button, status, agents, interrupted run, exposure warning, conversation rows linking to Chat with an expandable relay log, one-time consent code, desktop/mobile layout");
+  console.log("PASS: display names shown, set, kept on a failed save, headline, one solid button, status, agents, interrupted run, exposure warning, conversation rows linking to Chat with an expandable relay log, one-time consent code, desktop/mobile layout");
 } finally {
   await browser?.close();
   server.close();
