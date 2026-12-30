@@ -598,7 +598,7 @@ describe("relay confirmations: the guard, the owner's link and the retry", () =>
     box.confirmations.tick();
     expect(box.notices).toHaveLength(1);
     const [notice] = box.notices;
-    expect(notice.text).toContain("@" + kAgent + " (lane gbrain) wants to `write openclaw.json`");
+    expect(notice.text).toContain("Unnamed `" + kAgent + "` (lane gbrain) wants to `write openclaw.json`");
     expect(notice.text).toContain("https://box.example.test/relay/confirm/rcl_");
     expect(notice.opts).toEqual({ eventType: "relay_confirm", id: "relay-confirm-" + ref });
     expect(box.bridge.confirmations.get(ref)).toMatchObject({ state: "pending", sender: kAgent, lane: "gbrain", generation: 1, kind: "high" });
@@ -803,8 +803,7 @@ describe("relay confirmations: the guard, the owner's link and the retry", () =>
     box.confirmations.tick();
     expect(box.digests).toHaveLength(1);
     expect(box.digests[0].opts).toEqual({ eventType: "relay_digest", id: "relay-digest-2026-11-09" });
-    expect(box.digests[0].text).toContain("@" + kAgent + ": 2 delegate messages, lanes default, gbrain, grant " + box.grant.id);
-    expect(box.digests[0].text).toContain("Confirmations: 0 asked");
+    expect(box.digests[0].text).toBe("📋 *Agent Relay, the last 24 hours*\n- Unnamed `" + kAgent + "`: 2 messages");
     // The next day's digest covers that day only: nothing new, nothing sent.
     clock.now = Date.parse("2026-11-10T15:05:00Z");
     box.confirmations.tick();
@@ -868,7 +867,7 @@ describe("relay confirmations: the owner's page", () => {
     const { app, token, setIdentity } = setup({ kind: "member", memberId: "m_other", role: "admin" }, { grantedBy: "member:m_owner" });
     const refused = await request(app).get("/relay/confirm/" + token);
     expect(refused.status).toBe(403);
-    expect(refused.text).toContain("Only the owner who connected @" + kAgent);
+    expect(refused.text).toContain("Only the owner who connected Unnamed <small class=\"muted\">@" + kAgent + "</small>");
     setIdentity({ kind: "member", memberId: "m_owner", role: "admin" });
     const page = await request(app).get("/relay/confirm/" + token);
     expect(page.status).toBe(200);

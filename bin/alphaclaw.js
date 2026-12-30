@@ -202,6 +202,8 @@ Commands:
   bobochang <provision|status|canary> [--json]  Provision, inspect, or run the isolation canary for the non-owner bobochang-kid profile
   transcript-delta  Stream redacted OpenClaw SQLite transcript and trajectory deltas as NDJSON
   guest-notes sweep [--apply]  List (and with --apply, delete) guest notes AlphaClaw can no longer reach
+  relay names [--json]  List relay connections: id, thread code and display name
+  relay name <id> "<name>"  Set the display name you see for a relay connection (--clear removes it)
   admin <METHOD> <path>  Administer AlphaClaw via the local API (requires features.agentAdmin)
   admin manifest  Print the agent-admin operation catalog
   version   Print version
@@ -288,6 +290,9 @@ transcript-delta options:
 guest-notes options:
   --apply             Delete each listed note through the box's gbrain CLI (restorable for 72 h)
   --json              One JSON line instead of the summary
+
+relay names options:
+  --json              One JSON line: { ok, connections: [{ id, name, thread }] }
 
 admin options:
   --json              One JSON line instead of indented JSON or the --summary digest
@@ -1136,6 +1141,13 @@ if (command === "guest-notes") {
       process.stdout.write(JSON.stringify({ ok: false, code: "cli_error", message: error.message }) + "\n");
       process.exit(1);
     });
+  return;
+}
+
+if (command === "relay" && (commandScope === "names" || commandScope === "name")) {
+  const { runRelayNamesCommand } = require("../lib/cli/relay-names");
+  process.exitCode = runRelayNamesCommand({ argv: commandArgs.slice(1), rootDir, json: kJsonOutput });
+  process.stdout.write("", () => process.exit());
   return;
 }
 

@@ -512,7 +512,7 @@ describeLive(`LIVE Agent Relay bridge against the ${kCandidateBinDir ? "candidat
       expect(fresh).toHaveLength(1);
       const lines = fresh[0].text.split("\n").filter((line) => line.startsWith("🛰"));
       expect(lines).toHaveLength(1);
-      expect(lines[0]).toContain("@" + remoteBound.agent + " (peer, public URL, 30 characters) asks: \"`look at the box for ping-88`\"");
+      expect(lines[0]).toContain("Unnamed `" + remoteBound.agent + "` (peer, public URL, 30 characters) asks: \"`look at the box for ping-88`\"");
       expect(fresh[0].text).not.toContain("ack only");
       expect(fresh[0].text).not.toContain("ping-88 please");
       expect(fresh[0].text).toContain("only 🔐 links approve relay actions.");
